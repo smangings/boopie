@@ -1,7 +1,19 @@
 # boopie
 
-Approve [Bitwarden Agent Access](https://github.com/bitwarden/agent-access)
-requests from your phone.
+boopie is a one-stop host for homelab services that let agents do work
+without holding credentials.
+
+- **Notify, then approve.** Send a notification so you can approve or deny
+  from your phone, the same remote approval as today.
+- **Run commands with secrets.** Pull secrets from Bitwarden Secrets
+  Manager (`bws`) and run a command with those credentials after approval.
+- **Host MCP servers.** Create and host MCP servers that inject credentials
+  themselves. An agent connecting still raises a phone notification, so
+  access stays fine-grained and the secret stays on the host.
+
+Secret-backed commands and MCP hosting are the direction. This repository
+today is the approval broker for
+[Bitwarden Agent Access](https://github.com/bitwarden/agent-access).
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
