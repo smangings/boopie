@@ -1,5 +1,6 @@
-# Example only. Replace the hostnames. Put the four credential files in
-# ./secrets (see the README); that directory is not part of this repository.
+# Example only. Replace the hostnames. Put the four broker credential files
+# and postgres_password in ./secrets (see the README); that directory is
+# not part of this repository.
 
 services:
   aac-broker:
@@ -26,6 +27,28 @@ services:
       - no-new-privileges:true
     # No ports. The broker listens on the shared socket volume only.
 
+  # Sibling of the broker. aac-broker does not connect to it.
+  postgres:
+    image: postgres:19
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: boopie
+      POSTGRES_DB: boopie
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      # The password only. Not the broker's credential files.
+      - ./secrets/postgres_password:/run/secrets/postgres_password:ro
+      # Postgres 18+ keeps data under /var/lib/postgresql/<major>/docker.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U boopie -d boopie"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # No ports. Other containers in this file reach it at postgres:5432.
+
 volumes:
   aac-broker-state:
   aac-broker-sock:
+  postgres-data:

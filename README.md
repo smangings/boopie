@@ -117,13 +117,22 @@ docker compose up -d --build
 `compose.yaml` is an example. Replace the hostnames. Create `./secrets` (mode
 0700, and not committed) with the four files from *Credential files*:
 `items.json`, `ntfy_token`, `identity`, `psks.json`. The directory is mounted
-read-only at `/credentials`.
+read-only at `/credentials`. Also put `postgres_password` in that directory:
+one line, the database password, mode 0400. The entrypoint copies only the
+four broker files, so that password is not one of them.
 
 | Mount | In the container | Purpose |
 |---|---|---|
 | `./secrets` (read-only) | `/credentials` | The four credential files. The image does not change their ownership. |
 | `aac-broker-state` | `/var/lib/aac-broker` | Audit log and state. Mode 0700. Not shared with the proxy. |
 | `aac-broker-sock` | `/run/aac-broker` | `web.sock`. Share this volume with the reverse proxy and nothing else. |
+
+The same file starts Postgres 19 next to the broker. No host port is
+published. Another container in this compose file reaches it at
+`postgres:5432`, user `boopie`, database `boopie`. Postgres reads
+`./secrets/postgres_password` at `/run/secrets/postgres_password`. Data is
+the `postgres-data` volume at `/var/lib/postgresql`. `aac-broker` does not
+connect to Postgres. Its audit log and state stay in `aac-broker-state`.
 
 The image sets `CREDENTIALS_DIRECTORY`, `STATE_DIRECTORY` and
 `AAC_BROKER_SOCKET` to those paths. You still set `AAC_BROKER_ORIGIN`,
