@@ -30,11 +30,13 @@ This repository holds:
 |---|---|
 | `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page (Rust, on `ap-client` 0.11.0 from crates.io, the SDK behind `aac` 0.11.0) |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
+| `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
 
-Packaging and deployment (systemd units, secrets, reverse proxy) belong in your
-own configuration. This repository has no Nix files, and its root is a plain
-Cargo crate, so a packager can use it directly as the source. To keep the
-broker's traffic off Bitwarden's public relay, you can run your own relay:
+The broker is packaged as a container image (`Dockerfile`). The crate root is
+still a plain Cargo package, so it can also be built from source. Hostnames,
+the login gate, secrets and approver policy stay in your own configuration;
+the image has none of them. This repository has no Nix files. To keep the
+broker's traffic off Bitwarden's public relay, run your own relay:
 Bitwarden's `ap-proxy` from the agent-access repository.
 
 ## Security model
@@ -42,9 +44,11 @@ Bitwarden's `ap-proxy` from the agent-access repository.
 What it is built to prevent:
 
 - **Only your login session can approve.**
-  - The page is served on a unix socket that only root, the reverse proxy's
-    group and the broker can open. The broker opens no TCP port, so no other
-    local user can reach the page around the login gate.
+  - The page is served on a unix socket. The broker opens no TCP port, so the
+    page is reachable only by a process that can open that socket: the broker,
+    and the reverse proxy when the socket's group is the proxy's group. Another
+    local user, or another container that does not have the socket mounted,
+    cannot reach the page around the login gate.
   - The proxy injects `X-Approver-Email` from the session.
   - Every state change is a POST with an exact `Origin` match,
     `Sec-Fetch-Site: same-origin` and a single-use CSRF token bound to the
@@ -54,9 +58,11 @@ What it is built to prevent:
   which is below `aac run`'s 120 s timeout. The expiry takes the same lock as a
   tap, so an approval after the requester gave up is a no-op.
 - **No secret at rest outside its credential files.** The item, the ntfy token,
-  the identity key and the PSKs reach the service through systemd
-  `LoadCredential`. None of them appears in the journal, the audit log or a
-  push, and neither the broker nor `aac-broker-run` prints a PSK, token or key.
+  the identity key and the PSKs are files in the credentials directory (a
+  container mount, or systemd `LoadCredential`). None of them is baked into
+  the image or passed as an environment variable. None of them appears in the
+  journal, the audit log or a push, and neither the broker nor
+  `aac-broker-run` prints a PSK, token or key.
 - **One item only.** `items.json` holds exactly one item. The broker denies at
   once, pushes and logs each of these:
   - any other item ID, or a search;
@@ -92,9 +98,82 @@ The tests need no network, so a packager's check phase can run them.
 
 ## How to run it
 
-The broker runs only under systemd, with socket activation. A minimal pair of
-units follows. Adjust the names, user and paths to suit; the details of each
-input are under *Running* below.
+The broker listens on a unix socket and never opens a TCP port. Run the image
+below, or the systemd units further down. Either way it needs the four
+credential files, a state directory of mode 0700, and the environment under
+*Running*.
+
+### Container
+
+The image runs the broker as uid 65532 (`aac-broker`). It may start as root
+only to lock down the state directory, then it drops to that user and clears
+its capabilities. Nothing in the image is specific to a lab.
+
+```sh
+docker build -t aac-broker .
+docker compose up -d --build
+```
+
+`compose.yaml` is an example. Replace the hostnames. Create `./secrets` (mode
+0700, and not committed) with the four files from *Credential files*:
+`items.json`, `ntfy_token`, `identity`, `psks.json`. The directory is mounted
+read-only at `/credentials`.
+
+| Mount | In the container | Purpose |
+|---|---|---|
+| `./secrets` (read-only) | `/credentials` | The four credential files. The image does not change their ownership. |
+| `aac-broker-state` | `/var/lib/aac-broker` | Audit log and state. Mode 0700. Not shared with the proxy. |
+| `aac-broker-sock` | `/run/aac-broker` | `web.sock`. Share this volume with the reverse proxy and nothing else. |
+
+The image sets `CREDENTIALS_DIRECTORY`, `STATE_DIRECTORY` and
+`AAC_BROKER_SOCKET` to those paths. You still set `AAC_BROKER_ORIGIN`,
+`AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC` and, to use your own relay,
+`AAC_BROKER_RELAY_URL`.
+
+If `/run/aac-broker-private` is writable, the entrypoint copies the four files
+there (mode 0400, owned by uid 65532) and the broker reads the copies. The
+mount is not modified, so root-owned files on the host stay as they are.
+`compose.yaml` puts a tmpfs on that path; the copies are gone when the
+container stops. A `docker run` without compose should pass `--read-only`
+and `--tmpfs /run/aac-broker-private` so the copies are not written into
+the container's writable layer. Without that tmpfs, the files at
+`/credentials` have to be readable by uid 65532.
+
+The socket is created mode 0660. Set `AAC_BROKER_SOCKET_GID` to the proxy's
+numeric group id (the same number inside both containers) so the proxy can
+open the socket and other users cannot. The socket directory is then mode
+2710 and setgid to that group. `AAC_BROKER_SOCKET_MODE=666` is the alternative
+when you cannot share a group; the socket volume is then the only gate, so
+mount it into the proxy only.
+
+Serve that socket at `AAC_BROKER_ORIGIN` behind the login gate. The gate must
+inject `X-Approver-Email` from the session and strip any copy a client sends.
+Do not publish the socket as a TCP port. `/healthz` may stay open for
+monitoring; it only says whether the relay is connected. The image health
+check treats any HTTP 200 as healthy, including `relay connected: no`, so a
+relay outage does not restart the process and drop approvals that are still
+waiting.
+
+A new identity. The key is stdout and the fingerprint is stderr. Do not pass
+`-t`: stdout must not be a terminal, or the broker refuses to print the key.
+
+```sh
+docker run --rm -i aac-broker init-identity > key.hex 2> fingerprint
+```
+
+`scripts/aac-broker-run` stays on the machine that runs commands. It is not in
+the image.
+
+If you set a container `user` of `65532:65532`, the entrypoint cannot fix
+ownership. The state directory then has to already be mode 0700 and owned by
+that uid, and the socket directory has to be writable by it.
+
+### systemd socket activation
+
+The same binary accepts one inherited unix socket (`LISTEN_FDS=1`) and then
+ignores `AAC_BROKER_SOCKET`. A minimal pair of units follows. Adjust the
+names, user and paths to suit; the details of each input are under *Running*
+below.
 
 ```ini
 # aac-broker.socket
@@ -201,13 +280,16 @@ server can do the same with its own defaults.
 
 ### Running
 
-Only under systemd. The broker refuses to start unless all of this holds:
+The broker refuses to start unless all of this holds. Paths are absolute, must
+not contain `..`, and must not be symlinks.
 
 | Input | What |
 |---|---|
-| `LISTEN_FDS` | Exactly one listening unix stream socket, passed by socket activation. The broker never opens a socket itself and has no TCP listener. |
-| `$CREDENTIALS_DIRECTORY` | The four files below (`LoadCredential=`). Any missing or malformed file stops it. |
-| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). |
+| Socket | Either `LISTEN_FDS=1` (one inherited unix stream socket; `AAC_BROKER_SOCKET` is then ignored) or `AAC_BROKER_SOCKET` (an absolute path this process binds). Any other `LISTEN_FDS` count is an error. A leftover socket at that path is replaced. A symlink or any other file is left alone and startup fails. The parent directory must already exist. There is no TCP listener. |
+| `AAC_BROKER_SOCKET_MODE` | Optional octal mode for a socket this process binds, from 600 to 666, no execute bit. Default 660. Ignored when a socket is inherited. |
+| `AAC_BROKER_SOCKET_GID` | Optional. Read by the container entrypoint, not by the binary: the proxy's numeric group id. The socket directory becomes setgid to that group. |
+| `$CREDENTIALS_DIRECTORY` | One directory with the four files below. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
+| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
 | `AAC_BROKER_NTFY_URL` | Required. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
 | `AAC_BROKER_NTFY_TOPIC` | Required. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
@@ -216,7 +298,8 @@ Only under systemd. The broker refuses to start unless all of this holds:
 There are no built-in defaults for the page or ntfy: a missing or malformed
 value stops the broker with an error naming the variable.
 
-Startup and errors go to stderr (the journal) without secrets or long hex runs.
+Startup and errors go to stderr (the container log, or the journal) without
+secrets or long hex runs.
 
 ### Credential files
 
@@ -277,6 +360,12 @@ Build first so cargo's own output doesn't mix into stderr:
 ```sh
 cargo build --release --locked --quiet
 target/release/aac-broker init-identity > key.hex 2> fingerprint
+```
+
+Or, from the image:
+
+```sh
+docker run --rm -i aac-broker init-identity > key.hex 2> fingerprint
 ```
 
 ### Requests

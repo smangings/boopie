@@ -15,7 +15,10 @@ use ap_client::DefaultProxyClient;
 use ap_proxy_protocol::IdentityKeyPair;
 use serde_json::json;
 
-const USAGE: &str = "usage: aac-broker                 serve (started by systemd)\n       aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr";
+const USAGE: &str = "\
+usage: aac-broker                 serve
+       aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
+       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +30,7 @@ fn main() -> ExitCode {
     {
         [] => serve(),
         ["init-identity"] => init_identity(),
+        ["healthcheck"] => healthcheck(),
         ["--version"] => {
             println!("aac-broker {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -34,6 +38,25 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Probe the unix socket. Exit 0 only on HTTP 200. Missing configuration is a
+/// usage error (exit 2); a refused connection or any other status is exit 1.
+fn healthcheck() -> ExitCode {
+    let path = match std::env::var(aac_broker::socket::SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => path,
+        _ => {
+            eprintln!("aac-broker: {} is not set", aac_broker::socket::SOCKET_VAR);
+            return ExitCode::from(2);
+        }
+    };
+    match aac_broker::socket::check_health(&path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("aac-broker: {e}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -61,7 +84,7 @@ fn init_identity() -> ExitCode {
 
 fn serve() -> ExitCode {
     // Before any thread starts: listenfd clears LISTEN_FDS from the environment.
-    let listener = match take_socket() {
+    let inherited = match inherited_socket() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("aac-broker: {e}");
@@ -78,7 +101,7 @@ fn serve() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(listener)) {
+    match runtime.block_on(run(inherited)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("aac-broker: {e}");
@@ -87,45 +110,65 @@ fn serve() -> ExitCode {
     }
 }
 
-/// The listening socket systemd passes. The broker never opens one itself.
-fn take_socket() -> Result<UnixListener, String> {
+/// A socket the supervisor already opened, if it passed one (`LISTEN_FDS=1`).
+/// `None` means this process will bind `AAC_BROKER_SOCKET` itself.
+fn inherited_socket() -> Result<Option<UnixListener>, String> {
     let mut fds = listenfd::ListenFd::from_env();
-    if fds.len() != 1 {
-        return Err(format!(
-            "expected exactly one socket from systemd (LISTEN_FDS), got {}; the broker never opens its own",
-            fds.len()
-        ));
-    }
-    let listener = match fds.take_unix_listener(0) {
-        Ok(Some(l)) => l,
-        Ok(None) => return Err("no socket from systemd".into()),
-        Err(e) => {
-            return Err(format!(
-                "the socket from systemd is not a unix stream socket ({})",
-                e.kind()
-            ));
+    match fds.len() {
+        0 => Ok(None),
+        1 => {
+            let listener = match fds.take_unix_listener(0) {
+                Ok(Some(l)) => l,
+                Ok(None) => return Err("no socket was inherited".into()),
+                Err(e) => {
+                    return Err(format!(
+                        "the inherited socket is not a unix stream socket ({})",
+                        e.kind()
+                    ));
+                }
+            };
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("cannot use the inherited socket ({})", e.kind()))?;
+            Ok(Some(listener))
         }
-    };
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("cannot use the socket ({})", e.kind()))?;
-    Ok(listener)
+        n => Err(format!(
+            "expected exactly one inherited socket (LISTEN_FDS), got {n}"
+        )),
+    }
 }
 
 fn env_dir(name: &str) -> Result<PathBuf, String> {
-    let value =
-        std::env::var(name).map_err(|_| format!("{name} is not set (run under systemd)"))?;
-    if value.is_empty() || value.contains(':') {
-        return Err(format!("{name} must name exactly one directory"));
-    }
-    let path = PathBuf::from(value);
-    if !path.is_dir() {
-        return Err(format!("{name} is not a directory"));
-    }
-    Ok(path)
+    let value = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
+    aac_broker::socket::require_dir(name, &value)
 }
 
-async fn run(listener: UnixListener) -> Result<(), String> {
+/// The inherited socket, or a unix socket this process binds. Never a TCP port.
+fn open_listener(inherited: Option<UnixListener>) -> Result<UnixListener, String> {
+    if let Some(listener) = inherited {
+        eprintln!("aac-broker: listening on the inherited socket");
+        return Ok(listener);
+    }
+    let path = std::env::var(aac_broker::socket::SOCKET_VAR).map_err(|_| {
+        format!(
+            "{} is not set and no socket was inherited; the broker never opens a TCP port",
+            aac_broker::socket::SOCKET_VAR
+        )
+    })?;
+    let mode = aac_broker::socket::parse_mode(
+        std::env::var(aac_broker::socket::SOCKET_MODE_VAR)
+            .ok()
+            .as_deref(),
+    )?;
+    let listener = aac_broker::socket::bind_socket(&path, mode)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot use the socket ({})", e.kind()))?;
+    eprintln!("aac-broker: listening on {path}");
+    Ok(listener)
+}
+
+async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     // Before the credentials, so a missing setting is reported first.
     let Endpoints {
         origin,
@@ -140,7 +183,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
         .mode();
     if mode & 0o077 != 0 {
         return Err(format!(
-            "STATE_DIRECTORY must not be readable by others (mode {:o}, want 0700)",
+            "STATE_DIRECTORY must be mode 0700 (mode {:o}); group and other must not have access",
             mode & 0o777
         ));
     }
@@ -169,6 +212,9 @@ async fn run(listener: UnixListener) -> Result<(), String> {
         &state,
         Arc::new(notifier),
     )?;
+    // After the state directory is known-good, and before `start` is audited,
+    // so a failure to bind does not record a broker that never listened.
+    let listener = open_listener(inherited)?;
     broker.audit("start", start)?;
     eprintln!(
         "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, relay {relay}",

@@ -1,0 +1,31 @@
+# Example only. Replace the hostnames. Put the four credential files in
+# ./secrets (see the README); that directory is not part of this repository.
+
+services:
+  aac-broker:
+    build: .
+    image: aac-broker
+    restart: unless-stopped
+    environment:
+      AAC_BROKER_ORIGIN: https://aac.example.com
+      AAC_BROKER_NTFY_URL: https://ntfy.example.com
+      AAC_BROKER_NTFY_TOPIC: approvals
+      AAC_BROKER_RELAY_URL: wss://aac-relay.example.com
+      # Numeric gid of the reverse proxy, the same number in both containers.
+      # AAC_BROKER_SOCKET_GID: "1000"
+    volumes:
+      - ./secrets:/credentials:ro
+      - aac-broker-state:/var/lib/aac-broker
+      - aac-broker-sock:/run/aac-broker
+    read_only: true
+    tmpfs:
+      - /tmp
+      # Copies of the credential files. Not the socket volume and not state.
+      - /run/aac-broker-private
+    security_opt:
+      - no-new-privileges:true
+    # No ports. The broker listens on the shared socket volume only.
+
+volumes:
+  aac-broker-state:
+  aac-broker-sock:
