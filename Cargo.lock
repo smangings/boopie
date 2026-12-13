@@ -25,6 +25,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sha2",
  "tokio",
  "tower 0.5.3",
  "zeroize",

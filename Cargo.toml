@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.94.1"
-description = "Agent Access listener that asks for approval on a web page"
+description = "Agent Access approval broker, and a console that injects service credentials"
 publish = false
 
 [workspace]
@@ -28,6 +28,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
+sha2 = "0.10.9"
 tokio = { version = "1.36", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tower = { version = "0.5", features = ["util"] }
 zeroize = "1.8"
