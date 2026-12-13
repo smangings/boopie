@@ -20,8 +20,8 @@
 #   AAC_BROKER_TOKEN_FILE  the token (default $AAC_BROKER_HOME/pair-token)
 #   AAC_BIN                the aac binary (default: aac on PATH)
 #
-# The NixOS module (nixosModules.requester) puts this script on PATH with the
-# host's values for the first three in front.
+# A host or workstation can wrap this script with its own values for the
+# first three (e.g. `: "${AAC_BROKER_PROXY_URL:=wss://...}"` before it).
 set -eu
 
 die() {
@@ -110,7 +110,7 @@ if [ "$proxy_given" = no ]; then
 	set -- --proxy-url "$proxy_url" "$@"
 fi
 
-[ -f "$token_file" ] || die "no pairing token at $token_file (made by scripts/aac-pairings)"
+[ -f "$token_file" ] || die "no pairing token at $token_file (see "Pairing" in the README)"
 [ -z "$(find "$token_file" -prune \( -perm -040 -o -perm -004 \))" ] ||
 	die "$token_file is readable by others; chmod 600 it"
 IFS= read -r token <"$token_file" || true
