@@ -411,3 +411,7 @@ then the log still holds the last 18 days or so, and every one of those requests
 is pushed at high priority. A requester that mints a new fingerprint for each
 request also writes one `pairing` line per fingerprint, which is not throttled;
 how fast that goes depends on how fast the relay delivers handshakes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

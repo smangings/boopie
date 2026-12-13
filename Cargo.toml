@@ -2,6 +2,7 @@
 name = "aac-broker"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.87"
 description = "Agent Access listener that asks for approval on a web page"
 publish = false
