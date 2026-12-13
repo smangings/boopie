@@ -1,0 +1,130 @@
+#!/bin/sh
+# `aac run` against aac-broker instead of the Mac's own listener.
+#
+#   aac-broker-run --id "<item>::<reason>" --env VAR=field -- <command> [args]
+#
+# - aac runs with its own HOME (~/.aac-broker by default), so its connection
+#   cache stays apart from the default one and plain `aac run` still reaches
+#   the Mac listener.
+# - AAC_TOKEN comes from the pairing token on every run, so each run does a
+#   fresh PSK handshake and a rotated token takes effect at once.
+# - The command after -- runs with AAC_TOKEN removed and the caller's HOME.
+# - aac talks to the broker through the relay the broker uses:
+#   AAC_BROKER_PROXY_URL, unless --proxy-url is given. One of them is required
+#   (wss:// only); there is no default, so a request never goes to a relay the
+#   broker isn't on.
+#
+# Settings:
+#   AAC_BROKER_PROXY_URL   the relay, wss:// (required unless --proxy-url)
+#   AAC_BROKER_HOME        HOME for aac (default ~/.aac-broker)
+#   AAC_BROKER_TOKEN_FILE  the token (default $AAC_BROKER_HOME/pair-token)
+#   AAC_BIN                the aac binary (default: aac on PATH)
+#
+# The NixOS module (nixosModules.requester) puts this script on PATH with the
+# host's values for the first three in front.
+set -eu
+
+die() {
+	printf 'aac-broker-run: %s\n' "$*" >&2
+	exit 2
+}
+
+real_home=${HOME:?HOME is not set}
+broker_home=${AAC_BROKER_HOME:-$real_home/.aac-broker}
+token_file=${AAC_BROKER_TOKEN_FILE:-$broker_home/pair-token}
+proxy_url=${AAC_BROKER_PROXY_URL:-}
+aac=${AAC_BIN:-aac}
+
+command -v "$aac" >/dev/null 2>&1 || die "aac not found ($aac)"
+
+# The broker drops a request 100 s after it arrives; a shorter timeout would
+# give up while an approval can still land.
+check_timeout() {
+	case $1 in '' | *[!0-9]*) die "--timeout must be a whole number of seconds" ;; esac
+	[ "$1" -ge 100 ] || die "--timeout must be at least 100 (the broker's expiry)"
+}
+
+# The broker only uses wss:// too; ws:// would show the relay's routing in
+# the clear.
+check_proxy_url() {
+	case $1 in wss://?*) ;; *) die "the relay URL must start with wss:// ($1)" ;; esac
+}
+
+# Rebuild the arguments: check them up to --, then put the child behind
+# `env`, which drops AAC_TOKEN and restores HOME.
+n=$#
+i=0
+seen=no
+proxy_given=no
+while [ "$i" -lt "$n" ]; do
+	a=$1
+	shift
+	i=$((i + 1))
+	if [ "$seen" = yes ]; then
+		set -- "$@" "$a"
+		continue
+	fi
+	case $a in
+	--)
+		seen=yes
+		set -- "$@" -- env -u AAC_TOKEN "HOME=$real_home"
+		;;
+	--timeout)
+		[ "$i" -lt "$n" ] || die "--timeout needs a value"
+		v=$1
+		shift
+		i=$((i + 1))
+		check_timeout "$v"
+		set -- "$@" --timeout "$v"
+		;;
+	--timeout=*)
+		check_timeout "${a#--timeout=}"
+		set -- "$@" "$a"
+		;;
+	--proxy-url)
+		[ "$i" -lt "$n" ] || die "--proxy-url needs a value"
+		v=$1
+		shift
+		i=$((i + 1))
+		check_proxy_url "$v"
+		proxy_given=yes
+		set -- "$@" --proxy-url "$v"
+		;;
+	--proxy-url=*)
+		check_proxy_url "${a#--proxy-url=}"
+		proxy_given=yes
+		set -- "$@" "$a"
+		;;
+	--token | --token=* | --session | --session=*)
+		die "$a is not allowed: the token comes from $token_file"
+		;;
+	*)
+		set -- "$@" "$a"
+		;;
+	esac
+done
+[ "$seen" = yes ] || die "usage: aac-broker-run --id '<item>::<reason>' --env VAR=field -- <command> [args]"
+if [ "$proxy_given" = no ]; then
+	[ -n "$proxy_url" ] || die "no relay: set AAC_BROKER_PROXY_URL or pass --proxy-url (wss://)"
+	check_proxy_url "$proxy_url"
+	set -- --proxy-url "$proxy_url" "$@"
+fi
+
+[ -f "$token_file" ] || die "no pairing token at $token_file (made by scripts/aac-pairings)"
+[ -z "$(find "$token_file" -prune \( -perm -040 -o -perm -004 \))" ] ||
+	die "$token_file is readable by others; chmod 600 it"
+IFS= read -r token <"$token_file" || true
+p64=$(printf '%64s' '' | tr ' ' '?')
+case $token in
+*_*_* | *[!0-9a-f_]*) die "$token_file is not a pairing token" ;;
+$p64"_"$p64) ;;
+*) die "$token_file is not a pairing token" ;;
+esac
+
+mkdir -p "$broker_home"
+chmod 700 "$broker_home"
+
+AAC_TOKEN=$token
+HOME=$broker_home
+export AAC_TOKEN HOME
+exec "$aac" run "$@"

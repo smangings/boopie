@@ -1,0 +1,810 @@
+use std::path::PathBuf;
+
+use ap_client::CredentialQuery;
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::time::advance;
+
+use super::*;
+use crate::push::Recorder;
+use crate::testutil::temp_dir;
+
+pub const ITEM: &str = "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37";
+pub const EMAIL: &str = "approver@example.com";
+pub const ORIGIN: &str = "https://aac.example.com";
+
+pub struct Fixture {
+    pub broker: Arc<Broker>,
+    pub push: Arc<Recorder>,
+    pub dir: PathBuf,
+    pub secret: String,
+}
+
+pub fn fixture() -> Fixture {
+    fixture_with(temp_dir("broker"), Settings::new(ORIGIN))
+}
+
+pub fn fixture_with(dir: PathBuf, settings: Settings) -> Fixture {
+    // Generated per test; never a real token.
+    let secret = format!("0.{}", random_hex(16));
+    let push = Arc::new(Recorder::default());
+    let broker = Broker::new(
+        settings,
+        Item::for_tests(ITEM, "example item (test)", &secret),
+        vec!["mac".into(), "alpha".into()],
+        &IdentityFingerprint([9; 32]),
+        &dir,
+        Arc::clone(&push) as Arc<dyn Notifier>,
+    )
+    .expect("broker starts");
+    Fixture {
+        broker,
+        push,
+        dir,
+        secret,
+    }
+}
+
+pub fn fp(n: u8) -> IdentityFingerprint {
+    IdentityFingerprint([n; 32])
+}
+
+pub type ReplyRx = oneshot::Receiver<CredentialRequestReply>;
+
+/// One request, in the order the SDK's event loop produces it: handshake,
+/// audit hook, then the request on the channel.
+pub fn ask_query(
+    b: &Arc<Broker>,
+    fp: IdentityFingerprint,
+    name: &str,
+    q: CredentialQuery,
+    request_id: &str,
+) -> ReplyRx {
+    b.on_handshake(&fp, Some(name));
+    b.on_requested(&fp, &q, request_id);
+    let (tx, rx) = oneshot::channel();
+    b.on_request(q, fp, tx);
+    rx
+}
+
+pub fn ask(b: &Arc<Broker>, fp: IdentityFingerprint, name: &str, id: &str) -> ReplyRx {
+    ask_query(
+        b,
+        fp,
+        name,
+        CredentialQuery::Id(id.to_owned()),
+        &format!("req-{}", random_hex(4)),
+    )
+}
+
+pub fn reason_id(reason: &str) -> String {
+    format!("{ITEM}::{reason}")
+}
+
+pub fn waiting(b: &Broker) -> Vec<String> {
+    b.overview()
+        .requests
+        .into_iter()
+        .filter(|r| r.status == Status::Waiting)
+        .map(|r| r.id)
+        .collect()
+}
+
+/// `Some(true)` released, `Some(false)` denied (or sender dropped), `None` still waiting.
+pub fn outcome(rx: &mut ReplyRx) -> Option<bool> {
+    match rx.try_recv() {
+        Ok(r) => Some(r.approved && r.credential.is_some()),
+        Err(TryRecvError::Closed) => Some(false),
+        Err(TryRecvError::Empty) => None,
+    }
+}
+
+pub async fn settle() {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn audit_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join(crate::audit::AUDIT_FILE))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("audit line is JSON"))
+        .collect()
+}
+
+fn events(dir: &std::path::Path) -> Vec<String> {
+    audit_lines(dir)
+        .iter()
+        .filter_map(|l| l["event"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn has_hex_run(s: &str, n: usize) -> bool {
+    let mut run = 0;
+    for c in s.chars() {
+        if c.is_ascii_hexdigit() {
+            run += 1;
+            if run >= n {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_race_tap_at_100s_plus_minus_1() {
+    for (secs, released) in [(99, true), (100, false), (101, false)] {
+        let f = fixture();
+        let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("race"));
+        let id = waiting(&f.broker).pop().expect("waiting");
+        advance(Duration::from_secs(secs)).await;
+        settle().await;
+        let d = f.broker.approve(&id, EMAIL, None);
+        if released {
+            assert_eq!(d, Decision::Done, "tap at {secs} s");
+            let reply = rx.try_recv().expect("reply sent");
+            assert!(reply.approved);
+            let cred = reply.credential.expect("credential");
+            assert_eq!(
+                cred.password.as_deref().map(|s| s.as_str()),
+                Some(f.secret.as_str())
+            );
+        } else {
+            assert_eq!(d, Decision::Expired, "tap at {secs} s");
+            assert_eq!(
+                outcome(&mut rx),
+                Some(false),
+                "nothing released at {secs} s"
+            );
+            let view = f.broker.request_view(&id).expect("still listed");
+            assert_eq!(view.status, Status::Expired);
+            // A second tap is still a no-op.
+            assert_eq!(f.broker.approve(&id, EMAIL, Some(5)), Decision::Expired);
+            assert_eq!(f.broker.deny(&id, EMAIL), Decision::Expired);
+            assert!(f.broker.overview().windows.is_empty());
+        }
+        let ev = events(&f.dir);
+        assert_eq!(
+            ev.iter().filter(|e| *e == "expire").count(),
+            usize::from(!released)
+        );
+        assert_eq!(
+            ev.iter().filter(|e| *e == "approve").count(),
+            usize::from(released)
+        );
+    }
+}
+
+/// The tap reaches `approve` before the expiry task has run, so only the
+/// re-check on submit stands between it and a release. Time passes between
+/// the hook (receipt) and the consumer, as when the SDK's channel is backed up.
+#[tokio::test(start_paused = true)]
+async fn expiry_rechecked_on_submit_before_the_timer_runs() {
+    for (secs, released) in [(99, true), (100, false), (101, false)] {
+        let f = fixture();
+        let q = CredentialQuery::Id(reason_id("race"));
+        f.broker.on_handshake(&fp(1), Some("mac"));
+        f.broker
+            .on_requested(&fp(1), &q, &format!("req-race-{secs}"));
+        advance(Duration::from_secs(secs)).await;
+        let (tx, mut rx) = oneshot::channel();
+        f.broker.on_request(q, fp(1), tx);
+        // No yield: the expiry task spawned above has not run yet.
+        let id = waiting(&f.broker).pop().expect("waiting");
+        let d = f.broker.approve(&id, EMAIL, None);
+        if released {
+            assert_eq!(d, Decision::Done, "tap at {secs} s");
+            assert_eq!(outcome(&mut rx), Some(true));
+        } else {
+            assert_eq!(d, Decision::Expired, "tap at {secs} s");
+            assert_eq!(outcome(&mut rx), Some(false));
+            let lines = audit_lines(&f.dir);
+            let via: Vec<&str> = lines
+                .iter()
+                .filter(|l| l["event"] == "expire")
+                .filter_map(|l| l["via"].as_str())
+                .collect();
+            assert_eq!(
+                via,
+                vec!["late tap"],
+                "expired by the submit check at {secs} s"
+            );
+        }
+        // Whatever the timer does later changes nothing.
+        settle().await;
+        advance(Duration::from_secs(200)).await;
+        settle().await;
+        assert_eq!(
+            events(&f.dir).iter().filter(|e| *e == "expire").count(),
+            usize::from(!released)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reminder_at_45s_and_expiry_push_at_100s() {
+    let f = fixture();
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("deploy beta"));
+    let pushes = f.push.take();
+    let ask_push = pushes
+        .iter()
+        .find(|p| p.title == "Approve mac?")
+        .expect("request push");
+    assert_eq!(ask_push.priority, Priority::High);
+    assert!(ask_push.body.contains("example item (test)"));
+    assert!(ask_push.body.contains("deploy beta"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(
+        ask_push.click.as_deref(),
+        Some(format!("{ORIGIN}/r/{id}").as_str())
+    );
+
+    advance(Duration::from_secs(44)).await;
+    settle().await;
+    assert!(f.push.take().is_empty());
+    advance(Duration::from_secs(1)).await;
+    settle().await;
+    let p = f.push.take();
+    assert_eq!(p.len(), 1);
+    assert!(p[0].title.starts_with("Still waiting"));
+    assert_eq!(p[0].priority, Priority::High);
+
+    advance(Duration::from_secs(54)).await;
+    settle().await;
+    assert!(f.push.take().is_empty());
+    assert_eq!(outcome(&mut rx), None);
+    advance(Duration::from_secs(1)).await;
+    settle().await;
+    let p = f.push.take();
+    assert_eq!(p.len(), 1);
+    assert!(p[0].title.starts_with("Expired"));
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert!(events(&f.dir).contains(&"expire".to_string()));
+}
+
+#[tokio::test]
+async fn unknown_item_and_missing_reason_are_denied_at_once() {
+    let f = fixture();
+    let queries = [
+        CredentialQuery::Id("no-such-item::test".into()),
+        CredentialQuery::Id(ITEM.into()),
+        CredentialQuery::Id(format!("{ITEM}::")),
+        CredentialQuery::Id(format!("{ITEM}::   ")),
+        CredentialQuery::Id(format!("{ITEM}::\n\t")),
+        CredentialQuery::Id(format!("{}::why", ITEM.to_uppercase())),
+        CredentialQuery::Domain("example.com".into()),
+        CredentialQuery::Search("bws".into()),
+    ];
+    for (n, q) in queries.into_iter().enumerate() {
+        // One fingerprint per case: repeats from one fingerprint are throttled.
+        let who = fp(10 + u8::try_from(n).expect("few cases"));
+        let mut rx = ask_query(&f.broker, who, "mac", q, &format!("req-deny-{n}"));
+        assert_eq!(outcome(&mut rx), Some(false), "case {n}");
+        assert!(
+            waiting(&f.broker).is_empty(),
+            "case {n} left a request waiting"
+        );
+        let pushes = f.push.take();
+        let denial = pushes
+            .iter()
+            .find(|p| p.title.starts_with("Denied"))
+            .expect("denial pushed");
+        assert_eq!(denial.priority, Priority::High);
+    }
+    let lines = audit_lines(&f.dir);
+    let whys: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["event"] == "deny")
+        .filter_map(|l| l["why"].as_str())
+        .collect();
+    assert_eq!(whys.iter().filter(|w| **w == "unknown item").count(), 2);
+    assert_eq!(whys.iter().filter(|w| **w == "no reason given").count(), 4);
+    assert_eq!(
+        whys.iter()
+            .filter(|w| **w == "only --id requests are served")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn window_releases_per_requester_and_ends() {
+    let f = fixture();
+    let mut first = ask(&f.broker, fp(1), "mac", &reason_id("one"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(1)), Decision::Done);
+    assert_eq!(outcome(&mut first), Some(true));
+    assert_eq!(f.broker.overview().windows.len(), 1);
+    f.push.take();
+
+    // Inside the window: released at once, pushed at default priority, audited.
+    let mut second = ask(&f.broker, fp(1), "mac", &reason_id("two"));
+    assert_eq!(outcome(&mut second), Some(true));
+    let p = f.push.take();
+    let release = p
+        .iter()
+        .find(|p| p.title == "Released to mac")
+        .expect("auto-release pushed");
+    assert_eq!(release.priority, Priority::Default);
+    assert!(events(&f.dir).contains(&"auto_release".to_string()));
+
+    // Same item, another requester: asks.
+    let mut other = ask(&f.broker, fp(2), "alpha", &reason_id("three"));
+    assert_eq!(outcome(&mut other), None);
+
+    // After the window: asks again.
+    advance(Duration::from_secs(61)).await;
+    settle().await;
+    f.broker.housekeeping();
+    assert!(f.broker.overview().windows.is_empty());
+    assert!(events(&f.dir).contains(&"window_end".to_string()));
+    let mut third = ask(&f.broker, fp(1), "mac", &reason_id("four"));
+    assert_eq!(outcome(&mut third), None);
+}
+
+#[tokio::test]
+async fn revoked_window_asks_again() {
+    let f = fixture();
+    let mut first = ask(&f.broker, fp(1), "mac", &reason_id("one"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(30)), Decision::Done);
+    assert_eq!(outcome(&mut first), Some(true));
+    assert!(f.broker.revoke_window(&fp(1), ITEM, EMAIL));
+    assert!(!f.broker.revoke_window(&fp(1), ITEM, EMAIL));
+    let mut next = ask(&f.broker, fp(1), "mac", &reason_id("two"));
+    assert_eq!(outcome(&mut next), None);
+    assert!(events(&f.dir).contains(&"window_revoke".to_string()));
+    assert!(
+        f.push
+            .take()
+            .iter()
+            .any(|p| p.title.starts_with("Window closed"))
+    );
+}
+
+#[tokio::test]
+async fn window_minutes_are_bounded() {
+    let f = fixture();
+    let _rx = ask(&f.broker, fp(1), "mac", &reason_id("one"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(0)), Decision::Failed);
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(121)), Decision::Failed);
+    assert_eq!(waiting(&f.broker).len(), 1);
+}
+
+#[tokio::test]
+async fn replayed_request_id_is_denied_even_after_restart() {
+    let dir = temp_dir("replay-broker");
+    let f = fixture_with(dir.clone(), Settings::new(ORIGIN));
+    let q = CredentialQuery::Id(reason_id("first"));
+    let mut rx = ask_query(&f.broker, fp(1), "mac", q.clone(), "req-123-abcd");
+    assert_eq!(outcome(&mut rx), None);
+    let mut again = ask_query(&f.broker, fp(1), "mac", q.clone(), "req-123-abcd");
+    assert_eq!(outcome(&mut again), Some(false));
+    drop(f);
+
+    let f = fixture_with(dir, Settings::new(ORIGIN));
+    let mut after = ask_query(&f.broker, fp(1), "mac", q, "req-123-abcd");
+    assert_eq!(outcome(&mut after), Some(false));
+    let lines = audit_lines(&f.dir);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["why"] == "request ID seen in the last 24 h")
+    );
+}
+
+#[tokio::test]
+async fn deny_listed_fingerprint_is_refused_and_persists() {
+    let dir = temp_dir("deny-broker");
+    let f = fixture_with(dir.clone(), Settings::new(ORIGIN));
+    let mut pending = ask(&f.broker, fp(1), "mac", &reason_id("one"));
+    let mut done = ask(&f.broker, fp(1), "mac", &reason_id("two"));
+    let id = waiting(&f.broker).into_iter().next().expect("waiting");
+    // Open a window from one of them, then deny-list the requester.
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(30)), Decision::Done);
+    assert_eq!(f.broker.deny_list_add(&fp(1), EMAIL), Ok(true));
+    // Its window closed and its other waiting request was denied.
+    assert!(f.broker.overview().windows.is_empty());
+    let results = [outcome(&mut pending), outcome(&mut done)];
+    assert!(results.contains(&Some(true)) && results.contains(&Some(false)));
+    assert!(waiting(&f.broker).is_empty());
+
+    let mut refused = ask(&f.broker, fp(1), "mac", &reason_id("three"));
+    assert_eq!(outcome(&mut refused), Some(false));
+    // Other requesters are unaffected.
+    let mut other = ask(&f.broker, fp(2), "alpha", &reason_id("four"));
+    assert_eq!(outcome(&mut other), None);
+    drop(f);
+
+    let f = fixture_with(dir, Settings::new(ORIGIN));
+    let mut still = ask(&f.broker, fp(1), "mac", &reason_id("five"));
+    assert_eq!(outcome(&mut still), Some(false));
+    assert!(f.broker.overview().pairings.iter().any(|p| p.deny_listed));
+    assert_eq!(f.broker.deny_list_remove(&fp(1), EMAIL), Ok(true));
+    let mut allowed = ask(&f.broker, fp(1), "mac", &reason_id("six"));
+    assert_eq!(outcome(&mut allowed), None);
+    let lines = audit_lines(&f.dir);
+    assert!(lines.iter().any(|l| l["why"] == "deny-listed fingerprint"));
+}
+
+#[tokio::test]
+async fn correlation_mismatch_or_missing_entry_denies() {
+    let f = fixture();
+    // Hook saw one query, the request carries another.
+    f.broker.on_handshake(&fp(1), Some("mac"));
+    f.broker
+        .on_requested(&fp(1), &CredentialQuery::Id(reason_id("a")), "req-a");
+    let (tx, mut rx) = oneshot::channel();
+    f.broker
+        .on_request(CredentialQuery::Id(reason_id("b")), fp(1), tx);
+    assert_eq!(outcome(&mut rx), Some(false));
+
+    // Hook saw another requester.
+    f.broker
+        .on_requested(&fp(2), &CredentialQuery::Id(reason_id("c")), "req-c");
+    let (tx, mut rx) = oneshot::channel();
+    f.broker
+        .on_request(CredentialQuery::Id(reason_id("c")), fp(1), tx);
+    assert_eq!(outcome(&mut rx), Some(false));
+
+    // No hook entry at all.
+    let (tx, mut rx) = oneshot::channel();
+    f.broker
+        .on_request(CredentialQuery::Id(reason_id("d")), fp(1), tx);
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert!(waiting(&f.broker).is_empty());
+
+    // The queue was cleared, so the next well-formed request lines up again.
+    let mut ok = ask(&f.broker, fp(1), "mac", &reason_id("e"));
+    assert_eq!(outcome(&mut ok), None);
+    assert_eq!(waiting(&f.broker).len(), 1);
+}
+
+#[tokio::test]
+async fn queued_requests_keep_their_own_ids() {
+    let f = fixture();
+    // Two hook entries before either request reaches the consumer.
+    f.broker.on_handshake(&fp(1), Some("mac"));
+    f.broker.on_handshake(&fp(2), Some("alpha"));
+    let q1 = CredentialQuery::Id(reason_id("first"));
+    let q2 = CredentialQuery::Id(reason_id("second"));
+    f.broker.on_requested(&fp(1), &q1, "req-1");
+    f.broker.on_requested(&fp(2), &q2, "req-2");
+    let (tx1, _rx1) = oneshot::channel();
+    let (tx2, _rx2) = oneshot::channel();
+    f.broker.on_request(q1, fp(1), tx1);
+    f.broker.on_request(q2, fp(2), tx2);
+    let lines = audit_lines(&f.dir);
+    let requests: Vec<(&str, &str)> = lines
+        .iter()
+        .filter(|l| l["event"] == "request")
+        .map(|l| {
+            (
+                l["request_id"].as_str().unwrap_or(""),
+                l["requester"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(requests, vec![("req-1", "mac"), ("req-2", "alpha")]);
+}
+
+#[tokio::test]
+async fn new_pairing_is_pushed_and_audited_once() {
+    let f = fixture();
+    let _a = ask(&f.broker, fp(1), "mac", &reason_id("one"));
+    let p = f.push.take();
+    let pairing = p
+        .iter()
+        .find(|p| p.title == "New aac pairing: mac")
+        .expect("pairing push");
+    assert!(pairing.body.contains(&crate::util::fp_short(&fp(1))));
+    let _b = ask(&f.broker, fp(1), "mac", &reason_id("two"));
+    assert!(!f.push.take().iter().any(|p| p.title.contains("pairing")));
+    let _c = ask(&f.broker, fp(1), "alpha", &reason_id("three"));
+    assert!(
+        f.push
+            .take()
+            .iter()
+            .any(|p| p.title == "aac pairing changed: alpha")
+    );
+    let ov = f.broker.overview();
+    assert_eq!(ov.pairings.len(), 1);
+    assert_eq!(ov.pairings[0].name, "alpha");
+    assert_eq!(events(&f.dir).iter().filter(|e| *e == "pairing").count(), 2);
+}
+
+#[tokio::test]
+async fn a_handshake_alone_is_not_a_pairing() {
+    let f = fixture();
+    f.broker.on_handshake(&fp(7), Some("mac"));
+    assert!(f.broker.overview().pairings.is_empty());
+    assert!(f.push.take().is_empty());
+}
+
+#[tokio::test]
+async fn too_many_waiting_are_denied() {
+    let settings = Settings {
+        max_waiting: 2,
+        ..Settings::new(ORIGIN)
+    };
+    let f = fixture_with(temp_dir("cap"), settings);
+    let mut a = ask(&f.broker, fp(1), "mac", &reason_id("a"));
+    let mut b = ask(&f.broker, fp(1), "mac", &reason_id("b"));
+    let mut c = ask(&f.broker, fp(1), "mac", &reason_id("c"));
+    assert_eq!(
+        (outcome(&mut a), outcome(&mut b), outcome(&mut c)),
+        (None, None, Some(false))
+    );
+}
+
+#[tokio::test]
+async fn decisions_are_final() {
+    let f = fixture();
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("one"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.deny(&id, EMAIL), Decision::Done);
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert_eq!(f.broker.approve(&id, EMAIL, None), Decision::AlreadyDecided);
+    assert_eq!(f.broker.deny(&id, EMAIL), Decision::AlreadyDecided);
+    assert_eq!(
+        f.broker
+            .approve("0123456789abcdef0123456789abcdef", EMAIL, None),
+        Decision::NotFound
+    );
+}
+
+#[tokio::test]
+async fn csrf_tokens_are_single_use_and_bound() {
+    let f = fixture();
+    let t = f.broker.issue_csrf("request:abc", EMAIL);
+    assert!(!f.broker.take_csrf(&t, "request:abd", EMAIL));
+    assert!(
+        !f.broker.take_csrf(&t, "request:abc", EMAIL),
+        "a failed check still spends it"
+    );
+    let t = f.broker.issue_csrf("request:abc", EMAIL);
+    assert!(!f.broker.take_csrf(&t, "request:abc", "eve@example.com"));
+    let t = f.broker.issue_csrf("request:abc", EMAIL);
+    assert!(f.broker.take_csrf(&t, "request:abc", EMAIL));
+    assert!(!f.broker.take_csrf(&t, "request:abc", EMAIL));
+    assert!(!f.broker.take_csrf("nope", "request:abc", EMAIL));
+}
+
+#[tokio::test]
+async fn audit_log_and_pushes_hold_no_secret_and_no_hex_runs() {
+    let f = fixture();
+    let mut rx = ask(&f.broker, fp(0xab), "mac", &reason_id("check"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(5)), Decision::Done);
+    assert_eq!(outcome(&mut rx), Some(true));
+    drop(ask(&f.broker, fp(0xab), "mac", &reason_id("again")));
+    drop(ask(&f.broker, fp(0xab), "mac", "unknown::x"));
+    f.broker.on_sent(true, &fp(0xab), "req-x");
+    f.broker.deny_list_add(&fp(0xab), EMAIL).expect("deny-list");
+    let log = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit log");
+    assert!(!log.contains(&f.secret));
+    assert!(!has_hex_run(&log, 64), "audit log holds a 64-hex run");
+    for p in f.push.take() {
+        assert!(!p.body.contains(&f.secret) && !p.title.contains(&f.secret));
+        assert!(!has_hex_run(&p.body, 64));
+    }
+}
+
+fn lines_where(dir: &std::path::Path, key: &str, value: &str) -> Vec<serde_json::Value> {
+    audit_lines(dir)
+        .into_iter()
+        .filter(|l| l[key] == value)
+        .collect()
+}
+
+/// The review's scenario: alpha has a window open; a request that decrypts
+/// under beta's PSK arrives with alpha's fingerprint (a compromised relay
+/// plus a second PSK holder). It must not be released, and is denied.
+#[tokio::test]
+async fn relay_asserted_fingerprint_cannot_ride_another_psks_window() {
+    let f = fixture();
+    let alpha = fp(2);
+    let mut first = ask(&f.broker, alpha, "alpha", &reason_id("deploy"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(30)), Decision::Done);
+    assert_eq!(outcome(&mut first), Some(true));
+    assert_eq!(f.broker.overview().windows.len(), 1);
+    f.push.take();
+
+    let mut forged = ask(&f.broker, alpha, "beta", &reason_id("ride the window"));
+    assert_eq!(outcome(&mut forged), Some(false), "not auto-released");
+    assert!(waiting(&f.broker).is_empty(), "denied at once, not asked");
+    assert!(lines_where(&f.dir, "event", "auto_release").is_empty());
+    let denies = lines_where(&f.dir, "why", RENAMED);
+    assert_eq!(denies.len(), 1, "one audit line for the denial");
+    assert_eq!(denies[0]["requester"], "beta");
+    let pairing = lines_where(&f.dir, "event", "pairing");
+    assert!(pairing.iter().any(|l| l["was"] == "alpha"));
+    let pushes = f.push.take();
+    let push = pushes
+        .iter()
+        .find(|p| p.title == "aac pairing changed: beta")
+        .expect("pushed");
+    assert_eq!(push.priority, Priority::High);
+    assert!(push.body.contains("denied"));
+    // alpha's window is closed: the binding of that fingerprint is in doubt.
+    assert!(f.broker.overview().windows.is_empty());
+    assert!(!lines_where(&f.dir, "event", "window_revoke").is_empty());
+}
+
+/// Keyed by PSK as well as fingerprint: a window opened for one PSK never
+/// releases to another, even if the pairing record already names the other.
+#[tokio::test]
+async fn window_only_releases_to_the_psk_it_was_opened_for() {
+    let f = fixture();
+    let who = fp(3);
+    // fp(3) is paired as beta, but a window exists for (fp(3), alpha).
+    drop(ask(&f.broker, who, "beta", &reason_id("pair")));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.deny(&id, EMAIL), Decision::Done);
+    lock(&f.broker.inner).windows.insert(
+        (who, "alpha".to_owned(), ITEM.to_owned()),
+        Window {
+            until: Instant::now() + Duration::from_secs(600),
+            until_unix: unix_now() + 600,
+            requester: "alpha".into(),
+            by: EMAIL.into(),
+        },
+    );
+    let mut rx = ask(&f.broker, who, "beta", &reason_id("other psk"));
+    assert_eq!(outcome(&mut rx), None, "asked, not released");
+    assert!(lines_where(&f.dir, "event", "auto_release").is_empty());
+}
+
+#[tokio::test]
+async fn deny_listed_psk_name_is_refused_under_a_new_fingerprint() {
+    let dir = temp_dir("deny-psk");
+    let f = fixture_with(dir.clone(), Settings::new(ORIGIN));
+    drop(ask(&f.broker, fp(3), "beta", &reason_id("pair")));
+    // Waiting from another fingerprint under the same PSK when the approver acts.
+    let mut pending = ask(&f.broker, fp(6), "beta", &reason_id("pending"));
+    let mut alpha = ask(&f.broker, fp(2), "alpha", &reason_id("unrelated"));
+    assert_eq!(f.broker.deny_list_add(&fp(3), EMAIL), Ok(true));
+    assert_eq!(
+        outcome(&mut pending),
+        Some(false),
+        "its waiting request denied"
+    );
+    assert_eq!(outcome(&mut alpha), None, "other PSKs unaffected");
+
+    // beta re-pairs under a fresh fingerprint: denied by name.
+    let mut fresh = ask(&f.broker, fp(4), "beta", &reason_id("new key"));
+    assert_eq!(outcome(&mut fresh), Some(false));
+    assert_eq!(lines_where(&f.dir, "why", "deny-listed PSK name").len(), 1);
+    let ov = f.broker.overview();
+    assert_eq!(
+        ov.deny_psks
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta"]
+    );
+    assert!(
+        ov.pairings
+            .iter()
+            .filter(|p| p.name == "beta")
+            .all(|p| p.deny_listed)
+    );
+    assert!(
+        ov.pairings
+            .iter()
+            .filter(|p| p.name == "alpha")
+            .all(|p| !p.deny_listed)
+    );
+    let line = lines_where(&f.dir, "event", "deny_list_add");
+    assert_eq!(line[0]["psk"], "beta");
+    drop(f);
+
+    // Kept across a restart.
+    let f = fixture_with(dir, Settings::new(ORIGIN));
+    let mut later = ask(&f.broker, fp(5), "beta", &reason_id("after restart"));
+    assert_eq!(outcome(&mut later), Some(false));
+    // Un-deny is symmetric: the fingerprint and its PSK name come off together.
+    assert_eq!(f.broker.deny_list_remove(&fp(3), EMAIL), Ok(true));
+    let ov = f.broker.overview();
+    assert!(ov.deny_list.is_empty() && ov.deny_psks.is_empty());
+    let mut ok = ask(&f.broker, fp(5), "beta", &reason_id("allowed"));
+    assert_eq!(outcome(&mut ok), None);
+    assert_eq!(f.broker.deny_list_remove(&fp(3), EMAIL), Ok(false));
+}
+
+/// A looping requester can't rotate the history out: refusals are one line
+/// per (fingerprint, reason) per minute plus a summary; requests are not.
+#[tokio::test(start_paused = true)]
+async fn refusal_flood_is_throttled_but_requests_are_not() {
+    let f = fixture();
+    let loud = fp(4);
+    for n in 0..300 {
+        let q = CredentialQuery::Id(format!("no-such-item::loop {n}"));
+        let rid = format!("req-loop-{n}");
+        let mut rx = ask_query(&f.broker, loud, "beta", q, &rid);
+        assert_eq!(outcome(&mut rx), Some(false), "still denied: {n}");
+        f.broker.on_sent(false, &loud, &rid);
+        if n % 100 == 0 {
+            // Requests are never throttled.
+            let _rx = ask(&f.broker, loud, "beta", &reason_id(&format!("real {n}")));
+        }
+    }
+    // Another requester's first refusal is written.
+    drop(ask(&f.broker, fp(5), "mac", "no-such-item::x"));
+    let unknown = lines_where(&f.dir, "why", "unknown item");
+    assert_eq!(unknown.len(), 2, "one line per fingerprint");
+    assert_eq!(lines_where(&f.dir, "event", "deny_sent").len(), 1);
+    assert_eq!(lines_where(&f.dir, "event", "request").len(), 3);
+
+    // A minute on, the next refusal writes one summary instead.
+    advance(Duration::from_secs(60)).await;
+    drop(ask(&f.broker, loud, "beta", "no-such-item::after"));
+    let summaries = lines_where(&f.dir, "event", "throttled");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0]["of"], "deny");
+    assert_eq!(summaries[0]["why"], "unknown item");
+    assert_eq!(summaries[0]["count"], 300);
+    assert_eq!(lines_where(&f.dir, "why", "unknown item").len(), 3);
+
+    // The flood stops: housekeeping writes what is still owed, once.
+    advance(Duration::from_secs(61)).await;
+    f.broker.housekeeping();
+    let summaries = lines_where(&f.dir, "event", "throttled");
+    let sent = summaries
+        .iter()
+        .find(|l| l["of"] == "deny_sent")
+        .expect("deny_sent summary");
+    assert_eq!(sent["count"], 299);
+    f.broker.housekeeping();
+    assert_eq!(
+        lines_where(&f.dir, "event", "throttled").len(),
+        summaries.len()
+    );
+    assert!(lines_where(&f.dir, "event", "throttled").len() <= 3);
+}
+
+/// At the cap, a flood of page loads evicts old tokens, never the one a
+/// pending tap holds; tokens stay single-use and bound.
+#[tokio::test]
+async fn csrf_flood_keeps_a_pending_requests_tokens() {
+    let f = fixture();
+    let _rx = ask(&f.broker, fp(1), "mac", &reason_id("pending"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    let binding = format!("request:{id}");
+    let tap = f.broker.issue_csrf(&binding, EMAIL);
+    let oldest = f.broker.issue_csrf("deny:aa", EMAIL);
+    for n in 0..(3 * MAX_CSRF) {
+        f.broker.issue_csrf(&format!("deny:{n}"), EMAIL);
+        assert!(lock(&f.broker.inner).csrf.len() <= MAX_CSRF);
+    }
+    assert!(
+        !f.broker.take_csrf(&oldest, "deny:aa", EMAIL),
+        "oldest evicted"
+    );
+    assert!(
+        !f.broker.take_csrf(&tap, &binding, "eve@example.com"),
+        "bound"
+    );
+    let tap = f.broker.issue_csrf(&binding, EMAIL);
+    for n in 0..(3 * MAX_CSRF) {
+        f.broker.issue_csrf(&format!("deny:{n}"), EMAIL);
+    }
+    assert!(
+        f.broker.take_csrf(&tap, &binding, EMAIL),
+        "pending tap survives"
+    );
+    assert!(!f.broker.take_csrf(&tap, &binding, EMAIL), "single use");
+
+    // Only a pending request's tokens: still bounded, oldest go first.
+    let first = f.broker.issue_csrf(&binding, EMAIL);
+    for _ in 0..(2 * MAX_CSRF) {
+        f.broker.issue_csrf(&binding, EMAIL);
+    }
+    assert!(lock(&f.broker.inner).csrf.len() <= MAX_CSRF);
+    assert!(!f.broker.take_csrf(&first, &binding, EMAIL));
+}

@@ -1,0 +1,1371 @@
+//! Request handling: correlation, replay and deny-list checks, approval
+//! windows, expiry, and the decisions the page makes.
+//!
+//! # How a request is matched to its `request_id`
+//!
+//! `ap-client` gives the app a `CredentialRequest` without the protocol's
+//! `request_id`; the ID only reaches the `AuditLog` hook. Both come from the
+//! SDK's event loop, a single task that handles one incoming message at a time.
+//! For each request it first awaits `AuditLog::write(CredentialRequested)` and
+//! then sends `UserClientRequest::CredentialRequest` on a FIFO channel, with no
+//! other request in between. [`Broker::on_requested`] (the hook) appends to a
+//! FIFO queue and [`Broker::on_request`] (the consumer) pops one entry per
+//! request, so the n-th entry belongs to the n-th request. As a check, the
+//! entry's fingerprint and query must equal the request's; if they don't, or
+//! the queue is empty, the request is denied and the queue cleared. The queue
+//! is also cleared whenever a new SDK client starts (see `relay.rs`).
+//!
+//! # Who a request is from
+//!
+//! The fingerprint is the relay's word; the PSK name is not: it names the
+//! PSK the request decrypted under. Windows are keyed by both, so a second
+//! PSK holder sending under another requester's fingerprint can't ride its
+//! window, and a fingerprint that turns up under a different PSK name is
+//! denied at once and its windows closed. The deny-list holds fingerprints
+//! and PSK names, so a deny-listed requester can't come back under a new
+//! fingerprint without a new PSK.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use ap_client::{
+    AuditEvent, AuditLog, CredentialQuery, CredentialRequestReply, IdentityFingerprint,
+};
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::sync::oneshot;
+use tokio::time::{Duration, Instant};
+
+use crate::audit::{AuditFile, Throttle, Verdict};
+use crate::config::Settings;
+use crate::persist::{DenyEntry, DenyList, DenyName, Observed, Pairings, ReplayCheck, ReplaySet};
+use crate::push::{Notifier, Priority, Push};
+use crate::secrets::Item;
+use crate::util::{clean_text, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now};
+
+const MAX_REASON: usize = 200;
+const MAX_KEPT_REQUESTS: usize = 500;
+const MAX_CSRF: usize = 2_000;
+/// At the cap, tokens are evicted down to this many.
+const CSRF_EVICT_TO: usize = MAX_CSRF * 9 / 10;
+/// Refusal lines: at most one per (fingerprint, reason) per period. Past
+/// `THROTTLE_KEYS` keys (a requester minting fingerprints), refusals share
+/// one key per reason, so a fingerprint-rotating flood is bounded too.
+const THROTTLE_PERIOD: Duration = Duration::from_secs(60);
+const THROTTLE_KEYS: usize = 64;
+const RENAMED: &str = "fingerprint's PSK name changed";
+
+type Reply = oneshot::Sender<CredentialRequestReply>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn deny_reply() -> CredentialRequestReply {
+    CredentialRequestReply {
+        approved: false,
+        credential: None,
+        credential_id: None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QueryKey(u8, String);
+
+impl From<&CredentialQuery> for QueryKey {
+    fn from(q: &CredentialQuery) -> Self {
+        match q {
+            CredentialQuery::Domain(s) => QueryKey(0, s.clone()),
+            CredentialQuery::Id(s) => QueryKey(1, s.clone()),
+            CredentialQuery::Search(s) => QueryKey(2, s.clone()),
+        }
+    }
+}
+
+/// What the hook saw for one request.
+struct Seen {
+    request_id: String,
+    fp: IdentityFingerprint,
+    query: QueryKey,
+    at: Instant,
+    unix: u64,
+    replay: ReplayCheck,
+    name: Option<String>,
+}
+
+enum State {
+    Waiting(Reply),
+    Approved { by: String, minutes: Option<u32> },
+    AutoReleased { until_unix: u64 },
+    Denied { by: String, why: String },
+    Expired,
+}
+
+/// One request as the page shows it.
+pub struct Request {
+    pub id: String,
+    pub request_id: String,
+    pub fp: IdentityFingerprint,
+    pub requester: String,
+    pub item_id: String,
+    pub item_label: String,
+    pub reason: String,
+    pub received_unix: u64,
+    /// The PSK the request decrypted under; `None` if the handshake wasn't seen.
+    psk: Option<String>,
+    received_at: Instant,
+    deadline: Instant,
+    state: Mutex<State>,
+}
+
+impl Request {
+    fn is_waiting(&self) -> bool {
+        matches!(*lock(&self.state), State::Waiting(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Waiting,
+    Approved { by: String, minutes: Option<u32> },
+    AutoReleased { until_unix: u64 },
+    Denied { by: String, why: String },
+    Expired,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestView {
+    pub id: String,
+    pub requester: String,
+    pub fp_hex: String,
+    pub item_label: String,
+    pub reason: String,
+    pub received_unix: u64,
+    pub expires_unix: u64,
+    pub secs_left: u64,
+    pub status: Status,
+}
+
+struct Window {
+    until: Instant,
+    until_unix: u64,
+    requester: String,
+    by: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowView {
+    pub fp_hex: String,
+    pub requester: String,
+    pub item_id: String,
+    pub item_label: String,
+    pub until_unix: u64,
+    pub by: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairingView {
+    pub fp_hex: String,
+    pub name: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub deny_listed: bool,
+}
+
+pub struct Overview {
+    pub relay_up: bool,
+    pub own_fp: String,
+    pub requests: Vec<RequestView>,
+    pub windows: Vec<WindowView>,
+    pub pairings: Vec<PairingView>,
+    pub deny_list: Vec<DenyEntry>,
+    pub deny_psks: Vec<DenyName>,
+    pub psk_names: Vec<String>,
+}
+
+/// Result of a tap on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Done,
+    Expired,
+    AlreadyDecided,
+    NotFound,
+    Failed,
+}
+
+struct CsrfEntry {
+    binding: String,
+    email: String,
+    issued: Instant,
+}
+
+/// (fingerprint, PSK name, item).
+type WindowKey = (IdentityFingerprint, String, String);
+/// (fingerprint, refusal reason); `None` is the shared overflow key.
+type ThrottleKey = (Option<IdentityFingerprint>, &'static str);
+
+struct Inner {
+    queue: VecDeque<Seen>,
+    session_names: HashMap<IdentityFingerprint, String>,
+    replay: ReplaySet,
+    deny: DenyList,
+    pairings: Pairings,
+    requests: HashMap<String, Arc<Request>>,
+    windows: HashMap<WindowKey, Window>,
+    csrf: HashMap<String, CsrfEntry>,
+    throttle: Throttle<ThrottleKey>,
+}
+
+impl Inner {
+    fn denied(&self, fp: &IdentityFingerprint, psk: Option<&str>) -> Option<&'static str> {
+        if self.deny.contains(&fp_hex(fp)) {
+            Some("deny-listed fingerprint")
+        } else if psk.is_some_and(|n| self.deny.contains_psk(n)) {
+            Some("deny-listed PSK name")
+        } else {
+            None
+        }
+    }
+
+    /// Close every window `pred` picks; returns (fingerprint, requester, item).
+    fn close_windows(
+        &mut self,
+        pred: impl Fn(&WindowKey) -> bool,
+    ) -> Vec<(IdentityFingerprint, String, String)> {
+        let mut closed = Vec::new();
+        self.windows.retain(|key, w| {
+            if pred(key) {
+                closed.push((key.0, w.requester.clone(), key.2.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        closed
+    }
+}
+
+pub struct Broker {
+    settings: Settings,
+    item: Item,
+    psk_names: Vec<String>,
+    own_fp: String,
+    audit: AuditFile,
+    push: Arc<dyn Notifier>,
+    relay_up: AtomicBool,
+    inner: Mutex<Inner>,
+}
+
+/// Why a request was refused before anyone saw it.
+struct Refusal {
+    why: &'static str,
+    item: String,
+    reason: String,
+}
+
+enum Next {
+    Refuse(Refusal),
+    Release(String, u64),
+}
+
+fn parse_query(query: &CredentialQuery, item_id: &str) -> Result<String, Refusal> {
+    let s = match query {
+        CredentialQuery::Id(s) => s,
+        CredentialQuery::Domain(s) | CredentialQuery::Search(s) => {
+            return Err(Refusal {
+                why: "only --id requests are served",
+                item: clean_text(s, 64),
+                reason: String::new(),
+            });
+        }
+    };
+    let (item, reason) = match s.split_once("::") {
+        Some((item, reason)) => (item, clean_text(reason, MAX_REASON)),
+        None => (s.as_str(), String::new()),
+    };
+    if item != item_id {
+        return Err(Refusal {
+            why: "unknown item",
+            item: clean_text(item, 64),
+            reason,
+        });
+    }
+    if reason.is_empty() {
+        return Err(Refusal {
+            why: "no reason given",
+            item: item.to_owned(),
+            reason,
+        });
+    }
+    Ok(reason)
+}
+
+impl Broker {
+    pub fn new(
+        settings: Settings,
+        item: Item,
+        psk_names: Vec<String>,
+        own_fp: &IdentityFingerprint,
+        state_dir: &Path,
+        push: Arc<dyn Notifier>,
+    ) -> Result<Arc<Self>, String> {
+        let inner = Inner {
+            queue: VecDeque::new(),
+            session_names: HashMap::new(),
+            replay: ReplaySet::load(state_dir, settings.replay_window_secs)?,
+            deny: DenyList::load(state_dir)?,
+            pairings: Pairings::load(state_dir)?,
+            requests: HashMap::new(),
+            windows: HashMap::new(),
+            csrf: HashMap::new(),
+            throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
+        };
+        Ok(Arc::new(Self {
+            audit: AuditFile::open(state_dir)?,
+            settings,
+            item,
+            psk_names,
+            own_fp: fp_hex(own_fp),
+            push,
+            relay_up: AtomicBool::new(false),
+            inner: Mutex::new(inner),
+        }))
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn page_url(&self, id: &str) -> String {
+        format!("{}/r/{id}", self.settings.origin)
+    }
+
+    pub fn audit(&self, event: &str, fields: serde_json::Value) -> Result<(), String> {
+        let r = self.audit.write(event, fields);
+        if let Err(e) = &r {
+            eprintln!("{e}");
+        }
+        r
+    }
+
+    pub fn relay_up(&self) -> bool {
+        self.relay_up.load(Ordering::SeqCst)
+    }
+
+    pub fn set_relay_up(&self, up: bool) {
+        if self.relay_up.swap(up, Ordering::SeqCst) != up {
+            eprintln!("relay {}", if up { "connected" } else { "disconnected" });
+            let _ = self.audit(if up { "relay_up" } else { "relay_down" }, json!({}));
+        }
+    }
+
+    /// A new SDK client is starting: forget the old one's queue and sessions.
+    pub fn new_session(&self) {
+        let mut inner = lock(&self.inner);
+        inner.queue.clear();
+        inner.session_names.clear();
+    }
+
+    // ---- events from the SDK ----
+
+    /// A handshake completed with one of our PSKs. Not yet proof: under
+    /// NNpsk2 the initiator only proves it holds the PSK with its first
+    /// encrypted message, so the pairing is confirmed in `on_request`.
+    pub fn on_handshake(&self, fp: &IdentityFingerprint, name: Option<&str>) {
+        let name = name.unwrap_or("(unnamed)").to_owned();
+        eprintln!("handshake from {} with PSK {name}", fp_short(fp));
+        lock(&self.inner).session_names.insert(*fp, name);
+    }
+
+    /// The hook's half of correlation: remember the request ID, in order.
+    pub fn on_requested(
+        &self,
+        fp: &IdentityFingerprint,
+        query: &CredentialQuery,
+        request_id: &str,
+    ) {
+        let unix = unix_now();
+        let mut inner = lock(&self.inner);
+        let replay = inner.replay.check_and_insert(request_id, unix);
+        let name = inner.session_names.get(fp).cloned();
+        inner.queue.push_back(Seen {
+            request_id: clean_text(request_id, 128),
+            fp: *fp,
+            query: QueryKey::from(query),
+            at: Instant::now(),
+            unix,
+            replay,
+            name,
+        });
+    }
+
+    /// The SDK reports a reply it sent over the relay.
+    /// A release is always written; a sent deny echoes a refusal, a page
+    /// deny or an expiry already written, so it is throttled like refusals.
+    pub fn on_sent(&self, approved: bool, fp: &IdentityFingerprint, request_id: &str) {
+        let fields =
+            json!({"request_id": clean_text(request_id, 128), "fingerprint": fp_grouped(fp)});
+        if approved {
+            let _ = self.audit("release", fields);
+        } else {
+            self.audit_refusal(Some(fp), "deny_sent", "deny_sent", fields);
+        }
+    }
+
+    /// Write a refusal line through the throttle: the first per
+    /// (fingerprint, reason), then one `throttled` summary per period.
+    fn audit_refusal(
+        &self,
+        fp: Option<&IdentityFingerprint>,
+        why: &'static str,
+        event: &str,
+        fields: serde_json::Value,
+    ) {
+        let (key, verdict) = lock(&self.inner).throttle.check(
+            (fp.copied(), why),
+            (None, why),
+            Instant::now(),
+            unix_now(),
+        );
+        match verdict {
+            Verdict::Write => {
+                let _ = self.audit(event, fields);
+            }
+            Verdict::Suppress => {}
+            Verdict::Summary {
+                count,
+                first_unix,
+                last_unix,
+            } => self.audit_throttled(&key, event, count, first_unix, last_unix),
+        }
+    }
+
+    fn audit_throttled(&self, key: &ThrottleKey, event: &str, count: u64, first: u64, last: u64) {
+        let fingerprint = key
+            .0
+            .as_ref()
+            .map_or_else(|| "(many)".to_owned(), fp_grouped);
+        let _ = self.audit(
+            "throttled",
+            json!({"of": event, "why": key.1, "fingerprint": fingerprint,
+                   "count": count, "first": first, "last": last}),
+        );
+    }
+
+    /// The consumer's half: decide what happens to one request.
+    pub fn on_request(
+        self: &Arc<Self>,
+        query: CredentialQuery,
+        fp: IdentityFingerprint,
+        reply: Reply,
+    ) {
+        let seen = {
+            let mut inner = lock(&self.inner);
+            let seen = inner.queue.pop_front();
+            match seen {
+                Some(s) if s.fp == fp && s.query == QueryKey::from(&query) => Some(s),
+                _ => {
+                    inner.queue.clear();
+                    None
+                }
+            }
+        };
+        let Some(seen) = seen else {
+            let _ = reply.send(deny_reply());
+            eprintln!(
+                "request from {} denied: no matching request ID",
+                fp_short(&fp)
+            );
+            self.audit_refusal(
+                Some(&fp),
+                "request ID correlation failed",
+                "deny",
+                json!({"why": "request ID correlation failed", "fingerprint": fp_grouped(&fp), "by": "broker"}),
+            );
+            self.push.send(Push {
+                title: "aac: request denied".into(),
+                body: "A request was denied: the broker could not match it to its request ID."
+                    .into(),
+                priority: Priority::High,
+                click: None,
+            });
+            return;
+        };
+        let requester = seen.name.clone().unwrap_or_else(|| "(unknown)".into());
+        let renamed = self.confirm_pairing(&fp, &requester);
+
+        let replay = match seen.replay {
+            ReplayCheck::Fresh => None,
+            ReplayCheck::Replayed => Some("request ID seen in the last 24 h"),
+            ReplayCheck::Refused(why) => Some(why),
+        };
+
+        // Deny-list, window and the decision itself under one lock, so a
+        // deny-list change is either fully before or fully after this request.
+        let mut closed = Vec::new();
+        let next = {
+            let mut inner = lock(&self.inner);
+            if renamed {
+                // Which PSK this fingerprint holds is in doubt: close its windows.
+                closed = inner.close_windows(|k| k.0 == fp);
+            }
+            let refused = replay
+                .or_else(|| inner.denied(&fp, seen.name.as_deref()))
+                .or_else(|| renamed.then_some(RENAMED));
+            let parsed = match refused {
+                Some(why) => {
+                    let (item, reason) = match parse_query(&query, &self.item.id) {
+                        Ok(reason) => (self.item.id.clone(), reason),
+                        Err(r) => (r.item, r.reason),
+                    };
+                    Err(Refusal { why, item, reason })
+                }
+                None => parse_query(&query, &self.item.id),
+            };
+            match parsed {
+                Err(r) => Next::Refuse(r),
+                Ok(reason) => {
+                    // Only a window opened for this fingerprint *and* this PSK.
+                    let window = seen
+                        .name
+                        .as_ref()
+                        .and_then(|psk| inner.windows.get(&(fp, psk.clone(), self.item.id.clone())))
+                        .filter(|w| w.until > Instant::now())
+                        .map(|w| w.until_unix);
+                    let waiting = inner.requests.values().filter(|r| r.is_waiting()).count();
+                    if let Some(until_unix) = window {
+                        Next::Release(reason, until_unix)
+                    } else if waiting >= self.settings.max_waiting {
+                        Next::Refuse(Refusal {
+                            why: "too many requests waiting",
+                            item: self.item.id.clone(),
+                            reason,
+                        })
+                    } else {
+                        let req = Arc::new(Request {
+                            id: random_hex(16),
+                            request_id: seen.request_id.clone(),
+                            fp,
+                            requester: requester.clone(),
+                            item_id: self.item.id.clone(),
+                            item_label: self.item.label.clone(),
+                            reason: reason.clone(),
+                            received_unix: seen.unix,
+                            psk: seen.name.clone(),
+                            received_at: seen.at,
+                            deadline: seen.at + self.settings.expiry,
+                            state: Mutex::new(State::Waiting(reply)),
+                        });
+                        let logged = self.audit(
+                            "request",
+                            json!({
+                                "id": req.id, "request_id": req.request_id, "requester": requester,
+                                "fingerprint": fp_grouped(&fp), "item_id": req.item_id,
+                                "item_label": req.item_label, "reason": reason,
+                            }),
+                        );
+                        if logged.is_err() {
+                            // Not logged, so not served. Dropping the request drops its sender: a deny.
+                            return;
+                        }
+                        inner.requests.insert(req.id.clone(), Arc::clone(&req));
+                        drop(inner);
+                        return self.announce(req);
+                    }
+                }
+            }
+        };
+        self.audit_closed(&closed, "broker");
+        match next {
+            // After a rename the pairing push already said it was denied.
+            Next::Refuse(r) => self.refuse(&seen, &requester, r, reply, !renamed),
+            Next::Release(reason, until_unix) => {
+                self.auto_release(&seen, &requester, reason, until_unix, reply)
+            }
+        }
+    }
+
+    fn announce(self: &Arc<Self>, req: Arc<Request>) {
+        eprintln!(
+            "request {} from {} ({}) waiting",
+            req.id,
+            req.requester,
+            fp_short(&req.fp)
+        );
+        let secs = self.settings.expiry.as_secs();
+        self.push.send(Push {
+            title: format!("Approve {}?", req.requester),
+            body: format!(
+                "{} requests {}.\nReason: {}\nExpires in {secs} s.",
+                req.requester, req.item_label, req.reason
+            ),
+            priority: Priority::High,
+            click: Some(self.page_url(&req.id)),
+        });
+        self.spawn_expiry(req);
+    }
+
+    /// Record that `fp` proved PSK `name`. True if it had proved another
+    /// PSK before: the caller denies the request.
+    fn confirm_pairing(&self, fp: &IdentityFingerprint, name: &str) -> bool {
+        let observed = lock(&self.inner)
+            .pairings
+            .observe(&fp_hex(fp), name, unix_now());
+        let (title, body, old) = match observed {
+            Ok(Observed::Known) => return false,
+            Ok(Observed::New) => (
+                format!("New aac pairing: {name}"),
+                format!(
+                    "A requester paired with PSK {name}, fingerprint {}.",
+                    fp_short(fp)
+                ),
+                None,
+            ),
+            Ok(Observed::Renamed { old }) => (
+                format!("aac pairing changed: {name}"),
+                format!(
+                    "Fingerprint {} now uses PSK {name} (was {old}). Its request was denied \
+                     and its approval windows closed. If this is unexpected, deny-list it.",
+                    fp_short(fp)
+                ),
+                Some(old),
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                return false;
+            }
+        };
+        let renamed = old.is_some();
+        let _ = self.audit(
+            "pairing",
+            json!({"requester": name, "fingerprint": fp_grouped(fp), "was": old}),
+        );
+        self.push.send(Push {
+            title,
+            body,
+            priority: Priority::High,
+            click: Some(self.settings.origin.clone()),
+        });
+        renamed
+    }
+
+    fn audit_closed(&self, closed: &[(IdentityFingerprint, String, String)], by: &str) {
+        for (fp, requester, item) in closed {
+            let _ = self.audit(
+                "window_revoke",
+                json!({"requester": requester, "fingerprint": fp_grouped(fp), "item_id": item, "by": by}),
+            );
+        }
+    }
+
+    fn refuse(&self, seen: &Seen, requester: &str, r: Refusal, reply: Reply, push: bool) {
+        let _ = reply.send(deny_reply());
+        eprintln!(
+            "request from {requester} ({}) denied: {}",
+            fp_short(&seen.fp),
+            r.why
+        );
+        self.audit_refusal(
+            Some(&seen.fp),
+            r.why,
+            "deny",
+            json!({
+                "request_id": seen.request_id, "requester": requester,
+                "fingerprint": fp_grouped(&seen.fp), "item": r.item, "reason": r.reason,
+                "why": r.why, "by": "broker",
+            }),
+        );
+        let label = if r.item == self.item.id {
+            self.item.label.clone()
+        } else {
+            r.item.clone()
+        };
+        let reason = if r.reason.is_empty() {
+            "(none)".to_owned()
+        } else {
+            r.reason.clone()
+        };
+        self.keep_finished(
+            seen,
+            requester,
+            &label,
+            &r.reason,
+            State::Denied {
+                by: "broker".into(),
+                why: r.why.into(),
+            },
+        );
+        if !push {
+            return;
+        }
+        self.push.send(Push {
+            title: format!("Denied: {requester}"),
+            body: format!(
+                "Denied at once: {}.\nItem: {label}\nReason: {reason}",
+                r.why
+            ),
+            priority: Priority::High,
+            click: None,
+        });
+    }
+
+    fn auto_release(
+        &self,
+        seen: &Seen,
+        requester: &str,
+        reason: String,
+        until_unix: u64,
+        reply: Reply,
+    ) {
+        let logged = self.audit(
+            "auto_release",
+            json!({
+                "request_id": seen.request_id, "requester": requester,
+                "fingerprint": fp_grouped(&seen.fp), "item_id": self.item.id,
+                "item_label": self.item.label, "reason": reason, "window_until": until_unix,
+            }),
+        );
+        if logged.is_err() {
+            let _ = reply.send(deny_reply());
+            return;
+        }
+        let _ = reply.send(CredentialRequestReply {
+            approved: true,
+            credential: Some(self.item.credential()),
+            credential_id: Some(self.item.id.clone()),
+        });
+        eprintln!(
+            "request from {requester} ({}) released under a window",
+            fp_short(&seen.fp)
+        );
+        self.keep_finished(
+            seen,
+            requester,
+            &self.item.label,
+            &reason,
+            State::AutoReleased { until_unix },
+        );
+        self.push.send(Push {
+            title: format!("Released to {requester}"),
+            body: format!(
+                "{} released to {requester} under a window until {}.\nReason: {reason}",
+                self.item.label,
+                hhmm_utc(until_unix)
+            ),
+            priority: Priority::Default,
+            click: Some(self.settings.origin.clone()),
+        });
+    }
+
+    /// Show a request that was settled without the page.
+    fn keep_finished(&self, seen: &Seen, requester: &str, label: &str, reason: &str, state: State) {
+        let mut inner = lock(&self.inner);
+        if inner.requests.len() >= MAX_KEPT_REQUESTS {
+            return;
+        }
+        let req = Request {
+            id: random_hex(16),
+            request_id: seen.request_id.clone(),
+            fp: seen.fp,
+            requester: requester.to_owned(),
+            item_id: self.item.id.clone(),
+            item_label: label.to_owned(),
+            reason: reason.to_owned(),
+            received_unix: seen.unix,
+            psk: seen.name.clone(),
+            received_at: seen.at,
+            deadline: seen.at + self.settings.expiry,
+            state: Mutex::new(state),
+        };
+        inner.requests.insert(req.id.clone(), Arc::new(req));
+    }
+
+    fn spawn_expiry(self: &Arc<Self>, req: Arc<Request>) {
+        let broker = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(req.received_at + broker.settings.reminder).await;
+            if req.is_waiting() {
+                let left = req
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                broker.push.send(Push {
+                    title: format!("Still waiting: {}", req.requester),
+                    body: format!(
+                        "{} requests {}.\nReason: {}\nExpires in {left} s.",
+                        req.requester, req.item_label, req.reason
+                    ),
+                    priority: Priority::High,
+                    click: Some(broker.page_url(&req.id)),
+                });
+            }
+            tokio::time::sleep_until(req.deadline).await;
+            let expired = {
+                let mut st = lock(&req.state);
+                expire_locked(&mut st)
+            };
+            if expired {
+                broker.after_expiry(&req, "timer");
+            }
+        });
+    }
+
+    fn after_expiry(&self, req: &Request, via: &str) {
+        eprintln!("request {} from {} expired", req.id, req.requester);
+        let _ = self.audit(
+            "expire",
+            json!({"id": req.id, "request_id": req.request_id, "requester": req.requester,
+                   "fingerprint": fp_grouped(&req.fp), "via": via}),
+        );
+        self.push.send(Push {
+            title: format!("Expired: {}", req.requester),
+            body: format!(
+                "Nobody answered in time; nothing was released.\n{} requested {}.\nReason: {}",
+                req.requester, req.item_label, req.reason
+            ),
+            priority: Priority::Default,
+            click: None,
+        });
+    }
+
+    fn lookup(&self, id: &str) -> Option<Arc<Request>> {
+        lock(&self.inner).requests.get(id).cloned()
+    }
+
+    // ---- decisions from the page ----
+
+    /// Approve once (`minutes` None) or for `minutes` (1..=max). Expiry is
+    /// checked again here, under the same lock the timer takes.
+    pub fn approve(&self, id: &str, by: &str, minutes: Option<u32>) -> Decision {
+        if minutes.is_some_and(|m| m == 0 || m > self.settings.max_window_minutes) {
+            return Decision::Failed;
+        }
+        let Some(req) = self.lookup(id) else {
+            return Decision::NotFound;
+        };
+        if lock(&self.inner)
+            .denied(&req.fp, req.psk.as_deref())
+            .is_some()
+        {
+            return Decision::AlreadyDecided;
+        }
+        let now = Instant::now();
+        let mut st = lock(&req.state);
+        if !matches!(*st, State::Waiting(_)) {
+            return if matches!(*st, State::Expired) {
+                Decision::Expired
+            } else {
+                Decision::AlreadyDecided
+            };
+        }
+        if now >= req.deadline {
+            expire_locked(&mut st);
+            drop(st);
+            self.after_expiry(&req, "late tap");
+            return Decision::Expired;
+        }
+        let logged = self.audit(
+            "approve",
+            json!({"id": req.id, "request_id": req.request_id, "requester": req.requester,
+                   "fingerprint": fp_grouped(&req.fp), "item_id": req.item_id,
+                   "by": by, "minutes": minutes}),
+        );
+        if logged.is_err() {
+            return Decision::Failed;
+        }
+        let previous = std::mem::replace(
+            &mut *st,
+            State::Approved {
+                by: by.to_owned(),
+                minutes,
+            },
+        );
+        if let State::Waiting(reply) = previous {
+            let _ = reply.send(CredentialRequestReply {
+                approved: true,
+                credential: Some(self.item.credential()),
+                credential_id: Some(self.item.id.clone()),
+            });
+        }
+        drop(st);
+        eprintln!("request {} approved", req.id);
+
+        let mut until_text = String::new();
+        if let Some(m) = minutes {
+            let until_unix = unix_now() + u64::from(m) * 60;
+            // No window if the requester was deny-listed since the tap began,
+            // nor for a request whose PSK the broker didn't see.
+            let opened = {
+                let mut inner = lock(&self.inner);
+                let psk = req
+                    .psk
+                    .clone()
+                    .filter(|p| inner.denied(&req.fp, Some(p)).is_none());
+                let allowed = psk.is_some();
+                if let Some(psk) = psk {
+                    inner.windows.insert(
+                        (req.fp, psk, req.item_id.clone()),
+                        Window {
+                            until: now + Duration::from_secs(u64::from(m) * 60),
+                            until_unix,
+                            requester: req.requester.clone(),
+                            by: by.to_owned(),
+                        },
+                    );
+                }
+                allowed
+            };
+            if opened {
+                let _ = self.audit(
+                    "window_open",
+                    json!({"requester": req.requester, "fingerprint": fp_grouped(&req.fp),
+                           "item_id": req.item_id, "minutes": m, "until": until_unix, "by": by}),
+                );
+                until_text = format!(" and for {m} min, until {}", hhmm_utc(until_unix));
+            }
+        }
+        self.push.send(Push {
+            title: format!("Approved: {}", req.requester),
+            body: format!(
+                "{} released to {} once{until_text}.\nApproved by {by}.",
+                req.item_label, req.requester
+            ),
+            priority: Priority::Default,
+            click: None,
+        });
+        Decision::Done
+    }
+
+    pub fn deny(&self, id: &str, by: &str) -> Decision {
+        let Some(req) = self.lookup(id) else {
+            return Decision::NotFound;
+        };
+        let mut st = lock(&req.state);
+        if !matches!(*st, State::Waiting(_)) {
+            return if matches!(*st, State::Expired) {
+                Decision::Expired
+            } else {
+                Decision::AlreadyDecided
+            };
+        }
+        if Instant::now() >= req.deadline {
+            expire_locked(&mut st);
+            drop(st);
+            self.after_expiry(&req, "late tap");
+            return Decision::Expired;
+        }
+        let previous = std::mem::replace(
+            &mut *st,
+            State::Denied {
+                by: by.to_owned(),
+                why: "denied on the page".into(),
+            },
+        );
+        if let State::Waiting(reply) = previous {
+            let _ = reply.send(deny_reply());
+        }
+        drop(st);
+        eprintln!("request {} denied on the page", req.id);
+        let _ = self.audit(
+            "deny",
+            json!({"id": req.id, "request_id": req.request_id, "requester": req.requester,
+                   "fingerprint": fp_grouped(&req.fp), "why": "denied on the page", "by": by}),
+        );
+        self.push.send(Push {
+            title: format!("Denied: {}", req.requester),
+            body: format!("{} denied {} to {}.", by, req.item_label, req.requester),
+            priority: Priority::Default,
+            click: None,
+        });
+        Decision::Done
+    }
+
+    /// Close the windows for (fingerprint, item), whatever their PSK.
+    pub fn revoke_window(&self, fp: &IdentityFingerprint, item_id: &str, by: &str) -> bool {
+        let closed = lock(&self.inner).close_windows(|k| k.0 == *fp && k.2 == item_id);
+        let Some((_, requester, _)) = closed.first() else {
+            return false;
+        };
+        let requester = requester.clone();
+        self.audit_closed(&closed, by);
+        self.push.send(Push {
+            title: format!("Window closed: {requester}"),
+            body: format!("{by} closed the approval window for {requester}."),
+            priority: Priority::Default,
+            click: None,
+        });
+        true
+    }
+
+    /// The PSK name `fp` last proved, if it is a real PSK name.
+    fn paired_psk(inner: &Inner, hex: &str) -> Option<String> {
+        inner
+            .pairings
+            .name_of(hex)
+            .filter(|n| crate::secrets::valid_name(n))
+            .map(str::to_owned)
+    }
+
+    /// Deny-list a fingerprint and the PSK name it proved (a request under
+    /// that PSK decrypted, so the name is not the relay's word): future
+    /// requests from either are refused, their windows close and their
+    /// waiting requests are denied. Only rotating the PSK truly revokes it.
+    pub fn deny_list_add(&self, fp: &IdentityFingerprint, by: &str) -> Result<bool, String> {
+        let hex = fp_hex(fp);
+        // One lock with `on_request`'s decision: windows close in the same step.
+        let (added, psk, waiting, closed) = {
+            let mut inner = lock(&self.inner);
+            let psk = Self::paired_psk(&inner, &hex);
+            let added = inner.deny.add(&hex, psk.as_deref(), by, unix_now())?;
+            let hit = |f: &IdentityFingerprint, p: Option<&str>| {
+                f == fp || (psk.is_some() && p == psk.as_deref())
+            };
+            let closed = inner.close_windows(|k| hit(&k.0, Some(&k.1)));
+            let waiting: Vec<Arc<Request>> = inner
+                .requests
+                .values()
+                .filter(|r| hit(&r.fp, r.psk.as_deref()))
+                .cloned()
+                .collect();
+            (added, psk, waiting, closed)
+        };
+        self.audit_closed(&closed, by);
+        for req in waiting {
+            let mut st = lock(&req.state);
+            if matches!(*st, State::Waiting(_)) {
+                let previous = std::mem::replace(
+                    &mut *st,
+                    State::Denied {
+                        by: by.to_owned(),
+                        why: "deny-listed".into(),
+                    },
+                );
+                if let State::Waiting(reply) = previous {
+                    let _ = reply.send(deny_reply());
+                }
+                drop(st);
+                let _ = self.audit(
+                    "deny",
+                    json!({"id": req.id, "request_id": req.request_id, "requester": req.requester,
+                           "fingerprint": fp_grouped(&req.fp), "why": "deny-listed", "by": by}),
+                );
+            }
+        }
+        if added {
+            let name = psk.clone().unwrap_or_default();
+            let _ = self.audit(
+                "deny_list_add",
+                json!({"fingerprint": fp_grouped(fp), "requester": name, "psk": psk, "by": by}),
+            );
+            let what = match &psk {
+                Some(p) => format!("{} and PSK {p}", fp_short(fp)),
+                None => fp_short(fp),
+            };
+            self.push.send(Push {
+                title: "aac: requester deny-listed".into(),
+                body: format!("{by} deny-listed {what}."),
+                priority: Priority::Default,
+                click: None,
+            });
+        }
+        Ok(added)
+    }
+
+    /// Undo `deny_list_add`: the fingerprint and the PSK name it proved.
+    pub fn deny_list_remove(&self, fp: &IdentityFingerprint, by: &str) -> Result<bool, String> {
+        let hex = fp_hex(fp);
+        let (removed, psk) = {
+            let mut inner = lock(&self.inner);
+            let psk = Self::paired_psk(&inner, &hex);
+            (inner.deny.remove(Some(&hex), psk.as_deref())?, psk)
+        };
+        if removed {
+            let _ = self.audit(
+                "deny_list_remove",
+                json!({"fingerprint": fp_grouped(fp), "psk": psk, "by": by}),
+            );
+            let what = match &psk {
+                Some(p) => format!("{} and PSK {p}", fp_short(fp)),
+                None => fp_short(fp),
+            };
+            self.push.send(Push {
+                title: "aac: requester allowed again".into(),
+                body: format!("{by} removed {what} from the deny-list."),
+                priority: Priority::Default,
+                click: None,
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Take a PSK name alone off the deny-list.
+    pub fn deny_list_remove_psk(&self, name: &str, by: &str) -> Result<bool, String> {
+        let removed = lock(&self.inner).deny.remove(None, Some(name))?;
+        if removed {
+            let _ = self.audit("deny_list_remove", json!({"psk": name, "by": by}));
+            self.push.send(Push {
+                title: "aac: PSK allowed again".into(),
+                body: format!("{by} removed PSK {name} from the deny-list."),
+                priority: Priority::Default,
+                click: None,
+            });
+        }
+        Ok(removed)
+    }
+
+    // ---- CSRF ----
+
+    /// A single-use token for one form, bound to what it acts on and to the
+    /// approver who loaded the page.
+    pub fn issue_csrf(&self, binding: &str, email: &str) -> String {
+        let token = random_hex(24);
+        let mut inner = lock(&self.inner);
+        if inner.csrf.len() >= MAX_CSRF {
+            let ttl = self.settings.csrf_ttl;
+            inner.csrf.retain(|_, e| e.issued.elapsed() < ttl);
+            if inner.csrf.len() >= MAX_CSRF {
+                Self::evict_csrf(&mut inner);
+            }
+        }
+        inner.csrf.insert(
+            token.clone(),
+            CsrfEntry {
+                binding: binding.to_owned(),
+                email: email.to_owned(),
+                issued: Instant::now(),
+            },
+        );
+        token
+    }
+
+    /// Make room without touching a waiting request's tokens while others
+    /// remain: a flood of page loads can't break a pending tap. Oldest first.
+    fn evict_csrf(inner: &mut Inner) {
+        let pending = |binding: &str| {
+            binding
+                .strip_prefix("request:")
+                .and_then(|id| inner.requests.get(id))
+                .is_some_and(|r| r.is_waiting())
+        };
+        let mut order: Vec<(bool, Instant, String)> = inner
+            .csrf
+            .iter()
+            .map(|(t, e)| (pending(&e.binding), e.issued, t.clone()))
+            .collect();
+        order.sort();
+        let excess = inner.csrf.len().saturating_sub(CSRF_EVICT_TO);
+        for (_, _, token) in order.into_iter().take(excess) {
+            inner.csrf.remove(&token);
+        }
+    }
+
+    /// Spend a token. It is gone afterwards whether or not it matched.
+    pub fn take_csrf(&self, token: &str, binding: &str, email: &str) -> bool {
+        let Some(entry) = lock(&self.inner).csrf.remove(token) else {
+            return false;
+        };
+        crate::util::ct_eq(entry.binding.as_bytes(), binding.as_bytes())
+            && entry.email == email
+            && entry.issued.elapsed() < self.settings.csrf_ttl
+    }
+
+    // ---- views ----
+
+    fn view(&self, req: &Request, now: Instant) -> RequestView {
+        let status = match &*lock(&req.state) {
+            State::Waiting(_) => Status::Waiting,
+            State::Approved { by, minutes } => Status::Approved {
+                by: by.clone(),
+                minutes: *minutes,
+            },
+            State::AutoReleased { until_unix } => Status::AutoReleased {
+                until_unix: *until_unix,
+            },
+            State::Denied { by, why } => Status::Denied {
+                by: by.clone(),
+                why: why.clone(),
+            },
+            State::Expired => Status::Expired,
+        };
+        RequestView {
+            id: req.id.clone(),
+            requester: req.requester.clone(),
+            fp_hex: fp_hex(&req.fp),
+            item_label: req.item_label.clone(),
+            reason: req.reason.clone(),
+            received_unix: req.received_unix,
+            expires_unix: req.received_unix + self.settings.expiry.as_secs(),
+            secs_left: req.deadline.saturating_duration_since(now).as_secs(),
+            status,
+        }
+    }
+
+    pub fn request_view(&self, id: &str) -> Option<RequestView> {
+        self.lookup(id).map(|r| self.view(&r, Instant::now()))
+    }
+
+    pub fn overview(&self) -> Overview {
+        let now = Instant::now();
+        let inner = lock(&self.inner);
+        let mut requests: Vec<RequestView> =
+            inner.requests.values().map(|r| self.view(r, now)).collect();
+        requests.sort_by_key(|r| std::cmp::Reverse(r.received_unix));
+        let mut windows: Vec<WindowView> = inner
+            .windows
+            .iter()
+            .filter(|(_, w)| w.until > now)
+            .map(|((fp, _, item), w)| WindowView {
+                fp_hex: fp_hex(fp),
+                requester: w.requester.clone(),
+                item_id: item.clone(),
+                item_label: if *item == self.item.id {
+                    self.item.label.clone()
+                } else {
+                    item.clone()
+                },
+                until_unix: w.until_unix,
+                by: w.by.clone(),
+            })
+            .collect();
+        windows.sort_by_key(|w| w.until_unix);
+        let pairings = inner
+            .pairings
+            .entries()
+            .iter()
+            .map(|p| PairingView {
+                fp_hex: p.fp.clone(),
+                name: p.name.clone(),
+                first_seen: p.first_seen,
+                last_seen: p.last_seen,
+                deny_listed: inner.deny.contains(&p.fp) || inner.deny.contains_psk(&p.name),
+            })
+            .collect();
+        Overview {
+            relay_up: self.relay_up(),
+            own_fp: self.own_fp.clone(),
+            requests,
+            windows,
+            pairings,
+            deny_list: inner.deny.entries().to_vec(),
+            deny_psks: inner.deny.psk_names().to_vec(),
+            psk_names: self.psk_names.clone(),
+        }
+    }
+
+    pub fn item_id(&self) -> &str {
+        &self.item.id
+    }
+
+    /// Close ended windows, drop old finished requests and stale tokens.
+    pub fn housekeeping(&self) {
+        let now = Instant::now();
+        let csrf_ttl = self.settings.csrf_ttl;
+        let keep = self.settings.keep_finished;
+        let mut ended: Vec<(IdentityFingerprint, String, String)> = Vec::new();
+        let owed = {
+            let mut inner = lock(&self.inner);
+            inner.windows.retain(|(fp, _, item), w| {
+                if w.until > now {
+                    true
+                } else {
+                    ended.push((*fp, item.clone(), w.requester.clone()));
+                    false
+                }
+            });
+            inner.requests.retain(|_, r| {
+                r.is_waiting() || now.saturating_duration_since(r.received_at) < keep
+            });
+            inner
+                .csrf
+                .retain(|_, e| now.saturating_duration_since(e.issued) < csrf_ttl);
+            inner.throttle.flush(now)
+        };
+        // Refusals left out of a flood that has since stopped.
+        for o in owed {
+            let event = if o.key.1 == "deny_sent" {
+                "deny_sent"
+            } else {
+                "deny"
+            };
+            self.audit_throttled(&o.key, event, o.count, o.first_unix, o.last_unix);
+        }
+        for (fp, item, requester) in ended {
+            let _ = self.audit(
+                "window_end",
+                json!({"requester": requester, "fingerprint": fp_grouped(&fp), "item_id": item}),
+            );
+        }
+    }
+
+    /// Requests still waiting, for the shutdown log line.
+    pub fn waiting_count(&self) -> usize {
+        lock(&self.inner)
+            .requests
+            .values()
+            .filter(|r| r.is_waiting())
+            .count()
+    }
+}
+
+/// Mark a waiting request expired and drop its reply sender (the SDK then
+/// sends a deny). Returns false if it was already settled.
+fn expire_locked(st: &mut State) -> bool {
+    if matches!(st, State::Waiting(_)) {
+        let previous = std::mem::replace(st, State::Expired);
+        drop(previous);
+        true
+    } else {
+        false
+    }
+}
+
+/// The `AuditLog` the SDK calls from its event loop.
+pub struct Hook(pub Arc<Broker>);
+
+#[async_trait]
+impl AuditLog for Hook {
+    async fn write(&self, event: AuditEvent<'_>) {
+        match event {
+            AuditEvent::ConnectionEstablished {
+                remote_identity,
+                remote_name,
+                ..
+            } => {
+                self.0.on_handshake(remote_identity, remote_name);
+            }
+            AuditEvent::CredentialRequested {
+                query,
+                remote_identity,
+                request_id,
+            } => {
+                self.0.on_requested(remote_identity, query, request_id);
+            }
+            AuditEvent::CredentialApproved {
+                remote_identity,
+                request_id,
+                ..
+            } => {
+                self.0.on_sent(true, remote_identity, request_id);
+            }
+            AuditEvent::CredentialDenied {
+                remote_identity,
+                request_id,
+                ..
+            } => {
+                self.0.on_sent(false, remote_identity, request_id);
+            }
+            AuditEvent::SessionRefreshed { remote_identity } => {
+                eprintln!("session refreshed for {}", fp_short(remote_identity));
+            }
+            AuditEvent::ConnectionRejected { remote_identity } => {
+                eprintln!("pairing rejected for {}", fp_short(remote_identity));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

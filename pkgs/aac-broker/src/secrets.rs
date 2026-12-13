@@ -1,0 +1,427 @@
+//! The four credential files systemd passes in `$CREDENTIALS_DIRECTORY`.
+//!
+//! Every parser here fails closed and never puts file content in an error:
+//! serde's own messages can quote the offending value, so only the line and
+//! column are reported.
+
+use std::fmt;
+use std::marker::PhantomData;
+use std::path::Path;
+
+use ap_client::{CredentialData, Psk};
+use ap_proxy_protocol::IdentityKeyPair;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use zeroize::Zeroizing;
+
+pub const ITEMS_FILE: &str = "items.json";
+pub const NTFY_TOKEN_FILE: &str = "ntfy_token";
+pub const IDENTITY_FILE: &str = "identity";
+pub const PSKS_FILE: &str = "psks.json";
+
+/// Largest credential file read, in bytes.
+const MAX_FILE: u64 = 64 * 1024;
+
+/// The one vault item the broker can release.
+pub struct Item {
+    pub id: String,
+    pub label: String,
+    username: Option<Zeroizing<String>>,
+    password: Option<Zeroizing<String>>,
+    totp: Option<Zeroizing<String>>,
+    uri: Option<Zeroizing<String>>,
+    notes: Option<Zeroizing<String>>,
+}
+
+impl Item {
+    /// The credential as `aac run` receives it. `credential_id` is the item ID.
+    pub fn credential(&self) -> CredentialData {
+        let s = |v: &Option<Zeroizing<String>>| v.as_ref().map(|z| z.as_str().to_owned());
+        CredentialData {
+            username: s(&self.username),
+            password: self.password.clone(),
+            totp: s(&self.totp),
+            uri: s(&self.uri),
+            notes: s(&self.notes),
+            credential_id: Some(self.id.clone()),
+            domain: None,
+        }
+    }
+
+    /// Names of the fields present, never their values.
+    pub fn field_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (name, v) in [
+            ("username", &self.username),
+            ("password", &self.password),
+            ("totp", &self.totp),
+            ("uri", &self.uri),
+            ("notes", &self.notes),
+        ] {
+            if v.is_some() {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(id: &str, label: &str, password: &str) -> Self {
+        Item {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            username: None,
+            password: Some(Zeroizing::new(password.to_owned())),
+            totp: None,
+            uri: None,
+            notes: None,
+        }
+    }
+}
+
+/// A requester's pre-shared key and the name it was issued under.
+#[derive(Clone)]
+pub struct NamedPsk {
+    pub name: String,
+    pub psk: Psk,
+}
+
+pub struct Secrets {
+    pub item: Item,
+    pub ntfy_token: Zeroizing<String>,
+    pub identity: IdentityKeyPair,
+    pub psks: Vec<NamedPsk>,
+}
+
+/// Read and check all four files. Any missing or malformed file is an error.
+pub fn load(dir: &Path) -> Result<Secrets, String> {
+    let item = parse_items(&read(dir, ITEMS_FILE)?)?;
+    let ntfy_token = parse_ntfy_token(&read(dir, NTFY_TOKEN_FILE)?)?;
+    let identity = parse_identity(&read(dir, IDENTITY_FILE)?)?;
+    let psks = parse_psks(&read(dir, PSKS_FILE)?)?;
+    Ok(Secrets {
+        item,
+        ntfy_token,
+        identity,
+        psks,
+    })
+}
+
+fn read(dir: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let path = dir.join(name);
+    let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{name}: missing"),
+        _ => format!("{name}: cannot read ({})", e.kind()),
+    })?;
+    if !meta.is_file() {
+        return Err(format!("{name}: not a regular file"));
+    }
+    if meta.len() > MAX_FILE {
+        return Err(format!("{name}: larger than {MAX_FILE} bytes"));
+    }
+    std::fs::read(&path)
+        .map(Zeroizing::new)
+        .map_err(|e| format!("{name}: cannot read ({})", e.kind()))
+}
+
+fn json_error(file: &str, e: &serde_json::Error) -> String {
+    format!(
+        "{file}: not the expected JSON shape (line {}, column {})",
+        e.line(),
+        e.column()
+    )
+}
+
+/// A JSON object read as a list, so duplicate keys are seen instead of the
+/// last one silently winning.
+struct Entries<V>(Vec<(String, V)>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct EntriesVisitor<V>(PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for EntriesVisitor<V> {
+            type Value = Entries<V>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries<V>, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, V>()? {
+                    out.push((k, v));
+                }
+                Ok(Entries(out))
+            }
+        }
+        d.deserialize_map(EntriesVisitor(PhantomData))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawItem {
+    label: String,
+    fields: Entries<String>,
+}
+
+/// `items.json`: `{"<item id>": {"label": "...", "fields": {"password": "..."}}}`,
+/// exactly one entry.
+pub fn parse_items(bytes: &[u8]) -> Result<Item, String> {
+    let entries: Entries<RawItem> =
+        serde_json::from_slice(bytes).map_err(|e| json_error(ITEMS_FILE, &e))?;
+    let mut entries = entries.0;
+    if entries.len() != 1 {
+        return Err(format!(
+            "{ITEMS_FILE}: must hold exactly one item, found {}",
+            entries.len()
+        ));
+    }
+    let Some((id, raw)) = entries.pop() else {
+        return Err(format!("{ITEMS_FILE}: empty"));
+    };
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!(
+            "{ITEMS_FILE}: item ID must be 1-64 letters, digits or '-'"
+        ));
+    }
+    let label = raw.label;
+    if label.trim().is_empty() || label.chars().count() > 128 || label.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{ITEMS_FILE}: label must be 1-128 characters with no control characters"
+        ));
+    }
+    let mut item = Item {
+        id,
+        label,
+        username: None,
+        password: None,
+        totp: None,
+        uri: None,
+        notes: None,
+    };
+    if raw.fields.0.is_empty() {
+        return Err(format!("{ITEMS_FILE}: fields is empty"));
+    }
+    for (name, value) in raw.fields.0 {
+        let value = Zeroizing::new(value);
+        if value.is_empty() {
+            return Err(format!("{ITEMS_FILE}: field {name:?} is empty"));
+        }
+        let slot = match name.as_str() {
+            "username" => &mut item.username,
+            "password" => &mut item.password,
+            "totp" => &mut item.totp,
+            "uri" => &mut item.uri,
+            "notes" => &mut item.notes,
+            _ => {
+                return Err(format!(
+                    "{ITEMS_FILE}: unknown field name (allowed: username, password, totp, uri, notes)"
+                ));
+            }
+        };
+        if slot.is_some() {
+            return Err(format!("{ITEMS_FILE}: field {name:?} given twice"));
+        }
+        *slot = Some(value);
+    }
+    Ok(item)
+}
+
+/// `ntfy_token`: the raw token, one trailing newline allowed.
+pub fn parse_ntfy_token(bytes: &[u8]) -> Result<Zeroizing<String>, String> {
+    let s = std::str::from_utf8(bytes).map_err(|_| format!("{NTFY_TOKEN_FILE}: not UTF-8"))?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    let s = s.strip_suffix('\r').unwrap_or(s);
+    if s.is_empty() || s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{NTFY_TOKEN_FILE}: must be one line of 1-256 visible ASCII characters"
+        ));
+    }
+    Ok(Zeroizing::new(s.to_owned()))
+}
+
+/// `identity`: lowercase hex of the COSE-encoded Ed25519 key, as
+/// `aac-broker init-identity` prints it. Surrounding whitespace is ignored.
+pub fn parse_identity(bytes: &[u8]) -> Result<IdentityKeyPair, String> {
+    let s = std::str::from_utf8(bytes).map_err(|_| format!("{IDENTITY_FILE}: not UTF-8"))?;
+    let raw =
+        Zeroizing::new(hex::decode(s.trim()).map_err(|_| format!("{IDENTITY_FILE}: not hex"))?);
+    IdentityKeyPair::from_cose(&raw)
+        .map_err(|_| format!("{IDENTITY_FILE}: not a COSE Ed25519 identity key"))
+}
+
+/// Encode an identity the way [`parse_identity`] reads it.
+pub fn encode_identity(identity: &IdentityKeyPair) -> Zeroizing<String> {
+    let cose = Zeroizing::new(identity.to_cose());
+    Zeroizing::new(hex::encode(&*cose))
+}
+
+/// `psks.json`: `{"<name>": "<64 hex>", ...}`. Names are 1-64 of
+/// `[A-Za-z0-9._-]`, starting with a letter or digit; no name or key twice.
+pub fn parse_psks(bytes: &[u8]) -> Result<Vec<NamedPsk>, String> {
+    let entries: Entries<String> =
+        serde_json::from_slice(bytes).map_err(|e| json_error(PSKS_FILE, &e))?;
+    if entries.0.is_empty() {
+        return Err(format!("{PSKS_FILE}: no entries"));
+    }
+    let mut out: Vec<NamedPsk> = Vec::new();
+    for (name, value) in entries.0 {
+        let value = Zeroizing::new(value);
+        if !valid_name(&name) {
+            return Err(format!(
+                "{PSKS_FILE}: names must be 1-64 of A-Z a-z 0-9 . _ - and start with a letter or digit"
+            ));
+        }
+        if out.iter().any(|p| p.name == name) {
+            return Err(format!("{PSKS_FILE}: name {name:?} given twice"));
+        }
+        let psk = Psk::from_hex(value.trim())
+            .map_err(|_| format!("{PSKS_FILE}: the key for {name:?} is not 64 hex characters"))?;
+        if out.iter().any(|p| p.psk == psk) {
+            return Err(format!("{PSKS_FILE}: the key for {name:?} is used twice"));
+        }
+        out.push(NamedPsk { name, psk });
+    }
+    Ok(out)
+}
+
+pub fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37";
+    // Built at test time; not a real token.
+    fn fake_secret() -> String {
+        format!("0.{}", crate::util::random_hex(20))
+    }
+
+    #[test]
+    fn items_ok() {
+        let secret = fake_secret();
+        let json = format!(
+            r#"{{"{ID}": {{"label": "example item (agent token)", "fields": {{"password": "{secret}"}}}}}}"#
+        );
+        let item = parse_items(json.as_bytes()).expect("parses");
+        assert_eq!(item.id, ID);
+        assert_eq!(item.label, "example item (agent token)");
+        assert_eq!(item.field_names(), vec!["password"]);
+        let cred = item.credential();
+        assert_eq!(
+            cred.password.as_deref().map(|s| s.as_str()),
+            Some(secret.as_str())
+        );
+        assert_eq!(cred.credential_id.as_deref(), Some(ID));
+        assert!(cred.username.is_none());
+    }
+
+    #[test]
+    fn items_rejects_bad_shapes_without_echoing_values() {
+        let secret = fake_secret();
+        let cases = [
+            "{}".to_string(),
+            format!(
+                r#"{{"{ID}": {{"label": "a", "fields": {{"password": "{secret}"}}}}, "other": {{"label": "b", "fields": {{"password": "x"}}}}}}"#
+            ),
+            format!(
+                r#"{{"{ID}": {{"label": "a", "fields": {{"password": "{secret}"}}}}, "{ID}": {{"label": "a", "fields": {{"password": "x"}}}}}}"#
+            ),
+            format!(
+                r#"{{"{ID}": {{"label": "a", "fields": {{"password": "{secret}"}}, "extra": 1}}}}"#
+            ),
+            format!(r#"{{"{ID}": {{"label": "", "fields": {{"password": "{secret}"}}}}}}"#),
+            format!(r#"{{"{ID}": {{"label": "a", "fields": {{"secret": "{secret}"}}}}}}"#),
+            format!(r#"{{"{ID}": {{"label": "a", "fields": {{"password": ""}}}}}}"#),
+            format!(r#"{{"{ID}": {{"label": "a", "fields": {{}}}}}}"#),
+            format!(r#"{{"{ID}": {{"label": "a", "fields": "{secret}"}}}}"#),
+            format!(r#"{{"bad::id": {{"label": "a", "fields": {{"password": "{secret}"}}}}}}"#),
+            format!(r#""{secret}""#),
+            format!(
+                r#"{{"{ID}": {{"label": "a", "fields": {{"password": "{secret}", "password": "x"}}}}}}"#
+            ),
+        ];
+        for case in cases {
+            let err = match parse_items(case.as_bytes()) {
+                Ok(_) => panic!("accepted: {case}"),
+                Err(e) => e,
+            };
+            assert!(!err.contains(&secret), "error echoes the value: {err}");
+        }
+    }
+
+    #[test]
+    fn ntfy_token_rules() {
+        assert_eq!(
+            parse_ntfy_token(b"tk_abc\n").expect("ok").as_str(),
+            "tk_abc"
+        );
+        assert_eq!(
+            parse_ntfy_token(b"tk_abc\r\n").expect("ok").as_str(),
+            "tk_abc"
+        );
+        assert!(parse_ntfy_token(b"").is_err());
+        assert!(parse_ntfy_token(b"\n").is_err());
+        assert!(parse_ntfy_token(b"tk abc").is_err());
+        assert!(parse_ntfy_token(b"tk_abc\n\n").is_err());
+    }
+
+    #[test]
+    fn identity_round_trip() {
+        let id = IdentityKeyPair::generate();
+        let hex = encode_identity(&id);
+        let back = parse_identity(format!("{}\n", hex.as_str()).as_bytes()).expect("parses");
+        assert_eq!(back.identity().fingerprint(), id.identity().fingerprint());
+        assert!(parse_identity(b"zz").is_err());
+        assert!(parse_identity(b"00").is_err());
+        assert!(parse_identity(b"").is_err());
+    }
+
+    #[test]
+    fn psks_ok_and_rejects() {
+        let a = Psk::generate();
+        let b = Psk::generate();
+        let json = format!(r#"{{"mac": "{}", "alpha": "{}"}}"#, a.to_hex(), b.to_hex());
+        let psks = parse_psks(json.as_bytes()).expect("parses");
+        assert_eq!(psks.len(), 2);
+        assert_eq!(psks[0].name, "mac");
+        assert!(psks[0].psk == a);
+
+        let ah = a.to_hex();
+        let bad = [
+            "{}".to_string(),
+            format!(r#"{{"mac": "{ah}", "mac": "{}"}}"#, b.to_hex()),
+            format!(r#"{{"mac": "{ah}", "alpha": "{ah}"}}"#),
+            format!(r#"{{"mac": "{}"}}"#, &ah[..62]),
+            format!(r#"{{"bad name": "{ah}"}}"#),
+            format!(r#"{{"-x": "{ah}"}}"#),
+            format!(r#"["{ah}"]"#),
+            r#"{"mac": 5}"#.to_string(),
+        ];
+        for case in bad {
+            let err = match parse_psks(case.as_bytes()) {
+                Ok(_) => panic!("accepted: {case}"),
+                Err(e) => e,
+            };
+            assert!(!err.contains(&ah), "error echoes a key: {err}");
+            assert!(!err.contains(&ah[..62]), "error echoes a key: {err}");
+        }
+    }
+
+    #[test]
+    fn load_reports_missing_files_by_name() {
+        let dir = crate::testutil::temp_dir("secrets-missing");
+        let err = match load(&dir) {
+            Ok(_) => panic!("loaded from an empty directory"),
+            Err(e) => e,
+        };
+        assert!(err.starts_with("items.json"), "{err}");
+    }
+}
