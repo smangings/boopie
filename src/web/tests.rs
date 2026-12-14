@@ -421,6 +421,53 @@ async fn body_over_limit_returns_413_html() {
     assert!(text(resp).await.contains("Request too large."));
 }
 
+struct PendingBody;
+
+impl http_body::Body for PendingBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_post_body_times_out_with_408_html() {
+    let f = fixture();
+    let (id, mut rx) = waiting_request(&f).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/r/{id}/approve"))
+        .header(APPROVER_HEADER, EMAIL)
+        .header(header::ORIGIN, ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(RequestBody::new(PendingBody))
+        .expect("request");
+
+    let start = tokio::time::Instant::now();
+    let resp = send(&f, req).await;
+    assert!(
+        start.elapsed() >= BODY_READ_TIMEOUT,
+        "expected timeout after {BODY_READ_TIMEOUT:?}, got {:?}",
+        start.elapsed()
+    );
+    assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_security_headers(&resp, "408");
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(HTML_CT.as_bytes())
+    );
+    assert!(text(resp).await.contains("Request timeout."));
+    assert_eq!(outcome(&mut rx), None);
+}
+
 #[tokio::test]
 async fn every_response_has_the_security_headers() {
     let f = fixture();

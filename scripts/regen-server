@@ -30,7 +30,9 @@ cp -R "$generated" crates/aac-broker-server
 
 manifest="crates/aac-broker-server/Cargo.toml"
 
-# Set publish = false in [package]. That is the only edit to generated output.
+# Set publish = false and allow clippy lints in the generated crate so
+# `cargo clippy --all-targets -- -D warnings` from the workspace root lints
+# aac-broker strictly without failing on generated code under newer clippy.
 if grep -q '^publish[[:space:]]*=' "$manifest"; then
     sed -i 's/^publish[[:space:]]*=.*/publish = false/' "$manifest"
 else
@@ -40,6 +42,10 @@ else
         /^\[package\]$/ && !inserted { print "publish = false"; inserted = 1 }
     ' "$manifest" > "$manifest.tmp"
     mv "$manifest.tmp" "$manifest"
+fi
+
+if ! grep -q '^\[lints\.clippy\]$' "$manifest"; then
+    printf '\n[lints.clippy]\nall = "allow"\n' >> "$manifest"
 fi
 
 # Verify invariants on the generated manifest and root manifest.

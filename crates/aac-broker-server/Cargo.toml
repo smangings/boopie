@@ -42,4 +42,7 @@ aws-lambda = ["aws-smithy-http-server/aws-lambda"]
 request-id = ["aws-smithy-http-server/request-id"]
 default = ["rt-tokio", "request-id"]
 
+[lints.clippy]
+all = "allow"
+
 

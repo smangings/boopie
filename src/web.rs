@@ -12,6 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use aac_broker_server::server::body::{BoxBody, RequestBody, empty, from_bytes};
 use aac_broker_server::server::error::BoxError;
@@ -33,6 +34,7 @@ use crate::util::{hhmm_utc, parse_fp, rfc3339};
 pub const APPROVER_HEADER: &str = "x-approver-email";
 const MAX_EMAIL: usize = 254;
 const MAX_BODY: usize = 16 * 1024;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HTML_CT: &str = "text/html; charset=utf-8";
 const TEXT_CT: &str = "text/plain; charset=utf-8";
 
@@ -176,20 +178,26 @@ where
         });
     }
 
-    // Enforce the 16 KiB limit on chunked / streaming POST bodies before handing
-    // them to the service, returning 413 and stopping reads immediately.
+    // Enforce the 16 KiB limit and read deadline on chunked / streaming POST
+    // bodies before handing them to the service.
     let req_body = if method == Method::POST {
-        match collect_limited(body, MAX_BODY).await {
-            Ok(bytes) => RequestBody::new(Full::new(bytes)),
-            Err(LimitError::TooLarge) => {
+        match tokio::time::timeout(BODY_READ_TIMEOUT, collect_limited(body, MAX_BODY)).await {
+            Ok(Ok(bytes)) => RequestBody::new(Full::new(bytes)),
+            Ok(Err(LimitError::TooLarge)) => {
                 return finalize_early(
                     refuse_response(StatusCode::PAYLOAD_TOO_LARGE, "Request too large."),
                     is_head,
                 );
             }
-            Err(LimitError::Body) => {
+            Ok(Err(LimitError::Body)) => {
                 return finalize_early(
                     refuse_response(StatusCode::BAD_REQUEST, "Bad request."),
+                    is_head,
+                );
+            }
+            Err(_) => {
+                return finalize_early(
+                    refuse_response(StatusCode::REQUEST_TIMEOUT, "Request timeout."),
                     is_head,
                 );
             }
@@ -305,6 +313,7 @@ async fn normalize_response(
                 StatusCode::BAD_REQUEST => "Bad request.",
                 StatusCode::NOT_FOUND => "Not found.",
                 StatusCode::METHOD_NOT_ALLOWED => "Method not allowed.",
+                StatusCode::REQUEST_TIMEOUT => "Request timeout.",
                 StatusCode::PAYLOAD_TOO_LARGE => "Request too large.",
                 _ => "Refused.",
             });

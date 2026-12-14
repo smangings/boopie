@@ -87,7 +87,7 @@ VPN such as Tailscale.
 
 ```sh
 cargo test --locked
-cargo clippy --no-deps --all-targets -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo build --release --locked      # target/release/aac-broker
 ```
 
