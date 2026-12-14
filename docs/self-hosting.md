@@ -9,14 +9,15 @@ not in this image yet.
 - **aac-broker**, uid 65532. It listens on a unix socket and publishes no
   port. The entrypoint may start as root only to lock down the state
   directory, then it drops to that user and clears its capabilities.
-- **caddy**, the login gate. It is the only service with a host port (443).
-  It turns a basic-auth login into `X-Approver-Email`. The image is
-  `caddy:2.11.9`, pinned by digest in `compose.yaml`.
+- **caddy**, the login gate. It is the only service with a host port
+  (`AAC_BROKER_PORT`, 443 unless you change it). It turns a basic-auth
+  login into `X-Approver-Email`. The image is `caddy:2.11.9`, pinned by
+  digest in `compose.yaml`.
 - **postgres**, Postgres 19, as a sibling. The broker does not connect to
   it. No host port is published. The image is pinned by digest in
   `compose.yaml`.
 
-Keep port 443 on a LAN or a VPN. Do not forward it from your router.
+Keep that published port on a LAN or a VPN. Do not forward it from your router.
 
 You need:
 
@@ -40,7 +41,11 @@ cp .env.example .env
 Edit `.env`. `AAC_BROKER_HOST` is a lowercase host and, only when it is not
 443, a `:port`. No scheme and no path. The broker's origin is `https://`
 plus that value, and push links use it, so the phone must open that exact
-name. Caddy serves the same name. If `.env` is absent, Compose uses the
+name. Caddy's site address is that same value, so it listens on the port
+in the host (443 when there is none). `AAC_BROKER_PORT` is published on
+the host and forwarded to that same port inside the container. Leave it
+at 443 when the host has no port. When the host is `aac.example.com:8443`,
+set `AAC_BROKER_PORT=8443`. If `.env` is absent, Compose uses the
 example host, ntfy server, topic, and relay. Caddy still has no approver
 until `.env` exists: that file is passed through as-is, so the `$` signs in
 the password hash are left alone.
@@ -119,7 +124,7 @@ docker compose up -d --build
 | Service | Published port | Reaches |
 |---|---|---|
 | `aac-broker` | none | Its unix socket, ntfy, and the relay. Not Postgres. |
-| `caddy` | 443 | `aac-broker-sock` (`/run/aac-broker/web.sock`) |
+| `caddy` | `AAC_BROKER_PORT` (443 by default) | `aac-broker-sock` (`/run/aac-broker/web.sock`) |
 | `postgres` | none | Other containers in this file, at `postgres:5432` |
 
 The proxy must use `AAC_BROKER_SOCKET_GID`. In this file it is `1000`, and
@@ -153,7 +158,7 @@ The image health check treats either as healthy, so a relay outage does not
 restart the process and drop approvals that are still waiting.
 
 ```sh
-docker compose exec aac-broker healthcheck
+docker compose exec aac-broker healthcheck.sh
 ```
 
 Open `https://<AAC_BROKER_HOST>/`. The browser asks for the basic-auth user.

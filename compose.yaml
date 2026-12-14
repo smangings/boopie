@@ -46,7 +46,9 @@ services:
       aac-broker:
         condition: service_healthy
     ports:
-      - "443:443"
+      # Caddy binds the port in AAC_BROKER_HOST (443 when that value has
+      # none). Publish that same number on the host.
+      - "${AAC_BROKER_PORT:-443}:${AAC_BROKER_PORT:-443}"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
