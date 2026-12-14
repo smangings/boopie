@@ -8,6 +8,7 @@ pub mod persist;
 pub mod push;
 pub mod relay;
 pub mod secrets;
+pub mod socket;
 pub mod stores;
 pub mod util;
 pub mod web;

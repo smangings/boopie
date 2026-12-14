@@ -26,6 +26,9 @@
 //! fingerprint without a new PSK.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -256,6 +259,10 @@ pub struct Broker {
     push: Arc<dyn Notifier>,
     relay_up: AtomicBool,
     inner: Mutex<Inner>,
+    /// Exclusive `flock` on `broker.lock`. The file stays open so the lock
+    /// lasts until this broker is dropped. Nothing else reads it.
+    #[allow(dead_code)]
+    state_lock: File,
 }
 
 /// Why a request was refused before anyone saw it.
@@ -302,6 +309,55 @@ fn parse_query(query: &CredentialQuery, item_id: &str) -> Result<String, Refusal
     Ok(reason)
 }
 
+const LOCK_FILE: &str = "broker.lock";
+
+/// Exclusive non-blocking `flock` on `$STATE_DIRECTORY/broker.lock`.
+/// The returned file is held open so the lock lasts as long as the broker.
+fn lock_state(dir: &Path) -> Result<File, String> {
+    let path = dir.join(LOCK_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("STATE_DIRECTORY: broker.lock must not be a symlink".into());
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err("STATE_DIRECTORY: broker.lock is not a regular file".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "STATE_DIRECTORY: cannot stat broker.lock ({})",
+                e.kind()
+            ));
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("STATE_DIRECTORY: cannot open broker.lock ({})", e.kind()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| {
+            format!(
+                "STATE_DIRECTORY: cannot set broker.lock mode ({})",
+                e.kind()
+            )
+        })?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            Err("STATE_DIRECTORY is in use by another process (broker.lock)".into())
+        }
+        Err(e) => Err(format!(
+            "STATE_DIRECTORY: cannot lock broker.lock ({})",
+            e.kind()
+        )),
+    }
+}
+
 impl Broker {
     pub fn new(
         settings: Settings,
@@ -311,6 +367,9 @@ impl Broker {
         state_dir: &Path,
         push: Arc<dyn Notifier>,
     ) -> Result<Arc<Self>, String> {
+        // Before any state is read, so two processes cannot load and write it
+        // at the same time. The lock lives in the returned broker.
+        let state_lock = lock_state(state_dir)?;
         let inner = Inner {
             queue: VecDeque::new(),
             session_names: HashMap::new(),
@@ -331,6 +390,7 @@ impl Broker {
             push,
             relay_up: AtomicBool::new(false),
             inner: Mutex::new(inner),
+            state_lock,
         }))
     }
 
@@ -783,25 +843,35 @@ impl Broker {
     }
 
     fn spawn_expiry(self: &Arc<Self>, req: Arc<Request>) {
-        let broker = Arc::clone(self);
+        // Weak, so a dropped broker releases its state-directory lock even
+        // while this sleep is still pending. The task does nothing once the
+        // owner is gone.
+        let reminder_at = req.received_at + self.settings.reminder;
+        let deadline = req.deadline;
+        let broker = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep_until(req.received_at + broker.settings.reminder).await;
+            tokio::time::sleep_until(reminder_at).await;
             if req.is_waiting() {
-                let left = req
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs();
-                broker.push.send(Push {
-                    title: format!("Still waiting: {}", req.requester),
-                    body: format!(
-                        "{} requests {}.\nReason: {}\nExpires in {left} s.",
-                        req.requester, req.item_label, req.reason
-                    ),
-                    priority: Priority::High,
-                    click: Some(broker.page_url(&req.id)),
-                });
+                if let Some(broker) = broker.upgrade() {
+                    let left = req
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
+                    broker.push.send(Push {
+                        title: format!("Still waiting: {}", req.requester),
+                        body: format!(
+                            "{} requests {}.\nReason: {}\nExpires in {left} s.",
+                            req.requester, req.item_label, req.reason
+                        ),
+                        priority: Priority::High,
+                        click: Some(broker.page_url(&req.id)),
+                    });
+                }
             }
-            tokio::time::sleep_until(req.deadline).await;
+            tokio::time::sleep_until(deadline).await;
+            let Some(broker) = broker.upgrade() else {
+                return;
+            };
             let expired = {
                 let mut st = lock(&req.state);
                 expire_locked(&mut st)
