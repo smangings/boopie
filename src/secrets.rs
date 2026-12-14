@@ -1,4 +1,5 @@
-//! The four credential files systemd passes in `$CREDENTIALS_DIRECTORY`.
+//! The four credential files in `$CREDENTIALS_DIRECTORY` (a container mount,
+//! or systemd `LoadCredential`).
 //!
 //! Every parser here fails closed and never puts file content in an error:
 //! serde's own messages can quote the offending value, so only the line and

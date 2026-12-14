@@ -1,0 +1,87 @@
+# Example stack. Hostnames and the login gate come from .env (see
+# .env.example). Put the four broker credential files and postgres_password
+# in ./secrets; that directory is not part of this repository.
+#
+# Caddy is the login gate in front of the broker's unix socket. The broker
+# and Postgres publish no host ports.
+
+services:
+  aac-broker:
+    build: .
+    image: aac-broker
+    restart: unless-stopped
+    environment:
+      # Defaults match .env.example so `docker compose config` works with no
+      # .env. A real .env replaces them. The approver hash is not one of
+      # these: Compose would rescan its `$`.
+      AAC_BROKER_ORIGIN: "https://${AAC_BROKER_HOST:-aac.example.com}"
+      AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:-https://ntfy.example.com}"
+      AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:-approvals}"
+      AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:-wss://ap.lesspassword.dev}"
+      # Caddy below is in this group, so it can open the 0660 socket.
+      AAC_BROKER_SOCKET_GID: "1000"
+    volumes:
+      - ./secrets:/credentials:ro
+      - aac-broker-state:/var/lib/aac-broker
+      - aac-broker-sock:/run/aac-broker
+    read_only: true
+    tmpfs:
+      - /tmp
+      # Copies of the credential files. Not the socket volume and not state.
+      - /run/aac-broker-private
+    security_opt:
+      - no-new-privileges:true
+    # No ports. The broker listens on the shared socket volume only.
+
+  caddy:
+    # caddy:2.11.9
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    # Literal .env, including the password hash. Optional so config succeeds
+    # before the file exists; Caddy has no approver until it does.
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      aac-broker:
+        condition: service_healthy
+    ports:
+      # Caddy binds the port in AAC_BROKER_HOST (443 when that value has
+      # none). Publish that same number on the host.
+      - "${AAC_BROKER_PORT:-443}:${AAC_BROKER_PORT:-443}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+      - aac-broker-sock:/run/aac-broker
+    group_add:
+      - "1000"
+
+  # Sibling of the broker. aac-broker does not connect to it.
+  postgres:
+    # postgres:19
+    image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: boopie
+      POSTGRES_DB: boopie
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      # The password only. Not the broker's credential files.
+      - ./secrets/postgres_password:/run/secrets/postgres_password:ro
+      # Postgres 18+ keeps data under /var/lib/postgresql/<major>/docker.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U boopie -d boopie"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # No ports. Other containers in this file reach it at postgres:5432.
+
+volumes:
+  aac-broker-state:
+  aac-broker-sock:
+  caddy-data:
+  caddy-config:
+  postgres-data:

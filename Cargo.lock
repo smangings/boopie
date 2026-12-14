@@ -21,6 +21,7 @@ dependencies = [
  "listenfd",
  "rand 0.8.8",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "serde_urlencoded",
