@@ -180,7 +180,14 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let listener = tokio::net::UnixListener::from_std(listener)
         .map_err(|e| format!("cannot use the socket ({})", e.kind()))?;
     let router = web::router(Arc::clone(&broker));
-    let mut web_task = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut web_task = tokio::spawn(async move {
+        aac_broker_server::serve(
+            listener,
+            aac_broker_server::server::routing::IntoMakeService::new(router),
+        )
+        .configure_hyper(|b| b.http1_only())
+        .await
+    });
 
     let factory: relay::ProxyFactory =
         Box::new(move || Box::new(DefaultProxyClient::from_url(relay.clone())));

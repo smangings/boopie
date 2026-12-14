@@ -1,6 +1,7 @@
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use axum::response::Response;
+use aac_broker_server::server::body::{BoxBody, RequestBody};
+use bytes::Bytes;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Empty, Full};
 use tokio::time::{Duration, advance};
 use tower::ServiceExt;
 
@@ -9,19 +10,27 @@ use crate::broker::tests::{
     EMAIL, Fixture, ITEM, ORIGIN, ask, fixture, fp, outcome, reason_id, settle, waiting,
 };
 
-async fn send(f: &Fixture, req: Request<Body>) -> Response {
+fn empty_body() -> RequestBody {
+    RequestBody::new(Empty::<Bytes>::new())
+}
+
+fn string_body(s: &str) -> RequestBody {
+    RequestBody::new(Full::new(Bytes::from(s.to_owned())))
+}
+
+async fn send(f: &Fixture, req: Request<RequestBody>) -> Response<BoxBody> {
     router(Arc::clone(&f.broker))
         .oneshot(req)
         .await
         .expect("infallible")
 }
 
-fn get(path: &str, email: Option<&str>) -> Request<Body> {
+fn get(path: &str, email: Option<&str>) -> Request<RequestBody> {
     let mut b = Request::builder().method("GET").uri(path);
     if let Some(e) = email {
         b = b.header(APPROVER_HEADER, e);
     }
-    b.body(Body::empty()).expect("request")
+    b.body(empty_body()).expect("request")
 }
 
 fn post(
@@ -30,7 +39,7 @@ fn post(
     origin: Option<&str>,
     site: Option<&str>,
     body: &str,
-) -> Request<Body> {
+) -> Request<RequestBody> {
     let mut b = Request::builder()
         .method("POST")
         .uri(path)
@@ -44,17 +53,15 @@ fn post(
     if let Some(s) = site {
         b = b.header("sec-fetch-site", s);
     }
-    b.body(Body::from(body.to_owned())).expect("request")
+    b.body(string_body(body)).expect("request")
 }
 
-fn good_post(path: &str, body: &str) -> Request<Body> {
+fn good_post(path: &str, body: &str) -> Request<RequestBody> {
     post(path, Some(EMAIL), Some(ORIGIN), Some("same-origin"), body)
 }
 
-async fn text(resp: Response) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .expect("body");
+async fn text(resp: Response<BoxBody>) -> String {
+    let bytes = resp.into_body().collect().await.expect("body").to_bytes();
     String::from_utf8(bytes.to_vec()).expect("utf-8")
 }
 
@@ -69,7 +76,7 @@ fn csrf_for(html: &str, action: &str) -> String {
     rest[v..rest[v..].find('"').expect("closing quote") + v].to_owned()
 }
 
-fn assert_security_headers(resp: &Response, what: &str) {
+fn assert_security_headers(resp: &Response<BoxBody>, what: &str) {
     let h = resp.headers();
     let csp = h
         .get(header::CONTENT_SECURITY_POLICY)
@@ -95,6 +102,10 @@ fn assert_security_headers(resp: &Response, what: &str) {
         h.get(header::REFERRER_POLICY).map(|v| v.as_bytes()),
         Some(&b"same-origin"[..]),
         "{what}"
+    );
+    assert!(
+        h.get("x-amzn-errortype").is_none(),
+        "{what}: x-amzn-errortype must be stripped"
     );
 }
 
@@ -133,7 +144,7 @@ async fn missing_approver_email_is_refused_everywhere_but_healthz() {
         .uri("/")
         .header(APPROVER_HEADER, EMAIL)
         .header(APPROVER_HEADER, "eve@example.com")
-        .body(Body::empty())
+        .body(empty_body())
         .expect("request");
     assert_eq!(send(&f, req).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(outcome(&mut rx), None, "nothing decided");
@@ -141,6 +152,12 @@ async fn missing_approver_email_is_refused_everywhere_but_healthz() {
     let resp = send(&f, get("/healthz", None)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_security_headers(&resp, "healthz");
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(TEXT_CT.as_bytes())
+    );
     assert_eq!(text(resp).await, "relay connected: no\n");
     f.broker.set_relay_up(true);
     assert_eq!(
@@ -227,6 +244,16 @@ async fn post_needs_exact_origin_same_origin_fetch_and_a_fresh_bound_token() {
     )
     .await;
     assert_eq!(made_up.status(), StatusCode::FORBIDDEN);
+    assert_security_headers(&made_up, "bad csrf");
+    assert_eq!(
+        made_up
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(HTML_CT.as_bytes())
+    );
+    assert!(text(made_up).await.contains("This form has expired"));
+
     let other_token = approve_token(&f, &other_id).await;
     let cross = send(
         &f,
@@ -262,6 +289,34 @@ async fn post_needs_exact_origin_same_origin_fetch_and_a_fresh_bound_token() {
 }
 
 #[tokio::test]
+async fn post_approve_with_accept_text_html_returns_303() {
+    let f = fixture();
+    let (id, mut rx) = waiting_request(&f).await;
+    let token = approve_token(&f, &id).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/r/{id}/approve"))
+        .header(APPROVER_HEADER, EMAIL)
+        .header(header::ORIGIN, ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded;charset=UTF-8",
+        )
+        .header(header::ACCEPT, "text/html")
+        .body(string_body(&format!("csrf={token}&mode=once")))
+        .expect("request");
+    let resp = send(&f, req).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_security_headers(&resp, "accept text/html approve");
+    assert_eq!(
+        resp.headers().get(header::LOCATION).map(|v| v.as_bytes()),
+        Some(format!("/r/{id}").as_bytes())
+    );
+    assert_eq!(outcome(&mut rx), Some(true));
+}
+
+#[tokio::test]
 async fn state_changes_are_post_only() {
     let f = fixture();
     let (id, mut rx) = waiting_request(&f).await;
@@ -279,7 +334,7 @@ async fn state_changes_are_post_only() {
             .header(APPROVER_HEADER, EMAIL)
             .header(header::ORIGIN, ORIGIN)
             .header("sec-fetch-site", "same-origin")
-            .body(Body::empty())
+            .body(empty_body())
             .expect("request");
         let resp = send(&f, req).await;
         assert_eq!(
@@ -288,8 +343,82 @@ async fn state_changes_are_post_only() {
             "{method} {path}"
         );
         assert_security_headers(&resp, "405");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .map(|v| v.as_bytes()),
+            Some(HTML_CT.as_bytes())
+        );
     }
     assert_eq!(outcome(&mut rx), None);
+}
+
+#[tokio::test]
+async fn head_requests_preserve_status_and_headers_with_empty_body() {
+    let f = fixture();
+    let (id, _rx) = waiting_request(&f).await;
+
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/healthz")
+        .header(header::ACCEPT, "text/html")
+        .body(empty_body())
+        .expect("request");
+    let resp = send(&f, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_security_headers(&resp, "HEAD /healthz");
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(TEXT_CT.as_bytes())
+    );
+    assert!(text(resp).await.is_empty());
+
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/")
+        .header(APPROVER_HEADER, EMAIL)
+        .body(empty_body())
+        .expect("request");
+    let resp = send(&f, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_security_headers(&resp, "HEAD /");
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(HTML_CT.as_bytes())
+    );
+    assert!(text(resp).await.is_empty());
+
+    let req = Request::builder()
+        .method("HEAD")
+        .uri(format!("/r/{id}/approve"))
+        .header(APPROVER_HEADER, EMAIL)
+        .body(empty_body())
+        .expect("request");
+    let resp = send(&f, req).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_security_headers(&resp, "HEAD POST-only");
+    assert!(text(resp).await.is_empty());
+}
+
+#[tokio::test]
+async fn body_over_limit_returns_413_html() {
+    let f = fixture();
+    let (id, _rx) = waiting_request(&f).await;
+    let oversized = "a".repeat(MAX_BODY + 1);
+    let resp = send(&f, good_post(&format!("/r/{id}/approve"), &oversized)).await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_security_headers(&resp, "413");
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(HTML_CT.as_bytes())
+    );
+    assert!(text(resp).await.contains("Request too large."));
 }
 
 #[tokio::test]

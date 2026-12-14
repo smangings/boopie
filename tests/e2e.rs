@@ -11,6 +11,7 @@ use aac_broker::broker::{Broker, Status};
 use aac_broker::config::Settings;
 use aac_broker::push::{Notifier, Recorder};
 use aac_broker::{relay, secrets, util, web};
+use aac_broker_server::server::body::RequestBody;
 use ap_client::{
     ClientError, CredentialQuery, IdentityFingerprint, IdentityProvider, MemoryConnectionStore,
     MemoryIdentityProvider, ProxyClient, Psk, RemoteClient, RemoteClientHandle,
@@ -18,9 +19,10 @@ use ap_client::{
 use ap_proxy_client::IncomingMessage;
 use ap_proxy_protocol::{IdentityKeyPair, RendezvousCode};
 use async_trait::async_trait;
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
 use base64::Engine;
+use bytes::Bytes;
+use http::{Request, StatusCode, header};
+use http_body_util::{BodyExt, Empty, Full};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
@@ -234,15 +236,17 @@ async fn approve_on_page(b: &Arc<Broker>, id: &str) {
             Request::builder()
                 .uri(format!("/r/{id}"))
                 .header(web::APPROVER_HEADER, EMAIL)
-                .body(Body::empty())
+                .body(RequestBody::new(Empty::<Bytes>::new()))
                 .expect("request"),
         )
         .await
         .expect("infallible");
     let html = String::from_utf8(
-        axum::body::to_bytes(page.into_body(), 1 << 20)
+        page.into_body()
+            .collect()
             .await
             .expect("body")
+            .to_bytes()
             .to_vec(),
     )
     .expect("utf-8");
@@ -261,7 +265,9 @@ async fn approve_on_page(b: &Arc<Broker>, id: &str) {
                 .header(header::ORIGIN, ORIGIN)
                 .header("sec-fetch-site", "same-origin")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("csrf={token}&mode=once")))
+                .body(RequestBody::new(Full::new(Bytes::from(format!(
+                    "csrf={token}&mode=once"
+                )))))
                 .expect("request"),
         )
         .await
