@@ -375,6 +375,25 @@ async fn window_minutes_are_bounded() {
     assert_eq!(waiting(&f.broker).len(), 1);
 }
 
+#[test]
+fn a_second_broker_cannot_use_the_same_state_directory() {
+    let dir = temp_dir("state-lock");
+    let f = fixture_with(dir.clone(), Settings::new(ORIGIN));
+    match Broker::new(
+        Settings::new(ORIGIN),
+        Item::for_tests(ITEM, "example item (test)", "0.second"),
+        vec!["mac".into()],
+        &IdentityFingerprint([9; 32]),
+        &dir,
+        Arc::new(Recorder::default()) as Arc<dyn Notifier>,
+    ) {
+        Err(err) => assert!(err.contains("in use"), "{err}"),
+        Ok(_) => panic!("second broker started"),
+    }
+    drop(f);
+    fixture_with(dir, Settings::new(ORIGIN));
+}
+
 #[tokio::test]
 async fn replayed_request_id_is_denied_even_after_restart() {
     let dir = temp_dir("replay-broker");

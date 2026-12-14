@@ -28,6 +28,25 @@ drop() {
 	exec "$app" "$@"
 }
 
+# `stat -f -c %T` is the filesystem type. A missing path uses its parent,
+# so a directory we are about to create on a tmpfs counts.
+is_tmpfs() {
+	target=$1
+	if [ ! -e "$target" ]; then
+		target=$(dirname -- "$target")
+	fi
+	[ "$(stat -f -c %T -- "$target" 2>/dev/null || true)" = tmpfs ]
+}
+
+# Remove every entry, including dotfiles. Does not change the shell's own
+# positional parameters.
+empty_dir() {
+	for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		rm -rf -- "$entry"
+	done
+}
+
 case ${1:-} in
 init-identity|healthcheck|--version)
 	drop "$@"
@@ -87,22 +106,23 @@ fi
 chown -- "$uid:$sock_group" "$sockdir"
 chmod "$sock_dir_mode" "$sockdir"
 
-# Copy credentials to a private directory the app user owns. The source mount
-# is left alone, so a root-owned 0400 file on the host is not chowned, and the
-# broker (which is not root) can still read the copy. The directory is a
-# tmpfs in the example compose file; if it cannot be created, the broker reads
-# the mount directly and that mount has to be readable by uid 65532.
+# Copy only when the destination is a tmpfs. Copying onto any other
+# filesystem would put the token on disk. Otherwise the broker reads the
+# credential mount as given, and that mount has to be readable by uid 65532.
+# The source mount is never modified.
 privdir=/run/aac-broker-private
-if [ "$cred" != "$privdir" ] && mkdir -p -- "$privdir" 2>/dev/null && [ -w "$privdir" ]; then
-	chmod 0700 "$privdir"
-	chown -- "$uid:$gid" "$privdir"
-	for name in items.json ntfy_token identity psks.json; do
-		cp -- "$cred/$name" "$privdir/$name"
-		chown -- "$uid:$gid" "$privdir/$name"
-		chmod 0400 "$privdir/$name"
-	done
-	CREDENTIALS_DIRECTORY=$privdir
-	export CREDENTIALS_DIRECTORY
+if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
+	mkdir -p -- "$privdir"
+	if is_tmpfs "$privdir"; then
+		chown -- "$uid:$gid" "$privdir"
+		chmod 0700 "$privdir"
+		empty_dir "$privdir"
+		for name in items.json ntfy_token identity psks.json; do
+			install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"
+		done
+		CREDENTIALS_DIRECTORY=$privdir
+		export CREDENTIALS_DIRECTORY
+	fi
 fi
 
 drop "$@"

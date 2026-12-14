@@ -139,21 +139,21 @@ The image sets `CREDENTIALS_DIRECTORY`, `STATE_DIRECTORY` and
 `AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC` and, to use your own relay,
 `AAC_BROKER_RELAY_URL`.
 
-If `/run/aac-broker-private` is writable, the entrypoint copies the four files
-there (mode 0400, owned by uid 65532) and the broker reads the copies. The
-mount is not modified, so root-owned files on the host stay as they are.
-`compose.yaml` puts a tmpfs on that path; the copies are gone when the
-container stops. A `docker run` without compose should pass `--read-only`
-and `--tmpfs /run/aac-broker-private` so the copies are not written into
-the container's writable layer. Without that tmpfs, the files at
-`/credentials` have to be readable by uid 65532.
+The entrypoint copies the four broker files to `/run/aac-broker-private`
+only when that path is a tmpfs. It empties the directory first, then
+installs each file mode 0400, owned by uid 65532. The mount at
+`/credentials` is not modified. The copy lives in that tmpfs, so it is not
+a file on disk, and it is gone when the container stops. `compose.yaml`
+mounts a tmpfs there. If the path is not a tmpfs, nothing is copied and the
+broker reads `/credentials` directly: those files have to be readable by
+uid 65532, and they stay where you put them, including on disk. A
+`docker run` without compose should pass `--read-only` and
+`--tmpfs /run/aac-broker-private` when you want the copy.
 
-The socket is created mode 0660. Set `AAC_BROKER_SOCKET_GID` to the proxy's
-numeric group id (the same number inside both containers) so the proxy can
-open the socket and other users cannot. The socket directory is then mode
-2710 and setgid to that group. `AAC_BROKER_SOCKET_MODE=666` is the alternative
-when you cannot share a group; the socket volume is then the only gate, so
-mount it into the proxy only.
+The socket is created mode 0660. The proxy must use `AAC_BROKER_SOCKET_GID`:
+set it to the proxy's numeric group id, the same number inside both
+containers. The socket directory is then mode 2710 and setgid to that group,
+so the proxy can open the socket and other users cannot.
 
 Serve that socket at `AAC_BROKER_ORIGIN` behind the login gate. The gate must
 inject `X-Approver-Email` from the session and strip any copy a client sends.
@@ -167,8 +167,10 @@ A new identity. The key is stdout and the fingerprint is stderr. Do not pass
 `-t`: stdout must not be a terminal, or the broker refuses to print the key.
 
 ```sh
-docker run --rm -i aac-broker init-identity > key.hex 2> fingerprint
+docker run --rm --log-driver none -i aac-broker init-identity > key.hex 2> fingerprint
 ```
+
+`--log-driver none` keeps the key out of Docker's log.
 
 `scripts/aac-broker-run` stays on the machine that runs commands. It is not in
 the image.
@@ -294,11 +296,11 @@ not contain `..`, and must not be symlinks.
 
 | Input | What |
 |---|---|
-| Socket | Either `LISTEN_FDS=1` (one inherited unix stream socket; `AAC_BROKER_SOCKET` is then ignored) or `AAC_BROKER_SOCKET` (an absolute path this process binds). Any other `LISTEN_FDS` count is an error. A leftover socket at that path is replaced. A symlink or any other file is left alone and startup fails. The parent directory must already exist. There is no TCP listener. |
-| `AAC_BROKER_SOCKET_MODE` | Optional octal mode for a socket this process binds, from 600 to 666, no execute bit. Default 660. Ignored when a socket is inherited. |
+| Socket | Either `LISTEN_FDS=1` (one inherited unix stream socket; `AAC_BROKER_SOCKET` is then ignored) or `AAC_BROKER_SOCKET` (an absolute path this process binds). Any other `LISTEN_FDS` count is an error. A leftover socket is replaced only when nothing is listening on it. A socket that accepts a connection stops startup. A symlink or any other file is left alone and startup fails. The parent directory must already exist. There is no TCP listener. |
+| `AAC_BROKER_SOCKET_MODE` | Optional octal mode for a socket this process binds, from 600 to 666, no execute bit. Default 660. Ignored when a socket is inherited. The proxy must use `AAC_BROKER_SOCKET_GID` rather than a mode that lets other users connect. |
 | `AAC_BROKER_SOCKET_GID` | Optional. Read by the container entrypoint, not by the binary: the proxy's numeric group id. The socket directory becomes setgid to that group. |
 | `$CREDENTIALS_DIRECTORY` | One directory with the four files below. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
-| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. |
+| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
 | `AAC_BROKER_NTFY_URL` | Required. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
 | `AAC_BROKER_NTFY_TOPIC` | Required. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
@@ -374,8 +376,11 @@ target/release/aac-broker init-identity > key.hex 2> fingerprint
 Or, from the image:
 
 ```sh
-docker run --rm -i aac-broker init-identity > key.hex 2> fingerprint
+docker run --rm --log-driver none -i aac-broker init-identity > key.hex 2> fingerprint
 ```
+
+`--log-driver none` keeps stdout out of Docker's log. The key is only the
+redirected file.
 
 ### Requests
 
@@ -488,6 +493,7 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | File | Holds |
 |---|---|
 | `audit.log` | JSON lines, below |
+| `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `deny-list.json` | Deny-listed fingerprints and PSK names, when and by whom |
 | `pairings.json` | Paired fingerprints with their PSK name, first and last seen |

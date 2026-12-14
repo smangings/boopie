@@ -57,14 +57,30 @@ pub fn bind_socket(value: &str, mode: u32) -> Result<UnixListener, String> {
         }
     }
     match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            std::fs::remove_file(&path).map_err(|e| {
-                format!(
-                    "{SOCKET_VAR}: cannot replace the previous socket ({})",
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(&path) {
+            // Something is still accepting connections. Replacing the path
+            // would strand that listener and let this process take its name.
+            Ok(_) => {
+                return Err(format!(
+                    "{SOCKET_VAR}: already in use; refusing to replace a live socket"
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(&path).map_err(|e| {
+                    format!(
+                        "{SOCKET_VAR}: cannot replace the previous socket ({})",
+                        e.kind()
+                    )
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "{SOCKET_VAR}: cannot check whether the socket is in use ({})",
                     e.kind()
-                )
-            })?;
-        }
+                ));
+            }
+        },
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(format!("{SOCKET_VAR}: refusing to replace a symlink"));
         }
@@ -216,6 +232,24 @@ mod tests {
         assert_eq!(mode, 0o660);
         UnixStream::connect(&path).expect("connect");
         drop(second);
+    }
+
+    #[test]
+    fn refuses_to_replace_a_live_socket() {
+        let dir = crate::testutil::temp_dir("live");
+        let path = dir.join("web.sock");
+        let path_s = path.to_str().expect("utf-8");
+        let listener = bind_socket(path_s, 0o660).expect("bind");
+        let err = bind_socket(path_s, 0o660).expect_err("live");
+        assert!(err.contains("already in use"), "{err}");
+        assert!(
+            path.symlink_metadata()
+                .expect("meta")
+                .file_type()
+                .is_socket()
+        );
+        UnixStream::connect(&path).expect("the first listener is still there");
+        drop(listener);
     }
 
     #[test]

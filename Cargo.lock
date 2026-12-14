@@ -17,6 +17,7 @@ dependencies = [
  "listenfd",
  "rand",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
