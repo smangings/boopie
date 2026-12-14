@@ -11,10 +11,13 @@ services:
     image: aac-broker
     restart: unless-stopped
     environment:
-      AAC_BROKER_ORIGIN: "https://${AAC_BROKER_HOST:?set AAC_BROKER_HOST in .env}"
-      AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:?set AAC_BROKER_NTFY_URL in .env}"
-      AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:?set AAC_BROKER_NTFY_TOPIC in .env}"
-      AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:?set AAC_BROKER_RELAY_URL in .env}"
+      # Defaults match .env.example so `docker compose config` works with no
+      # .env. A real .env replaces them. The approver hash is not one of
+      # these: Compose would rescan its `$`.
+      AAC_BROKER_ORIGIN: "https://${AAC_BROKER_HOST:-aac.example.com}"
+      AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:-https://ntfy.example.com}"
+      AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:-approvals}"
+      AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:-wss://ap.lesspassword.dev}"
       # Caddy below is in this group, so it can open the 0660 socket.
       AAC_BROKER_SOCKET_GID: "1000"
     volumes:
@@ -34,7 +37,11 @@ services:
     # caddy:2.11.9
     image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
-    env_file: .env
+    # Literal .env, including the password hash. Optional so config succeeds
+    # before the file exists; Caddy has no approver until it does.
+    env_file:
+      - path: .env
+        required: false
     depends_on:
       aac-broker:
         condition: service_healthy

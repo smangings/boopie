@@ -40,7 +40,10 @@ cp .env.example .env
 Edit `.env`. `AAC_BROKER_HOST` is a lowercase host and, only when it is not
 443, a `:port`. No scheme and no path. The broker's origin is `https://`
 plus that value, and push links use it, so the phone must open that exact
-name. Caddy serves the same name.
+name. Caddy serves the same name. If `.env` is absent, Compose uses the
+example host, ntfy server, topic, and relay. Caddy still has no approver
+until `.env` exists: that file is passed through as-is, so the `$` signs in
+the password hash are left alone.
 
 `AAC_BROKER_NTFY_URL` is your ntfy server (`https://`, no trailing slash).
 `AAC_BROKER_NTFY_TOPIC` is the topic. `AAC_BROKER_RELAY_URL` must start with
