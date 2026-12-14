@@ -31,6 +31,7 @@ This repository holds:
 | `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page (Rust, on `ap-client` 0.11.0 from crates.io, the SDK behind `aac` 0.11.0) |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
+| `docs/self-hosting.md`, `.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
 
 The broker is packaged as a container image (`Dockerfile`). The crate root is
 still a plain Cargo package, so it can also be built from source. Hostnames,
@@ -114,7 +115,9 @@ docker build -t aac-broker .
 docker compose up -d --build
 ```
 
-`compose.yaml` is an example. Replace the hostnames. Create `./secrets` (mode
+`compose.yaml` is an example. Hostnames and the login gate come from `.env`
+(copy `.env.example`; the steps are in
+[docs/self-hosting.md](docs/self-hosting.md)). Create `./secrets` (mode
 0700, and not committed) with the four files from *Credential files*:
 `items.json`, `ntfy_token`, `identity`, `psks.json`. The directory is mounted
 read-only at `/credentials`. Also put `postgres_password` in that directory:
@@ -156,7 +159,9 @@ containers. The socket directory is then mode 2710 and setgid to that group,
 so the proxy can open the socket and other users cannot.
 
 Serve that socket at `AAC_BROKER_ORIGIN` behind the login gate. The gate must
-inject `X-Approver-Email` from the session and strip any copy a client sends.
+inject `X-Approver-Email` from the session and replace any copy a client sends.
+This compose file's gate is Caddy: basic auth, group id 1000, and the socket
+volume. [docs/self-hosting.md](docs/self-hosting.md) is the walkthrough.
 Do not publish the socket as a TCP port. `/healthz` may stay open for
 monitoring; it only says whether the relay is connected. The image health
 check treats any HTTP 200 as healthy, including `relay connected: no`, so a

@@ -1,3 +1,4 @@
 /target
 result*
-/secrets
+/.env
+/secrets/

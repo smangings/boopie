@@ -1,0 +1,32 @@
+# Login gate in front of the broker's unix socket.
+#
+# The broker has no TCP port. This proxy is the only listener, and it is what
+# turns a logged-in user into X-Approver-Email. Do not add a fixed header of
+# your own: that would approve as that person with no login.
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$AAC_BROKER_HOST} {
+	tls internal
+
+	# Open for monitoring. It only reports whether the relay is connected.
+	@health path /healthz
+	handle @health {
+		reverse_proxy unix//run/aac-broker/web.sock
+	}
+
+	handle {
+		basic_auth {
+			{$AAC_APPROVER_EMAIL} {$AAC_APPROVER_HASH}
+		}
+		reverse_proxy unix//run/aac-broker/web.sock {
+			# Replaces any client-supplied value. Deleting the header in this
+			# same block would also delete the value set here. The username is
+			# the approver identity in the audit log.
+			header_up X-Approver-Email {http.auth.user.id}
+		}
+	}
+}
