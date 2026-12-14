@@ -1,6 +1,9 @@
-# Example only. Replace the hostnames. Put the four broker credential files
-# and postgres_password in ./secrets (see the README); that directory is
-# not part of this repository.
+# Example stack. Hostnames and the login gate come from .env (see
+# .env.example). Put the four broker credential files and postgres_password
+# in ./secrets; that directory is not part of this repository.
+#
+# Caddy is the login gate in front of the broker's unix socket. The broker
+# and Postgres publish no host ports.
 
 services:
   aac-broker:
@@ -8,12 +11,12 @@ services:
     image: aac-broker
     restart: unless-stopped
     environment:
-      AAC_BROKER_ORIGIN: https://aac.example.com
-      AAC_BROKER_NTFY_URL: https://ntfy.example.com
-      AAC_BROKER_NTFY_TOPIC: approvals
-      AAC_BROKER_RELAY_URL: wss://aac-relay.example.com
-      # Numeric gid of the reverse proxy, the same number in both containers.
-      # AAC_BROKER_SOCKET_GID: "1000"
+      AAC_BROKER_ORIGIN: "https://${AAC_BROKER_HOST:?set AAC_BROKER_HOST in .env}"
+      AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:?set AAC_BROKER_NTFY_URL in .env}"
+      AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:?set AAC_BROKER_NTFY_TOPIC in .env}"
+      AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:?set AAC_BROKER_RELAY_URL in .env}"
+      # Caddy below is in this group, so it can open the 0660 socket.
+      AAC_BROKER_SOCKET_GID: "1000"
     volumes:
       - ./secrets:/credentials:ro
       - aac-broker-state:/var/lib/aac-broker
@@ -26,6 +29,24 @@ services:
     security_opt:
       - no-new-privileges:true
     # No ports. The broker listens on the shared socket volume only.
+
+  caddy:
+    # caddy:2.11.9
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      aac-broker:
+        condition: service_healthy
+    ports:
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+      - aac-broker-sock:/run/aac-broker
+    group_add:
+      - "1000"
 
   # Sibling of the broker. aac-broker does not connect to it.
   postgres:
@@ -52,4 +73,6 @@ services:
 volumes:
   aac-broker-state:
   aac-broker-sock:
+  caddy-data:
+  caddy-config:
   postgres-data:
