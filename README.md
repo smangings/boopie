@@ -31,7 +31,7 @@ This repository holds:
 | `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page (Rust, on `ap-client` 0.11.0 from crates.io, the SDK behind `aac` 0.11.0) |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
-| `docs/self-hosting.md`, `.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
+| `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
 
 The broker is packaged as a container image (`Dockerfile`). The crate root is
 still a plain Cargo package, so it can also be built from source. Hostnames,
@@ -115,8 +115,9 @@ docker build -t aac-broker .
 docker compose up -d --build
 ```
 
-`compose.yaml` is an example. Hostnames and the login gate come from `.env`
-(copy `.env.example`; the steps are in
+`compose.yaml` is an example. Hostnames come from `.env`. The approver
+email and password hash come from `caddy.env` (copy `.env.example` and
+`caddy.env.example`; the steps are in
 [docs/self-hosting.md](docs/self-hosting.md)). Create `./secrets` (mode
 0700, and not committed) with the four files from *Credential files*:
 `items.json`, `ntfy_token`, `identity`, `psks.json`. The directory is mounted
