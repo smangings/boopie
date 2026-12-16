@@ -35,7 +35,9 @@ const MAX_NONCE_BYTES: u64 = 1024 * 1024;
 const FETCH_SLOTS: usize = 2;
 const NONCE_FILE: &str = "secret-nonces.json";
 
-type DenyCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Runs `release` unless identity `name` is deny-listed, with no deny-list
+/// change in between. Returns false, and runs nothing, when it is.
+pub type ReleaseGate = Arc<dyn Fn(&str, &mut dyn FnMut()) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantView {
@@ -100,7 +102,7 @@ pub struct SecretService {
     state: Mutex<State>,
     slots: Arc<Semaphore>,
     runtime: tokio::runtime::Handle,
-    denied: Mutex<DenyCheck>,
+    gate: Mutex<ReleaseGate>,
 }
 
 impl SecretService {
@@ -137,7 +139,10 @@ impl SecretService {
             }),
             slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
             runtime,
-            denied: Mutex::new(Arc::new(|_: &str| false)),
+            gate: Mutex::new(Arc::new(|_: &str, release: &mut dyn FnMut()| {
+                release();
+                true
+            })),
         }))
     }
 
@@ -146,14 +151,16 @@ impl SecretService {
         lock(&self.state).now = Some(unix);
     }
 
-    /// Called again when a parked grant is approved, so a deny-list added
-    /// after the request still stops the release.
-    pub fn set_deny_check(&self, check: DenyCheck) {
-        *lock(&self.denied) = check;
+    /// Checked when a parked grant is approved, before the fetch, and again
+    /// as the secret is sent, so a deny-list added at any point before the
+    /// send stops the release.
+    pub fn set_release_gate(&self, gate: ReleaseGate) {
+        *lock(&self.gate) = gate;
     }
 
     fn release_denied(&self, name: &str) -> bool {
-        lock(&self.denied)(name)
+        let gate = Arc::clone(&lock(&self.gate));
+        !gate(name, &mut || {})
     }
 
     pub fn handle(
@@ -378,32 +385,39 @@ impl SecretService {
     ) {
         let source = Arc::clone(&self.source);
         let slots = Arc::clone(&self.slots);
-        let is_denied = Arc::clone(&lock(&self.denied));
+        let gate = Arc::clone(&lock(&self.gate));
         self.runtime.spawn(async move {
             let Ok(_permit) = slots.acquire().await else {
                 let _ = reply.send(denied());
                 return;
             };
-            if is_denied(&identity) {
+            // Nothing is fetched for an identity that is already deny-listed.
+            if !gate(&identity, &mut || {}) {
                 let _ = reply.send(denied());
                 return;
             }
-            match fetch_all(source.as_ref(), &names).await {
-                Ok(values) => match secret_protocol::credential_from_values(&values) {
-                    Ok(credential) => {
-                        let _ = reply.send(CredentialRequestReply {
-                            approved: true,
-                            credential: Some(credential),
-                            credential_id: Some("boopie-secret".into()),
-                        });
-                    }
-                    Err(_) => {
-                        let _ = reply.send(denied());
-                    }
-                },
-                Err(_) => {
-                    let _ = reply.send(denied());
+            let credential = match fetch_all(source.as_ref(), &names).await {
+                Ok(values) => secret_protocol::credential_from_values(&values).ok(),
+                Err(_) => None,
+            };
+            let Some(credential) = credential else {
+                let _ = reply.send(denied());
+                return;
+            };
+            // The fetch can be slow. Check again and send through the gate, so
+            // a deny-list added while the store answered still stops this.
+            let mut out = Some((reply, credential));
+            gate(&identity, &mut || {
+                if let Some((reply, credential)) = out.take() {
+                    let _ = reply.send(CredentialRequestReply {
+                        approved: true,
+                        credential: Some(credential),
+                        credential_id: Some("boopie-secret".into()),
+                    });
                 }
+            });
+            if let Some((reply, _)) = out.take() {
+                let _ = reply.send(denied());
             }
         });
     }
@@ -859,6 +873,32 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// A secret store that answers only once `go` is set; `seen` is set as
+    /// soon as a fetch starts.
+    struct Slow {
+        seen: Arc<std::sync::atomic::AtomicBool>,
+        go: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SecretSource for Slow {
+        fn fetch<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
+        > {
+            let seen = Arc::clone(&self.seen);
+            let go = Arc::clone(&self.go);
+            Box::pin(async move {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                while !go.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Ok(Zeroizing::new("value-foo".into()))
+            })
+        }
+    }
+
     const CMD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const CMD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -1167,9 +1207,14 @@ mod tests {
         };
         let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&blocked);
-        w.svc.set_deny_check(Arc::new(move |name| {
-            flag.load(std::sync::atomic::Ordering::SeqCst) && name == "identity-a"
-        }));
+        w.svc
+            .set_release_gate(Arc::new(move |name: &str, release: &mut dyn FnMut()| {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) && name == "identity-a" {
+                    return false;
+                }
+                release();
+                true
+            }));
         blocked.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
         assert!(!rx.blocking_recv().expect("refused").approved);
@@ -1181,30 +1226,6 @@ mod tests {
         let w = world();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        struct Slow {
-            seen: Arc<std::sync::atomic::AtomicBool>,
-            go: Arc<std::sync::atomic::AtomicBool>,
-        }
-        impl SecretSource for Slow {
-            fn fetch<'a>(
-                &'a self,
-                _name: &'a str,
-            ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a,
-                >,
-            > {
-                let seen = Arc::clone(&self.seen);
-                let go = Arc::clone(&self.go);
-                Box::pin(async move {
-                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                    while !go.load(std::sync::atomic::Ordering::SeqCst) {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                    Ok(Zeroizing::new("value-foo".into()))
-                })
-            }
-        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1263,10 +1284,7 @@ mod tests {
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&w.svc));
         f.broker.set_identity_names(["identity-a".into()]);
-        let weak = Arc::downgrade(&f.broker);
-        w.svc.set_deny_check(Arc::new(move |name| {
-            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
-        }));
+        w.svc.set_release_gate(f.broker.release_gate());
         let q = query(&w.hash_a, &["BAR"], CMD_A, &"31".repeat(16));
         let mut rx = crate::broker::tests::ask_query(
             &f.broker,
@@ -1303,10 +1321,7 @@ mod tests {
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&w.svc));
         f.broker.set_identity_names(["identity-a".into()]);
-        let weak = Arc::downgrade(&f.broker);
-        w.svc.set_deny_check(Arc::new(move |name| {
-            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
-        }));
+        w.svc.set_release_gate(f.broker.release_gate());
         let fp = crate::broker::tests::fp(1);
         for (n, id) in [("41", "req-always-1"), ("42", "req-always-2")] {
             let q = query(&w.hash_a, &["FOO"], CMD_A, &n.repeat(16));
@@ -1339,5 +1354,54 @@ mod tests {
         let rx = crate::broker::tests::ask_query(&f.broker, fp, "identity-a", q, "req-always-3");
         assert!(!rx.blocking_recv().expect("refused").approved);
         assert_eq!(w.source.calls.lock().expect("calls").len(), calls);
+    }
+
+    /// The fetch is the pause between the first deny-list check and the send:
+    /// a revoke that lands while the store answers must still stop the release.
+    #[test]
+    fn a_revoke_while_the_store_answers_blocks_the_release() {
+        let w = world();
+        let _enter = w.rt.enter();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow = Arc::new(Slow {
+            seen: Arc::clone(&started),
+            go: Arc::clone(&go),
+        });
+        let svc = SecretService::open(
+            &temp_dir("slow-revoke"),
+            vec![identity("identity-a", &w.hash_a, &[("FOO", Permission::Always)])],
+            slow,
+            Arc::clone(&w.push) as Arc<dyn Notifier>,
+            "https://aac.example.com",
+        )
+        .expect("open");
+        let f = crate::broker::tests::fixture();
+        f.broker.set_secret_service(Arc::clone(&svc));
+        f.broker.set_identity_names(["identity-a".into()]);
+        svc.set_release_gate(f.broker.release_gate());
+        let fp = crate::broker::tests::fp(1);
+        let q = query(&w.hash_a, &["FOO"], CMD_A, &"51".repeat(16));
+        let mut rx = crate::broker::tests::ask_query(&f.broker, fp, "identity-a", q, "req-slow");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "fetch did not start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Past the first check, and the store has not answered yet.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            f.broker
+                .deny_list_add(&fp, "approver@example.com")
+                .expect("deny")
+        );
+        go.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply = rx.blocking_recv().expect("a reply");
+        assert!(!reply.approved, "released after the revoke");
+        assert!(reply.credential.is_none());
     }
 }

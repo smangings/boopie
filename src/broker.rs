@@ -268,7 +268,13 @@ pub struct Broker {
     /// lasts until this broker is dropped. Nothing else reads it.
     #[allow(dead_code)]
     state_lock: File,
+    /// Tests pause at a named point to race a revoke against a release.
+    #[cfg(test)]
+    race_hook: Mutex<Option<RaceHook>>,
 }
+
+#[cfg(test)]
+type RaceHook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Why a request was refused before anyone saw it.
 struct Refusal {
@@ -278,8 +284,11 @@ struct Refusal {
 }
 
 enum Next {
-    Refuse(Refusal),
-    Release(String, u64),
+    Refuse(Refusal, Reply),
+    /// Released under a window: the line is written and the credential sent.
+    Released(String, u64),
+    /// The reply has gone out and there is nothing more to do.
+    Settled,
 }
 
 fn parse_query(query: &CredentialQuery, item_id: &str) -> Result<String, Refusal> {
@@ -398,6 +407,8 @@ impl Broker {
             secrets: Mutex::new(None),
             identity_names: Mutex::new(HashSet::new()),
             state_lock,
+            #[cfg(test)]
+            race_hook: Mutex::new(None),
         }))
     }
 
@@ -418,11 +429,41 @@ impl Broker {
         !name.is_empty() && lock(&self.identity_names).contains(name)
     }
 
-    /// True when this PSK name is on the deny-list. Used when a secret grant
-    /// is released, which can be long after the request was parked.
-    pub fn psk_name_denied(&self, name: &str) -> bool {
-        lock(&self.inner).deny.contains_psk(name)
+    /// Run `release` unless PSK name `name` is on the deny-list, under the
+    /// lock `deny_list_add` takes: a revoke is either fully before the release
+    /// (nothing runs and this returns false) or fully after it. Secret grants
+    /// call this when they send, which can be long after the request.
+    pub fn release_unless_psk_denied(&self, name: &str, release: &mut dyn FnMut()) -> bool {
+        let inner = lock(&self.inner);
+        if inner.deny.contains_psk(name) {
+            return false;
+        }
+        release();
+        drop(inner);
+        true
     }
+
+    /// The gate secret grants send through. It holds the broker weakly; once
+    /// the broker is gone, nothing is released.
+    pub fn release_gate(self: &Arc<Self>) -> crate::secret_grant::ReleaseGate {
+        let weak = Arc::downgrade(self);
+        Arc::new(move |name: &str, release: &mut dyn FnMut()| {
+            weak.upgrade()
+                .is_some_and(|b| b.release_unless_psk_denied(name, release))
+        })
+    }
+
+    /// Tests pause here to race a revoke against a release.
+    #[cfg(test)]
+    fn race_point(&self, at: &'static str) {
+        let hook = lock(&self.race_hook).clone();
+        if let Some(hook) = hook {
+            hook(at);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn race_point(&self, _at: &'static str) {}
 
     pub fn settings(&self) -> &Settings {
         &self.settings
@@ -602,6 +643,7 @@ impl Broker {
 
         // Deny-list, window and the decision itself under one lock, so a
         // deny-list change is either fully before or fully after this request.
+        // A release under a window is sent under it too.
         let mut closed = Vec::new();
         let next = {
             let mut inner = lock(&self.inner);
@@ -623,7 +665,7 @@ impl Broker {
                 None => parse_query(&query, &self.item.id),
             };
             match parsed {
-                Err(r) => Next::Refuse(r),
+                Err(r) => Next::Refuse(r, reply),
                 Ok(reason) => {
                     // Only a window opened for this fingerprint *and* this PSK.
                     let window = seen
@@ -634,13 +676,20 @@ impl Broker {
                         .map(|w| w.until_unix);
                     let waiting = inner.requests.values().filter(|r| r.is_waiting()).count();
                     if let Some(until_unix) = window {
-                        Next::Release(reason, until_unix)
+                        if self.send_under_window(&seen, &requester, &reason, until_unix, reply) {
+                            Next::Released(reason, until_unix)
+                        } else {
+                            Next::Settled
+                        }
                     } else if waiting >= self.settings.max_waiting {
-                        Next::Refuse(Refusal {
-                            why: "too many requests waiting",
-                            item: self.item.id.clone(),
-                            reason,
-                        })
+                        Next::Refuse(
+                            Refusal {
+                                why: "too many requests waiting",
+                                item: self.item.id.clone(),
+                                reason,
+                            },
+                            reply,
+                        )
                     } else {
                         let req = Arc::new(Request {
                             id: random_hex(16),
@@ -678,10 +727,11 @@ impl Broker {
         self.audit_closed(&closed, "broker");
         match next {
             // After a rename the pairing push already said it was denied.
-            Next::Refuse(r) => self.refuse(&seen, &requester, r, reply, !renamed),
-            Next::Release(reason, until_unix) => {
-                self.auto_release(&seen, &requester, reason, until_unix, reply)
+            Next::Refuse(r, reply) => self.refuse(&seen, &requester, r, reply, !renamed),
+            Next::Released(reason, until_unix) => {
+                self.after_auto_release(&seen, &requester, reason, until_unix)
             }
+            Next::Settled => {}
         }
     }
 
@@ -813,14 +863,17 @@ impl Broker {
         });
     }
 
-    fn auto_release(
+    /// Release under a window: write the line, then send. The caller holds
+    /// `inner`, so its window and deny-list checks still hold when this
+    /// sends. False if the line could not be written; a deny went out.
+    fn send_under_window(
         &self,
         seen: &Seen,
         requester: &str,
-        reason: String,
+        reason: &str,
         until_unix: u64,
         reply: Reply,
-    ) {
+    ) -> bool {
         let logged = self.audit(
             "auto_release",
             json!({
@@ -831,13 +884,18 @@ impl Broker {
         );
         if logged.is_err() {
             let _ = reply.send(deny_reply());
-            return;
+            return false;
         }
+        self.race_point("window:before-send");
         let _ = reply.send(CredentialRequestReply {
             approved: true,
             credential: Some(self.item.credential()),
             credential_id: Some(self.item.id.clone()),
         });
+        true
+    }
+
+    fn after_auto_release(&self, seen: &Seen, requester: &str, reason: String, until_unix: u64) {
         eprintln!(
             "request from {requester} ({}) released under a window",
             fp_short(&seen.fp)
@@ -957,13 +1015,15 @@ impl Broker {
         let Some(req) = self.lookup(id) else {
             return Decision::NotFound;
         };
-        if lock(&self.inner)
-            .denied(&req.fp, req.psk.as_deref())
-            .is_some()
-        {
+        self.race_point("approve:before-check");
+        // The deny-list check, the release and the window all happen under
+        // `inner`, the lock `deny_list_add` takes to record a revoke. A revoke
+        // is then either fully before this tap, which it refuses, or fully
+        // after the credential went out. Lock order: `inner`, then `state`.
+        let mut inner = lock(&self.inner);
+        if inner.denied(&req.fp, req.psk.as_deref()).is_some() {
             return Decision::AlreadyDecided;
         }
-        let now = Instant::now();
         let mut st = lock(&req.state);
         if !matches!(*st, State::Waiting(_)) {
             return if matches!(*st, State::Expired) {
@@ -972,9 +1032,13 @@ impl Broker {
                 Decision::AlreadyDecided
             };
         }
+        // Read the clock only once both locks are held: a tap that waited on
+        // `inner` past the deadline is late, even if the timer has not run.
+        let now = Instant::now();
         if now >= req.deadline {
             expire_locked(&mut st);
             drop(st);
+            drop(inner);
             self.after_expiry(&req, "late tap");
             return Decision::Expired;
         }
@@ -987,6 +1051,7 @@ impl Broker {
         if logged.is_err() {
             return Decision::Failed;
         }
+        self.race_point("approve:before-send");
         let previous = std::mem::replace(
             &mut *st,
             State::Approved {
@@ -1002,41 +1067,32 @@ impl Broker {
             });
         }
         drop(st);
+        // Still under `inner`, so the deny-list check above still holds. No
+        // window for a request whose PSK the broker didn't see.
+        let opened = minutes.zip(req.psk.clone()).map(|(m, psk)| {
+            let until_unix = unix_now() + u64::from(m) * 60;
+            inner.windows.insert(
+                (req.fp, psk, req.item_id.clone()),
+                Window {
+                    until: now + Duration::from_secs(u64::from(m) * 60),
+                    until_unix,
+                    requester: req.requester.clone(),
+                    by: by.to_owned(),
+                },
+            );
+            (m, until_unix)
+        });
+        drop(inner);
         eprintln!("request {} approved", req.id);
 
         let mut until_text = String::new();
-        if let Some(m) = minutes {
-            let until_unix = unix_now() + u64::from(m) * 60;
-            // No window if the requester was deny-listed since the tap began,
-            // nor for a request whose PSK the broker didn't see.
-            let opened = {
-                let mut inner = lock(&self.inner);
-                let psk = req
-                    .psk
-                    .clone()
-                    .filter(|p| inner.denied(&req.fp, Some(p)).is_none());
-                let allowed = psk.is_some();
-                if let Some(psk) = psk {
-                    inner.windows.insert(
-                        (req.fp, psk, req.item_id.clone()),
-                        Window {
-                            until: now + Duration::from_secs(u64::from(m) * 60),
-                            until_unix,
-                            requester: req.requester.clone(),
-                            by: by.to_owned(),
-                        },
-                    );
-                }
-                allowed
-            };
-            if opened {
-                let _ = self.audit(
-                    "window_open",
-                    json!({"requester": req.requester, "fingerprint": fp_grouped(&req.fp),
-                           "item_id": req.item_id, "minutes": m, "until": until_unix, "by": by}),
-                );
-                until_text = format!(" and for {m} min, until {}", hhmm_utc(until_unix));
-            }
+        if let Some((m, until_unix)) = opened {
+            let _ = self.audit(
+                "window_open",
+                json!({"requester": req.requester, "fingerprint": fp_grouped(&req.fp),
+                       "item_id": req.item_id, "minutes": m, "until": until_unix, "by": by}),
+            );
+            until_text = format!(" and for {m} min, until {}", hhmm_utc(until_unix));
         }
         self.push.send(Push {
             title: format!("Approved: {}", req.requester),
@@ -1126,7 +1182,9 @@ impl Broker {
     /// waiting requests are denied. Only rotating the PSK truly revokes it.
     pub fn deny_list_add(&self, fp: &IdentityFingerprint, by: &str) -> Result<bool, String> {
         let hex = fp_hex(fp);
-        // One lock with `on_request`'s decision: windows close in the same step.
+        // One lock with `on_request`'s decision and with every release's
+        // deny-list check and send: windows close in the same step, and no
+        // release is between its check and its send while this runs.
         let (added, psk, waiting, closed) = {
             let mut inner = lock(&self.inner);
             let psk = Self::paired_psk(&inner, &hex);
