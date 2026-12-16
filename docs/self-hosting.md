@@ -199,6 +199,11 @@ handle {
 Do not hard-code the header to a constant. Anyone who could open the port
 could then approve.
 
+TODO: introduce a login-gate trait. boopie only reads the approver header a
+proxy sets. Still missing: native OIDC in boopie, and documented
+forward-auth setups for Authelia, Authentik, oauth2-proxy, and Caddy with an
+OIDC plugin.
+
 ## Postgres
 
 Postgres 19 is in the same compose file so later boopie services have a

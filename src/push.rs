@@ -22,6 +22,8 @@ pub struct Push {
     pub click: Option<String>,
 }
 
+// TODO: Gotify, Pushover, Apprise, Matrix, email/SMTP, and a generic webhook.
+// ntfy is the only notifier behind this trait today.
 pub trait Notifier: Send + Sync {
     /// Queue a push. Never blocks and never fails the caller.
     fn send(&self, push: Push);
