@@ -442,3 +442,257 @@ async fn a_relay_cannot_pose_as_a_paired_requester() {
             .contains(&"handshake-response".to_string())
     );
 }
+
+// ---- boopie: the agent commands, as the real binary, against a running proxy ----
+
+mod agent_commands {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::{Output, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aac_broker::console::{Console, OpenOpts, TrustConfig, serve_proxy};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::temp_dir;
+
+    const CREDENTIAL: &str = "e2e-credential-canary";
+
+    fn write_private(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .expect("file");
+        writeln!(file, "{text}").expect("write");
+    }
+
+    async fn boopie(args: &[&str], env: &[(&str, &str)]) -> Output {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_boopie"));
+            cmd.args(&args).stdin(Stdio::null());
+            for key in [
+                "BOOPIE_PROXY_URL",
+                "BOOPIE_SESSION_FILE",
+                "BOOPIE_SESSION",
+                "BOOPIE_IDENTITY_FILE",
+                "BOOPIE_RELAY_URL",
+            ] {
+                cmd.env_remove(key);
+            }
+            for (key, value) in &env {
+                cmd.env(key, value);
+            }
+            cmd.output().expect("run boopie")
+        })
+        .await
+        .expect("join")
+    }
+
+    fn json(out: &Output) -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "not JSON: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn status_services_check_and_exec_against_a_running_proxy() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("upstream");
+        let port = upstream.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let state = temp_dir("e2e-boopie-state");
+        let creds = temp_dir("e2e-boopie-creds");
+        write_private(&creds.join("up.token"), CREDENTIAL);
+        let config = TrustConfig::parse(
+            format!(
+                r#"{{"vaults":[{{"name":"lab","services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http",
+                "credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},
+                "permission":"always",
+                "rules":[{{"name":"no-admin","path":"/admin/*","action":"block"}},
+                         {{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}}]}}]}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("config");
+        let console = Console::open(
+            config,
+            &state,
+            &creds,
+            OpenOpts::new("https://boopie.example.com", "127.0.0.1:9"),
+        )
+        .expect("console");
+        let id = console
+            .create_session("agent", "approver@example.com", "lab", &["up".into()], 1)
+            .expect("session");
+        let token = console
+            .take_reveal(&id, "approver@example.com")
+            .expect("token");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy");
+        let proxy_url = format!("http://{}", listener.local_addr().expect("proxy addr"));
+        let background = Arc::clone(&console);
+        tokio::spawn(async move { serve_proxy(background, listener).await });
+        let session_dir = temp_dir("e2e-boopie-session");
+        let session_file = session_dir.join("session");
+        write_private(&session_file, &token);
+        let session_path = session_file.to_string_lossy().into_owned();
+        let env = [
+            ("BOOPIE_PROXY_URL", proxy_url.as_str()),
+            ("BOOPIE_SESSION_FILE", session_path.as_str()),
+        ];
+        let target = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        let mut outputs = Vec::new();
+
+        // Piped, so JSON without -o.
+        let status = boopie(&["status"], &env).await;
+        assert_eq!(status.status.code(), Some(0));
+        let report = json(&status);
+        assert_eq!(report["state"], "open");
+        assert_eq!(report["proxy"], "up");
+        assert_eq!(report["session"]["vault"], "lab");
+        assert_eq!(report["session"]["id"], id.as_str());
+        outputs.push(status);
+
+        let table = boopie(&["status", "-o", "table"], &env).await;
+        assert!(String::from_utf8_lossy(&table.stdout).contains("STATE"));
+        outputs.push(table);
+
+        let services = boopie(&["services", "-o", "json"], &env).await;
+        assert_eq!(services.status.code(), Some(0));
+        let list = json(&services);
+        assert_eq!(list[0]["name"], "up");
+        assert_eq!(list[0]["permission"], "always");
+        assert_eq!(list[0]["host"], format!("127.0.0.1:{port}"));
+        outputs.push(services);
+
+        let missing = boopie(&["services", "nope"], &env).await;
+        assert_eq!(missing.status.code(), Some(3));
+        outputs.push(missing);
+
+        let held = boopie(&["check", "POST", &target("/v1/items")], &env).await;
+        assert_eq!(held.status.code(), Some(0));
+        let report = json(&held);
+        assert_eq!(report["outcome"], "approval");
+        assert_eq!(report["rule"], "writes");
+        assert_eq!(report["step"], 6);
+        assert!(console.approvals().is_empty(), "check created an approval");
+        outputs.push(held);
+
+        let blocked = boopie(&["check", "get", &target("/admin/root"), "-o", "tsv"], &env).await;
+        assert_eq!(blocked.status.code(), Some(5));
+        assert!(String::from_utf8_lossy(&blocked.stdout).contains("\tno-admin\t"));
+        outputs.push(blocked);
+
+        let allowed = boopie(&["check", "GET", &target("/v1/items")], &env).await;
+        assert_eq!(allowed.status.code(), Some(0));
+        assert_eq!(json(&allowed)["outcome"], "allow");
+        outputs.push(allowed);
+
+        let usage = boopie(&["check", "GET"], &env).await;
+        assert_eq!(usage.status.code(), Some(2));
+        outputs.push(usage);
+
+        let unset = boopie(&["services"], &[]).await;
+        assert_eq!(unset.status.code(), Some(2));
+        outputs.push(unset);
+
+        let code = boopie(&["exec", "--", "/bin/sh", "-c", "exit 7"], &env).await;
+        assert_eq!(code.status.code(), Some(7));
+        let code = boopie(&["run", "--", "/bin/sh", "-c", "exit 9"], &env).await;
+        assert_eq!(code.status.code(), Some(9));
+        let shaped = boopie(
+            &[
+                "exec",
+                "--",
+                "/bin/sh",
+                "-c",
+                "test -n \"$BOOPIE_SESSION\" && test \"$HTTP_PROXY\" = \"$BOOPIE_PROXY_URL\" && test -z \"$BOOPIE_SESSION_FILE\"",
+            ],
+            &env,
+        )
+        .await;
+        assert_eq!(shaped.status.code(), Some(0), "{shaped:?}");
+        let nested = boopie(
+            &[
+                "exec",
+                "--",
+                env!("CARGO_BIN_EXE_boopie"),
+                "status",
+                "-o",
+                "json",
+            ],
+            &env,
+        )
+        .await;
+        assert_eq!(nested.status.code(), Some(0));
+        assert_eq!(json(&nested)["token_source"], "BOOPIE_SESSION");
+        outputs.push(nested);
+        let secret = boopie(&["exec", "--secret", "API_TOKEN", "--", "true"], &env).await;
+        assert_eq!(secret.status.code(), Some(2));
+        outputs.push(secret);
+        let absent = boopie(&["exec", "--", "/nonexistent/boopie-e2e"], &env).await;
+        assert_eq!(absent.status.code(), Some(127));
+        outputs.push(absent);
+        let no_session = boopie(&["exec", "--", "true"], &[]).await;
+        assert_eq!(no_session.status.code(), Some(2));
+        outputs.push(no_session);
+
+        console
+            .stop_session(&id, "approver@example.com")
+            .expect("end");
+        let ended = boopie(&["status"], &env).await;
+        assert_eq!(ended.status.code(), Some(2));
+        assert_eq!(json(&ended)["state"], "ended");
+        outputs.push(ended);
+        let ended_check = boopie(&["check", "GET", &target("/v1/items")], &env).await;
+        assert_eq!(ended_check.status.code(), Some(2));
+        outputs.push(ended_check);
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a command reached the upstream"
+        );
+        for out in &outputs {
+            for stream in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(&token), "the session token was printed");
+                assert!(!text.contains(CREDENTIAL), "the credential was printed");
+                assert!(!text.contains("up.token"), "the credential file was named");
+            }
+        }
+        let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+        assert!(!audit.contains(&token), "the audit log holds the token");
+        assert!(
+            !audit.contains(CREDENTIAL),
+            "the audit log holds the credential"
+        );
+    }
+}

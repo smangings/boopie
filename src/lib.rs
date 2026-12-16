@@ -3,6 +3,7 @@
 //! console (sessions, trust model, injecting proxy). See the README.
 
 pub mod agent_api;
+pub mod agent_cli;
 pub mod audit;
 pub mod broker;
 pub mod bws;
