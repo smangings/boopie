@@ -1,5 +1,5 @@
 # aac-broker. No hostnames, tokens or keys are baked into this image.
-# rust-version in Cargo.toml is 1.87; the pin here is the toolchain this
+# rust-version in Cargo.toml is 1.94.1; the pin here is the toolchain this
 # repo is built and tested with.
 
 # rust:1.100.1-bookworm
@@ -10,6 +10,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 COPY src ./src
 RUN cargo build --release --locked \
     && strip --strip-unneeded target/release/aac-broker

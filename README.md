@@ -28,7 +28,10 @@ This repository holds:
 
 | Path | What |
 |---|---|
-| `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page (Rust, on `ap-client` 0.11.0 from crates.io, the SDK behind `aac` 0.11.0) |
+| `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page (MIT; Rust `>= 1.94.1`, on `ap-client` 0.11.0 and `smithy-rs`) |
+| `model/approval.smithy`, `smithy-build.json` | Smithy model and codegen config for the approval HTTP service |
+| `crates/aac-broker-server/` | Committed `smithy-rs` generated server SDK crate (`Apache-2.0`) |
+| `scripts/regen-server` | Regenerates `crates/aac-broker-server/` with Smithy CLI 1.74.1 and refreshes `Cargo.lock` |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
@@ -95,7 +98,14 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release --locked      # target/release/aac-broker
 ```
 
-The tests need no network, so a packager's check phase can run them.
+The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
+check phase can run them directly. Smithy CLI 1.74.1 is needed only when
+regenerating `crates/aac-broker-server/` after changing `model/approval.smithy`
+or `smithy-build.json`:
+
+```sh
+scripts/regen-server
+```
 
 ## How to run it
 

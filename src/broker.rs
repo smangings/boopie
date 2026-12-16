@@ -851,22 +851,22 @@ impl Broker {
         let broker = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep_until(reminder_at).await;
-            if req.is_waiting() {
-                if let Some(broker) = broker.upgrade() {
-                    let left = req
-                        .deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_secs();
-                    broker.push.send(Push {
-                        title: format!("Still waiting: {}", req.requester),
-                        body: format!(
-                            "{} requests {}.\nReason: {}\nExpires in {left} s.",
-                            req.requester, req.item_label, req.reason
-                        ),
-                        priority: Priority::High,
-                        click: Some(broker.page_url(&req.id)),
-                    });
-                }
+            if req.is_waiting()
+                && let Some(broker) = broker.upgrade()
+            {
+                let left = req
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                broker.push.send(Push {
+                    title: format!("Still waiting: {}", req.requester),
+                    body: format!(
+                        "{} requests {}.\nReason: {}\nExpires in {left} s.",
+                        req.requester, req.item_label, req.reason
+                    ),
+                    priority: Priority::High,
+                    click: Some(broker.page_url(&req.id)),
+                });
             }
             tokio::time::sleep_until(deadline).await;
             let Some(broker) = broker.upgrade() else {
