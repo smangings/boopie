@@ -609,10 +609,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use axum::Router;
-    use axum::extract::Request;
-    use axum::response::IntoResponse;
-    use axum::routing::any;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -650,35 +646,56 @@ mod tests {
         port: u16,
     }
 
+    async fn echo_upstream(mut sock: TcpStream, hits: Arc<AtomicUsize>) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                break;
+            }
+        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        let text = String::from_utf8_lossy(&buf);
+        let header = |name: &str| {
+            text.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_string())
+            })
+        };
+        let auth = header("authorization").unwrap_or_default();
+        let from = header("x-from-agent").unwrap_or_default();
+        let leaked = header("proxy-authorization").is_some();
+        let body = format!("auth={auth}\nfrom={from}\nleaked={leaked}");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await
+    }
+
     async fn running(wait: Duration) -> Running {
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&hits);
-        let app = Router::new().fallback(any(move |req: Request| {
-            let seen = Arc::clone(&seen);
-            async move {
-                seen.fetch_add(1, Ordering::SeqCst);
-                let headers = req.headers().clone();
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let from = headers
-                    .get("x-from-agent")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let leaked = headers.get("proxy-authorization").is_some();
-                let body = format!("auth={auth}\nfrom={from}\nleaked={leaked}");
-                (axum::http::StatusCode::OK, body).into_response()
-            }
-        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("upstream");
         let port = listener.local_addr().expect("addr").port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let _ = echo_upstream(sock, seen).await;
+                });
+            }
         });
         let state = temp_dir("boopie-proxy-state");
         let creds = temp_dir("boopie-proxy-creds");

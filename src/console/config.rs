@@ -11,38 +11,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::secrets::valid_name;
 
-/// How a session may use a service or tool when no stricter rule matches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Permission {
-    Always,
-    Approval,
-    Never,
-}
-
-impl Permission {
-    /// Never is stricter than approval, which is stricter than always.
-    pub fn stricter(self, other: Self) -> Self {
-        use Permission::{Always, Approval, Never};
-        match (self, other) {
-            (Never, _) | (_, Never) => Never,
-            (Approval, _) | (_, Approval) => Approval,
-            (Always, Always) => Always,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Always => "Always allow",
-            Self::Approval => "Needs approval",
-            Self::Never => "Never",
-        }
-    }
-}
+pub use crate::permission::Permission;
 
 /// What a matching rule does. Several rules may match; see `policy`.
 #[derive(Clone, Debug, PartialEq, Eq)]

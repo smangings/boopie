@@ -6,6 +6,8 @@ pub mod audit;
 pub mod broker;
 pub mod config;
 pub mod console;
+pub mod gate;
+pub mod permission;
 pub mod persist;
 pub mod push;
 pub mod relay;

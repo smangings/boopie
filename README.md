@@ -105,8 +105,9 @@ cargo build --release --locked      # target/release/aac-broker and target/relea
 
 The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
 check phase can run them directly. Smithy CLI 1.74.1 is needed only when
-regenerating `crates/aac-broker-server/` after changing `model/approval.smithy`
-or `smithy-build.json`:
+regenerating `crates/aac-broker-server/` and `crates/boopie-console-server/`
+after changing `model/approval.smithy`, `model/console.smithy`, or
+`smithy-build.json`:
 
 ```sh
 scripts/regen-server
@@ -558,7 +559,8 @@ the credential.
 
 The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
 (Apache-2.0): a vault of services, a session that picks services from one
-vault, and permissions of always, needs approval, or never. The code is not
+vault, and permissions of always, needs approval, or never. Those three words
+are the `Permission` type in `src/permission.rs`. The code is not
 taken from that project. Three differences matter:
 
 - **Fail closed.** Every service names a permission. A host that is not a
@@ -642,13 +644,23 @@ the credential header. Redirects are not followed. The body is capped at
 
 ### Admin page
 
-The page uses the same gate as the broker: a systemd unix socket, no TCP
-listener of its own, `X-Approver-Email` from the login gate, an exact
-`BOOPIE_ORIGIN`, `Sec-Fetch-Site: same-origin`, and a single-use CSRF token.
-There is no script. Pages: an overview, the list of agent sessions, a new
-session, a session (services, grants, end time, end session), the one-time
-token, and an approval. `GET /healthz` needs no approver. It says `proxy: yes`
-or `proxy: no`.
+The routes are `ConsoleService` in `model/console.smithy`, generated into
+`crates/boopie-console-server`. A second service, rather than more operations
+on the phone page: both binaries serve `GET /` and `GET /healthz`, and one
+Smithy service cannot bind two operations to the same method and URI. The new
+session form is `GET /session/new`. It is not `/sessions/new`, because this
+smithy-rs router ranks paths by segment count and would let `GET /sessions/{id}`
+take that URL.
+
+Every response goes through `src/gate.rs`, the same checks as the phone page:
+`X-Approver-Email`, an exact `Origin`, `Sec-Fetch-Site: same-origin`, a
+single-use CSRF token on each form, and on every response the security headers
+and CSP. Request bodies are limited to 16 KiB and must arrive within 30
+seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
+listener of its own. There is no script. Pages: an overview, the list of agent
+sessions, a new session, a session (services, grants, end time, end session),
+the one-time token, and an approval. `GET /healthz` needs no approver. It says
+`proxy: yes` or `proxy: no`.
 
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high

@@ -9,10 +9,11 @@ publish = false
 
 [workspace]
 resolver = "3"
-members = [".", "crates/aac-broker-server"]
+members = [".", "crates/aac-broker-server", "crates/boopie-console-server"]
 
 [dependencies]
 aac-broker-server = { path = "crates/aac-broker-server" }
+boopie-console-server = { path = "crates/boopie-console-server" }
 ap-client = "=0.11.0"
 ap-proxy-protocol = "=0.11.0"
 async-trait = "0.1"

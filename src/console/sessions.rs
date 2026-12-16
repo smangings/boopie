@@ -216,13 +216,13 @@ pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<()
                 session.id, grant.service
             ));
         };
-        if let Some(tool) = &grant.tool {
-            if !service.tools.iter().any(|t| t.name == *tool) {
-                return Err(format!(
-                    "{SESSION_FILE}: session {} grants unknown tool {tool}",
-                    session.id
-                ));
-            }
+        if let Some(tool) = &grant.tool
+            && !service.tools.iter().any(|t| t.name == *tool)
+        {
+            return Err(format!(
+                "{SESSION_FILE}: session {} grants unknown tool {tool}",
+                session.id
+            ));
         }
     }
     Ok(())
@@ -351,10 +351,10 @@ pub fn apply_grant(
     let Some(service) = config.service(&session.vault, &grant.service) else {
         return Err("that service is not in this session's vault".into());
     };
-    if let Some(tool) = &grant.tool {
-        if !service.tools.iter().any(|t| t.name == *tool) {
-            return Err("that tool is not on the service".into());
-        }
+    if let Some(tool) = &grant.tool
+        && !service.tools.iter().any(|t| t.name == *tool)
+    {
+        return Err("that tool is not on the service".into());
     }
     if !session.services.iter().any(|s| s == &grant.service) {
         session.services.push(grant.service.clone());

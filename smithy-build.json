@@ -42,6 +42,38 @@
           }
         }
       }
+    },
+    "console": {
+      "plugins": {
+        "rust-server-codegen": {
+          "service": "com.smangings.boopie.console#ConsoleService",
+          "module": "boopie-console-server",
+          "moduleVersion": "0.1.0",
+          "moduleDescription": "Generated server SDK for the boopie management console",
+          "moduleAuthors": ["smangings"],
+          "license": "Apache-2.0",
+          "codegen": {
+            "http-1x": true,
+            "schemaSerde": true
+          },
+          "customizationConfig": {
+            "protocols": {
+              "common": {
+                "request": {
+                  "header": { "readTimeout": "1m" },
+                  "body": {
+                    "maxBytes": 16384,
+                    "readTimeouts": {
+                      "defaultNonPayload": "5m",
+                      "defaultPayload": "1h"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -1,211 +1,270 @@
 //! Admin pages for vaults, agent sessions, and proxy approvals.
 //!
-//! Same gate as the broker page: the reverse proxy injects `X-Approver-Email`,
-//! and every POST needs the exact origin, `Sec-Fetch-Site: same-origin`, and a
-//! single-use CSRF token. There is no script.
+//! The HTTP service is generated from `model/console.smithy`. Requests pass
+//! through the same gate as the phone page: approver header, exact `Origin`,
+//! `Sec-Fetch-Site`, the 16 KiB body limit, the 30 s read timeout, and the
+//! security headers. State changes still need a single-use CSRF token. There
+//! is no script.
 
+use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
-use axum::{Extension, Form, Router};
+use boopie_console_server::server::body::{BoxBody, RequestBody};
+use boopie_console_server::server::error::BoxError;
+use boopie_console_server::server::request::extension::Extension;
+use boopie_console_server::types::Blob;
+use boopie_console_server::{ConsoleService, ConsoleServiceConfig, error, input, output};
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body::Body as HttpBody;
 use serde::Deserialize;
+use tower::Service;
+use tower::util::BoxCloneService;
 
-use super::config::Permission;
 use super::sessions::valid_id;
 use super::{ApprovalState, ApprovalView, Console, OpError, ServiceView, SessionView, VaultView};
+use crate::gate::{self, Approver, esc};
+use crate::permission::Permission;
 use crate::secrets::valid_name;
 use crate::util::{clean_text, rfc3339};
-use crate::web::APPROVER_HEADER;
-
-const MAX_EMAIL: usize = 254;
-const MAX_BODY: usize = 16 * 1024;
 
 #[derive(Clone)]
-struct Approver(String);
-
-pub fn router(console: Arc<Console>) -> Router {
-    Router::new()
-        .route("/", get(index))
-        .route("/sessions", get(sessions_page).post(create_session))
-        .route("/sessions/new", get(new_session))
-        .route("/sessions/{id}", get(session_page))
-        .route("/sessions/{id}/token", get(token_page))
-        .route("/sessions/{id}/grant", post(grant))
-        .route("/sessions/{id}/revoke", post(revoke))
-        .route("/sessions/{id}/services", post(save_services))
-        .route("/sessions/{id}/expiry", post(save_expiry))
-        .route("/sessions/{id}/end", post(end_session))
-        .route("/approvals/{id}", get(approval_page))
-        .route("/approvals/{id}/approve", post(approve))
-        .route("/approvals/{id}/deny", post(deny))
-        .route("/healthz", get(healthz))
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(Arc::clone(&console), guard))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(middleware::map_response(security_headers))
-        .with_state(console)
+pub struct ConsoleHttp {
+    console: Arc<Console>,
+    inner: BoxCloneService<Request<RequestBody>, Response<BoxBody>, Infallible>,
 }
 
-async fn security_headers(mut resp: Response) -> Response {
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+pub fn router(console: Arc<Console>) -> ConsoleHttp {
+    let overview = Arc::clone(&console);
+    let sessions = Arc::clone(&console);
+    let create = Arc::clone(&console);
+    let new_page = Arc::clone(&console);
+    let session = Arc::clone(&console);
+    let token = Arc::clone(&console);
+    let grant_op = Arc::clone(&console);
+    let revoke_op = Arc::clone(&console);
+    let services = Arc::clone(&console);
+    let expiry = Arc::clone(&console);
+    let end = Arc::clone(&console);
+    let approval = Arc::clone(&console);
+    let allow = Arc::clone(&console);
+    let deny_op = Arc::clone(&console);
+    let health = Arc::clone(&console);
+
+    let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
+        .get_overview(move |input, ext| overview_page(Arc::clone(&overview), input, ext))
+        .list_sessions(move |input, ext| sessions_page(Arc::clone(&sessions), input, ext))
+        .create_session(move |input, ext| create_session(Arc::clone(&create), input, ext))
+        .new_session(move |input, ext| new_session(Arc::clone(&new_page), input, ext))
+        .get_session(move |input, ext| session_page(Arc::clone(&session), input, ext))
+        .get_session_token(move |input, ext| token_page(Arc::clone(&token), input, ext))
+        .grant_session(move |input, ext| grant(Arc::clone(&grant_op), input, ext))
+        .revoke_session_grant(move |input, ext| revoke(Arc::clone(&revoke_op), input, ext))
+        .set_session_services(move |input, ext| save_services(Arc::clone(&services), input, ext))
+        .set_session_expiry(move |input, ext| save_expiry(Arc::clone(&expiry), input, ext))
+        .end_session(move |input, ext| end_session(Arc::clone(&end), input, ext))
+        .get_approval(move |input, ext| approval_page(Arc::clone(&approval), input, ext))
+        .approve_proxy_request(move |input, ext| approve(Arc::clone(&allow), input, ext))
+        .deny_proxy_request(move |input, ext| deny(Arc::clone(&deny_op), input, ext))
+        .get_proxy_health(move |input| healthz(Arc::clone(&health), input))
+        .build()
+        .expect("all ConsoleService operations registered");
+
+    ConsoleHttp {
+        console,
+        inner: BoxCloneService::new(service),
+    }
+}
+
+impl<B> Service<Request<B>> for ConsoleHttp
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    type Response = Response<BoxBody>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<BoxBody>, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        let origin = self.console.origin().to_owned();
+        let inner = self.inner.clone();
+        Box::pin(async move { Ok(gate::dispatch(&origin, inner, req).await) })
+    }
+}
+
+fn redirect(location: &str) -> (String, Blob) {
+    let body = page(
+        "Redirect",
+        &format!(
+            "<p>Redirecting to <a href=\"{loc}\">{loc}</a>.</p>",
+            loc = esc(location)
         ),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    // "same-origin", not "no-referrer": the latter makes browsers send
-    // `Origin: null` on this page's own form posts, which the origin check
-    // then refuses.
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("same-origin"),
-    );
-    resp
+    (location.to_owned(), Blob::new(body))
 }
 
-fn approver(headers: &HeaderMap) -> Option<String> {
-    let mut values = headers.get_all(APPROVER_HEADER).iter();
-    let value = values.next()?;
-    if values.next().is_some() {
-        return None;
+fn err_forbidden(msg: &str) -> error::Forbidden {
+    error::Forbidden {
+        message: msg.to_owned(),
     }
-    let text = value.to_str().ok()?.trim();
-    if text.is_empty() || text.len() > MAX_EMAIL || text.chars().any(|c| c.is_control()) {
-        return None;
-    }
-    Some(text.to_owned())
 }
 
-fn refuse(status: StatusCode, msg: &str) -> Response {
-    (status, page("Refused", &format!("<p>{}</p>", esc(msg)))).into_response()
+fn err_not_found(msg: &str) -> error::NotFound {
+    error::NotFound {
+        message: msg.to_owned(),
+    }
 }
 
-async fn guard(State(console): State<Arc<Console>>, mut req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    if req.uri().path() == "/healthz" {
-        return if method == Method::GET || method == Method::HEAD {
-            next.run(req).await
-        } else {
-            refuse(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.")
-        };
+fn err_bad_request(msg: &str) -> error::BadRequest {
+    error::BadRequest {
+        message: msg.to_owned(),
     }
-    let Some(email) = approver(req.headers()) else {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "No approver: open this page through the login gate.",
-        );
-    };
-    if method == Method::POST {
-        let headers = req.headers();
-        let origin_ok = headers
-            .get(header::ORIGIN)
-            .is_some_and(|origin| origin.as_bytes() == console.origin().as_bytes());
-        if !origin_ok {
-            return refuse(StatusCode::FORBIDDEN, "Cross-origin request refused.");
-        }
-        let site_ok = headers
-            .get("sec-fetch-site")
-            .is_some_and(|value| value.as_bytes() == b"same-origin");
-        if !site_ok {
-            return refuse(StatusCode::FORBIDDEN, "Cross-site request refused.");
-        }
-    } else if method != Method::GET && method != Method::HEAD {
-        return refuse(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
-    }
-    req.extensions_mut().insert(Approver(email));
-    next.run(req).await
 }
 
-async fn healthz(State(console): State<Arc<Console>>) -> Response {
+fn err_internal(msg: &str) -> error::InternalError {
+    error::InternalError {
+        message: msg.to_owned(),
+    }
+}
+
+fn fail<E>(err: OpError) -> E
+where
+    E: From<error::BadRequest> + From<error::InternalError>,
+{
+    if err.is_invalid() {
+        err_bad_request(err.message()).into()
+    } else {
+        err_internal(err.message()).into()
+    }
+}
+
+fn form_text(approver: &Approver, blob: &Blob) -> Result<String, error::BadRequest> {
+    if !approver.form_content_type {
+        return Err(err_bad_request("Bad request."));
+    }
+    String::from_utf8(blob.as_ref().to_vec()).map_err(|_| err_bad_request("Bad request."))
+}
+
+fn parse_form<T: serde::de::DeserializeOwned>(
+    approver: &Approver,
+    blob: &Blob,
+) -> Result<T, error::BadRequest> {
+    if !approver.form_content_type {
+        return Err(err_bad_request("Bad request."));
+    }
+    serde_urlencoded::from_bytes(blob.as_ref()).map_err(|_| err_bad_request("Bad request."))
+}
+
+async fn healthz(
+    console: Arc<Console>,
+    _input: input::GetProxyHealthInput,
+) -> output::GetProxyHealthOutput {
     let body = if console.proxy_up() {
         "proxy: yes\n"
     } else {
         "proxy: no\n"
     };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+    output::GetProxyHealthOutput {
+        body: Blob::new(body),
+    }
 }
 
-async fn not_found() -> Response {
-    refuse(StatusCode::NOT_FOUND, "Not found.")
+async fn overview_page(
+    console: Arc<Console>,
+    _input: input::GetOverviewInput,
+    Extension(_approver): Extension<Approver>,
+) -> output::GetOverviewOutput {
+    output::GetOverviewOutput {
+        body: Blob::new(render_index(&console)),
+    }
 }
 
-async fn index(State(console): State<Arc<Console>>) -> Response {
-    Html(render_index(&console)).into_response()
-}
-
-async fn sessions_page(State(console): State<Arc<Console>>) -> Response {
-    Html(render_sessions(&console)).into_response()
+async fn sessions_page(
+    console: Arc<Console>,
+    _input: input::ListSessionsInput,
+    Extension(_approver): Extension<Approver>,
+) -> output::ListSessionsOutput {
+    output::ListSessionsOutput {
+        body: Blob::new(render_sessions(&console)),
+    }
 }
 
 async fn new_session(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-) -> Response {
-    Html(render_new(&console, &email)).into_response()
+    console: Arc<Console>,
+    _input: input::NewSessionInput,
+    Extension(approver): Extension<Approver>,
+) -> output::NewSessionOutput {
+    output::NewSessionOutput {
+        body: Blob::new(render_new(&console, &approver.email)),
+    }
 }
 
 async fn session_page(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-) -> Response {
-    let Some(view) = valid_id(&id).then(|| console.session(&id)).flatten() else {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::GetSessionInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::GetSessionOutput, error::GetSessionError> {
+    let Some(view) = valid_id(&input.id)
+        .then(|| console.session(&input.id))
+        .flatten()
+    else {
+        return Err(err_not_found("Unknown session.").into());
     };
-    Html(render_session(&console, &view, &email)).into_response()
+    Ok(output::GetSessionOutput {
+        body: Blob::new(render_session(&console, &view, &approver.email)),
+    })
 }
 
 async fn token_page(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-) -> Response {
-    if !valid_id(&id) || console.session(&id).is_none() {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::GetSessionTokenInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::GetSessionTokenOutput, error::GetSessionTokenError> {
+    if !valid_id(&input.id) || console.session(&input.id).is_none() {
+        return Err(err_not_found("Unknown session.").into());
     }
-    let token = console.take_reveal(&id, &email);
-    Html(render_token(&console, &id, token.as_deref())).into_response()
+    let token = console.take_reveal(&input.id, &approver.email);
+    Ok(output::GetSessionTokenOutput {
+        body: Blob::new(render_token(&console, &input.id, token.as_deref())),
+    })
 }
 
 async fn create_session(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    body: String,
-) -> Response {
-    // Repeated checkbox keys are a string when one is checked and a list when
-    // several are. Read the pairs so both shapes work.
-    let pairs = form_pairs(&body);
-    if !console.take_csrf(field(&pairs, "csrf"), "session-new", &email) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+    console: Arc<Console>,
+    input: input::CreateSessionInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::CreateSessionOutput, error::CreateSessionError> {
+    let text = form_text(&approver, &input.form)?;
+    let pairs = form_pairs(&text);
+    if !console.take_csrf(field(&pairs, "csrf"), "session-new", &approver.email) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
     let label = clean_text(field(&pairs, "label"), 80);
     let hours = match parse_hours(field(&pairs, "hours")) {
         Ok(hours) => hours,
-        Err(msg) => return refuse(StatusCode::BAD_REQUEST, &msg),
+        Err(msg) => return Err(err_bad_request(&msg).into()),
     };
     let services = fields(&pairs, "service");
     let (vault, services) = match chosen_services(&services) {
         Ok(chosen) => chosen,
-        Err(msg) => return refuse(StatusCode::BAD_REQUEST, &msg),
+        Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    match console.create_session(&label, &email, &vault, &services, hours) {
-        Ok(id) => Redirect::to(&format!("/sessions/{id}/token")).into_response(),
-        Err(err) => fail(err),
+    match console.create_session(&label, &approver.email, &vault, &services, hours) {
+        Ok(id) => {
+            let (location, body) = redirect(&format!("/sessions/{id}/token"));
+            Ok(output::CreateSessionOutput { location, body })
+        }
+        Err(err) => Err(fail(err)),
     }
 }
 
@@ -217,28 +276,31 @@ struct GrantForm {
 }
 
 async fn grant(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    Form(form): Form<GrantForm>,
-) -> Response {
-    if !valid_id(&id) {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::GrantSessionInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::GrantSessionOutput, error::GrantSessionError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
     }
+    let form: GrantForm = parse_form(&approver, &input.form)?;
     let Some((service, tool)) = split_target(&form.target) else {
-        return refuse(StatusCode::BAD_REQUEST, "Unknown service.");
+        return Err(err_bad_request("Unknown service.").into());
     };
     let Some(permission) = parse_permission(&form.permission) else {
-        return refuse(StatusCode::BAD_REQUEST, "Unknown permission.");
+        return Err(err_bad_request("Unknown permission.").into());
     };
-    let binding = format!("session:{id}:grant");
-    if !console.take_csrf(&form.csrf, &binding, &email) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+    let binding = format!("session:{}:grant", input.id);
+    if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    after(&id, console.grant(&id, &email, &service, tool, permission))
+    let (location, body) = after::<error::GrantSessionError>(
+        &input.id,
+        console.grant(&input.id, &approver.email, &service, tool, permission),
+    )?;
+    Ok(output::GrantSessionOutput { location, body })
 }
 
 #[derive(Deserialize)]
@@ -250,53 +312,56 @@ struct RevokeForm {
 }
 
 async fn revoke(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    Form(form): Form<RevokeForm>,
-) -> Response {
-    if !valid_id(&id) {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::RevokeSessionGrantInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::RevokeSessionGrantOutput, error::RevokeSessionGrantError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
     }
+    let form: RevokeForm = parse_form(&approver, &input.form)?;
     let tool = if form.tool.is_empty() {
         None
     } else {
         Some(form.tool.as_str())
     };
-    let binding = format!("session:{id}:revoke:{}:{}", form.service, form.tool);
-    if !console.take_csrf(&form.csrf, &binding, &email) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+    let binding = format!("session:{}:revoke:{}:{}", input.id, form.service, form.tool);
+    if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    after(&id, console.revoke_grant(&id, &email, &form.service, tool))
+    let (location, body) = after::<error::RevokeSessionGrantError>(
+        &input.id,
+        console.revoke_grant(&input.id, &approver.email, &form.service, tool),
+    )?;
+    Ok(output::RevokeSessionGrantOutput { location, body })
 }
 
 async fn save_services(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    body: String,
-) -> Response {
-    if !valid_id(&id) {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::SetSessionServicesInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::SetSessionServicesOutput, error::SetSessionServicesError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
     }
-    let pairs = form_pairs(&body);
+    let text = form_text(&approver, &input.form)?;
+    let pairs = form_pairs(&text);
     if !console.take_csrf(
         field(&pairs, "csrf"),
-        &format!("session:{id}:services"),
-        &email,
+        &format!("session:{}:services", input.id),
+        &approver.email,
     ) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    after(
-        &id,
-        console.set_services(&id, &email, &fields(&pairs, "service")),
-    )
+    let (location, body) = after::<error::SetSessionServicesError>(
+        &input.id,
+        console.set_services(&input.id, &approver.email, &fields(&pairs, "service")),
+    )?;
+    Ok(output::SetSessionServicesOutput { location, body })
 }
 
 #[derive(Deserialize)]
@@ -306,25 +371,32 @@ struct HoursForm {
 }
 
 async fn save_expiry(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    Form(form): Form<HoursForm>,
-) -> Response {
-    if !valid_id(&id) {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::SetSessionExpiryInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::SetSessionExpiryOutput, error::SetSessionExpiryError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
     }
-    if !console.take_csrf(&form.csrf, &format!("session:{id}:expiry"), &email) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+    let form: HoursForm = parse_form(&approver, &input.form)?;
+    if !console.take_csrf(
+        &form.csrf,
+        &format!("session:{}:expiry", input.id),
+        &approver.email,
+    ) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
     let hours = match parse_hours(&form.hours) {
         Ok(hours) => hours,
-        Err(msg) => return refuse(StatusCode::BAD_REQUEST, &msg),
+        Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    after(&id, console.set_hours(&id, &email, hours))
+    let (location, body) = after::<error::SetSessionExpiryError>(
+        &input.id,
+        console.set_hours(&input.id, &approver.email, hours),
+    )?;
+    Ok(output::SetSessionExpiryOutput { location, body })
 }
 
 #[derive(Deserialize)]
@@ -333,84 +405,129 @@ struct CsrfForm {
 }
 
 async fn end_session(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    Form(form): Form<CsrfForm>,
-) -> Response {
-    if !valid_id(&id) {
-        return refuse(StatusCode::NOT_FOUND, "Unknown session.");
+    console: Arc<Console>,
+    input: input::EndSessionInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::EndSessionOutput, error::EndSessionError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
     }
-    if !console.take_csrf(&form.csrf, &format!("session:{id}:end"), &email) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
+    if !console.take_csrf(
+        &form.csrf,
+        &format!("session:{}:end", input.id),
+        &approver.email,
+    ) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    after(&id, console.stop_session(&id, &email))
+    let (location, body) = after::<error::EndSessionError>(
+        &input.id,
+        console.stop_session(&input.id, &approver.email),
+    )?;
+    Ok(output::EndSessionOutput { location, body })
 }
 
 async fn approval_page(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-) -> Response {
-    let Some(view) = valid_id(&id).then(|| console.approval(&id)).flatten() else {
-        return refuse(StatusCode::NOT_FOUND, "Unknown approval.");
+    console: Arc<Console>,
+    input: input::GetApprovalInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::GetApprovalOutput, error::GetApprovalError> {
+    let Some(view) = valid_id(&input.id)
+        .then(|| console.approval(&input.id))
+        .flatten()
+    else {
+        return Err(err_not_found("Unknown approval.").into());
     };
-    Html(render_approval(&console, &view, &email)).into_response()
+    Ok(output::GetApprovalOutput {
+        body: Blob::new(render_approval(&console, &view, &approver.email)),
+    })
 }
 
 async fn approve(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    Form(form): Form<CsrfForm>,
-) -> Response {
-    decide(&console, &email, &id, &form.csrf, true)
+    console: Arc<Console>,
+    input: input::ApproveProxyRequestInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::ApproveProxyRequestOutput, error::ApproveProxyRequestError> {
+    decide(
+        &console,
+        &approver.email,
+        &input.id,
+        &input.form,
+        &approver,
+        true,
+    )
 }
 
 async fn deny(
-    State(console): State<Arc<Console>>,
-    Extension(Approver(email)): Extension<Approver>,
-    Path(id): Path<String>,
-    Form(form): Form<CsrfForm>,
-) -> Response {
-    decide(&console, &email, &id, &form.csrf, false)
+    console: Arc<Console>,
+    input: input::DenyProxyRequestInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::DenyProxyRequestOutput, error::DenyProxyRequestError> {
+    let (location, body) = decide_fields::<error::DenyProxyRequestError>(
+        &console,
+        &approver.email,
+        &input.id,
+        &input.form,
+        &approver,
+        false,
+    )?;
+    Ok(output::DenyProxyRequestOutput { location, body })
 }
 
-fn decide(console: &Console, email: &str, id: &str, csrf: &str, allow: bool) -> Response {
+fn decide(
+    console: &Console,
+    email: &str,
+    id: &str,
+    form: &Blob,
+    approver: &Approver,
+    allow: bool,
+) -> Result<output::ApproveProxyRequestOutput, error::ApproveProxyRequestError> {
+    let (location, body) = decide_fields::<error::ApproveProxyRequestError>(
+        console, email, id, form, approver, allow,
+    )?;
+    Ok(output::ApproveProxyRequestOutput { location, body })
+}
+
+fn decide_fields<E>(
+    console: &Console,
+    email: &str,
+    id: &str,
+    form: &Blob,
+    approver: &Approver,
+    allow: bool,
+) -> Result<(String, Blob), E>
+where
+    E: From<error::BadRequest>
+        + From<error::Forbidden>
+        + From<error::NotFound>
+        + From<error::InternalError>,
+{
     if !valid_id(id) {
-        return refuse(StatusCode::NOT_FOUND, "Unknown approval.");
+        return Err(err_not_found("Unknown approval.").into());
     }
-    if !console.take_csrf(csrf, &format!("approval:{id}"), email) {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "This form has expired or was already used. Reload the page.",
+    let parsed: CsrfForm = parse_form(approver, form)?;
+    if !console.take_csrf(&parsed.csrf, &format!("approval:{id}"), email) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
     match console.decide_approval(id, email, allow) {
-        Ok(()) => Redirect::to(&format!("/approvals/{id}")).into_response(),
-        Err(err) => fail(err),
+        Ok(()) => Ok(redirect(&format!("/approvals/{id}"))),
+        Err(err) => Err(fail(err)),
     }
 }
 
-fn after(id: &str, result: Result<(), OpError>) -> Response {
+fn after<E>(id: &str, result: Result<(), OpError>) -> Result<(String, Blob), E>
+where
+    E: From<error::BadRequest> + From<error::InternalError>,
+{
     match result {
-        Ok(()) => Redirect::to(&format!("/sessions/{id}")).into_response(),
-        Err(err) => fail(err),
+        Ok(()) => Ok(redirect(&format!("/sessions/{id}"))),
+        Err(err) => Err(fail(err)),
     }
 }
-
-fn fail(err: OpError) -> Response {
-    let status = if err.is_invalid() {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
-    refuse(status, err.message())
-}
-
 fn form_pairs(body: &str) -> Vec<(String, String)> {
     body.split('&')
         .filter(|part| !part.is_empty())
@@ -530,33 +647,18 @@ fn split_target(target: &str) -> Option<(String, Option<String>)> {
 
 // ---- HTML ----
 
-fn esc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 const STYLE: &str = "body{font-family:system-ui,sans-serif;max-width:46rem;margin:1rem auto;padding:0 1rem;line-height:1.4}\
 table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.3rem;border-bottom:1px solid #ddd;vertical-align:top}\
 code{word-break:break-all;font-size:.85em}button,input,select{font-size:1rem;padding:.4rem .6rem;margin:.2rem 0}\
 .warn{color:#a40000}.ok{color:#006400}.muted{color:#666}form{margin:.4rem 0}label{display:block;margin:.2rem 0}";
 
-fn page(title: &str, body: &str) -> Html<String> {
-    Html(format!(
+fn page(title: &str, body: &str) -> String {
+    format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
 <style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a></p>{body}</body></html>",
         esc(title)
-    ))
+    )
 }
 
 fn csrf_input(console: &Console, binding: &str, email: &str) -> String {
@@ -606,9 +708,9 @@ fn render_index(console: &Console) -> String {
     }
     let _ = write!(
         body,
-        "<p><a href=\"/sessions/new\">New agent session</a></p>"
+        "<p><a href=\"/session/new\">New agent session</a></p>"
     );
-    page("boopie", &body).0
+    page("boopie", &body)
 }
 
 fn render_vault(body: &mut String, vault: &VaultView) {
@@ -651,13 +753,13 @@ fn render_service_row(body: &mut String, service: &ServiceView) {
 fn render_sessions(console: &Console) -> String {
     let (open, closed) = console.sessions();
     let mut body = String::from(
-        "<h1>Agent sessions</h1><p><a href=\"/sessions/new\">New agent session</a></p>",
+        "<h1>Agent sessions</h1><p><a href=\"/session/new\">New agent session</a></p>",
     );
     body.push_str("<h2>Current</h2>");
     session_table(&mut body, &open, true);
     body.push_str("<h2>Ended</h2>");
     session_table(&mut body, &closed, false);
-    page("Agent sessions", &body).0
+    page("Agent sessions", &body)
 }
 
 fn session_table(body: &mut String, sessions: &[SessionView], open: bool) {
@@ -709,7 +811,7 @@ fn render_new(console: &Console, email: &str) -> String {
         }
     }
     body.push_str("</fieldset><button type=\"submit\">Create session</button></form>");
-    page("New agent session", &body).0
+    page("New agent session", &body)
 }
 
 fn render_session(console: &Console, view: &SessionView, email: &str) -> String {
@@ -725,7 +827,7 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
     );
     if view.stopped {
         body.push_str("<p class=\"warn\">This session has ended. Its token no longer works.</p>");
-        return page("Session", &body).0;
+        return page("Session", &body);
     }
     let Some(vault) = console
         .vaults()
@@ -733,7 +835,7 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         .find(|vault| vault.name == view.vault)
     else {
         body.push_str("<p class=\"warn\">This session's vault is no longer in the config.</p>");
-        return page("Session", &body).0;
+        return page("Session", &body);
     };
     body.push_str("<h2>Services</h2><form method=\"post\" action=\"");
     let _ = write!(body, "/sessions/{}/services\">", esc(&view.id));
@@ -825,7 +927,7 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         email,
     ));
     body.push_str("<button type=\"submit\">End session</button></form>");
-    page("Session", &body).0
+    page("Session", &body)
 }
 
 fn session_state(view: &SessionView) -> String {
@@ -861,7 +963,7 @@ fn render_token(console: &Console, id: &str, token: Option<&str>) -> String {
         "<p><a href=\"/sessions/{}\">Back to the session</a></p>",
         esc(id)
     );
-    page("Session token", &body).0
+    page("Session token", &body)
 }
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
@@ -902,7 +1004,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
             body.push_str("<p class=\"warn\">Timed out. The request was not sent.</p>");
         }
     }
-    page("Approval", &body).0
+    page("Approval", &body)
 }
 
 #[cfg(test)]
@@ -910,13 +1012,16 @@ mod tests {
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::Arc;
 
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
+    use boopie_console_server::server::body::{BoxBody, RequestBody};
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::{BodyExt, Empty, Full};
     use tower::ServiceExt;
 
     use super::*;
     use crate::console::OpenOpts;
     use crate::console::TrustConfig;
+    use crate::gate::APPROVER_HEADER;
     use crate::testutil::temp_dir;
 
     const ORIGIN: &str = "https://boopie.example.com";
@@ -955,22 +1060,30 @@ mod tests {
         writeln!(file, "file-token").expect("write");
     }
 
-    async fn send(console: &Arc<Console>, req: Request<Body>) -> axum::response::Response {
+    fn empty_body() -> RequestBody {
+        RequestBody::new(Empty::<Bytes>::new())
+    }
+
+    fn string_body(body: &str) -> RequestBody {
+        RequestBody::new(Full::new(Bytes::from(body.to_owned())))
+    }
+
+    async fn send(console: &Arc<Console>, req: Request<RequestBody>) -> Response<BoxBody> {
         router(Arc::clone(console))
             .oneshot(req)
             .await
             .expect("infallible")
     }
 
-    fn get(path: &str, email: Option<&str>) -> Request<Body> {
+    fn get(path: &str, email: Option<&str>) -> Request<RequestBody> {
         let mut builder = Request::builder().method("GET").uri(path);
         if let Some(email) = email {
             builder = builder.header(APPROVER_HEADER, email);
         }
-        builder.body(Body::empty()).expect("request")
+        builder.body(empty_body()).expect("request")
     }
 
-    fn post(path: &str, email: bool, origin: bool, body: &str) -> Request<Body> {
+    fn post(path: &str, email: bool, origin: bool, body: &str) -> Request<RequestBody> {
         let mut builder = Request::builder()
             .method("POST")
             .uri(path)
@@ -983,13 +1096,11 @@ mod tests {
                 .header(header::ORIGIN, ORIGIN)
                 .header("sec-fetch-site", "same-origin");
         }
-        builder.body(Body::from(body.to_owned())).expect("request")
+        builder.body(string_body(body)).expect("request")
     }
 
-    async fn text(resp: axum::response::Response) -> String {
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .expect("body");
+    async fn text(resp: Response<BoxBody>) -> String {
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         String::from_utf8(bytes.to_vec()).expect("utf-8")
     }
 
@@ -1029,7 +1140,7 @@ mod tests {
     #[tokio::test]
     async fn creating_a_session_shows_the_token_once_and_does_not_store_it() {
         let fix = sample();
-        let form = send(&fix.console, get("/sessions/new", Some(EMAIL))).await;
+        let form = send(&fix.console, get("/session/new", Some(EMAIL))).await;
         assert_eq!(form.status(), StatusCode::OK);
         let html = text(form).await;
         let csrf = csrf_for(&html, "/sessions");
@@ -1066,7 +1177,7 @@ mod tests {
     #[tokio::test]
     async fn a_grant_shows_up_on_the_session_and_a_second_vault_is_refused() {
         let fix = sample();
-        let html = text(send(&fix.console, get("/sessions/new", Some(EMAIL))).await).await;
+        let html = text(send(&fix.console, get("/session/new", Some(EMAIL))).await).await;
         let csrf = csrf_for(&html, "/sessions");
         let body = format!("csrf={csrf}&label=agent&hours=4&service=agents/example-api");
         let created = send(&fix.console, post("/sessions", true, true, &body)).await;
@@ -1113,7 +1224,7 @@ mod tests {
                 {"name":"two","services":[{"name":"s","host":"two.example","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"always"}]}
             ]}"#,
         );
-        let html = text(send(&two.console, get("/sessions/new", Some(EMAIL))).await).await;
+        let html = text(send(&two.console, get("/session/new", Some(EMAIL))).await).await;
         let csrf = csrf_for(&html, "/sessions");
         let body = format!("csrf={csrf}&label=both&hours=1&service=one/s&service=two/s");
         let refused = send(&two.console, post("/sessions", true, true, &body)).await;

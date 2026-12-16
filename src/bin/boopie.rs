@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
+use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (started by systemd)
@@ -155,7 +156,11 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let listener = tokio::net::UnixListener::from_std(listener)
         .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
     let admin = router(std::sync::Arc::clone(&console));
-    let mut web_task = tokio::spawn(async move { axum::serve(listener, admin).await });
+    let mut web_task = tokio::spawn(async move {
+        boopie_console_server::serve(listener, IntoMakeService::new(admin))
+            .configure_hyper(|builder| builder.http1_only())
+            .await
+    });
 
     let proxy_listener = tokio::net::TcpListener::bind(bind)
         .await
