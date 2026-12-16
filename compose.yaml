@@ -1,6 +1,7 @@
-# Example stack. Hostnames and the login gate come from .env (see
-# .env.example). Put the four broker credential files and postgres_password
-# in ./secrets; that directory is not part of this repository.
+# Example stack. Hostnames come from .env (see .env.example). The approver
+# email and password hash come from caddy.env (see caddy.env.example). Put
+# the four broker credential files and postgres_password in ./secrets; that
+# directory is not part of this repository.
 #
 # Caddy is the login gate in front of the broker's unix socket. The broker
 # and Postgres publish no host ports.
@@ -12,8 +13,8 @@ services:
     restart: unless-stopped
     environment:
       # Defaults match .env.example so `docker compose config` works with no
-      # .env. A real .env replaces them. The approver hash is not one of
-      # these: Compose would rescan its `$`.
+      # .env. A real .env replaces them. The approver hash is not here:
+      # Compose would treat `$` in it as a variable.
       AAC_BROKER_ORIGIN: "https://${AAC_BROKER_HOST:-aac.example.com}"
       AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:-https://ntfy.example.com}"
       AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:-approvals}"
@@ -37,10 +38,16 @@ services:
     # caddy:2.11.9
     image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
-    # Literal .env, including the password hash. Optional so config succeeds
-    # before the file exists; Caddy has no approver until it does.
+    environment:
+      # Site address for the Caddyfile. The hash is not interpolated here.
+      AAC_BROKER_HOST: ${AAC_BROKER_HOST:-aac.example.com}
+    # Email and bcrypt hash. format: raw so Compose does not treat `$` in
+    # the hash as a variable. Optional so config succeeds before the file
+    # exists; Caddy has no approver until it does. Not the project .env:
+    # Compose reads that file while interpolating this file.
     env_file:
-      - path: .env
+      - path: caddy.env
+        format: raw
         required: false
     depends_on:
       aac-broker:

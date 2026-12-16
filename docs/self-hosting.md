@@ -36,6 +36,7 @@ From the repository root:
 
 ```sh
 cp .env.example .env
+cp caddy.env.example caddy.env
 ```
 
 Edit `.env`. `AAC_BROKER_HOST` is a lowercase host and, only when it is not
@@ -46,9 +47,15 @@ in the host (443 when there is none). `AAC_BROKER_PORT` is published on
 the host and forwarded to that same port inside the container. Leave it
 at 443 when the host has no port. When the host is `aac.example.com:8443`,
 set `AAC_BROKER_PORT=8443`. If `.env` is absent, Compose uses the
-example host, ntfy server, topic, and relay. Caddy still has no approver
-until `.env` exists: that file is passed through as-is, so the `$` signs in
-the password hash are left alone.
+example host, ntfy server, topic, and relay.
+
+`AAC_APPROVER_EMAIL` and `AAC_APPROVER_HASH` go in `caddy.env`, not `.env`.
+Compose reads `.env` while filling in `compose.yaml`. A bcrypt hash is
+`$2a$14$` plus the salt and hash. When the salt starts with a letter,
+Compose reads `$<salt>` as a variable, replaces it with nothing, and warns
+on the terminal with part of the hash. Caddy then gets a short hash and
+every login is rejected. `caddy.env` is loaded with `format: raw`, which
+leaves those `$` signs alone. Caddy has no approver until that file exists.
 
 `AAC_BROKER_NTFY_URL` is your ntfy server (`https://`, no trailing slash).
 `AAC_BROKER_NTFY_TOPIC` is the topic. `AAC_BROKER_RELAY_URL` must start with
@@ -56,10 +63,11 @@ the password hash are left alone.
 Replace it when the broker and every requester use a relay you run. An empty
 value is not the same as leaving it unset: the broker rejects `""`.
 
-`AAC_APPROVER_EMAIL` is the basic-auth username. It is stored as the approver
-in the audit log. Add further users by editing `deploy/Caddyfile`.
+`AAC_APPROVER_EMAIL` in `caddy.env` is the basic-auth username. It is stored
+as the approver in the audit log. Add further users by editing `deploy/Caddyfile`.
 
-Hash a password and paste the one line into `AAC_APPROVER_HASH`. No quotes:
+Hash a password and paste the one line into `AAC_APPROVER_HASH` in
+`caddy.env`. No quotes:
 
 ```sh
 # caddy:2.11.9
@@ -167,7 +175,7 @@ is refused. `/healthz` stays open and only reports the relay.
 
 ## Login gate
 
-`deploy/Caddyfile` is HTTP basic auth, one user, taken from `.env`. The proxy
+`deploy/Caddyfile` is HTTP basic auth, one user, taken from `caddy.env`. The proxy
 replaces any `X-Approver-Email` the client sent with the authenticated
 username. Do not also delete that header in the same `reverse_proxy` block:
 the delete runs on the value just set, and the broker then sees no approver.
