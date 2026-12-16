@@ -7,7 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aac_broker::broker::Broker;
+use aac_broker::bws::BwsSource;
 use aac_broker::config::{Endpoints, Settings};
+use aac_broker::identities;
+use aac_broker::push::Notifier;
+use aac_broker::secret_grant::SecretService;
 use aac_broker::secrets::{self, Secrets};
 use aac_broker::util::{fp_grouped, fp_hex, fp_short};
 use aac_broker::{push, relay, web};
@@ -191,10 +195,28 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         item,
         ntfy_token,
         identity,
-        psks,
+        mut psks,
     } = secrets::load(&creds)?;
-    let notifier = push::Ntfy::new(&ntfy_topic_url, &ntfy_token)?;
+    let notifier: Arc<dyn Notifier> = Arc::new(push::Ntfy::new(&ntfy_topic_url, &ntfy_token)?);
     drop(ntfy_token);
+
+    let loaded = identities::load(std::env::var_os(identities::FILE_VAR).as_deref(), &creds)?;
+    let identities = match loaded {
+        Some(loaded) => {
+            for psk in &loaded.psks {
+                if psks.iter().any(|existing| existing.name == psk.name) {
+                    return Err(format!(
+                        "identity {} uses a name already in psks.json",
+                        psk.name
+                    ));
+                }
+            }
+            let identities = loaded.identities;
+            psks.extend(loaded.psks);
+            Some(identities)
+        }
+        None => None,
+    };
 
     let own_fp = identity.identity().fingerprint();
     let psk_names: Vec<String> = psks.iter().map(|p| p.name.clone()).collect();
@@ -205,19 +227,32 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         "origin": origin,
     });
     let broker = Broker::new(
-        Settings::new(origin),
+        Settings::new(origin.clone()),
         item,
         psk_names.clone(),
         &own_fp,
         &state,
-        Arc::new(notifier),
+        Arc::clone(&notifier),
     )?;
+    let identity_count = identities.as_ref().map(|ids| ids.len()).unwrap_or(0);
+    if let Some(identities) = identities {
+        broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
+        let token = BwsSource::read_token(&creds.join("bws_token"))?;
+        let source = BwsSource::from_env(token)?;
+        let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
+        let svc = SecretService::open(&state, identities, source, notifier, &origin)?;
+        let weak = Arc::downgrade(&broker);
+        svc.set_deny_check(Arc::new(move |name| {
+            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
+        }));
+        broker.set_secret_service(svc);
+    }
     // After the state directory is known-good, and before `start` is audited,
     // so a failure to bind does not record a broker that never listened.
     let listener = open_listener(inherited)?;
     broker.audit("start", start)?;
     eprintln!(
-        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, relay {relay}",
+        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}",
         env!("CARGO_PKG_VERSION"),
         fp_short(&own_fp),
         psk_names.join(", ")

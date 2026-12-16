@@ -69,6 +69,8 @@ async fn drive(broker: &Arc<Broker>, handle: UserClientHandle) {
             },
             r = requests.recv() => match r {
                 Some(UserClientRequest::CredentialRequest { query, identity, reply }) => {
+                    // Returns without waiting on a secret-store fetch. That
+                    // work runs on the runtime, under a small concurrency cap.
                     broker.on_request(query, identity, reply);
                 }
                 Some(UserClientRequest::VerifyFingerprint { reply, .. }) => {

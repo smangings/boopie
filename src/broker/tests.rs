@@ -827,3 +827,16 @@ async fn csrf_flood_keeps_a_pending_requests_tokens() {
     assert!(lock(&f.broker.inner).csrf.len() <= MAX_CSRF);
     assert!(!f.broker.take_csrf(&first, &binding, EMAIL));
 }
+
+#[tokio::test]
+async fn an_identity_psk_cannot_take_the_broker_item() {
+    let f = fixture();
+    f.broker.set_identity_names(["identity-a".into()]);
+    let mut rx = ask(&f.broker, fp(1), "identity-a", &reason_id("the item"));
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert!(f.broker.overview().windows.is_empty());
+    assert!(waiting(&f.broker).is_empty());
+    let mut rx = ask(&f.broker, fp(2), "mac", &reason_id("still works"));
+    assert_eq!(outcome(&mut rx), None);
+    assert_eq!(waiting(&f.broker).len(), 1);
+}

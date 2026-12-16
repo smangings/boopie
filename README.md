@@ -5,17 +5,22 @@ without holding credentials.
 
 - **Notify, then approve.** Send a notification so you can approve or deny
   from your phone, the same remote approval as today.
-- **Run commands with secrets.** Pull secrets from Bitwarden Secrets
-  Manager (`bws`) and run a command with those credentials after approval.
+- **Run commands with secrets.** Pull a named secret from the secret store
+  and run a command with it after approval. Bitwarden Secrets Manager
+  (`bws`) is the current secret-store implementation.
 - **Host MCP servers.** Create and host MCP servers that inject credentials
   themselves. An agent connecting still raises a phone notification, so
   access stays fine-grained and the secret stays on the host.
 
-Secret-backed commands and MCP hosting are the direction. This repository
-today is two programs: the approval broker for
-[Bitwarden Agent Access](https://github.com/bitwarden/agent-access), and the
+MCP hosting is still the direction, not in this repository yet. What is
+here: the approval broker for
+[Bitwarden Agent Access](https://github.com/bitwarden/agent-access), the
 `boopie` management console (sessions, a trust model, and a proxy that
-attaches credentials). The console is described under *Management console*.
+attaches credentials), and `boopie run`, which starts a command with a
+session and, when asked, one secret fetched from the secret store after
+approval. Bitwarden Secrets Manager (`bws`) is the current implementation
+of that role. The console is under *Management console*. `boopie run` is
+under *Run a command*.
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
@@ -377,6 +382,46 @@ token format `aac run --token` / `AAC_TOKEN` takes. The SDK finds the PSK by its
 ID, `hex(SHA256(psk)[0..8])` (`Psk::id()`), so PSKs made outside the broker work
 as long as both sides hold the same 32 bytes.
 
+Secret release is off unless `BOOPIE_IDENTITIES_FILE` is set. When it is set,
+two more files are required. Neither is a copy of a secret value.
+
+#### `BOOPIE_IDENTITIES_FILE`
+
+JSON, version 1. Each identity has a `name`, a `credential_hash` (SHA-256 of
+the 64-character pairing secret, lowercase hex), and `grants`. A grant names
+a secret and a permission: `always`, `approval`, or `never`. An omitted
+permission is `approval`. `always` is standing access: anyone who holds that
+identity credential can take the named secret from any machine, with no phone
+prompt. The file stores hashes and grants only. A field carrying the pairing
+secret is rejected.
+
+The directory that holds this file does not have to be mode 0700. The file
+itself must be a regular file, owned by the broker, with no group or other
+permission.
+
+#### `identity_psks.json`
+
+In `CREDENTIALS_DIRECTORY`. A JSON object of identity name to the 64-character
+pairing secret. The Noise handshake needs that secret on both sides, the same
+way `psks.json` does, so a hash alone cannot complete it. Names must match
+`BOOPIE_IDENTITIES_FILE`. A name that is already in `psks.json` is refused at
+startup. The client token is the usual `<64 hex>_<broker fingerprint>` (129
+characters), mode 0600, in `BOOPIE_IDENTITY_FILE`.
+
+#### `bws_token`
+
+In `CREDENTIALS_DIRECTORY`, one line, required only when identities are
+configured. It is the access token for the current secret store,
+Bitwarden Secrets Manager. The broker puts it in the environment of a
+`bws` child and nowhere else: not in a grant file,
+a push, a page, or the value returned to the client. `BOOPIE_BWS_PROJECT`
+(a project id) is required when identities are configured. The broker
+refuses to start without it, and a fetch lists only that project, so it
+does not decrypt every secret the token can read. `BWS_SERVER_URL` (`http`
+or `https`, no user info, no trailing slash) selects the server.
+`BOOPIE_BWS_BIN` overrides the `bws` binary. A secret is fetched only after
+a decision, and it is not cached.
+
 ### `aac-broker init-identity`
 
 Makes a new identity offline (no relay, no files written):
@@ -451,11 +496,18 @@ client starts. See `src/broker.rs`.
 There is no pairing step on the broker: a requester holding a PSK from
 `psks.json` pairs on its first `aac run`. The broker treats a fingerprint as
 paired once a request from it decrypts (only then has the requester proved it
-holds the PSK; the handshake alone doesn't prove it). Every new pairing is pushed
-(high) and audited with name and fingerprint. A fingerprint that turns up under a
+holds the PSK; the handshake alone doesn't prove it). Every new pairing of a
+requester PSK is pushed (high) and audited with name and fingerprint. An
+identity credential is different: `boopie run --secret` derives a stable
+client key from that credential, so one credential is one fingerprint and
+one pairing row. The row is recorded, and it does not send a pairing push,
+because that name is already configured. A later fingerprint under the same
+identity name is recorded the same way, still without a push. The list keeps
+the 256 most recently seen rows. A fingerprint that turns up under a
 different PSK name is a sign that the relay, or another PSK holder, is posing as it:
-that request is denied at once, the fingerprint's windows are closed, and it is
-pushed (high) and audited with the old and new name. Its next request under the
+that request is denied at once and the fingerprint's windows are closed. For a
+requester PSK it is pushed (high) and audited with the old and new name. An
+identity name is audited and not pushed. Its next request under the
 new name is asked as usual.
 
 The page lists pairings. **Deny-list** on a pairing lists the fingerprint *and*
@@ -518,7 +570,7 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `deny-list.json` | Deny-listed fingerprints and PSK names, when and by whom |
-| `pairings.json` | Paired fingerprints with their PSK name, first and last seen |
+| `pairings.json` | Paired fingerprints with their PSK name, first and last seen. The newest 256 rows are kept. |
 
 A missing file starts empty; a damaged one stops the broker rather than, say,
 emptying the deny-list.
@@ -549,6 +601,60 @@ then the log still holds the last 18 days or so, and every one of those requests
 is pushed at high priority. A requester that mints a new fingerprint for each
 request also writes one `pairing` line per fingerprint, which is not throttled;
 how fast that goes depends on how fast the relay delivers handshakes.
+
+## Run a command
+
+`boopie run` starts a command. With no `--secret`, the command receives a
+boopie session token and `HTTP_PROXY` / `http_proxy` pointed at the console
+proxy. It does not receive an upstream credential. That proxy path is the
+one where the command never holds the secret.
+
+```sh
+BOOPIE_PROXY_URL=http://127.0.0.1:10255 \
+BOOPIE_SESSION_FILE=/run/boopie/session \
+  boopie run -- curl -fsS http://example.internal/health
+```
+
+`BOOPIE_PROXY_URL` is `http://host:port` with no user, path, or query.
+`BOOPIE_SESSION_FILE` is 64 lowercase hex characters, mode 0600, owned by the
+reader. The session is placed in `BOOPIE_SESSION`.
+
+```sh
+BOOPIE_RELAY_URL=wss://relay.example/ \
+BOOPIE_IDENTITY_FILE=/run/user/token \
+  boopie run --secret API_TOKEN -- my-tool --once
+```
+
+`--secret NAME` asks central boopie for that one value. `NAME` becomes an
+environment variable on the command. The client's only credential is the
+identity pairing token. The client key is derived from that token, so each
+run of the same credential presents the same fingerprint. It sends that, the
+names, and a SHA-256 of the
+command line (arguments joined by NUL) over the same relay as `aac run`.
+Central boopie compares the credential hash, applies the grants, and only
+then fetches those names from the secret store. Bitwarden Secrets Manager
+is the current implementation of that role. `always` releases.
+`approval` pushes the page URL (`/g/{id}`) and waits. `never`, or a name
+with no grant, refuses the whole request and fetches nothing. The approval
+is bound to that identity, those exact names, and that command digest. It
+expires, and it is single use. The client writes the value only into the
+command's environment.
+
+A value given with `--secret` can be leaked by the command: it is in that
+process's environment. Prefer a short-lived, narrow secret. Prefer the proxy
+path when the command should not hold the secret at all.
+
+A stolen identity credential works from another machine, and only within
+that identity's grants. `approval` still needs a phone approval.
+`always` does not.
+
+The command's environment does not include `BWS_ACCESS_TOKEN`,
+`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE`, or
+`AAC_TOKEN`.
+
+There is no Postgres secret store. A released secret is fetched from the
+secret store for that one request. Bitwarden Secrets Manager is the current
+implementation of that role.
 
 ## Management console
 

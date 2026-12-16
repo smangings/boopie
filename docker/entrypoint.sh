@@ -120,6 +120,12 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 		for name in items.json ntfy_token identity psks.json; do
 			install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"
 		done
+		# Optional. Present only when central boopie releases named secrets.
+		for name in identity_psks.json bws_token; do
+			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then
+				install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"
+			fi
+		done
 		CREDENTIALS_DIRECTORY=$privdir
 		export CREDENTIALS_DIRECTORY
 	fi

@@ -4,13 +4,19 @@
 
 pub mod audit;
 pub mod broker;
+pub mod bws;
 pub mod config;
 pub mod console;
 pub mod gate;
+pub mod identities;
 pub mod permission;
 pub mod persist;
 pub mod push;
 pub mod relay;
+pub mod run;
+pub mod safe_file;
+pub mod secret_grant;
+pub mod secret_protocol;
 pub mod secrets;
 pub mod socket;
 pub mod stores;
