@@ -7,6 +7,7 @@
 //! the secret store) only after the policy says to send the request.
 
 mod admin;
+mod agent_routes;
 mod config;
 mod placement;
 mod policy;
@@ -27,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::agent_api::Decision;
 use crate::audit::AuditFile;
 use crate::bws::SecretSource;
 use crate::config::check_origin;
@@ -219,6 +221,7 @@ pub(crate) struct Stop {
     pub status: u16,
     pub message: String,
     pub retry_after: Option<u64>,
+    pub decision: Decision,
 }
 
 pub(crate) struct ForwardNow {
@@ -622,6 +625,7 @@ impl Console {
                 status: 407,
                 message: "session refused".into(),
                 retry_after: None,
+                decision: Decision::Unauthenticated,
             });
         };
         let verdict = policy::evaluate(
@@ -672,6 +676,7 @@ impl Console {
                         status: 503,
                         message: "too many approvals are already waiting for this session".into(),
                         retry_after: None,
+                        decision: Decision::Busy,
                     });
                 }
                 if inner.pending.len() >= MAX_PENDING {
@@ -679,6 +684,7 @@ impl Console {
                         status: 503,
                         message: "too many approvals are already waiting".into(),
                         retry_after: None,
+                        decision: Decision::Busy,
                     });
                 }
                 let (tx, rx) = oneshot::channel();
@@ -755,6 +761,7 @@ impl Console {
                     status,
                     message,
                     retry_after: None,
+                    decision: Decision::Denied,
                 })
             }
             Verdict::RateLimited(limit) => Start::Stop(rate_stop(limit)),
@@ -777,6 +784,7 @@ impl Console {
                 status: 403,
                 message: "session ended".into(),
                 retry_after: None,
+                decision: Decision::Denied,
             });
         };
         let verdict = policy::evaluate(
@@ -817,6 +825,7 @@ impl Console {
                 status,
                 message,
                 retry_after: None,
+                decision: Decision::Denied,
             }),
             Verdict::RateLimited(limit) => Err(rate_stop(limit)),
         }
@@ -926,6 +935,7 @@ fn rate_stop(limit: RateDeny) -> Stop {
             policy::window_name(limit.window_secs)
         ),
         retry_after: Some(limit.retry_after),
+        decision: Decision::RateLimited,
     }
 }
 
