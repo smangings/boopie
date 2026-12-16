@@ -1296,4 +1296,48 @@ mod tests {
         assert!(!rx.blocking_recv().expect("refused").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
     }
+
+    #[test]
+    fn repeated_always_runs_send_no_push_and_add_no_rows() {
+        let w = world();
+        let f = crate::broker::tests::fixture();
+        f.broker.set_secret_service(Arc::clone(&w.svc));
+        f.broker.set_identity_names(["alpha".into()]);
+        let weak = Arc::downgrade(&f.broker);
+        w.svc.set_deny_check(Arc::new(move |name| {
+            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
+        }));
+        let fp = crate::broker::tests::fp(1);
+        for (n, id) in [("41", "req-always-1"), ("42", "req-always-2")] {
+            let q = query(&w.hash_a, &["FOO"], CMD_A, &n.repeat(16));
+            let rx = crate::broker::tests::ask_query(&f.broker, fp, "alpha", q, id);
+            let reply = rx.blocking_recv().expect("released");
+            assert!(reply.approved);
+            assert!(!f.push.take().iter().any(|p| p.title.contains("pairing")));
+        }
+        assert_eq!(f.broker.overview().pairings.len(), 1);
+
+        let q = query(&w.hash_a, &["FOO"], CMD_A, &"44".repeat(16));
+        let rx = crate::broker::tests::ask_query(
+            &f.broker,
+            crate::broker::tests::fp(2),
+            "alpha",
+            q,
+            "req-always-new-fp",
+        );
+        assert!(rx.blocking_recv().expect("other fingerprint").approved);
+        assert_eq!(f.broker.overview().pairings.len(), 2);
+        assert!(!f.push.take().iter().any(|p| p.title.contains("pairing")));
+
+        let calls = w.source.calls.lock().expect("calls").len();
+        assert!(
+            f.broker
+                .deny_list_add(&fp, "approver@example.com")
+                .expect("deny")
+        );
+        let q = query(&w.hash_a, &["FOO"], CMD_A, &"43".repeat(16));
+        let rx = crate::broker::tests::ask_query(&f.broker, fp, "alpha", q, "req-always-3");
+        assert!(!rx.blocking_recv().expect("refused").approved);
+        assert_eq!(w.source.calls.lock().expect("calls").len(), calls);
+    }
 }

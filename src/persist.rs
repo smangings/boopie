@@ -16,6 +16,8 @@ pub const PAIRINGS_FILE: &str = "pairings.json";
 
 /// Most request IDs remembered at once; past this, new requests are denied.
 const MAX_REPLAY: usize = 50_000;
+/// Newest pairing rows kept. Older ones are dropped before the file is written.
+const MAX_PAIRINGS: usize = 256;
 /// Longest request ID accepted (the SDK sends about 30 characters).
 const MAX_REQUEST_ID: usize = 128;
 
@@ -284,10 +286,17 @@ impl Pairings {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(PAIRINGS_FILE);
         let file: PairingsFile = load(&path)?;
-        Ok(Self {
-            path,
-            entries: file.pairings,
-        })
+        let mut entries = file.pairings;
+        if entries.len() > MAX_PAIRINGS {
+            keep_newest(&mut entries);
+            save(
+                &path,
+                &PairingsFile {
+                    pairings: entries.clone(),
+                },
+            )?;
+        }
+        Ok(Self { path, entries })
     }
 
     pub fn entries(&self) -> &[Pairing] {
@@ -313,6 +322,10 @@ impl Pairings {
                 Observed::Renamed { old }
             }
             None => {
+                while self.entries.len() >= MAX_PAIRINGS {
+                    let idx = oldest_index(&self.entries);
+                    self.entries.swap_remove(idx);
+                }
                 self.entries.push(Pairing {
                     fp: fp_hex.to_owned(),
                     name: name.to_owned(),
@@ -330,6 +343,30 @@ impl Pairings {
         )?;
         Ok(observed)
     }
+}
+
+fn keep_newest(entries: &mut Vec<Pairing>) {
+    entries.sort_by(|a, b| {
+        b.last_seen
+            .cmp(&a.last_seen)
+            .then(b.first_seen.cmp(&a.first_seen))
+            .then(b.fp.cmp(&a.fp))
+    });
+    entries.truncate(MAX_PAIRINGS);
+}
+
+fn oldest_index(entries: &[Pairing]) -> usize {
+    entries
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.last_seen
+                .cmp(&b.last_seen)
+                .then(a.first_seen.cmp(&b.first_seen))
+                .then(a.fp.cmp(&b.fp))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -422,5 +459,36 @@ mod tests {
         let p = Pairings::load(&dir).expect("reloads");
         assert_eq!(p.name_of(&fp), Some("alpha"));
         assert_eq!(p.entries()[0].first_seen, 1);
+    }
+
+    #[test]
+    fn pairings_keep_the_newest_rows() {
+        let dir = temp_dir("pairings-cap");
+        let mut p = Pairings::load(&dir).expect("loads");
+        for i in 0..(MAX_PAIRINGS + 10) {
+            let fp = format!("{i:064x}");
+            assert_eq!(p.observe(&fp, "mac", i as u64), Ok(Observed::New));
+        }
+        assert_eq!(p.entries().len(), MAX_PAIRINGS);
+        assert!(p.name_of(&format!("{:064x}", 0)).is_none());
+        assert!(p.name_of(&format!("{:064x}", 10)).is_some());
+        let p = Pairings::load(&dir).expect("reloads");
+        assert_eq!(p.entries().len(), MAX_PAIRINGS);
+
+        let mut huge = Vec::new();
+        for i in 0..(MAX_PAIRINGS + 40) {
+            huge.push(format!(
+                r#"{{"fp":"{i:064x}","name":"mac","first_seen":{i},"last_seen":{i}}}"#
+            ));
+        }
+        std::fs::write(
+            dir.join(PAIRINGS_FILE),
+            format!(r#"{{"pairings":[{}]}}"#, huge.join(",")),
+        )
+        .expect("write");
+        let p = Pairings::load(&dir).expect("prunes on load");
+        assert_eq!(p.entries().len(), MAX_PAIRINGS);
+        assert!(p.name_of(&format!("{:064x}", 0)).is_none());
+        assert!(p.name_of(&format!("{:064x}", MAX_PAIRINGS + 39)).is_some());
     }
 }

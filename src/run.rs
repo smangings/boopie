@@ -2,8 +2,8 @@
 //! when asked, one secret value fetched for this request.
 //!
 //! The secret is placed in the command's environment. It is not written to a
-//! file. The identity credential and the Bitwarden token are not given to the
-//! command.
+//! file. The identity credential and the secret-store token are not given to
+//! the command.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -15,7 +15,8 @@ use ap_client::{
     MemoryIdentityProvider, ProxyClient, Psk, PskToken, RemoteClient, RemoteClientRequest,
 };
 use ap_proxy_protocol::IdentityKeyPair;
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::identities::credential_hash;
 use crate::safe_file::{self, ReadFile};
@@ -124,7 +125,8 @@ pub async fn fetch_secrets(
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let psk = Psk::from_hex(&pairing.psk_hex)
         .map_err(|_| "identity credential is not a pairing secret".to_string())?;
-    let identity = MemoryIdentityProvider::from_keypair(IdentityKeyPair::generate());
+    // One credential, one client fingerprint, so the broker keeps one pairing row.
+    let identity = MemoryIdentityProvider::from_keypair(client_identity(&pairing.psk_hex)?);
     let store = MemoryConnectionStore::new();
     let handle = RemoteClient::connect(Box::new(identity), Box::new(store), proxy)
         .await
@@ -171,6 +173,43 @@ pub async fn fetch_secrets(
         .map_err(|e| relay_err(&e))?;
     secret_protocol::values_from_credential(&data, names)
         .map_err(|_| "the reply was not the requested secrets".to_string())
+}
+
+/// Client key for this identity credential. The same secret always yields the
+/// same key, so repeated runs are one fingerprint. The seed is not the
+/// credential itself and is not written down.
+pub(crate) fn client_identity(psk_hex: &str) -> Result<IdentityKeyPair, String> {
+    let raw = Zeroizing::new(
+        hex::decode(psk_hex)
+            .map_err(|_| "identity credential is not a pairing secret".to_string())?,
+    );
+    if raw.len() != 32 {
+        return Err("identity credential is not a pairing secret".into());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"boopie-client-identity-v1");
+    hasher.update(raw.as_slice());
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&hasher.finalize());
+    let mut cose = cose_ed25519(&seed);
+    let key = IdentityKeyPair::from_cose(&cose)
+        .map_err(|_| "cannot derive the client identity".to_string());
+    cose.zeroize();
+    seed.zeroize();
+    key
+}
+
+/// COSE OKP key with the Ed25519 seed in `d`. `from_cose` reads that field.
+fn cose_ed25519(seed: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 2 + 2 + 32);
+    out.extend_from_slice(&[
+        0xa3, // map of 3
+        0x01, 0x01, // kty: OKP
+        0x03, 0x27, // alg: EdDSA (-8)
+        0x23, 0x58, 0x20, // d: 32 bytes
+    ]);
+    out.extend_from_slice(seed);
+    out
 }
 
 pub fn proxy_from_env() -> Result<DefaultProxyClient, String> {
@@ -353,6 +392,25 @@ mod tests {
         assert!(check_proxy_url("http://user:pass@127.0.0.1:10255").is_err());
         assert!(check_relay_url("wss://relay.example.com").is_ok());
         assert!(check_relay_url("ws://relay.example.com").is_err());
+    }
+
+    #[test]
+    fn one_credential_keeps_one_client_fingerprint() {
+        let psk = "ab".repeat(32);
+        let a = client_identity(&psk)
+            .expect("derive")
+            .identity()
+            .fingerprint();
+        let b = client_identity(&psk)
+            .expect("again")
+            .identity()
+            .fingerprint();
+        assert_eq!(a, b);
+        let other = client_identity(&"cd".repeat(32))
+            .expect("other")
+            .identity()
+            .fingerprint();
+        assert_ne!(a, other);
     }
 
     fn tree_contains(dir: &Path, needle: &str) -> bool {

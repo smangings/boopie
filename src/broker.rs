@@ -740,12 +740,16 @@ impl Broker {
             "pairing",
             json!({"requester": name, "fingerprint": fp_grouped(fp), "was": old}),
         );
-        self.push.send(Push {
-            title,
-            body,
-            priority: Priority::High,
-            click: Some(self.settings.origin.clone()),
-        });
+        // An identity name is already configured. Record the row so it can be
+        // deny-listed, and do not phone the approver for that pairing.
+        if !self.is_identity(name) {
+            self.push.send(Push {
+                title,
+                body,
+                priority: Priority::High,
+                click: Some(self.settings.origin.clone()),
+            });
+        }
         renamed
     }
 

@@ -414,11 +414,13 @@ In `CREDENTIALS_DIRECTORY`, one line, required only when identities are
 configured. It is the access token for the current secret store,
 Bitwarden Secrets Manager. The broker puts it in the environment of a
 `bws` child and nowhere else: not in a grant file,
-a push, a page, or the value returned to the client. Optional
-`BOOPIE_BWS_PROJECT` (a project id) and `BWS_SERVER_URL` (`http` or `https`,
-no user info, no trailing slash) select where `bws` looks. `BOOPIE_BWS_BIN`
-overrides the `bws` binary. A secret is fetched only after a decision, and it
-is not cached.
+a push, a page, or the value returned to the client. `BOOPIE_BWS_PROJECT`
+(a project id) is required when identities are configured. The broker
+refuses to start without it, and a fetch lists only that project, so it
+does not decrypt every secret the token can read. `BWS_SERVER_URL` (`http`
+or `https`, no user info, no trailing slash) selects the server.
+`BOOPIE_BWS_BIN` overrides the `bws` binary. A secret is fetched only after
+a decision, and it is not cached.
 
 ### `aac-broker init-identity`
 
@@ -494,11 +496,18 @@ client starts. See `src/broker.rs`.
 There is no pairing step on the broker: a requester holding a PSK from
 `psks.json` pairs on its first `aac run`. The broker treats a fingerprint as
 paired once a request from it decrypts (only then has the requester proved it
-holds the PSK; the handshake alone doesn't prove it). Every new pairing is pushed
-(high) and audited with name and fingerprint. A fingerprint that turns up under a
+holds the PSK; the handshake alone doesn't prove it). Every new pairing of a
+requester PSK is pushed (high) and audited with name and fingerprint. An
+identity credential is different: `boopie run --secret` derives a stable
+client key from that credential, so one credential is one fingerprint and
+one pairing row. The row is recorded, and it does not send a pairing push,
+because that name is already configured. A later fingerprint under the same
+identity name is recorded the same way, still without a push. The list keeps
+the 256 most recently seen rows. A fingerprint that turns up under a
 different PSK name is a sign that the relay, or another PSK holder, is posing as it:
-that request is denied at once, the fingerprint's windows are closed, and it is
-pushed (high) and audited with the old and new name. Its next request under the
+that request is denied at once and the fingerprint's windows are closed. For a
+requester PSK it is pushed (high) and audited with the old and new name. An
+identity name is audited and not pushed. Its next request under the
 new name is asked as usual.
 
 The page lists pairings. **Deny-list** on a pairing lists the fingerprint *and*
@@ -561,7 +570,7 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `deny-list.json` | Deny-listed fingerprints and PSK names, when and by whom |
-| `pairings.json` | Paired fingerprints with their PSK name, first and last seen |
+| `pairings.json` | Paired fingerprints with their PSK name, first and last seen. The newest 256 rows are kept. |
 
 A missing file starts empty; a damaged one stops the broker rather than, say,
 emptying the deny-list.
@@ -618,7 +627,9 @@ BOOPIE_IDENTITY_FILE=/run/user/token \
 
 `--secret NAME` asks central boopie for that one value. `NAME` becomes an
 environment variable on the command. The client's only credential is the
-identity pairing token. It sends that, the names, and a SHA-256 of the
+identity pairing token. The client key is derived from that token, so each
+run of the same credential presents the same fingerprint. It sends that, the
+names, and a SHA-256 of the
 command line (arguments joined by NUL) over the same relay as `aac run`.
 Central boopie compares the credential hash, applies the grants, and only
 then fetches those names from the secret store. Bitwarden Secrets Manager

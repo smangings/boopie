@@ -1,9 +1,10 @@
 //! Current secret store: Bitwarden Secrets Manager, through the `bws` CLI.
 //!
-//! This is one implementation of the secret-store role. The access token is
-//! placed in the child environment and nowhere else: not in an argument, a
-//! log line, a grant file, or the value returned to the client. Other secrets
-//! the CLI prints are dropped before this returns.
+//! This is one implementation of the secret-store role. A fetch lists one
+//! project, so it does not decrypt every secret the token can read. The
+//! access token is placed in the child environment and nowhere else: not in
+//! an argument, a log line, a grant file, or the value returned to the
+//! client. Other secrets the CLI prints are dropped before this returns.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ pub trait SecretSource: Send + Sync {
 pub struct BwsSource {
     bin: PathBuf,
     token: Zeroizing<String>,
-    project: Option<String>,
+    project: String,
     server_url: Option<String>,
 }
 
@@ -48,15 +49,11 @@ impl BwsSource {
     pub fn new(
         bin: PathBuf,
         token: Zeroizing<String>,
-        project: Option<String>,
+        project: String,
         server_url: Option<String>,
     ) -> Result<Self, String> {
         check_token(token.as_str())?;
-        if let Some(project) = &project
-            && !valid_project(project)
-        {
-            return Err("BOOPIE_BWS_PROJECT must be a UUID".into());
-        }
+        let project = required_project(Some(project.as_str()))?;
         if let Some(url) = &server_url {
             check_server_url(url)?;
         }
@@ -73,9 +70,12 @@ impl BwsSource {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "bws".into());
-        let project = std::env::var("BOOPIE_BWS_PROJECT")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let project = required_project(
+            std::env::var("BOOPIE_BWS_PROJECT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .as_deref(),
+        )?;
         let server_url = std::env::var("BWS_SERVER_URL")
             .ok()
             .filter(|s| !s.is_empty());
@@ -124,6 +124,14 @@ fn check_server_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn required_project(value: Option<&str>) -> Result<String, String> {
+    match value {
+        Some(id) if valid_project(id) => Ok(id.to_owned()),
+        Some(_) => Err("BOOPIE_BWS_PROJECT must be a UUID".into()),
+        None => Err("BOOPIE_BWS_PROJECT is required when secret release is on".into()),
+    }
+}
+
 fn valid_project(id: &str) -> bool {
     let parts: Vec<&str> = id.split('-').collect();
     let lens = [8, 4, 4, 4, 12];
@@ -149,11 +157,11 @@ impl BwsSource {
             return Err("secret store: name is not an environment variable name".into());
         }
         let mut cmd = Command::new(&self.bin);
-        cmd.arg("secret").arg("list");
-        if let Some(project) = &self.project {
-            cmd.arg(project);
-        }
-        cmd.arg("--output").arg("json");
+        cmd.arg("secret")
+            .arg("list")
+            .arg(&self.project)
+            .arg("--output")
+            .arg("json");
         cmd.env_clear();
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
@@ -294,14 +302,20 @@ mod tests {
     async fn the_token_is_not_an_argument_and_is_not_the_value() {
         let root = temp_dir("bws");
         let bin = root.join("bws");
-        let script = r#"#!/bin/sh
+        let project = "01234567-89ab-cdef-0123-456789abcdef";
+        let script = format!(
+            r#"#!/bin/sh
+found=
 for a in "$@"; do
   case $a in
     *canary-token*) exit 3 ;;
+    {project}) found=1 ;;
   esac
 done
-printf '%s' '[{"key":"FOO","value":"s3cret","id":"1"}]'
-"#;
+test -n "$found" || exit 4
+printf '%s' '[{{"key":"FOO","value":"s3cret","id":"1"}}]'
+"#
+        );
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -312,10 +326,22 @@ printf '%s' '[{"key":"FOO","value":"s3cret","id":"1"}]'
         use std::io::Write;
         file.write_all(script.as_bytes()).expect("write");
         drop(file);
-        let source =
-            BwsSource::new(bin, Zeroizing::new("canary-token".into()), None, None).expect("source");
+        let source = BwsSource::new(
+            bin,
+            Zeroizing::new("canary-token".into()),
+            project.into(),
+            None,
+        )
+        .expect("source");
         let value = source.fetch("FOO").await.expect("fetch");
         assert_eq!(value.as_str(), "s3cret");
         assert!(!value.contains("canary-token"));
+    }
+
+    #[test]
+    fn a_missing_or_bad_project_is_refused() {
+        assert!(required_project(None).is_err());
+        assert!(required_project(Some("not-a-uuid")).is_err());
+        assert!(required_project(Some("01234567-89ab-cdef-0123-456789abcdef")).is_ok());
     }
 }
