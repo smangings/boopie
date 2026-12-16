@@ -615,7 +615,10 @@ startup.
 ### Proxy
 
 `BOOPIE_PROXY_BIND` must be a specific `ip:port`. `0.0.0.0` and `::` are
-refused, and there is no default address.
+refused, and there is no default address. The proxy is plain TCP: the
+connection to the agent is not TLS. Bind it to loopback, or to a WireGuard
+or Tailscale address. Do not put it on a bare LAN. Anyone who can open a
+TCP connection can present a session token.
 
 The agent sends an absolute-form request and exactly one of:
 
@@ -631,16 +634,25 @@ curl -x http://127.0.0.1:10255 \
 `127.0.0.1:10255` is an example, not a default. The `Host` header is ignored;
 the target host in the URL is the service host from the trust file. boopie
 connects to that service's configured scheme and replaces any client copy of
-the credential header. Redirects are not followed. The body is capped at
-1 MiB. Query strings are forwarded and are not logged or shown.
+the credential header. `X-HTTP-Method-Override`, `X-Original-URL`, and
+`X-Rewrite-URL` are dropped on the way in, and an upstream `Set-Cookie` is
+not forwarded. Redirects are not followed. Headers must finish within 10
+seconds and the body within 30. The upstream body is read with a running
+count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
+after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
+when it contains `%2f` or `%5c`. The request is not sent unless the path the
+URL parser will request is the path the policy saw. Query strings are
+forwarded. The approval page and the push show the query, the body length,
+and the SHA-256 of the body. The audit log does not record the query.
 
 | Response | When |
 |---|---|
 | 407 | No token, or a token that does not match a session |
 | 403 | Policy denied the request, or approval was denied or timed out |
+| 408 | The headers did not finish within 10 seconds, or the body within 30 |
 | 429 | A rate limit is already spent (`Retry-After` is set) |
-| 502 | The credential file cannot be read, or the upstream failed. The body does not include the upstream URL |
-| 503 | More than 16 approvals are waiting, or more than 64 requests are in flight |
+| 502 | The credential file cannot be read, the upstream failed, or its body passed 1 MiB. The body does not include the upstream URL |
+| 503 | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
 
 ### Admin page
 
@@ -665,7 +677,8 @@ the one-time token, and an approval. `GET /healthz` needs no approver. It says
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high
 priority with a link to its page. The text names the session, method, host,
-path, and service. It does not include the credential or the query string.
+path, query, service, body length, and the SHA-256 of the body. It does not
+include the credential.
 
 ### Files and environment
 
@@ -734,7 +747,8 @@ WantedBy=multi-user.target
 `BOOPIE_PROXY_BIND=127.0.0.1:10255` is documentation. The binary has no
 default bind address. Serve the unix socket at `BOOPIE_ORIGIN` behind a login
 gate that injects `X-Approver-Email` and strips any copy a client sends.
-Point agents at the proxy address on a LAN or a VPN. Keep both off the public
+Point agents at the proxy on loopback, WireGuard, or Tailscale. The proxy is
+plain TCP, so a bare LAN is not a place for it. Keep both off the public
 internet.
 
 ## License

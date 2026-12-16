@@ -35,6 +35,9 @@ use config::{Action, Permission};
 use policy::{Injection, RateDeny, Verdict};
 use sessions::{Grant, Session, SessionStore};
 
+const MAX_PENDING: usize = 16;
+const MAX_PENDING_PER_SESSION: usize = 4;
+
 /// A change the admin page can show, or a failure to save it.
 #[derive(Debug)]
 pub enum OpError {
@@ -100,6 +103,9 @@ struct Pending {
     method: String,
     host: String,
     path: String,
+    query: String,
+    body_len: usize,
+    body_sha256: String,
     deadline: Instant,
     tx: oneshot::Sender<bool>,
 }
@@ -112,6 +118,9 @@ struct Decided {
     method: String,
     host: String,
     path: String,
+    query: String,
+    body_len: usize,
+    body_sha256: String,
     outcome: &'static str,
     by: String,
 }
@@ -192,6 +201,9 @@ pub struct ApprovalView {
     pub method: String,
     pub host: String,
     pub path: String,
+    pub query: String,
+    pub body_len: usize,
+    pub body_sha256: String,
     pub state: ApprovalState,
     pub by: String,
     pub secs_left: u64,
@@ -570,7 +582,15 @@ impl Console {
         self.audit("approval_timeout", fields);
     }
 
-    pub(crate) fn start_request(&self, token: &str, method: &str, host: &str, path: &str) -> Start {
+    pub(crate) fn start_request(
+        &self,
+        token: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        query: &str,
+        body: &[u8],
+    ) -> Start {
         let now = unix_now();
         let mut inner = lock(&self.inner);
         let Some(session) = inner.sessions.find_token(token).cloned() else {
@@ -620,7 +640,19 @@ impl Console {
                 Start::Forward(ForwardNow { injection })
             }
             Verdict::Hold(injection) => {
-                if inner.pending.len() >= 16 {
+                let session_waiting = inner
+                    .pending
+                    .values()
+                    .filter(|pending| pending.session_id == session.id)
+                    .count();
+                if session_waiting >= MAX_PENDING_PER_SESSION {
+                    return Start::Stop(Stop {
+                        status: 503,
+                        message: "too many approvals are already waiting for this session".into(),
+                        retry_after: None,
+                    });
+                }
+                if inner.pending.len() >= MAX_PENDING {
                     return Start::Stop(Stop {
                         status: 503,
                         message: "too many approvals are already waiting".into(),
@@ -629,6 +661,13 @@ impl Console {
                 }
                 let (tx, rx) = oneshot::channel();
                 let id = random_hex(16);
+                let body_len = body.len();
+                let body_sha256 = body_sha256(body);
+                let shown = if query.is_empty() {
+                    format!("{method} {host}{path}")
+                } else {
+                    format!("{method} {host}{path}?{query}")
+                };
                 let pending = Pending {
                     id: id.clone(),
                     session_id: session.id.clone(),
@@ -637,13 +676,16 @@ impl Console {
                     method: method.to_string(),
                     host: host.to_string(),
                     path: path.to_string(),
+                    query: query.to_string(),
+                    body_len,
+                    body_sha256: body_sha256.clone(),
                     deadline: Instant::now() + self.approval_wait,
                     tx,
                 };
                 let push = Push {
                     title: "boopie: approval needed".into(),
                     body: format!(
-                        "{} wants {method} {host}{path} ({})",
+                        "{} wants {shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
                         pending.session_label, pending.service
                     ),
                     priority: Priority::High,
@@ -819,6 +861,11 @@ fn commit_rate(
     inner.rates.commit(&session.vault, &rules, now)
 }
 
+fn body_sha256(body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(body))
+}
+
 fn rate_stop(limit: RateDeny) -> Stop {
     Stop {
         status: 429,
@@ -843,6 +890,9 @@ fn record(inner: &mut Inner, pending: &Pending, outcome: &'static str, by: &str)
             method: pending.method.clone(),
             host: pending.host.clone(),
             path: pending.path.clone(),
+            query: pending.query.clone(),
+            body_len: pending.body_len,
+            body_sha256: pending.body_sha256.clone(),
             outcome,
             by: by.to_string(),
         },
@@ -859,6 +909,9 @@ fn pending_view(pending: &Pending) -> ApprovalView {
         method: pending.method.clone(),
         host: pending.host.clone(),
         path: pending.path.clone(),
+        query: pending.query.clone(),
+        body_len: pending.body_len,
+        body_sha256: pending.body_sha256.clone(),
         state: ApprovalState::Waiting,
         by: String::new(),
         secs_left: pending
@@ -882,6 +935,9 @@ fn decided_view(item: &Decided) -> ApprovalView {
         method: item.method.clone(),
         host: item.host.clone(),
         path: item.path.clone(),
+        query: item.query.clone(),
+        body_len: item.body_len,
+        body_sha256: item.body_sha256.clone(),
         state,
         by: item.by.clone(),
         secs_left: 0,

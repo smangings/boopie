@@ -5,8 +5,11 @@
 //! configured scheme (http or https) and attaches the credential. `CONNECT`
 //! and `https://` targets are refused: this is not a TLS intercepting proxy,
 //! and it will not open a tunnel that hides the bytes it cannot see.
+//!
+//! The listener is plain TCP. Bind it to loopback, WireGuard, or Tailscale.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,14 +22,20 @@ use super::{Console, HoldNow, Start, Stop};
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 40;
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+const BODY_DEADLINE: Duration = Duration::from_secs(30);
 
 pub async fn serve(console: Arc<Console>, listener: TcpListener) {
     console.set_proxy_up(true);
     let slots = Arc::new(Semaphore::new(64));
     loop {
-        let accepted = listener.accept().await;
-        let Ok((sock, _)) = accepted else {
-            break;
+        let sock = match listener.accept().await {
+            Ok((sock, _)) => sock,
+            Err(err) => {
+                eprintln!("boopie proxy: accept ({})", err.kind());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         let console = Arc::clone(&console);
         match slots.clone().try_acquire_owned() {
@@ -45,29 +54,24 @@ pub async fn serve(console: Arc<Console>, listener: TcpListener) {
             }
         }
     }
-    console.set_proxy_up(false);
 }
 
 async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 2048];
-    let head_end = loop {
-        if let Some(end) = header_end(&buf) {
-            break end;
-        }
-        if buf.len() > MAX_HEAD {
+    let head_buf = match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock)).await {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(HeadRead::TooLarge)) => {
             write_text(sock, 400, "headers are too large", None).await?;
             return Ok(());
         }
-        let n = sock
-            .read(&mut tmp)
-            .await
-            .map_err(|e| format!("read ({})", e.kind()))?;
-        if n == 0 {
+        Ok(Err(HeadRead::Closed)) => return Ok(()),
+        Ok(Err(HeadRead::Failed(err))) => return Err(err),
+        Err(_) => {
+            write_text(sock, 408, "header read timed out", None).await?;
             return Ok(());
         }
-        buf.extend_from_slice(&tmp[..n]);
     };
+    let head_end = header_end(&head_buf).ok_or_else(|| "headers did not end".to_string())?;
+    let mut buf = head_buf;
     let rest = buf.split_off(head_end);
     let head = std::str::from_utf8(&buf).map_err(|_| "headers are not utf-8".to_string())?;
     let parsed = match parse_head(head) {
@@ -82,10 +86,19 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
             return Ok(());
         }
     };
-    let body = match read_body(&mut sock, rest, parsed.content_length).await {
-        Ok(body) => body,
-        Err(message) => {
+    let body = match tokio::time::timeout(
+        BODY_DEADLINE,
+        read_body(&mut sock, rest, parsed.content_length),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(message)) => {
             write_text(sock, 400, message, None).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_text(sock, 408, "body read timed out", None).await?;
             return Ok(());
         }
     };
@@ -131,6 +144,8 @@ async fn dispatch(
         &request.method,
         &request.host,
         &request.path,
+        &request.query,
+        &request.body,
     );
     let Request {
         method,
@@ -218,6 +233,9 @@ async fn forward(
         injection,
     } = upstream;
     let url = upstream_url(&injection.scheme, &injection.host, path, query);
+    if !parsed_url_has_path(&url, path) {
+        return write_text_ref(sock, 400, "path is not accepted", None).await;
+    }
     let verb = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "method is not accepted".to_string())?;
     let mut builder = console.http().request(verb, &url);
@@ -234,7 +252,7 @@ async fn forward(
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
     }
-    let response = match builder.send().await {
+    let mut response = match builder.send().await {
         Ok(response) => response,
         Err(_) => return write_text_ref(sock, 502, "upstream failed", None).await,
     };
@@ -262,12 +280,25 @@ async fn forward(
             return write_text_ref(sock, 502, "upstream response is too large", None).await;
         }
     }
-    let bytes = match response.bytes().await {
-        Ok(bytes) if bytes.len() <= MAX_BODY => bytes,
-        _ => return write_text_ref(sock, 502, "upstream failed", None).await,
-    };
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
+                    return write_text_ref(sock, 502, "upstream response is too large", None).await;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return write_text_ref(sock, 502, "upstream failed", None).await,
+        }
+    }
     let reason = status.canonical_reason().unwrap_or("OK");
     write_response(sock, status.as_u16(), reason, &out_headers, &bytes).await
+}
+
+fn parsed_url_has_path(url: &str, path: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| parsed.path() == path)
 }
 
 fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
@@ -279,11 +310,17 @@ fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
 }
 
 fn forward_request_header(name: &str, credential: &str) -> bool {
-    !is_hop(name) && name != "host" && name != "content-length" && name != credential
+    !is_hop(name)
+        && name != "host"
+        && name != "content-length"
+        && name != credential
+        && name != "x-http-method-override"
+        && name != "x-original-url"
+        && name != "x-rewrite-url"
 }
 
 fn forward_response_header(name: &str) -> bool {
-    !is_hop(name) && name != "content-length"
+    !is_hop(name) && name != "content-length" && name != "set-cookie"
 }
 
 fn is_hop(name: &str) -> bool {
@@ -300,6 +337,33 @@ fn is_hop(name: &str) -> bool {
             | "proxy-authenticate"
             | "x-boopie-session"
     )
+}
+
+enum HeadRead {
+    TooLarge,
+    Closed,
+    Failed(String),
+}
+
+async fn read_headers(sock: &mut TcpStream) -> Result<Vec<u8>, HeadRead> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    loop {
+        if header_end(&buf).is_some() {
+            return Ok(buf);
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(HeadRead::TooLarge);
+        }
+        let n = sock
+            .read(&mut tmp)
+            .await
+            .map_err(|e| HeadRead::Failed(format!("read ({})", e.kind())))?;
+        if n == 0 {
+            return Err(HeadRead::Closed);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
 }
 
 fn header_end(buf: &[u8]) -> Option<usize> {
@@ -445,25 +509,83 @@ fn parse_target(target: &str) -> Result<(String, String, String), &'static str> 
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (path_and_query, String::new()),
     };
-    if !valid_request_path(&path) {
-        return Err("path is not accepted");
-    }
     if !valid_query(&query) {
         return Err("query is not accepted");
     }
     let host = canonical_host(authority).map_err(|_| "host is not accepted")?;
+    let path = normalize_path(&host, &path, &query)?;
     Ok((host, path, query))
 }
 
-fn valid_request_path(path: &str) -> bool {
+/// The path policy will see. Percent-encoded unreserved characters are
+/// decoded first, so `.%2e` is a `..` segment and is refused. `%2f` and
+/// `%5c` are refused rather than decoded. The URL parser must then report
+/// this same path: a path it would rewrite is not the path that was matched.
+fn normalize_path(host: &str, path: &str, query: &str) -> Result<String, &'static str> {
     if path.len() > 2048 || !path.starts_with('/') || path.contains("//") || path.contains('\\') {
-        return false;
+        return Err("path is not accepted");
     }
-    if !encoded_ok(path, true) {
-        return false;
+    if !encoded_ok(path, true) || has_slash_or_backslash_escape(path) {
+        return Err("path is not accepted");
     }
-    path.split('/')
-        .all(|seg| seg != ".." && !seg.eq_ignore_ascii_case("%2e%2e"))
+    let path = decode_unreserved(path);
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("path is not accepted");
+    }
+    let url = upstream_url("http", host, &path, query);
+    if !parsed_url_has_path(&url, &path) {
+        return Err("path is not accepted");
+    }
+    Ok(path)
+}
+
+fn has_slash_or_backslash_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let decoded = (hex_val(bytes[i + 1]) << 4) | hex_val(bytes[i + 2]);
+            if decoded == b'/' || decoded == b'\\' {
+                return true;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn decode_unreserved(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let decoded = (hex_val(bytes[i + 1]) << 4) | hex_val(bytes[i + 2]);
+            if is_unreserved(decoded) {
+                out.push(decoded as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
 }
 
 fn valid_query(query: &str) -> bool {
@@ -595,6 +717,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
         403 => "Forbidden",
+        408 => "Request Timeout",
         407 => "Proxy Authentication Required",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
@@ -630,12 +753,28 @@ mod tests {
         assert!(parse_target("https://api.example.com/v1").is_err());
         assert!(parse_target("http://user:pass@api.example.com/").is_err());
         assert!(parse_target("http://api.example.com/../secret").is_err());
+        assert!(parse_target("http://api.example.com/v1/.%2e/admin/root").is_err());
+        assert!(parse_target("http://api.example.com/v1/%2e%2e/admin").is_err());
+        assert!(parse_target("http://api.example.com/v1/%2E/admin").is_err());
+        assert!(parse_target("http://api.example.com/%2fadmin").is_err());
+        assert!(parse_target("http://api.example.com/%5Cwindows").is_err());
+        assert!(parse_target("http://api.example.com/./secret").is_err());
         assert!(parse_target("/v1/items").is_err());
         let (host, path, query) =
             parse_target("http://api.example.com/v1/items?q=1").expect("target");
         assert_eq!(host, "api.example.com");
         assert_eq!(path, "/v1/items");
         assert_eq!(query, "q=1");
+        let (_, path, _) =
+            parse_target("http://api.example.com/v1/file%2etxt").expect("decoded dot");
+        assert_eq!(path, "/v1/file.txt");
+        assert!(!forward_request_header(
+            "x-http-method-override",
+            "authorization"
+        ));
+        assert!(!forward_request_header("x-original-url", "authorization"));
+        assert!(!forward_request_header("x-rewrite-url", "authorization"));
+        assert!(!forward_response_header("set-cookie"));
     }
 
     struct Running {
@@ -659,8 +798,22 @@ mod tests {
                 break;
             }
         }
-        hits.fetch_add(1, Ordering::SeqCst);
         let text = String::from_utf8_lossy(&buf);
+        let request_line = text.lines().next().unwrap_or("");
+        if request_line.contains(" /huge ") {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
+                .await;
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..20 {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        hits.fetch_add(1, Ordering::SeqCst);
         let header = |name: &str| {
             text.lines().find_map(|line| {
                 let (key, value) = line.split_once(':')?;
@@ -671,9 +824,13 @@ mod tests {
         let auth = header("authorization").unwrap_or_default();
         let from = header("x-from-agent").unwrap_or_default();
         let leaked = header("proxy-authorization").is_some();
-        let body = format!("auth={auth}\nfrom={from}\nleaked={leaked}");
+        let override_present = header("x-http-method-override").is_some()
+            || header("x-original-url").is_some()
+            || header("x-rewrite-url").is_some();
+        let body =
+            format!("auth={auth}\nfrom={from}\nleaked={leaked}\noverride={override_present}");
         let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nset-cookie: session=nope\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
         sock.write_all(resp.as_bytes()).await
@@ -764,13 +921,16 @@ mod tests {
             &run,
             "GET",
             "/v1/items",
-            "Authorization: Bearer client-supplied\r\nX-From-Agent: keep-me\r\n",
+            "Authorization: Bearer client-supplied\r\nX-From-Agent: keep-me\r\n\
+X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /admin/root\r\n",
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
         assert!(resp.contains("auth=Bearer file-token\n"), "{resp}");
         assert!(resp.contains("from=keep-me\n"), "{resp}");
         assert!(resp.contains("leaked=false"), "{resp}");
+        assert!(resp.contains("override=false"), "{resp}");
+        assert!(!resp.to_ascii_lowercase().contains("set-cookie"), "{resp}");
         assert!(
             !resp.contains(&run.token),
             "session token reached the upstream"
@@ -801,6 +961,30 @@ mod tests {
         .await;
         assert!(tunnel.contains("does not tunnel"), "{tunnel}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn encoded_dot_segments_do_not_reach_the_upstream() {
+        let run = running(Duration::from_secs(3)).await;
+        let resp = call(&run, "GET", "/v1/.%2e/admin/root", "").await;
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+        assert!(resp.contains("path is not accepted"), "{resp}");
+        assert!(!resp.contains("file-token"), "{resp}");
+        let slash = call(&run, "GET", "/%2fadmin/root", "").await;
+        assert!(slash.starts_with("HTTP/1.1 400 "), "{slash}");
+        let decoded = call(&run, "GET", "/v1/file%2etxt", "").await;
+        assert!(decoded.starts_with("HTTP/1.1 200 "), "{decoded}");
+        assert!(decoded.contains("auth=Bearer file-token"), "{decoded}");
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_body_over_the_limit_is_not_forwarded() {
+        let run = running(Duration::from_secs(3)).await;
+        let resp = call(&run, "GET", "/huge", "").await;
+        assert!(resp.starts_with("HTTP/1.1 502 "), "{resp}");
+        assert!(resp.contains("too large"), "{resp}");
+        assert!(!resp.contains(&"a".repeat(64)), "{resp}");
     }
 
     #[tokio::test]
@@ -844,5 +1028,89 @@ mod tests {
         let resp = call(&run, "POST", "/v1/items", "Content-Length: 0\r\n").await;
         assert!(resp.contains("approval timed out"), "{resp}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn approval_shows_the_query_and_body_digest() {
+        let run = running(Duration::from_secs(3)).await;
+        let proxy = run.proxy;
+        let token = run.token.clone();
+        let port = run.port;
+        let task = tokio::spawn(async move {
+            let request = format!(
+                "POST http://127.0.0.1:{port}/v1/items?q=1 HTTP/1.1\r\nHost: ignored.example\r\nProxy-Authorization: Bearer {token}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            );
+            raw(proxy, &request).await
+        });
+        let mut found = None;
+        for _ in 0..50 {
+            if let Some(approval) = run
+                .console
+                .approvals()
+                .into_iter()
+                .find(|a| a.state == crate::console::ApprovalState::Waiting)
+            {
+                found = Some(approval);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let approval = found.expect("approval waiting");
+        assert_eq!(approval.query, "q=1");
+        assert_eq!(approval.body_len, 5);
+        assert_eq!(
+            approval.body_sha256,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        run.console
+            .decide_approval(&approval.id, "a@example.com", false)
+            .expect("deny");
+        let resp = task.await.expect("task");
+        assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn one_session_cannot_fill_the_approval_queue() {
+        let run = running(Duration::from_secs(3)).await;
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let proxy = run.proxy;
+            let token = run.token.clone();
+            let port = run.port;
+            tasks.push(tokio::spawn(async move {
+                let request = format!(
+                    "POST http://127.0.0.1:{port}/v1/items HTTP/1.1\r\nHost: ignored.example\r\nProxy-Authorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                raw(proxy, &request).await
+            }));
+        }
+        let mut waiting = 0;
+        for _ in 0..50 {
+            waiting = run
+                .console
+                .approvals()
+                .into_iter()
+                .filter(|a| a.state == crate::console::ApprovalState::Waiting)
+                .count();
+            if waiting == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(waiting, 4);
+        let extra = call(&run, "POST", "/v1/more", "Content-Length: 0\r\n").await;
+        assert!(extra.starts_with("HTTP/1.1 503 "), "{extra}");
+        assert!(extra.contains("this session"), "{extra}");
+        for approval in run.console.approvals() {
+            if approval.state == crate::console::ApprovalState::Waiting {
+                run.console
+                    .decide_approval(&approval.id, "a@example.com", false)
+                    .expect("deny");
+            }
+        }
+        for task in tasks {
+            let resp = task.await.expect("task");
+            assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+        }
     }
 }

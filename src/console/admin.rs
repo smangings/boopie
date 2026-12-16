@@ -695,11 +695,14 @@ fn render_index(console: &Console) -> String {
         for approval in &waiting {
             let _ = write!(
                 body,
-                "<li><a href=\"/approvals/{}\">{} {}{}</a> · {} · {}</li>",
+                "<li><a href=\"/approvals/{}\">{} {}</a> · {} · {}</li>",
                 esc(&approval.id),
                 esc(&approval.method),
-                esc(&approval.host),
-                esc(&approval.path),
+                esc(&request_target(
+                    &approval.host,
+                    &approval.path,
+                    &approval.query
+                )),
                 esc(&approval.session_label),
                 esc(&approval.service)
             );
@@ -966,16 +969,27 @@ fn render_token(console: &Console, id: &str, token: Option<&str>) -> String {
     page("Session token", &body)
 }
 
+fn request_target(host: &str, path: &str, query: &str) -> String {
+    if query.is_empty() {
+        format!("{host}{path}")
+    } else {
+        format!("{host}{path}?{query}")
+    }
+}
+
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
     let _ = write!(
         body,
-        "<h1>Approval</h1><p>{} wants <code>{} {}{}</code> via {}.</p><p><a href=\"/sessions/{}\">Session</a></p>",
+        "<h1>Approval</h1><p>{} wants <code>{} {}</code> via {}.</p>\
+<p>Body {} bytes, SHA-256 <code>{}</code>.</p>\
+<p><a href=\"/sessions/{}\">Session</a></p>",
         esc(&view.session_label),
         esc(&view.method),
-        esc(&view.host),
-        esc(&view.path),
+        esc(&request_target(&view.host, &view.path, &view.query)),
         esc(&view.service),
+        view.body_len,
+        esc(&view.body_sha256),
         esc(&view.session_id)
     );
     match view.state {
