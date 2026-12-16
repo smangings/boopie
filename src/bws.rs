@@ -128,7 +128,7 @@ fn required_project(value: Option<&str>) -> Result<String, String> {
     match value {
         Some(id) if valid_project(id) => Ok(id.to_owned()),
         Some(_) => Err("BOOPIE_BWS_PROJECT must be a UUID".into()),
-        None => Err("BOOPIE_BWS_PROJECT is required when secret release is on".into()),
+        None => Err("BOOPIE_BWS_PROJECT is required when the secret store is used".into()),
     }
 }
 

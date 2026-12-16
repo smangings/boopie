@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
 use aac_broker::identities::valid_env_name;
 use aac_broker::run::{self, ChildEnv};
@@ -250,6 +251,16 @@ fn env_dir(name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The current secret store, Bitwarden Secrets Manager: `bws_token` in the
+/// credentials directory, and `BOOPIE_BWS_PROJECT`. Only read when a service
+/// in the trust config names a `secret`.
+fn secret_store(creds: &Path) -> Result<std::sync::Arc<dyn SecretSource>, String> {
+    let token = BwsSource::read_token(&creds.join("bws_token"))
+        .map_err(|e| format!("secret store: {e}"))?;
+    let source = BwsSource::from_env(token).map_err(|e| format!("secret store: {e}"))?;
+    Ok(std::sync::Arc::new(source))
+}
+
 fn check_bind(value: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = value.parse().map_err(|_| {
         "BOOPIE_PROXY_BIND must be ip:port, for example 127.0.0.1:10255".to_string()
@@ -282,6 +293,9 @@ async fn run(listener: UnixListener) -> Result<(), String> {
             return Err("BOOPIE_NTFY_URL is not set".into());
         }
         _ => {}
+    }
+    if config.uses_secret_store() {
+        opts.secret_store = Some(secret_store(&creds)?);
     }
     let console = Console::open(config, &state, &creds, opts)?;
     let vaults = console.vaults();

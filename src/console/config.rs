@@ -1,10 +1,11 @@
 //! Trust-model configuration: vaults, services, tools, and rules.
 //!
 //! A vault is a box of services. A service is one upstream host and one
-//! credential file. Permissions are `always`, `approval`, or `never`. Rules
-//! on a service are the stricter overlay: block, approval, allow, and a
-//! per-vault rate limit. Nothing here is a credential value; each service
-//! names a file in the credentials directory.
+//! credential. Permissions are `always`, `approval`, or `never`. Rules on a
+//! service are the stricter overlay: block, approval, allow, and a per-vault
+//! rate limit. Nothing here is a credential value: each service names a file
+//! in the credentials directory or a secret in the secret store, and says
+//! where on the request the value goes.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -13,6 +14,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::identities::valid_env_name;
 use crate::secrets::valid_name;
 
 pub use crate::permission::Permission;
@@ -42,13 +44,52 @@ pub struct Rule {
     pub action: Action,
 }
 
-/// Where the credential is attached. The value is read from `value_file`
-/// at request time and is not kept in this struct.
+/// Where a credential value comes from. It is read on each request, after
+/// the policy says to send it, and is not kept here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A file in the credentials directory.
+    File(String),
+    /// A secret name in the secret store.
+    SecretStore(String),
+}
+
+/// Where the value goes on the upstream request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// `name: prefix + value`, replacing any client copy of that header.
+    Header { name: String, prefix: String },
+    /// `param=value` in the query, replacing any client copy of `param`.
+    Query { param: String },
+    /// `before + value + after`, placed before the request path.
+    PathTemplate { before: String, after: String },
+    /// `Authorization: Basic` with this user and the value as the password.
+    Basic { user: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Credential {
-    pub header: String,
-    pub prefix: String,
-    pub value_file: String,
+    pub source: Source,
+    pub placement: Placement,
+}
+
+impl Credential {
+    /// The request header this credential sets. A client copy is dropped.
+    pub fn header(&self) -> Option<&str> {
+        match &self.placement {
+            Placement::Header { name, .. } => Some(name),
+            Placement::Basic { .. } => Some("authorization"),
+            Placement::Query { .. } | Placement::PathTemplate { .. } => None,
+        }
+    }
+
+    /// `file` or `secret_store`, for the audit log.
+    pub fn source_kind(&self) -> &'static str {
+        match self.source {
+            Source::File(_) => "file",
+            Source::SecretStore(_) => "secret_store",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +147,14 @@ impl TrustConfig {
             .services
             .iter()
             .find(|s| s.name == service)
+    }
+
+    /// True when some service takes its credential from the secret store.
+    pub fn uses_secret_store(&self) -> bool {
+        self.vaults
+            .iter()
+            .flat_map(|vault| &vault.services)
+            .any(|service| matches!(service.credential.source, Source::SecretStore(_)))
     }
 }
 
@@ -229,10 +278,22 @@ struct RawService {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCredential {
-    header: String,
     #[serde(default)]
-    prefix: String,
-    value_file: String,
+    placement: Option<String>,
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    param: Option<String>,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    value_file: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -355,27 +416,134 @@ impl RawService {
 
 impl RawCredential {
     fn into_credential(self, label: &str) -> Result<Credential, String> {
-        if !valid_header(&self.header) {
+        let source = match (self.value_file, self.secret) {
+            (Some(file), None) => {
+                if !valid_name(&file) {
+                    return Err(format!(
+                        "{label}.value_file: must be a file name, not a path"
+                    ));
+                }
+                Source::File(file)
+            }
+            (None, Some(name)) => {
+                if !valid_env_name(&name) {
+                    return Err(format!(
+                        "{label}.secret: must be 1-64 of A-Z a-z 0-9 _, not starting with a digit"
+                    ));
+                }
+                Source::SecretStore(name)
+            }
+            _ => {
+                return Err(format!("{label}: set exactly one of value_file or secret"));
+            }
+        };
+        let kind = self.placement.as_deref().unwrap_or("header");
+        let fields = [
+            ("header", self.header.is_some(), kind == "header"),
+            ("prefix", self.prefix.is_some(), kind == "header"),
+            ("param", self.param.is_some(), kind == "query"),
+            ("template", self.template.is_some(), kind == "path_template"),
+            ("user", self.user.is_some(), kind == "basic"),
+        ];
+        if !matches!(kind, "header" | "query" | "path_template" | "basic") {
             return Err(format!(
-                "{label}.header: must be 1-64 lowercase letters, digits, or -"
+                "{label}.placement: must be header, query, path_template, or basic"
             ));
         }
-        if self.prefix.len() > 64 || !self.prefix.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-            return Err(format!(
-                "{label}.prefix: must be at most 64 visible ASCII characters"
-            ));
+        if let Some((field, _, _)) = fields.iter().find(|(_, set, allowed)| *set && !allowed) {
+            return Err(format!("{label}.{field}: not used with placement {kind}"));
         }
-        if !valid_name(&self.value_file) {
-            return Err(format!(
-                "{label}.value_file: must be a file name, not a path"
-            ));
-        }
-        Ok(Credential {
-            header: self.header,
-            prefix: self.prefix,
-            value_file: self.value_file,
-        })
+        let placement = match kind {
+            "header" => {
+                let name = self
+                    .header
+                    .ok_or_else(|| format!("{label}.header: required for placement header"))?;
+                if !valid_header(&name) {
+                    return Err(format!(
+                        "{label}.header: must be 1-64 lowercase letters, digits, or -"
+                    ));
+                }
+                let prefix = self.prefix.unwrap_or_default();
+                if prefix.len() > 64 || !prefix.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+                    return Err(format!(
+                        "{label}.prefix: must be at most 64 visible ASCII characters"
+                    ));
+                }
+                Placement::Header { name, prefix }
+            }
+            "query" => {
+                let param = self
+                    .param
+                    .ok_or_else(|| format!("{label}.param: required for placement query"))?;
+                if !valid_param(&param) {
+                    return Err(format!(
+                        "{label}.param: must be 1-64 of A-Z a-z 0-9 - . _ ~"
+                    ));
+                }
+                Placement::Query { param }
+            }
+            "path_template" => {
+                let template = self.template.ok_or_else(|| {
+                    format!("{label}.template: required for placement path_template")
+                })?;
+                let (before, after) =
+                    split_template(&template).map_err(|e| format!("{label}.template: {e}"))?;
+                Placement::PathTemplate { before, after }
+            }
+            _ => {
+                let user = self
+                    .user
+                    .ok_or_else(|| format!("{label}.user: required for placement basic"))?;
+                if user.len() > 64
+                    || !user
+                        .bytes()
+                        .all(|b| (0x20..=0x7e).contains(&b) && b != b':')
+                {
+                    return Err(format!(
+                        "{label}.user: must be at most 64 visible ASCII characters, without :"
+                    ));
+                }
+                Placement::Basic { user }
+            }
+        };
+        Ok(Credential { source, placement })
     }
+}
+
+/// A query parameter name that needs no percent-encoding.
+fn valid_param(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// `/bot{value}` becomes (`/bot`, ``). The text around `{value}` is plain
+/// path characters, so the only thing the request can change is the value.
+fn split_template(template: &str) -> Result<(String, String), &'static str> {
+    const SHAPE: &str = "must start with /, hold {value} once, and otherwise use only \
+A-Z a-z 0-9 / - . _ ~, at most 128 characters";
+    if template.len() > 128 || !template.starts_with('/') {
+        return Err(SHAPE);
+    }
+    let Some((before, after)) = template.split_once("{value}") else {
+        return Err(SHAPE);
+    };
+    let plain = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~'))
+    };
+    if !plain(before) || !plain(after) {
+        return Err(SHAPE);
+    }
+    if template.ends_with('/') || template.contains("//") {
+        return Err("must not end with / or contain //");
+    }
+    if template.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("must not have a . or .. segment");
+    }
+    Ok((before.to_string(), after.to_string()))
 }
 
 impl RawTool {
@@ -534,6 +702,206 @@ mod tests {
                 window_secs: 60
             }
         ));
+        assert_eq!(
+            service.credential,
+            Credential {
+                source: Source::File("example-api.token".into()),
+                placement: Placement::Header {
+                    name: "authorization".into(),
+                    prefix: "Bearer ".into(),
+                },
+            }
+        );
+        let placement = |name: &str| {
+            let service = vault.services.iter().find(|s| s.name == name).expect(name);
+            (&service.credential.source, &service.credential.placement)
+        };
+        assert_eq!(
+            placement("example-search"),
+            (
+                &Source::SecretStore("EXAMPLE_SEARCH_KEY".into()),
+                &Placement::Query {
+                    param: "api_key".into()
+                }
+            )
+        );
+        assert_eq!(
+            placement("example-bot"),
+            (
+                &Source::SecretStore("EXAMPLE_BOT_TOKEN".into()),
+                &Placement::PathTemplate {
+                    before: "/bot".into(),
+                    after: String::new(),
+                }
+            )
+        );
+        assert_eq!(
+            placement("example-reports"),
+            (
+                &Source::File("example-reports.password".into()),
+                &Placement::Basic {
+                    user: "reports".into()
+                }
+            )
+        );
+        assert!(cfg.uses_secret_store());
+    }
+
+    fn one_credential(credential: &str) -> Result<Credential, String> {
+        let json = format!(
+            r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{credential},"permission":"always"}}]}}]}}"#
+        );
+        TrustConfig::parse(json.as_bytes()).map(|cfg| cfg.vaults[0].services[0].credential.clone())
+    }
+
+    #[test]
+    fn a_header_credential_from_a_file_needs_no_secret_store() {
+        let cfg = TrustConfig::parse(br#"{"vaults":[{"name":"a","services":[{"name":"s","host":"api.example.com","scheme":"https","credential":{"header":"x-api-key","value_file":"tok"},"permission":"always"}]}]}"#).expect("config");
+        assert!(!cfg.uses_secret_store());
+        let credential = &cfg.vaults[0].services[0].credential;
+        assert_eq!(
+            credential.placement,
+            Placement::Header {
+                name: "x-api-key".into(),
+                prefix: String::new()
+            }
+        );
+        assert_eq!(credential.header(), Some("x-api-key"));
+        assert_eq!(credential.source_kind(), "file");
+    }
+
+    #[test]
+    fn each_placement_parses_and_says_which_header_it_sets() {
+        let query = one_credential(r#"{"placement":"query","param":"api_key","secret":"KEY"}"#)
+            .expect("query");
+        assert_eq!(query.header(), None);
+        assert_eq!(query.source_kind(), "secret_store");
+        let path = one_credential(
+            r#"{"placement":"path_template","template":"/keys/{value}/v1","value_file":"tok"}"#,
+        )
+        .expect("path");
+        assert_eq!(
+            path.placement,
+            Placement::PathTemplate {
+                before: "/keys/".into(),
+                after: "/v1".into()
+            }
+        );
+        assert_eq!(path.header(), None);
+        let basic = one_credential(r#"{"placement":"basic","user":"","secret":"PASSWORD"}"#)
+            .expect("basic with an empty user");
+        assert_eq!(basic.header(), Some("authorization"));
+        let header =
+            one_credential(r#"{"placement":"header","header":"authorization","secret":"TOKEN"}"#)
+                .expect("header");
+        assert_eq!(header.header(), Some("authorization"));
+    }
+
+    #[test]
+    fn credential_fields_are_checked_when_the_config_loads() {
+        let cases = [
+            (
+                r#"{"header":"authorization"}"#,
+                "exactly one of value_file or secret",
+            ),
+            (
+                r#"{"header":"authorization","value_file":"tok","secret":"TOKEN"}"#,
+                "exactly one of value_file or secret",
+            ),
+            (
+                r#"{"header":"authorization","secret":"not-a-name"}"#,
+                ".secret:",
+            ),
+            (
+                r#"{"header":"authorization","secret":"1TOKEN"}"#,
+                ".secret:",
+            ),
+            (
+                r#"{"placement":"cookie","value_file":"tok"}"#,
+                ".placement:",
+            ),
+            (r#"{"value_file":"tok"}"#, ".header: required"),
+            (
+                r#"{"placement":"query","value_file":"tok"}"#,
+                ".param: required",
+            ),
+            (
+                r#"{"placement":"query","param":"a b","value_file":"tok"}"#,
+                ".param:",
+            ),
+            (
+                r#"{"placement":"query","param":"a&b","value_file":"tok"}"#,
+                ".param:",
+            ),
+            (
+                r#"{"placement":"query","param":"k","header":"authorization","value_file":"tok"}"#,
+                ".header: not used with placement query",
+            ),
+            (
+                r#"{"header":"authorization","param":"k","value_file":"tok"}"#,
+                ".param: not used with placement header",
+            ),
+            (
+                r#"{"placement":"basic","user":"a","prefix":"Basic ","value_file":"tok"}"#,
+                ".prefix: not used with placement basic",
+            ),
+            (
+                r#"{"placement":"path_template","value_file":"tok"}"#,
+                ".template: required",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/bot","value_file":"tok"}"#,
+                ".template:",
+            ),
+            (
+                r#"{"placement":"path_template","template":"bot{value}","value_file":"tok"}"#,
+                ".template:",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/a{value}/{value}","value_file":"tok"}"#,
+                ".template:",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/bot{value}?x=1","value_file":"tok"}"#,
+                ".template:",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/b%2e{value}","value_file":"tok"}"#,
+                ".template:",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/bot{value}/","value_file":"tok"}"#,
+                "end with /",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/a//{value}","value_file":"tok"}"#,
+                "end with /",
+            ),
+            (
+                r#"{"placement":"path_template","template":"/../{value}","value_file":"tok"}"#,
+                ". or ..",
+            ),
+            (
+                r#"{"placement":"basic","value_file":"tok"}"#,
+                ".user: required",
+            ),
+            (
+                r#"{"placement":"basic","user":"a:b","value_file":"tok"}"#,
+                ".user:",
+            ),
+        ];
+        for (credential, want) in cases {
+            let err = one_credential(credential).expect_err(credential);
+            assert!(err.contains(want), "{credential}: {err}");
+            assert!(
+                err.contains("services[0].credential"),
+                "{credential}: {err}"
+            );
+        }
+        let err =
+            one_credential(r#"{"placement":"basic","user":"a","token":"x","value_file":"tok"}"#)
+                .expect_err("unknown field");
+        assert!(err.contains("token"), "{err}");
     }
 
     #[test]

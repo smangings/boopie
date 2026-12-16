@@ -17,6 +17,7 @@ boopie-console-server = { path = "crates/boopie-console-server" }
 ap-client = "=0.11.0"
 ap-proxy-protocol = "=0.11.0"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 hex = "0.4"
 http = "1"
@@ -37,7 +38,6 @@ zeroize = "1.8"
 [dev-dependencies]
 ap-noise = "=0.11.0"
 ap-proxy-client = { version = "=0.11.0", default-features = false }
-base64 = "0.22"
 tokio = { version = "1.36", features = ["test-util"] }
 
 [lints.rust]

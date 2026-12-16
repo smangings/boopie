@@ -2,7 +2,8 @@
 //!
 //! The agent sends an absolute `http://<service-host>/<path>` request with
 //! `Proxy-Authorization: Bearer <session>`. boopie connects to the service's
-//! configured scheme (http or https) and attaches the credential. `CONNECT`
+//! configured scheme (http or https) and attaches the credential: a header,
+//! a query parameter, a path prefix, or basic auth. `CONNECT`
 //! and `https://` targets are refused: this is not a TLS intercepting proxy,
 //! and it will not open a tunnel that hides the bytes it cannot see.
 //!
@@ -16,6 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use super::config::canonical_host;
+use super::placement;
 use super::policy::Injection;
 use super::{Console, HoldNow, Start, Stop};
 
@@ -163,6 +165,7 @@ async fn dispatch(
                 &console,
                 &mut sock,
                 Upstream {
+                    session_id: &forward_now.session_id,
                     method: &method,
                     path: &path,
                     query: &query,
@@ -194,6 +197,7 @@ async fn dispatch(
                         &console,
                         &mut sock,
                         Upstream {
+                            session_id: &session_id,
                             method: &method,
                             path: &path,
                             query: &query,
@@ -211,6 +215,7 @@ async fn dispatch(
 }
 
 struct Upstream<'a> {
+    session_id: &'a str,
     method: &'a str,
     path: &'a str,
     query: &'a str,
@@ -225,6 +230,7 @@ async fn forward(
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
     let Upstream {
+        session_id,
         method,
         path,
         query,
@@ -238,17 +244,39 @@ async fn forward(
     }
     let verb = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "method is not accepted".to_string())?;
-    let mut builder = console.http().request(verb, &url);
+    let credential = &injection.credential;
+    let placed = match console.credential_value(credential).await {
+        Ok(value) => {
+            placement::place(&credential.placement, &value, path, query).map_err(str::to_string)
+        }
+        Err(err) => Err(err),
+    };
+    let placed = match placed {
+        Ok(placed) => placed,
+        Err(err) => {
+            console.note_credential_error(session_id, injection, &err);
+            return write_text_ref(sock, 502, "credential unavailable", None).await;
+        }
+    };
+    let url = zeroize::Zeroizing::new(upstream_url(
+        &injection.scheme,
+        &injection.host,
+        &placed.path,
+        &placed.query,
+    ));
+    if !parsed_url_has_path(&url, &placed.path) {
+        console.note_credential_error(session_id, injection, "the secret does not fit the path");
+        return write_text_ref(sock, 502, "credential unavailable", None).await;
+    }
+    let mut builder = console.http().request(verb, url.as_str());
     for (name, value) in headers {
-        if forward_request_header(name, &injection.header) {
+        if forward_request_header(name, credential.header()) {
             builder = builder.header(name.as_str(), value.as_str());
         }
     }
-    let credential = match console.credential_header(injection) {
-        Ok(value) => value,
-        Err(_) => return write_text_ref(sock, 502, "credential unavailable", None).await,
-    };
-    builder = builder.header(injection.header.as_str(), credential);
+    if let Some((name, value)) = placed.header {
+        builder = builder.header(name, value);
+    }
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
     }
@@ -309,11 +337,11 @@ fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
     }
 }
 
-fn forward_request_header(name: &str, credential: &str) -> bool {
+fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
     !is_hop(name)
         && name != "host"
         && name != "content-length"
-        && name != credential
+        && credential.is_none_or(|header| name != header)
         && name != "x-http-method-override"
         && name != "x-original-url"
         && name != "x-rewrite-url"
@@ -735,9 +763,15 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    use std::collections::HashMap;
+
+    use zeroize::Zeroizing;
+
     use super::*;
+    use crate::bws::SecretSource;
     use crate::console::config::TrustConfig;
     use crate::console::{Console, OpenOpts};
+    use crate::push::{Notifier, Recorder};
     use crate::testutil::temp_dir;
 
     #[test]
@@ -770,10 +804,18 @@ mod tests {
         assert_eq!(path, "/v1/file.txt");
         assert!(!forward_request_header(
             "x-http-method-override",
-            "authorization"
+            Some("authorization")
         ));
-        assert!(!forward_request_header("x-original-url", "authorization"));
-        assert!(!forward_request_header("x-rewrite-url", "authorization"));
+        assert!(!forward_request_header("x-original-url", None));
+        assert!(!forward_request_header(
+            "x-rewrite-url",
+            Some("authorization")
+        ));
+        assert!(!forward_request_header(
+            "authorization",
+            Some("authorization")
+        ));
+        assert!(forward_request_header("authorization", None));
         assert!(!forward_response_header("set-cookie"));
     }
 
@@ -822,13 +864,16 @@ mod tests {
             })
         };
         let auth = header("authorization").unwrap_or_default();
+        let key = header("x-api-key").unwrap_or_default();
         let from = header("x-from-agent").unwrap_or_default();
         let leaked = header("proxy-authorization").is_some();
         let override_present = header("x-http-method-override").is_some()
             || header("x-original-url").is_some()
             || header("x-rewrite-url").is_some();
-        let body =
-            format!("auth={auth}\nfrom={from}\nleaked={leaked}\noverride={override_present}");
+        let target = request_line.split(' ').nth(1).unwrap_or("");
+        let body = format!(
+            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\ntarget={target}\n"
+        );
         let resp = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nset-cookie: session=nope\r\nconnection: close\r\n\r\n{body}",
             body.len()
@@ -836,9 +881,7 @@ mod tests {
         sock.write_all(resp.as_bytes()).await
     }
 
-    async fn running(wait: Duration) -> Running {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&hits);
+    async fn spawn_upstream(hits: Arc<AtomicUsize>) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("upstream");
@@ -848,12 +891,18 @@ mod tests {
                 let Ok((sock, _)) = listener.accept().await else {
                     break;
                 };
-                let seen = Arc::clone(&seen);
+                let seen = Arc::clone(&hits);
                 tokio::spawn(async move {
                     let _ = echo_upstream(sock, seen).await;
                 });
             }
         });
+        port
+    }
+
+    async fn running(wait: Duration) -> Running {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let port = spawn_upstream(Arc::clone(&hits)).await;
         let state = temp_dir("boopie-proxy-state");
         let creds = temp_dir("boopie-proxy-creds");
         write_secret(&creds, "up.token", "file-token");
@@ -1111,6 +1160,402 @@ X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /ad
         for task in tasks {
             let resp = task.await.expect("task");
             assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+        }
+    }
+
+    struct FakeStore {
+        values: HashMap<String, String>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SecretSource for FakeStore {
+        fn fetch<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
+        > {
+            self.calls.lock().expect("calls").push(name.to_owned());
+            let result = self
+                .values
+                .get(name)
+                .cloned()
+                .map(Zeroizing::new)
+                .ok_or_else(|| "secret store: secret was not found".to_string());
+            Box::pin(async move { result })
+        }
+    }
+
+    const HEADER_VALUE: &str = "store-header-value";
+    const QUERY_VALUE: &str = "store-query-value";
+    const PATH_VALUE: &str = "123:store-path-value";
+    const BASIC_VALUE: &str = "file-basic-value";
+    const BAD_VALUE: &str = "bad\nstore-bad-value";
+
+    struct Placements {
+        console: Arc<Console>,
+        proxy: std::net::SocketAddr,
+        hits: Arc<AtomicUsize>,
+        token: String,
+        ports: HashMap<&'static str, u16>,
+        store: Arc<FakeStore>,
+        push: Arc<Recorder>,
+        state: std::path::PathBuf,
+    }
+
+    /// One service per placement, on its own upstream. `qry` and `bot` hold
+    /// a POST for approval; `gone` names a secret the store does not have,
+    /// and `bad` one whose value cannot go in a header.
+    async fn placements() -> Placements {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let names = ["hdr", "qry", "bot", "basic", "gone", "bad"];
+        let mut ports = HashMap::new();
+        for name in names {
+            ports.insert(name, spawn_upstream(Arc::clone(&hits)).await);
+        }
+        let hold_posts =
+            r#","rules":[{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}]"#;
+        let service = |name: &str, credential: &str, extra: &str| {
+            format!(
+                r#"{{"name":"{name}","host":"127.0.0.1:{}","scheme":"http","credential":{credential},"permission":"always"{extra}}}"#,
+                ports[name]
+            )
+        };
+        let services = [
+            service("hdr", r#"{"header":"x-api-key","secret":"HDR_KEY"}"#, ""),
+            service(
+                "qry",
+                r#"{"placement":"query","param":"api_key","secret":"QRY_KEY"}"#,
+                hold_posts,
+            ),
+            service(
+                "bot",
+                r#"{"placement":"path_template","template":"/bot{value}","secret":"BOT_TOKEN"}"#,
+                hold_posts,
+            ),
+            service(
+                "basic",
+                r#"{"placement":"basic","user":"api","value_file":"basic.password"}"#,
+                "",
+            ),
+            service(
+                "gone",
+                r#"{"header":"authorization","prefix":"Bearer ","secret":"MISSING"}"#,
+                "",
+            ),
+            service("bad", r#"{"header":"authorization","secret":"BAD"}"#, ""),
+        ]
+        .join(",");
+        let json = format!(r#"{{"vaults":[{{"name":"lab","services":[{services}]}}]}}"#);
+        let config = TrustConfig::parse(json.as_bytes()).expect("config");
+        let state = temp_dir("boopie-placement-state");
+        let creds = temp_dir("boopie-placement-creds");
+        write_secret(&creds, "basic.password", BASIC_VALUE);
+        let store = Arc::new(FakeStore {
+            values: [
+                ("HDR_KEY", HEADER_VALUE),
+                ("QRY_KEY", QUERY_VALUE),
+                ("BOT_TOKEN", PATH_VALUE),
+                ("BAD", BAD_VALUE),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let push = Arc::new(Recorder::default());
+        let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
+        opts.approval_wait = Duration::from_secs(3);
+        opts.notifier = Some(Arc::clone(&push) as Arc<dyn Notifier>);
+        let without_store = TrustConfig::parse(json.as_bytes()).expect("config");
+        let refused = Console::open(
+            without_store,
+            &state,
+            &creds,
+            OpenOpts::new("https://boopie.example.com", "127.0.0.1:9"),
+        )
+        .err()
+        .expect("a secret without a secret store is refused");
+        assert!(refused.contains("no secret store"), "{refused}");
+        opts.secret_store = Some(Arc::clone(&store) as Arc<dyn SecretSource>);
+        let console = Console::open(config, &state, &creds, opts).expect("console");
+        assert!(
+            store.calls.lock().expect("calls").is_empty(),
+            "nothing is fetched at startup"
+        );
+        let services: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+        let id = console
+            .create_session("agent", "a@example.com", "lab", &services, 2)
+            .expect("session");
+        let token = console.take_reveal(&id, "a@example.com").expect("token");
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy");
+        let proxy = proxy_listener.local_addr().expect("proxy addr");
+        let background = Arc::clone(&console);
+        tokio::spawn(async move {
+            serve(background, proxy_listener).await;
+        });
+        Placements {
+            console,
+            proxy,
+            hits,
+            token,
+            ports,
+            store,
+            push,
+            state,
+        }
+    }
+
+    fn request_to(
+        run: &Placements,
+        service: &str,
+        method: &str,
+        target: &str,
+        extra: &str,
+    ) -> String {
+        format!(
+            "{method} http://127.0.0.1:{}{target} HTTP/1.1\r\nHost: ignored.example\r\nProxy-Authorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+            run.ports[service], run.token
+        )
+    }
+
+    async fn call_to(
+        run: &Placements,
+        service: &str,
+        method: &str,
+        target: &str,
+        extra: &str,
+    ) -> String {
+        raw(run.proxy, &request_to(run, service, method, target, extra)).await
+    }
+
+    async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
+        for _ in 0..100 {
+            if let Some(approval) = console
+                .approvals()
+                .into_iter()
+                .find(|a| a.state == crate::console::ApprovalState::Waiting)
+            {
+                return approval;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no approval is waiting");
+    }
+
+    async fn admin_page(console: &Arc<Console>, path: &str) -> String {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(crate::gate::APPROVER_HEADER, "a@example.com")
+            .body(boopie_console_server::server::body::RequestBody::new(
+                http_body_util::Empty::<bytes::Bytes>::new(),
+            ))
+            .expect("request");
+        let resp = crate::console::router(Arc::clone(console))
+            .oneshot(req)
+            .await
+            .expect("infallible");
+        assert_eq!(resp.status(), 200, "{path}");
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("utf-8")
+    }
+
+    fn audit_text(run: &Placements) -> String {
+        std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log")
+    }
+
+    fn basic_header() -> String {
+        use base64::Engine as _;
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("api:{BASIC_VALUE}"));
+        format!("Basic {encoded}")
+    }
+
+    /// Every form a value could take on the way out, for the leak checks.
+    fn value_forms() -> Vec<String> {
+        vec![
+            HEADER_VALUE.into(),
+            QUERY_VALUE.into(),
+            PATH_VALUE.into(),
+            "store-path-value".into(),
+            BASIC_VALUE.into(),
+            basic_header(),
+            "store-bad-value".into(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn each_placement_puts_the_value_where_the_service_says() {
+        let run = placements().await;
+
+        let hdr = call_to(
+            &run,
+            "hdr",
+            "GET",
+            "/v1/items",
+            "X-Api-Key: client-copy\r\n",
+        )
+        .await;
+        assert!(hdr.starts_with("HTTP/1.1 200 "), "{hdr}");
+        assert!(hdr.contains(&format!("key={HEADER_VALUE}\n")), "{hdr}");
+        assert!(hdr.contains("target=/v1/items\n"), "{hdr}");
+        assert!(!hdr.contains("client-copy"), "{hdr}");
+        let again = call_to(&run, "hdr", "GET", "/v1/items", "").await;
+        assert!(again.contains(&format!("key={HEADER_VALUE}\n")), "{again}");
+
+        let qry = call_to(&run, "qry", "GET", "/v1/search?q=1&api_key=client-copy", "").await;
+        assert!(qry.starts_with("HTTP/1.1 200 "), "{qry}");
+        assert!(
+            qry.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            "{qry}"
+        );
+        assert!(!qry.contains("client-copy"), "{qry}");
+        assert!(qry.contains("auth=\n"), "{qry}");
+
+        let bot = call_to(&run, "bot", "GET", "/getMe?x=1", "").await;
+        assert!(bot.starts_with("HTTP/1.1 200 "), "{bot}");
+        assert!(
+            bot.contains(&format!("target=/bot{PATH_VALUE}/getMe?x=1\n")),
+            "{bot}"
+        );
+
+        let basic = call_to(
+            &run,
+            "basic",
+            "GET",
+            "/v1/report",
+            "Authorization: Bearer client-supplied\r\n",
+        )
+        .await;
+        assert!(basic.starts_with("HTTP/1.1 200 "), "{basic}");
+        assert!(
+            basic.contains(&format!("auth={}\n", basic_header())),
+            "{basic}"
+        );
+        assert!(!basic.contains("client-supplied"), "{basic}");
+
+        assert_eq!(run.hits.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *run.store.calls.lock().expect("calls"),
+            ["HDR_KEY", "HDR_KEY", "QRY_KEY", "BOT_TOKEN"],
+            "the secret store is asked on every request, and the file service never asks it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_cannot_be_fetched_or_placed_sends_nothing() {
+        let run = placements().await;
+        let gone = call_to(&run, "gone", "GET", "/v1/items", "").await;
+        assert!(gone.starts_with("HTTP/1.1 502 "), "{gone}");
+        assert!(gone.ends_with("\r\n\r\ncredential unavailable"), "{gone}");
+        let bad = call_to(&run, "bad", "GET", "/v1/items", "").await;
+        assert!(bad.starts_with("HTTP/1.1 502 "), "{bad}");
+        assert!(bad.ends_with("\r\n\r\ncredential unavailable"), "{bad}");
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0, "no upstream call");
+
+        let audit = audit_text(&run);
+        let lines: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .filter(|line: &serde_json::Value| line["event"] == "credential_unavailable")
+            .collect();
+        assert_eq!(lines.len(), 2, "{audit}");
+        assert_eq!(lines[0]["service"], "gone");
+        assert_eq!(lines[0]["source"], "secret_store");
+        assert_eq!(lines[1]["service"], "bad");
+        for form in value_forms() {
+            assert!(!audit.contains(&form), "{form} reached the audit log");
+            assert!(
+                !gone.contains(&form) && !bad.contains(&form),
+                "{form} reached an error body"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_values_stay_out_of_pages_pushes_and_the_audit_log() {
+        let run = placements().await;
+        for (service, target) in [
+            ("hdr", "/v1/items"),
+            ("basic", "/v1/report"),
+            ("gone", "/v1/items"),
+        ] {
+            let _ = call_to(&run, service, "GET", target, "").await;
+        }
+
+        let request = request_to(
+            &run,
+            "qry",
+            "POST",
+            "/v1/search?q=1&api_key=client-copy",
+            "Content-Length: 0\r\n",
+        );
+        let proxy = run.proxy;
+        let held = tokio::spawn(async move { raw(proxy, &request).await });
+        let approval = waiting_approval(&run.console).await;
+        assert_eq!(approval.service, "qry");
+        assert_eq!(
+            approval.query, "q=1",
+            "the client copy of the parameter is dropped"
+        );
+        let page = admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
+        assert!(page.contains("/v1/search?q=1"), "{page}");
+        let index = admin_page(&run.console, "/").await;
+        assert!(index.contains("/v1/search?q=1"), "{index}");
+        for text in [&page, &index] {
+            assert!(
+                !text.contains("api_key") && !text.contains("client-copy"),
+                "{text}"
+            );
+        }
+        run.console
+            .decide_approval(&approval.id, "a@example.com", true)
+            .expect("approve");
+        let resp = held.await.expect("task");
+        assert!(
+            resp.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            "{resp}"
+        );
+
+        let request = request_to(&run, "bot", "POST", "/sendMessage", "Content-Length: 0\r\n");
+        let held = tokio::spawn(async move { raw(proxy, &request).await });
+        let approval = waiting_approval(&run.console).await;
+        assert_eq!(approval.service, "bot");
+        assert_eq!(approval.path, "/sendMessage");
+        let page = admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
+        assert!(page.contains("/sendMessage"), "{page}");
+        assert!(!page.contains("/bot"), "{page}");
+        run.console
+            .decide_approval(&approval.id, "a@example.com", true)
+            .expect("approve");
+        let resp = held.await.expect("task");
+        assert!(
+            resp.contains(&format!("target=/bot{PATH_VALUE}/sendMessage\n")),
+            "{resp}"
+        );
+
+        let pushes = run.push.take();
+        assert_eq!(pushes.len(), 2);
+        let mut shown: Vec<String> = pushes
+            .iter()
+            .flat_map(|push| [push.title.clone(), push.body.clone()])
+            .collect();
+        assert!(shown[1].contains("/v1/search?q=1 "), "{}", shown[1]);
+        assert!(!shown[1].contains("api_key"), "{}", shown[1]);
+        for approval in run.console.approvals() {
+            shown.push(admin_page(&run.console, &format!("/approvals/{}", approval.id)).await);
+        }
+        shown.push(admin_page(&run.console, "/").await);
+        shown.push(audit_text(&run));
+        for form in value_forms() {
+            for text in &shown {
+                assert!(!text.contains(&form), "{form} was shown: {text}");
+            }
         }
     }
 }
