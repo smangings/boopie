@@ -704,3 +704,113 @@ async fn page_escapes_requester_text() {
     assert!(!page.contains("<script>"));
     assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;x&quot;"));
 }
+
+struct EmptySource;
+
+impl crate::bws::SecretSource for EmptySource {
+    fn fetch<'a>(
+        &'a self,
+        _name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<zeroize::Zeroizing<String>, String>> + Send + 'a>> {
+        Box::pin(async { Err("unused".into()) })
+    }
+}
+
+fn with_identities(f: &Fixture) {
+    let svc = crate::secret_grant::SecretService::open(
+        &f.dir,
+        crate::identities::Store::memory(Vec::new()),
+        Arc::new(EmptySource),
+        Arc::clone(&f.push) as Arc<dyn crate::push::Notifier>,
+        ORIGIN,
+    )
+    .expect("identities");
+    f.broker.set_secret_service(svc);
+}
+
+#[tokio::test]
+async fn minting_an_identity_needs_the_gate_and_shows_the_token_once() {
+    let f = fixture();
+    with_identities(&f);
+    let index = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert!(index.contains("Mint an identity"));
+    let csrf = csrf_for(&index, "/identities/mint");
+    let body = format!("csrf={csrf}&name=ci&secret=NPM_TOKEN&permission=approval");
+
+    for req in [
+        post(
+            "/identities/mint",
+            None,
+            Some(ORIGIN),
+            Some("same-origin"),
+            &body,
+        ),
+        post(
+            "/identities/mint",
+            Some(EMAIL),
+            None,
+            Some("same-origin"),
+            &body,
+        ),
+        post("/identities/mint", Some(EMAIL), Some(ORIGIN), None, &body),
+        post(
+            "/identities/mint",
+            Some(EMAIL),
+            Some(ORIGIN),
+            Some("cross-site"),
+            &body,
+        ),
+        good_post(
+            "/identities/mint",
+            "csrf=not-a-token&name=ci&secret=NPM_TOKEN&permission=approval",
+        ),
+    ] {
+        let resp = send(&f, req).await;
+        assert!(
+            resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::BAD_REQUEST,
+            "mint must be refused, got {}",
+            resp.status()
+        );
+    }
+
+    let minted = send(&f, good_post("/identities/mint", &body)).await;
+    assert_eq!(minted.status(), StatusCode::SEE_OTHER);
+    let loc = minted
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_owned();
+    assert!(loc.starts_with("/identities/token/"));
+    assert!(!loc.contains("boopie_pat_"));
+    let redirect_body = text(minted).await;
+    assert!(!redirect_body.contains("boopie_pat_"));
+
+    let hidden = text(send(&f, get(&loc, Some("other@example.com"))).await).await;
+    assert!(!hidden.contains("boopie_pat_"));
+
+    let once = text(send(&f, get(&loc, Some(EMAIL))).await).await;
+    let token = once
+        .split("<code>")
+        .nth(1)
+        .and_then(|rest| rest.split("</code>").next())
+        .expect("token")
+        .to_owned();
+    assert!(token.starts_with("boopie_pat_"));
+    assert!(token.contains(f.broker.fingerprint_hex()));
+
+    let again = text(send(&f, get(&loc, Some(EMAIL))).await).await;
+    assert!(!again.contains(&token));
+    assert!(!again.contains("boopie_pat_"));
+
+    let listed = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert!(listed.contains("ci"));
+    assert!(listed.contains("NPM_TOKEN"));
+    assert!(!listed.contains(&token));
+
+    let audit = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit");
+    assert!(audit.contains("identity_mint"));
+    assert!(audit.contains("ci"));
+    assert!(!audit.contains(&token));
+    assert!(!audit.contains("boopie_pat_"));
+}

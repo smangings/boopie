@@ -2,8 +2,10 @@
 //! in-memory relay. No network.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -169,8 +171,12 @@ async fn start() -> Setup {
     )
     .expect("items");
     let psk = Psk::generate();
-    let psks =
+    let mut psks =
         secrets::parse_psks(format!(r#"{{"mac": "{}"}}"#, psk.to_hex()).as_bytes()).expect("psks");
+    psks.push(secrets::NamedPsk {
+        name: aac_broker::identities::CHANNEL_NAME.into(),
+        psk: aac_broker::identities::channel_psk(),
+    });
     let identity = IdentityKeyPair::generate();
     let broker_fp = identity.identity().fingerprint();
     let push = Arc::new(Recorder::default());
@@ -441,4 +447,93 @@ async fn a_relay_cannot_pose_as_a_paired_requester() {
             .types_sent(s.broker_fp, fp, mark)
             .contains(&"handshake-response".to_string())
     );
+}
+
+struct OneSecret(String);
+
+impl aac_broker::bws::SecretSource for OneSecret {
+    fn fetch<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<zeroize::Zeroizing<String>, String>> + Send + 'a>> {
+        let owned = self.0.clone();
+        Box::pin(async move {
+            if name == "FOO" {
+                Ok(zeroize::Zeroizing::new(owned))
+            } else {
+                Err("missing".into())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_identity_token_is_released_only_to_the_pinned_broker() {
+    let s = start().await;
+    let svc = aac_broker::secret_grant::SecretService::open(
+        &s.dir,
+        aac_broker::identities::Store::memory(Vec::new()),
+        Arc::new(OneSecret("value-from-store".into())),
+        Arc::clone(&s.push) as Arc<dyn Notifier>,
+        ORIGIN,
+    )
+    .expect("svc");
+    let minted = svc
+        .mint(
+            "ci",
+            vec![aac_broker::identities::IdentityGrant {
+                secret: "FOO".into(),
+                permission: aac_broker::permission::Permission::Always,
+            }],
+            None,
+            &util::fp_hex(&s.broker_fp),
+        )
+        .expect("mint");
+    s.broker.set_secret_service(Arc::clone(&svc));
+    let parsed = aac_broker::identities::parse_token(&minted.token).expect("parse");
+    let token = aac_broker::run::IdentityToken {
+        secret: parsed.secret.clone(),
+        fingerprint: parsed.fingerprint,
+    };
+    let proxy: Box<dyn ProxyClient> = Box::new(s.hub.client());
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        aac_broker::run::fetch_secrets(proxy, &token, &["FOO".into()], &"ab".repeat(32), "tool"),
+    )
+    .await
+    .expect("the release hung")
+    .expect("released");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.as_str(), "value-from-store");
+
+    let mark = s.hub.count();
+    let wrong = aac_broker::run::IdentityToken {
+        secret: token.secret.clone(),
+        fingerprint: IdentityFingerprint([7; 32]),
+    };
+    let proxy: Box<dyn ProxyClient> = Box::new(s.hub.client());
+    let task = tokio::spawn(async move {
+        let _ = aac_broker::run::fetch_secrets(
+            proxy,
+            &wrong,
+            &["FOO".into()],
+            &"ab".repeat(32),
+            "tool",
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent_here = s
+        .hub
+        .sent
+        .lock()
+        .expect("lock")
+        .iter()
+        .skip(mark)
+        .any(|(_, dest, _)| *dest == s.broker_fp);
+    assert!(
+        !sent_here,
+        "a token pinned to another fingerprint was sent to this broker"
+    );
+    task.abort();
 }

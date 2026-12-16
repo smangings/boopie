@@ -76,7 +76,10 @@ What the broker is built to prevent:
   container mount, or systemd `LoadCredential`). None of them is baked into
   the image or passed as an environment variable. None of them appears in the
   journal, the audit log or a push, and neither the broker nor
-  `aac-broker-run` prints a PSK, token or key.
+  `aac-broker-run` prints a PSK, token or key. An identity token is an
+  exception only at the moment it is minted: stdout of `aac-broker identity
+  mint` or `rotate` (which refuses a terminal), or one page view. It is not
+  stored, not logged, and not shown again.
 - **One item only.** `items.json` holds exactly one item. The broker denies at
   once, pushes and logs each of these:
   - any other item ID, or a search;
@@ -383,30 +386,61 @@ ID, `hex(SHA256(psk)[0..8])` (`Psk::id()`), so PSKs made outside the broker work
 as long as both sides hold the same 32 bytes.
 
 Secret release is off unless `BOOPIE_IDENTITIES_FILE` is set. When it is set,
-two more files are required. Neither is a copy of a secret value.
+`bws_token` is required even if the identities file is still empty, so the
+page can mint the first identity. The broker also loads a public channel
+key, named `identity-channel`, into the relay PSK list only. That key is
+SHA-256 of the UTF-8 string `boopie-identity-channel-v1`. It is not an
+identity secret, it is not written to `psks.json`, and it is not a requester.
+The relay implements Noise NNpsk2, which needs a shared key and has no
+static-key handshake. Identity clients open NNpsk2 with this public key,
+addressed only at the broker fingerprint pinned in the token, then present
+the token's secret inside that channel. A relay that already has the public
+key can read the channel. The pin stops the client from sending the token to
+any other fingerprint. `psks.json` must not use the name `identity-channel`.
 
 #### `BOOPIE_IDENTITIES_FILE`
 
-JSON, version 1. Each identity has a `name`, a `credential_hash` (SHA-256 of
-the 64-character pairing secret, lowercase hex), and `grants`. A grant names
-a secret and a permission: `always`, `approval`, or `never`. An omitted
+An absolute path to JSON, version 2. Each identity has a `name`, a
+`credential_hash` (SHA-256 of the 64-character token secret, lowercase hex),
+`created_unix`, optional `expires_unix`, `revoked`, and `grants`. A grant
+names a secret and a permission: `always`, `approval`, or `never`. An omitted
 permission is `approval`. `always` is standing access: anyone who holds that
-identity credential can take the named secret from any machine, with no phone
-prompt. The file stores hashes and grants only. A field carrying the pairing
-secret is rejected.
+token can take the named secret from any machine, with no phone prompt. The
+file stores hashes and grants only. The token is never written.
 
-The directory that holds this file does not have to be mode 0700. The file
-itself must be a regular file, owned by the broker, with no group or other
-permission.
+The token is `boopie_pat_<64 lowercase hex secret>_<64 lowercase hex broker fingerprint>`.
+The prefix is there so a secret scanner can find a leak. The client keeps
+the whole token in `BOOPIE_IDENTITY_FILE` (mode 0600) and sends only the
+secret half.
 
-#### `identity_psks.json`
+Mint, list, revoke and rotate from the broker host:
 
-In `CREDENTIALS_DIRECTORY`. A JSON object of identity name to the 64-character
-pairing secret. The Noise handshake needs that secret on both sides, the same
-way `psks.json` does, so a hash alone cannot complete it. Names must match
-`BOOPIE_IDENTITIES_FILE`. A name that is already in `psks.json` is refused at
-startup. The client token is the usual `<64 hex>_<broker fingerprint>` (129
-characters), mode 0600, in `BOOPIE_IDENTITY_FILE`.
+```sh
+aac-broker identity mint --name ci --grant API_TOKEN=approval --expires-days 30 > token
+aac-broker identity list
+aac-broker identity rotate --name ci > token
+aac-broker identity revoke --name ci
+```
+
+`mint` and `rotate` print the token once on stdout and refuse a terminal.
+Redirect stdout. The same actions are on the broker page. Revoke takes
+effect on the next request. Rotate keeps the grants and expiry, replaces
+the hash, and the previous token no longer matches. Every mint, revoke,
+rotate and use is an audit event, and the line never contains the token.
+
+An empty or missing file is allowed, so the first mint can create it. The
+file is replaced atomically and written mode 0600. Names follow the same
+rules as PSK names and must not collide with `psks.json` or
+`identity-channel`. An identity needs at least one grant.
+
+##### Moving off version 1
+
+Version 1 stored hashes of pairing secrets, and `identity_psks.json` held
+those secrets so the Noise handshake could use them. Those hashes cannot
+authenticate a minted token. Mint new tokens, point
+`BOOPIE_IDENTITIES_FILE` at a version 2 file, and delete
+`identity_psks.json`. The broker refuses to start while that file is still
+in `CREDENTIALS_DIRECTORY`, including when it is a symlink.
 
 #### `bws_token`
 
@@ -498,8 +532,9 @@ There is no pairing step on the broker: a requester holding a PSK from
 paired once a request from it decrypts (only then has the requester proved it
 holds the PSK; the handshake alone doesn't prove it). Every new pairing of a
 requester PSK is pushed (high) and audited with name and fingerprint. An
-identity credential is different: `boopie run --secret` derives a stable
-client key from that credential, so one credential is one fingerprint and
+identity credential is different: `boopie run --secret` opens the public
+identity channel and pins the broker fingerprint in the token, then derives
+a stable client key from the token secret, so one token is one fingerprint and
 one pairing row. The row is recorded, and it does not send a pairing push,
 because that name is already configured. A later fingerprint under the same
 identity name is recorded the same way, still without a push. The list keeps
@@ -540,6 +575,10 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 | `POST /windows/revoke` | `csrf`, `fp`, `item`. |
 | `POST /deny-list/add`, `/deny-list/remove` | `csrf`, `fp`. Adds or removes the fingerprint and the PSK name it proved. |
 | `POST /deny-list/remove-psk` | `csrf`, `psk`. Takes a PSK name alone off the deny-list. |
+| `POST /identities/mint` | `csrf`, `name`, `secret` (an environment name), `permission` (`always`, `approval` or `never`), optional `days` (1 to 3650). One grant. Redirects to a one-time token page. The token is not in the redirect. |
+| `POST /identities/revoke` | `csrf`, `name`. |
+| `POST /identities/rotate` | `csrf`, `name`. Same grants and expiry, new token. |
+| `GET /identities/token/<id>` | The token, once, for the approver who minted it. A later read does not include it. |
 
 - Every route but `/healthz` needs exactly one non-empty `X-Approver-Email`.
 - Only GET, HEAD and POST. Every POST needs `Origin:` equal to `AAC_BROKER_ORIGIN`
@@ -579,7 +618,9 @@ Each audit line has `ts` (UTC), `unix`, `event` and the event's fields: `start`,
 `stop`, `relay_up`, `relay_down`, `pairing`, `request`, `approve`, `deny`,
 `auto_release`, `release` (the SDK sent the item), `deny_sent`, `expire`,
 `window_open`, `window_revoke`, `window_end`, `deny_list_add`,
-`deny_list_remove`, `throttled`. Fingerprints are written as four 16-character
+`deny_list_remove`, `throttled`, `identity_mint`, `identity_revoke`,
+`identity_rotate`, `identity_use`. A line that contains an identity token is
+refused rather than written. Fingerprints are written as four 16-character
 groups joined by `:`, so the log holds no 64-hex run. No credential value, PSK,
 identity key, token or environment is ever logged, pushed or shown.
 
@@ -627,12 +668,18 @@ BOOPIE_IDENTITY_FILE=/run/user/token \
 
 `--secret NAME` asks central boopie for that one value. `NAME` becomes an
 environment variable on the command. The client's only credential is the
-identity pairing token. The client key is derived from that token, so each
-run of the same credential presents the same fingerprint. It sends that, the
-names, and a SHA-256 of the
-command line (arguments joined by NUL) over the same relay as `aac run`.
-Central boopie compares the credential hash, applies the grants, and only
-then fetches those names from the secret store. Bitwarden Secrets Manager
+identity token in `BOOPIE_IDENTITY_FILE`
+(`boopie_pat_<64 hex secret>_<broker fingerprint>`). The client refuses any
+broker fingerprint other than the one in the token, opens the public
+identity channel to that fingerprint, and presents the secret half inside
+the channel. The client key is derived from that secret, so each run of the
+same token presents the same fingerprint. It sends the secret, the names,
+and a SHA-256 of the command line (arguments joined by NUL). Central boopie
+hashes the secret and compares that to the stored hash. It does not accept
+the hash in place of the secret. It applies the grants, and only then
+fetches those names from the secret store. An unknown, revoked or expired
+token is refused and opens no approval window. A replayed nonce is refused.
+Bitwarden Secrets Manager
 is the current implementation of that role. `always` releases.
 `approval` pushes the page URL (`/g/{id}`) and waits. `never`, or a name
 with no grant, refuses the whole request and fetches nothing. The approval

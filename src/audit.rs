@@ -77,6 +77,9 @@ impl AuditFile {
         }
         let mut line = serde_json::to_string(&Value::Object(obj))
             .map_err(|_| "audit: cannot encode".to_string())?;
+        if contains_identity_token(&line) {
+            return Err("audit: refused a line that contains an identity token".into());
+        }
         line.push('\n');
 
         let mut inner = self
@@ -121,6 +124,25 @@ impl Inner {
         self.size = size;
         Ok(())
     }
+}
+
+/// True when the line contains `boopie_pat_` followed by 64 lowercase hex
+/// characters. A short name that merely starts with that prefix is allowed.
+fn contains_identity_token(line: &str) -> bool {
+    let prefix = "boopie_pat_";
+    let mut rest = line;
+    while let Some(at) = rest.find(prefix) {
+        let after = &rest[at + prefix.len()..];
+        let hex_len = after
+            .bytes()
+            .take_while(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            .count();
+        if hex_len >= 64 {
+            return true;
+        }
+        rest = &rest[at + prefix.len()..];
+    }
+    false
 }
 
 /// What to do with one refusal line.
@@ -315,6 +337,20 @@ mod tests {
         assert_eq!(lines[0]["event"], "request");
         assert_eq!(lines[0]["requester"], "mac");
         assert!(lines[1]["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
+        let token = format!("boopie_pat_{}", "ab".repeat(32));
+        assert!(
+            audit
+                .write("identity_mint", json!({"name": token}))
+                .is_err()
+        );
+        assert!(
+            !std::fs::read_to_string(dir.join(AUDIT_FILE))
+                .expect("reads")
+                .contains(&token)
+        );
+        audit
+            .write("identity_mint", json!({"name": "boopie_pat_x"}))
+            .expect("a short name is not a token");
     }
 
     #[test]

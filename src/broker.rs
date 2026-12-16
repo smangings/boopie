@@ -43,11 +43,15 @@ use tokio::time::{Duration, Instant};
 
 use crate::audit::{AuditFile, Throttle, Verdict};
 use crate::config::Settings;
+use crate::identities;
 use crate::persist::{DenyEntry, DenyList, DenyName, Observed, Pairings, ReplayCheck, ReplaySet};
 use crate::push::{Notifier, Priority, Push};
 use crate::secret_protocol;
 use crate::secrets::Item;
-use crate::util::{clean_text, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now};
+use crate::util::{
+    clean_text, ct_eq, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now,
+};
+use zeroize::Zeroizing;
 
 const MAX_REASON: usize = 200;
 const MAX_KEPT_REQUESTS: usize = 500;
@@ -82,6 +86,10 @@ impl From<&CredentialQuery> for QueryKey {
     fn from(q: &CredentialQuery) -> Self {
         match q {
             CredentialQuery::Domain(s) => QueryKey(0, s.clone()),
+            // A secret query contains the identity token. Keep a hash of it.
+            CredentialQuery::Id(s) if secret_protocol::is_secret_query(q) => {
+                QueryKey(1, secret_protocol::correlation_key(s))
+            }
             CredentialQuery::Id(s) => QueryKey(1, s.clone()),
             CredentialQuery::Search(s) => QueryKey(2, s.clone()),
         }
@@ -205,6 +213,12 @@ struct CsrfEntry {
     issued: Instant,
 }
 
+struct TokenReveal {
+    token: Zeroizing<String>,
+    email: String,
+    issued: Instant,
+}
+
 /// (fingerprint, PSK name, item).
 type WindowKey = (IdentityFingerprint, String, String);
 /// (fingerprint, refusal reason); `None` is the shared overflow key.
@@ -219,6 +233,7 @@ struct Inner {
     requests: HashMap<String, Arc<Request>>,
     windows: HashMap<WindowKey, Window>,
     csrf: HashMap<String, CsrfEntry>,
+    reveals: HashMap<String, TokenReveal>,
     throttle: Throttle<ThrottleKey>,
 }
 
@@ -384,6 +399,7 @@ impl Broker {
             requests: HashMap::new(),
             windows: HashMap::new(),
             csrf: HashMap::new(),
+            reveals: HashMap::new(),
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
         };
         Ok(Arc::new(Self {
@@ -426,6 +442,10 @@ impl Broker {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn fingerprint_hex(&self) -> &str {
+        &self.own_fp
     }
 
     pub fn page_url(&self, id: &str) -> String {
@@ -588,7 +608,7 @@ impl Broker {
             return;
         }
         let requester = seen.name.clone().unwrap_or_else(|| "(unknown)".into());
-        if self.is_identity(&requester) {
+        if self.is_identity(&requester) || requester == identities::CHANNEL_NAME {
             self.refuse_identity_item(&seen, &requester, &query, reply);
             return;
         }
@@ -1392,6 +1412,9 @@ impl Broker {
             inner
                 .csrf
                 .retain(|_, e| now.saturating_duration_since(e.issued) < csrf_ttl);
+            inner
+                .reveals
+                .retain(|_, e| now.saturating_duration_since(e.issued) < Duration::from_secs(300));
             inner.throttle.flush(now)
         };
         // Refusals left out of a flood that has since stopped.
@@ -1423,7 +1446,9 @@ impl Broker {
         query: &CredentialQuery,
         reply: Reply,
     ) {
-        let _ = self.confirm_pairing(&seen.fp, requester);
+        if requester != identities::CHANNEL_NAME {
+            let _ = self.confirm_pairing(&seen.fp, requester);
+        }
         let closed = {
             let mut inner = lock(&self.inner);
             inner.close_windows(|k| k.0 == seen.fp || k.1 == requester)
@@ -1451,23 +1476,13 @@ impl Broker {
             let _ = reply.send(deny_reply());
             return;
         }
-        let name = seen.name.clone().unwrap_or_default();
-        if crate::secrets::valid_name(&name) {
-            let renamed = self.confirm_pairing(&seen.fp, &name);
-            if renamed {
-                let closed = {
-                    let mut inner = lock(&self.inner);
-                    inner.close_windows(|k| k.0 == seen.fp)
-                };
-                self.audit_closed(&closed, "broker");
-                let _ = reply.send(deny_reply());
-                return;
-            }
+        // Only the public identity channel carries a token. A requester PSK
+        // that presents one is refused and opens no window.
+        if seen.name.as_deref() != Some(identities::CHANNEL_NAME) {
+            let _ = reply.send(deny_reply());
+            return;
         }
-        if lock(&self.inner)
-            .denied(&seen.fp, seen.name.as_deref())
-            .is_some()
-        {
+        if lock(&self.inner).denied(&seen.fp, None).is_some() {
             let _ = reply.send(deny_reply());
             return;
         }
@@ -1475,7 +1490,63 @@ impl Broker {
             let _ = reply.send(deny_reply());
             return;
         };
-        svc.handle(&name, &query, reply);
+        if let Ok(names) = svc.identity_names() {
+            self.set_identity_names(names);
+        }
+        let fp = seen.fp;
+        svc.handle(&query, reply, |identity| {
+            if self.psk_name_denied(&identity.name) {
+                return false;
+            }
+            let renamed = self.confirm_pairing(&fp, &identity.name);
+            if renamed {
+                let closed = {
+                    let mut inner = lock(&self.inner);
+                    inner.close_windows(|k| k.0 == fp)
+                };
+                self.audit_closed(&closed, "broker");
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Remember a token until the approver's next GET. It is not written down.
+    pub fn keep_identity_token(&self, email: &str, token: Zeroizing<String>) -> String {
+        let id = random_hex(16);
+        let mut inner = lock(&self.inner);
+        if inner.reveals.len() >= 32
+            && let Some(oldest) = inner
+                .reveals
+                .iter()
+                .min_by_key(|(_, reveal)| reveal.issued)
+                .map(|(id, _)| id.clone())
+        {
+            inner.reveals.remove(&oldest);
+        }
+        inner.reveals.insert(
+            id.clone(),
+            TokenReveal {
+                token,
+                email: email.to_owned(),
+                issued: Instant::now(),
+            },
+        );
+        id
+    }
+
+    /// One read. A different approver does not consume it.
+    pub fn take_identity_token(&self, id: &str, email: &str) -> Option<Zeroizing<String>> {
+        let mut inner = lock(&self.inner);
+        let reveal = inner.reveals.remove(id)?;
+        if !ct_eq(reveal.email.as_bytes(), email.as_bytes()) {
+            inner.reveals.insert(id.to_owned(), reveal);
+            return None;
+        }
+        if reveal.issued.elapsed() >= Duration::from_secs(300) {
+            return None;
+        }
+        Some(reveal.token)
     }
 
     /// Requests still waiting, for the shutdown log line.

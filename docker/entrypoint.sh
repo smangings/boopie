@@ -120,7 +120,9 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 		for name in items.json ntfy_token identity psks.json; do
 			install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"
 		done
-		# Optional. Present only when central boopie releases named secrets.
+		# Optional. identity_psks.json is a legacy raw secret: copying it lets
+		# the broker see it and refuse to start until an operator deletes it.
+		# bws_token is present only when named secrets are released.
 		for name in identity_psks.json bws_token; do
 			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then
 				install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"

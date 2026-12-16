@@ -140,8 +140,8 @@ fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let pairing = match run::read_pairing(Path::new(&path)) {
-            Ok(pairing) => pairing,
+        let token = match run::read_identity_token(Path::new(&path)) {
+            Ok(token) => token,
             Err(err) => {
                 eprintln!("boopie: {err}");
                 return ExitCode::FAILURE;
@@ -167,14 +167,14 @@ fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
         let proxy: Box<dyn ProxyClient> = Box::new(proxy);
         let line = aac_broker::secret_protocol::command_line(argv);
         let values =
-            match runtime.block_on(run::fetch_secrets(proxy, &pairing, &names, &digest, &line)) {
+            match runtime.block_on(run::fetch_secrets(proxy, &token, &names, &digest, &line)) {
                 Ok(values) => values,
                 Err(err) => {
                     eprintln!("boopie: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-        drop(pairing);
+        drop(token);
         child.secrets = values;
     }
     run::run_child(argv, &child)
