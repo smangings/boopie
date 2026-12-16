@@ -899,8 +899,14 @@ the target host in the URL is the service host from the trust file. boopie
 connects to that service's configured scheme and attaches the credential as
 *Credentials* describes, dropping any client copy of it.
 `X-HTTP-Method-Override`, `X-Original-URL`, and `X-Rewrite-URL` are dropped
-on the way in, and an upstream `Set-Cookie` is not forwarded. Redirects are
-not followed. Headers must finish within 10
+on the way in, and an upstream `Set-Cookie` is not forwarded. Headers that a
+proxy, CDN, or login gate uses to name the client, its host or scheme, or a
+signed-in user are also dropped: `Forwarded`, `Via`, every `X-Forwarded-*`,
+`X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+`X-Original-Host`, `X-Approver-Email`, `Remote-User`, and similar
+(`is_provenance` in `src/console/proxy.rs` has the list). boopie does not set
+them itself, so an upstream sees boopie's own address and no client claim.
+Redirects are not followed. Headers must finish within 10
 seconds and the body within 30. The upstream body is read with a running
 count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
@@ -982,7 +988,9 @@ audit log show it the same way. The credential is placed as
 
 The listener is the same plain-TCP one, with the same binding advice. A
 client can use `https://<proxy>/r/...` only when a TLS terminator sits in
-front of it and passes the request through unchanged.
+front of it and passes the request through unchanged. The `Forwarded` and
+`X-Forwarded-*` headers such a terminator adds are dropped like any client
+copy, as *Proxy* says; boopie does not pass them on to the service.
 
 ### Agent routes
 
