@@ -13,14 +13,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use aac_broker_server::server::body::{BoxBody, RequestBody};
+use aac_broker_server::server::body::{BoxBody, RequestBody, from_bytes};
 use aac_broker_server::server::error::BoxError;
 use aac_broker_server::server::request::extension::Extension;
 use aac_broker_server::types::Blob;
 use aac_broker_server::{ApprovalService, ApprovalServiceConfig, error, input, output};
 use bytes::Bytes;
-use http::{Request, Response};
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body::Body as HttpBody;
+use http_body_util::BodyExt;
 use serde::Deserialize;
 use tower::Service;
 use tower::util::BoxCloneService;
@@ -65,9 +66,39 @@ pub fn router(broker: Arc<Broker>) -> WebService {
         .build()
         .expect("all ApprovalService operations registered");
 
+    let routed = GrantRouter {
+        broker: Arc::clone(&broker),
+        next: BoxCloneService::new(service),
+    };
     WebService {
         broker,
-        inner: BoxCloneService::new(service),
+        inner: BoxCloneService::new(routed),
+    }
+}
+
+#[derive(Clone)]
+struct GrantRouter {
+    broker: Arc<Broker>,
+    next: BoxCloneService<Request<RequestBody>, Response<BoxBody>, Infallible>,
+}
+
+impl Service<Request<RequestBody>> for GrantRouter {
+    type Response = Response<BoxBody>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<BoxBody>, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.next.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<RequestBody>) -> Self::Future {
+        if grant_action(req.uri().path()).is_some() {
+            let broker = Arc::clone(&self.broker);
+            Box::pin(async move { Ok(handle_grant(broker, req).await) })
+        } else {
+            let mut next = self.next.clone();
+            Box::pin(async move { next.call(req).await })
+        }
     }
 }
 
@@ -615,8 +646,219 @@ denied from any fingerprint. Rotating the PSK is the real revoke.</p>\
         "<p class=\"muted\">PSKs issued: {}. Pairings come only from the pairing script.</p>",
         esc(&ov.psk_names.join(", "))
     );
+    if let Some(svc) = broker.secret_service() {
+        let open = svc.list_pending();
+        if !open.is_empty() {
+            b.push_str(
+                "<h2>Secret grants</h2><table><tr><th>Identity</th><th>Names</th><th></th></tr>",
+            );
+            for grant in open {
+                let _ = write!(
+                    b,
+                    "<tr><td>{}</td><td>{}</td><td><a href=\"/g/{id}\">Open</a></td></tr>",
+                    esc(&grant.identity),
+                    esc(&grant.names.join(", ")),
+                    id = esc(&grant.id),
+                );
+            }
+            b.push_str("</table>");
+        }
+    }
     let _ = write!(b, "<p class=\"muted\">Signed in as {}</p>", esc(email));
     page("aac approvals", &b)
+}
+
+#[derive(Clone, Copy)]
+enum GrantAction {
+    View,
+    Approve,
+    Deny,
+}
+
+fn grant_action(path: &str) -> Option<(&str, GrantAction)> {
+    let rest = path.strip_prefix("/g/")?;
+    if let Some(id) = rest.strip_suffix("/approve") {
+        return Some((id, GrantAction::Approve));
+    }
+    if let Some(id) = rest.strip_suffix("/deny") {
+        return Some((id, GrantAction::Deny));
+    }
+    if !rest.is_empty() && !rest.contains('/') {
+        return Some((rest, GrantAction::View));
+    }
+    None
+}
+
+fn grant_binding(id: &str) -> String {
+    format!("grant:{id}")
+}
+
+async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Response<BoxBody> {
+    let Some((id, action)) = grant_action(req.uri().path()) else {
+        return html(
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>Not found.</p>"),
+        );
+    };
+    let id = id.to_owned();
+    let method = req.method().clone();
+    let approver = req.extensions().get::<Approver>().cloned();
+    let Some(approver) = approver else {
+        return html(
+            StatusCode::FORBIDDEN,
+            page("Forbidden", "<p>No approver.</p>"),
+        );
+    };
+    let bytes = match req.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return html(
+                StatusCode::BAD_REQUEST,
+                page("Bad request", "<p>Bad request.</p>"),
+            );
+        }
+    };
+    if !valid_id(&id) {
+        return html(
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>Unknown grant.</p>"),
+        );
+    }
+    let Some(svc) = broker.secret_service() else {
+        return html(
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>Unknown grant.</p>"),
+        );
+    };
+    match action {
+        GrantAction::View => {
+            if method != Method::GET {
+                return html(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    page("Method", "<p>Method not allowed.</p>"),
+                );
+            }
+            match svc.view(&id) {
+                Some(view) => html(
+                    StatusCode::OK,
+                    render_grant(&broker, &view, &approver.email),
+                ),
+                None => html(
+                    StatusCode::NOT_FOUND,
+                    page("Not found", "<p>Unknown grant.</p>"),
+                ),
+            }
+        }
+        GrantAction::Approve | GrantAction::Deny => {
+            if method != Method::POST {
+                return html(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    page("Method", "<p>Method not allowed.</p>"),
+                );
+            }
+            if !approver.form_content_type {
+                return html(
+                    StatusCode::BAD_REQUEST,
+                    page("Bad request", "<p>Bad request.</p>"),
+                );
+            }
+            let Ok(form) = serde_urlencoded::from_bytes::<CsrfForm>(&bytes) else {
+                return html(
+                    StatusCode::BAD_REQUEST,
+                    page("Bad request", "<p>Bad request.</p>"),
+                );
+            };
+            if !broker.take_csrf(&form.csrf, &grant_binding(&id), &approver.email) {
+                return html(
+                    StatusCode::FORBIDDEN,
+                    page(
+                        "Forbidden",
+                        "<p>This form has expired or was already used. Reload the page.</p>",
+                    ),
+                );
+            }
+            let decision = if matches!(action, GrantAction::Approve) {
+                svc.approve(&id, &approver.email)
+            } else {
+                svc.deny(&id, &approver.email)
+            };
+            match decision {
+                crate::broker::Decision::NotFound => html(
+                    StatusCode::NOT_FOUND,
+                    page("Not found", "<p>Unknown grant.</p>"),
+                ),
+                crate::broker::Decision::Failed => html(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    page(
+                        "Error",
+                        "<p>Could not record the decision; nothing was released.</p>",
+                    ),
+                ),
+                _ => redirect(&format!("/g/{id}")),
+            }
+        }
+    }
+}
+
+fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &str) -> String {
+    let mut b = String::new();
+    let _ = write!(b, "<h1>Secret grant for {}</h1>", esc(&view.identity));
+    let digest = view
+        .command_sha256
+        .get(..16)
+        .unwrap_or(&view.command_sha256);
+    let _ = write!(
+        b,
+        "<table><tr><th>Identity</th><td>{}</td></tr>\
+<tr><th>Secrets</th><td>{}</td></tr>\
+<tr><th>Command</th><td><code>{}…</code></td></tr>\
+<tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
+        esc(&view.identity),
+        esc(&view.names.join(", ")),
+        esc(digest),
+        esc(&view.status),
+    );
+    if view.status == "pending" {
+        let binding = grant_binding(&view.id);
+        let _ = write!(
+            b,
+            "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
+<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
+<p class=\"muted\">{left} s left. One approval covers only these names and this command.</p>",
+            id = esc(&view.id),
+            csrf = csrf_input(broker, &binding, email),
+            csrf2 = csrf_input(broker, &binding, email),
+            left = view.secs_left,
+        );
+    }
+    let _ = write!(
+        b,
+        "<p><a href=\"/\">All requests</a> · signed in as {}</p>",
+        esc(email)
+    );
+    page("Secret grant", &b)
+}
+
+fn html(status: StatusCode, body: String) -> Response<BoxBody> {
+    match Response::builder()
+        .status(status)
+        .body(from_bytes(Bytes::from(body)))
+    {
+        Ok(resp) => resp,
+        Err(_) => Response::new(from_bytes(Bytes::from_static(b"Refused."))),
+    }
+}
+
+fn redirect(loc: &str) -> Response<BoxBody> {
+    let body = format!(
+        "<p>Redirecting to <a href=\"{loc}\">{loc}</a>.</p>",
+        loc = esc(loc)
+    );
+    let mut resp = html(StatusCode::SEE_OTHER, page("Redirect", &body));
+    if let Ok(value) = HeaderValue::from_str(loc) {
+        resp.headers_mut().insert(header::LOCATION, value);
+    }
+    resp
 }
 
 #[cfg(test)]

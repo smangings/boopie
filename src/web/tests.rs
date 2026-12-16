@@ -645,6 +645,32 @@ async fn index_lists_pairings_and_windows_and_their_forms_work() {
 }
 
 #[tokio::test]
+async fn secret_grant_routes_use_the_same_gate() {
+    let f = fixture();
+    let id = "0123456789abcdef0123456789abcdef";
+    let resp = send(&f, get(&format!("/g/{id}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_security_headers(&resp, "grant get");
+    let resp = send(
+        &f,
+        post(
+            &format!("/g/{id}/approve"),
+            Some(EMAIL),
+            None,
+            Some("same-origin"),
+            "csrf=x",
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_security_headers(&resp, "grant post");
+    let resp = send(&f, get(&format!("/g/{id}"), Some(EMAIL))).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert!(!page.contains("Secret grants"));
+}
+
+#[tokio::test]
 async fn page_escapes_requester_text() {
     let f = fixture();
     let _rx = ask(

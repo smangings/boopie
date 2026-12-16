@@ -1,36 +1,181 @@
-//! Admin console and credential-injecting proxy. See the README.
+//! Admin console and credential-injecting proxy, and `boopie run`.
+//! See the README.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
+use aac_broker::identities::valid_env_name;
+use aac_broker::run::{self, ChildEnv};
+use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (started by systemd)
-       boopie --version";
+       boopie run [--secret NAME]... -- <command> [args]
+       boopie --version
+
+run with no --secret starts the command with a session token and
+HTTP_PROXY / http_proxy pointed at the proxy. The command does not receive
+service credentials.
+
+--secret NAME asks central boopie for that one value. NAME is the environment
+variable set on the command. The value is not written to disk.
+";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [] => serve(),
-        ["--version"] => {
+    let mut args = std::env::args_os();
+    let _argv0 = args.next();
+    let Some(first) = args.next() else {
+        return serve();
+    };
+    match first.to_str() {
+        Some("--version") => {
+            if args.next().is_some() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
             println!("boopie {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("run") => run_cmd(args),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let args: Vec<OsString> = args.collect();
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(flag) = args[i].to_str() else {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        };
+        if flag == "--" {
+            i += 1;
+            break;
+        }
+        if flag == "--secret" {
+            i += 1;
+            let Some(name) = args.get(i).and_then(|s| s.to_str()) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            if !valid_env_name(name) || names.iter().any(|n: &String| n == name) {
+                eprintln!("boopie: --secret needs a distinct environment variable name");
+                return ExitCode::from(2);
+            }
+            names.push(name.to_owned());
+            i += 1;
+            continue;
+        }
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let saw_dd = args[..i].last().is_some_and(|a| a == "--");
+    if !saw_dd || i >= args.len() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let argv = &args[i..];
+    let digest = match run::command_line_digest(argv) {
+        Ok(digest) => digest,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut child = ChildEnv {
+        proxy: None,
+        session: None,
+        secrets: Vec::new(),
+    };
+    let proxy_url = std::env::var(run::proxy_url_var())
+        .ok()
+        .filter(|s| !s.is_empty());
+    let session_path = std::env::var(run::session_file_var())
+        .ok()
+        .filter(|s| !s.is_empty());
+    match (&proxy_url, &session_path) {
+        (Some(url), Some(path)) => {
+            if let Err(err) = run::check_proxy_url(url) {
+                eprintln!("boopie: {err}");
+                return ExitCode::from(2);
+            }
+            let session = match run::read_session(Path::new(path)) {
+                Ok(session) => session,
+                Err(err) => {
+                    eprintln!("boopie: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            child.proxy = Some(url.clone());
+            child.session = Some(session);
+        }
+        (None, None) if !names.is_empty() => {}
+        _ => {
+            eprintln!(
+                "boopie: set {} and {}",
+                run::proxy_url_var(),
+                run::session_file_var()
+            );
+            return ExitCode::from(2);
+        }
+    }
+
+    if !names.is_empty() {
+        let path = match std::env::var(run::identity_file_var()) {
+            Ok(path) if !path.is_empty() => path,
+            _ => {
+                eprintln!("boopie: {} is not set", run::identity_file_var());
+                return ExitCode::from(2);
+            }
+        };
+        let pairing = match run::read_pairing(Path::new(&path)) {
+            Ok(pairing) => pairing,
+            Err(err) => {
+                eprintln!("boopie: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let proxy = match run::proxy_from_env() {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                eprintln!("boopie: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                eprintln!("boopie: cannot start the runtime ({})", err.kind());
+                return ExitCode::FAILURE;
+            }
+        };
+        let proxy: Box<dyn ProxyClient> = Box::new(proxy);
+        let values = match runtime.block_on(run::fetch_secrets(proxy, &pairing, &names, &digest)) {
+            Ok(values) => values,
+            Err(err) => {
+                eprintln!("boopie: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        drop(pairing);
+        child.secrets = values;
+    }
+    run::run_child(argv, &child)
 }
 
 fn serve() -> ExitCode {

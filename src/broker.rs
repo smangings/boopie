@@ -45,6 +45,7 @@ use crate::audit::{AuditFile, Throttle, Verdict};
 use crate::config::Settings;
 use crate::persist::{DenyEntry, DenyList, DenyName, Observed, Pairings, ReplayCheck, ReplaySet};
 use crate::push::{Notifier, Priority, Push};
+use crate::secret_protocol;
 use crate::secrets::Item;
 use crate::util::{clean_text, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now};
 
@@ -259,6 +260,7 @@ pub struct Broker {
     push: Arc<dyn Notifier>,
     relay_up: AtomicBool,
     inner: Mutex<Inner>,
+    secrets: Mutex<Option<Arc<crate::secret_grant::SecretService>>>,
     /// Exclusive `flock` on `broker.lock`. The file stays open so the lock
     /// lasts until this broker is dropped. Nothing else reads it.
     #[allow(dead_code)]
@@ -390,8 +392,17 @@ impl Broker {
             push,
             relay_up: AtomicBool::new(false),
             inner: Mutex::new(inner),
+            secrets: Mutex::new(None),
             state_lock,
         }))
+    }
+
+    pub fn set_secret_service(&self, svc: Arc<crate::secret_grant::SecretService>) {
+        *lock(&self.secrets) = Some(svc);
+    }
+
+    pub fn secret_service(&self) -> Option<Arc<crate::secret_grant::SecretService>> {
+        lock(&self.secrets).clone()
     }
 
     pub fn settings(&self) -> &Settings {
@@ -553,6 +564,10 @@ impl Broker {
             });
             return;
         };
+        if secret_protocol::is_secret_query(&query) {
+            self.on_secret(&seen, query, reply);
+            return;
+        }
         let requester = seen.name.clone().unwrap_or_else(|| "(unknown)".into());
         let renamed = self.confirm_pairing(&fp, &requester);
 
@@ -1367,6 +1382,29 @@ impl Broker {
                 json!({"requester": requester, "fingerprint": fp_grouped(&fp), "item_id": item}),
             );
         }
+        if let Some(svc) = self.secret_service() {
+            svc.expire();
+        }
+    }
+
+    fn on_secret(&self, seen: &Seen, query: CredentialQuery, reply: Reply) {
+        if !matches!(seen.replay, ReplayCheck::Fresh) {
+            let _ = reply.send(deny_reply());
+            return;
+        }
+        if lock(&self.inner)
+            .denied(&seen.fp, seen.name.as_deref())
+            .is_some()
+        {
+            let _ = reply.send(deny_reply());
+            return;
+        }
+        let Some(svc) = self.secret_service() else {
+            let _ = reply.send(deny_reply());
+            return;
+        };
+        let name = seen.name.clone().unwrap_or_default();
+        svc.handle(&name, &query, reply);
     }
 
     /// Requests still waiting, for the shutdown log line.
