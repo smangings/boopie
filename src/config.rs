@@ -61,7 +61,7 @@ pub fn check_origin(origin: &str) -> Result<(), String> {
 }
 
 /// `https://host[:port]` with an optional path, no trailing slash.
-fn check_ntfy_server(url: &str) -> Result<(), String> {
+pub(crate) fn check_ntfy_server(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or("must start with https://")?;
@@ -80,7 +80,7 @@ fn check_ntfy_server(url: &str) -> Result<(), String> {
 }
 
 /// ntfy's own rule for topic names.
-fn check_ntfy_topic(topic: &str) -> Result<(), String> {
+pub(crate) fn check_ntfy_topic(topic: &str) -> Result<(), String> {
     if topic.len() > 64
         || !topic
             .bytes()

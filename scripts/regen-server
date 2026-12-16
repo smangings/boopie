@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Regenerate crates/aac-broker-server from model/approval.smithy and refresh
-# Cargo.lock. Requires Smithy CLI 1.74.1 and rustfmt on PATH.
+# Regenerate crates/aac-broker-server and crates/boopie-console-server from
+# model/*.smithy and refresh Cargo.lock. Requires Smithy CLI 1.74.1 and
+# rustfmt on PATH.
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
@@ -18,64 +19,81 @@ command -v rustfmt >/dev/null 2>&1 || {
 
 smithy build
 
-generated="build/smithy/server/rust-server-codegen"
-if [ ! -f "$generated/Cargo.toml" ]; then
-    echo "regen-server: expected generated crate at $generated" >&2
-    exit 1
-fi
+install_generated() {
+    local projection="$1"
+    local dest="$2"
+    local generated="build/smithy/${projection}/rust-server-codegen"
+    if [ ! -f "$generated/Cargo.toml" ]; then
+        echo "regen-server: expected generated crate at $generated" >&2
+        exit 1
+    fi
 
-rm -rf crates/aac-broker-server
-mkdir -p crates
-cp -R "$generated" crates/aac-broker-server
+    rm -rf "$dest"
+    mkdir -p crates
+    cp -R "$generated" "$dest"
 
-manifest="crates/aac-broker-server/Cargo.toml"
+    local manifest="$dest/Cargo.toml"
 
-# Set publish = false and allow clippy lints in the generated crate so
-# `cargo clippy --all-targets -- -D warnings` from the workspace root lints
-# aac-broker strictly without failing on generated code under newer clippy.
-if grep -q '^publish[[:space:]]*=' "$manifest"; then
-    sed -i 's/^publish[[:space:]]*=.*/publish = false/' "$manifest"
-else
-    awk '
-        BEGIN { inserted = 0 }
-        { print }
-        /^\[package\]$/ && !inserted { print "publish = false"; inserted = 1 }
-    ' "$manifest" > "$manifest.tmp"
-    mv "$manifest.tmp" "$manifest"
-fi
+    # Set publish = false and allow clippy lints in the generated crate so
+    # `cargo clippy --all-targets -- -D warnings` from the workspace root lints
+    # aac-broker strictly without failing on generated code under newer clippy.
+    if grep -q '^publish[[:space:]]*=' "$manifest"; then
+        sed -i 's/^publish[[:space:]]*=.*/publish = false/' "$manifest"
+    else
+        awk '
+            BEGIN { inserted = 0 }
+            { print }
+            /^\[package\]$/ && !inserted { print "publish = false"; inserted = 1 }
+        ' "$manifest" > "$manifest.tmp"
+        mv "$manifest.tmp" "$manifest"
+    fi
 
-if ! grep -q '^\[lints\.clippy\]$' "$manifest"; then
-    printf '\n[lints.clippy]\nall = "allow"\n' >> "$manifest"
-fi
+    # Generated manifests end with blank lines and no clippy table. The
+    # committed crates have one blank line, the allow, then two trailing
+    # blank lines, so an unchanged model regenerates as a no-op.
+    if ! grep -q '^\[lints\.clippy\]$' "$manifest"; then
+        awk '
+            { lines[++n] = $0 }
+            END {
+                while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+                for (i = 1; i <= n; i++) print lines[i]
+            }
+        ' "$manifest" > "$manifest.tmp"
+        printf '\n[lints.clippy]\nall = "allow"\n\n\n' >> "$manifest.tmp"
+        mv "$manifest.tmp" "$manifest"
+    fi
 
-# Verify invariants on the generated manifest and root manifest.
+    if ! grep -q '^\[dependencies\.aws-smithy-http-server\]$' "$manifest"; then
+        echo "regen-server: $manifest does not depend on aws-smithy-http-server" >&2
+        exit 1
+    fi
+
+    if grep -q 'aws-smithy-legacy-http-server' "$manifest"; then
+        echo "regen-server: $manifest depends on aws-smithy-legacy-http-server" >&2
+        exit 1
+    fi
+
+    if grep -Eq '^\[workspace\]' "$manifest"; then
+        echo "regen-server: $manifest must not contain a [workspace] table" >&2
+        exit 1
+    fi
+
+    if awk '
+        /^\[features\]/ { in_features = 1; next }
+        /^\[/ { in_features = 0 }
+        in_features && /^default[[:space:]]*=/ && /aws-lambda/ { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' "$manifest"; then
+        echo "regen-server: $manifest enables aws-lambda by default" >&2
+        exit 1
+    fi
+}
+
+install_generated server crates/aac-broker-server
+install_generated console crates/boopie-console-server
+
 if ! grep -Eq '^rust-version[[:space:]]*=[[:space:]]*"1\.94\.1"$' Cargo.toml; then
     echo "regen-server: expected package.rust-version = \"1.94.1\" in Cargo.toml" >&2
-    exit 1
-fi
-
-if ! grep -q '^\[dependencies\.aws-smithy-http-server\]$' "$manifest"; then
-    echo "regen-server: manifest does not depend on aws-smithy-http-server" >&2
-    exit 1
-fi
-
-if grep -q 'aws-smithy-legacy-http-server' "$manifest"; then
-    echo "regen-server: manifest depends on aws-smithy-legacy-http-server" >&2
-    exit 1
-fi
-
-if grep -Eq '^\[workspace\]' "$manifest"; then
-    echo "regen-server: manifest must not contain a [workspace] table" >&2
-    exit 1
-fi
-
-if awk '
-    /^\[features\]/ { in_features = 1; next }
-    /^\[/ { in_features = 0 }
-    in_features && /^default[[:space:]]*=/ && /aws-lambda/ { found = 1 }
-    END { exit(found ? 0 : 1) }
-' "$manifest"; then
-    echo "regen-server: manifest enables aws-lambda by default" >&2
     exit 1
 fi
 

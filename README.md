@@ -12,8 +12,10 @@ without holding credentials.
   access stays fine-grained and the secret stays on the host.
 
 Secret-backed commands and MCP hosting are the direction. This repository
-today is the approval broker for
-[Bitwarden Agent Access](https://github.com/bitwarden/agent-access).
+today is two programs: the approval broker for
+[Bitwarden Agent Access](https://github.com/bitwarden/agent-access), and the
+`boopie` management console (sessions, a trust model, and a proxy that
+attaches credentials). The console is described under *Management console*.
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
@@ -28,10 +30,11 @@ This repository holds:
 
 | Path | What |
 |---|---|
-| `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page (MIT; Rust `>= 1.94.1`, on `ap-client` 0.11.0 and `smithy-rs`) |
-| `model/approval.smithy`, `smithy-build.json` | Smithy model and codegen config for the approval HTTP service |
-| `crates/aac-broker-server/` | Committed `smithy-rs` generated server SDK crate (`Apache-2.0`) |
-| `scripts/regen-server` | Regenerates `crates/aac-broker-server/` with Smithy CLI 1.74.1 and refreshes `Cargo.lock` |
+| `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page, and `boopie`, the management console and injecting proxy (MIT; Rust `>= 1.94.1`, on `ap-client` 0.11.0 and `smithy-rs`) |
+| `model/approval.smithy`, `model/console.smithy`, `smithy-build.json` | Smithy models and codegen config. The console is a second service so it can have its own `/` and `/healthz`. |
+| `crates/aac-broker-server/`, `crates/boopie-console-server/` | Committed `smithy-rs` generated server SDK crates (`Apache-2.0`) |
+| `scripts/regen-server` | Regenerates both crates with Smithy CLI 1.74.1 and refreshes `Cargo.lock` |
+| `examples/trust.json` | A documented trust-model example for `boopie`. The host and token name are fake. |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
@@ -45,7 +48,9 @@ Bitwarden's `ap-proxy` from the agent-access repository.
 
 ## Security model
 
-What it is built to prevent:
+This section is the approval broker. The management console is further down.
+
+What the broker is built to prevent:
 
 - **Only your login session can approve.**
   - The page is served on a unix socket. The broker opens no TCP port, so the
@@ -95,13 +100,14 @@ VPN such as Tailscale.
 ```sh
 cargo test --locked
 cargo clippy --all-targets -- -D warnings
-cargo build --release --locked      # target/release/aac-broker
+cargo build --release --locked      # target/release/aac-broker and target/release/boopie
 ```
 
 The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
 check phase can run them directly. Smithy CLI 1.74.1 is needed only when
-regenerating `crates/aac-broker-server/` after changing `model/approval.smithy`
-or `smithy-build.json`:
+regenerating `crates/aac-broker-server/` and `crates/boopie-console-server/`
+after changing `model/approval.smithy`, `model/console.smithy`, or
+`smithy-build.json`:
 
 ```sh
 scripts/regen-server
@@ -543,6 +549,207 @@ then the log still holds the last 18 days or so, and every one of those requests
 is pushed at high priority. A requester that mints a new fingerprint for each
 request also writes one `pairing` line per fingerprint, which is not throttled;
 how fast that goes depends on how fast the relay delivers handshakes.
+
+## Management console
+
+`boopie` is the second binary in this crate. An agent calls a service through
+it. The proxy checks that the session may use that service, attaches the
+credential from a file, and forwards the request. The agent does not receive
+the credential.
+
+The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
+(Apache-2.0): a vault of services, a session that picks services from one
+vault, and permissions of always, needs approval, or never. Those three words
+are the `Permission` type in `src/permission.rs`. The code is not
+taken from that project. Three differences matter:
+
+- **Fail closed.** Every service names a permission. A host that is not a
+  service in the session's vault is not forwarded.
+- **Session grants.** The admin page can grant a permission to one session,
+  for a whole service or one tool. A block rule still denies. An approval
+  rule still holds the request even when the grant says always. A grant of
+  never still denies. An allow rule can skip the service's own approval, but
+  not a grant of approval or never, and not a block or a spent rate limit.
+- **No TLS interception and no tunnel.** The agent sends
+  `http://<service-host>/<path>` to the proxy. `CONNECT` and `https://`
+  targets are refused. boopie dials the scheme configured for that service,
+  which may be `https`.
+
+### Trust model
+
+`BOOPIE_CONFIG` is the path to a JSON file. There is no built-in path.
+`examples/trust.json` is a complete example with a fake host.
+
+A vault is a box of services. A service is one host, a scheme (`http` or
+`https`), one credential file, and a permission. Tools narrow that by method
+and a path glob (`*` matches across slashes). If a service has tools and none
+match, the configured permission is never, unless an allow rule matches.
+Rules on a service are checked in this order:
+
+1. The session is open, the vault has the host, and the session lists the service.
+2. A block rule denies. A grant cannot override it.
+3. A session grant of never denies.
+4. A matching rate limit that is already spent denies, before anyone is asked.
+   The counter is the vault's, one per rule, shared by every session. A window
+   is 60, 3600, or 86400 seconds.
+5. A session grant of approval holds the request.
+6. An approval rule holds it, even when a grant says always.
+7. An allow rule forwards, even when the service permission is approval.
+8. Otherwise the effective permission decides: never denies, approval holds,
+   always forwards.
+
+Approval waits up to 3 minutes, then the request is not sent. A person
+approving does not ask again for that same call. Block, never, and the rate
+limit are checked again before it is sent.
+
+One session belongs to one vault and lists services from that vault. Creating
+one requires at least one service. The token is 32 random bytes, shown once
+as 64 hex characters, and only its SHA-256 is stored. It is kept in memory
+for the person who created it, for 5 minutes, and the create form redirects
+to the page that shows it so a refresh does not create another session.
+Ending a session is final. Moving the end time (1 to 2160 hours) reopens a
+session that only expired. At most 200 sessions are stored. Closed sessions
+are removed after 7 days. A damaged or inconsistent `sessions.json` stops
+startup.
+
+### Proxy
+
+`BOOPIE_PROXY_BIND` must be a specific `ip:port`. `0.0.0.0` and `::` are
+refused, and there is no default address. The proxy is plain TCP: the
+connection to the agent is not TLS. Bind it to loopback, or to a WireGuard
+or Tailscale address. Do not put it on a bare LAN. Anyone who can open a
+TCP connection can present a session token.
+
+The agent sends an absolute-form request and exactly one of:
+
+- `Proxy-Authorization: Bearer <64 hex characters>`
+- `X-Boopie-Session: <64 hex characters>`
+
+```sh
+curl -x http://127.0.0.1:10255 \
+  -H "Proxy-Authorization: Bearer $TOKEN" \
+  http://api.example.com/v1/items
+```
+
+`127.0.0.1:10255` is an example, not a default. The `Host` header is ignored;
+the target host in the URL is the service host from the trust file. boopie
+connects to that service's configured scheme and replaces any client copy of
+the credential header. `X-HTTP-Method-Override`, `X-Original-URL`, and
+`X-Rewrite-URL` are dropped on the way in, and an upstream `Set-Cookie` is
+not forwarded. Redirects are not followed. Headers must finish within 10
+seconds and the body within 30. The upstream body is read with a running
+count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
+after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
+when it contains `%2f` or `%5c`. The request is not sent unless the path the
+URL parser will request is the path the policy saw. Query strings are
+forwarded. The approval page and the push show the query, the body length,
+and the SHA-256 of the body. The audit log does not record the query.
+
+| Response | When |
+|---|---|
+| 407 | No token, or a token that does not match a session |
+| 403 | Policy denied the request, or approval was denied or timed out |
+| 408 | The headers did not finish within 10 seconds, or the body within 30 |
+| 429 | A rate limit is already spent (`Retry-After` is set) |
+| 502 | The credential file cannot be read, the upstream failed, or its body passed 1 MiB. The body does not include the upstream URL |
+| 503 | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
+
+### Admin page
+
+The routes are `ConsoleService` in `model/console.smithy`, generated into
+`crates/boopie-console-server`. A second service, rather than more operations
+on the phone page: both binaries serve `GET /` and `GET /healthz`, and one
+Smithy service cannot bind two operations to the same method and URI. The new
+session form is `GET /session/new`. It is not `/sessions/new`, because this
+smithy-rs router ranks paths by segment count and would let `GET /sessions/{id}`
+take that URL.
+
+Every response goes through `src/gate.rs`, the same checks as the phone page:
+`X-Approver-Email`, an exact `Origin`, `Sec-Fetch-Site: same-origin`, a
+single-use CSRF token on each form, and on every response the security headers
+and CSP. Request bodies are limited to 16 KiB and must arrive within 30
+seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
+listener of its own. There is no script. Pages: an overview, the list of agent
+sessions, a new session, a session (services, grants, end time, end session),
+the one-time token, and an approval. `GET /healthz` needs no approver. It says
+`proxy: yes` or `proxy: no`.
+
+Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
+a credential file named `ntfy_token`. A new approval is pushed at high
+priority with a link to its page. The text names the session, method, host,
+path, query, service, body length, and the SHA-256 of the body. It does not
+include the credential.
+
+### Files and environment
+
+Credential files are the names in the trust file, plus `ntfy_token` when ntfy
+is on. They are separate from the broker's item, identity, and PSK files. A
+name is a file name, not a path. The file must not be readable by group or
+other, and holds 1 to 4096 bytes of visible ASCII. It is read again on each
+request, then dropped.
+
+| Variable | |
+|---|---|
+| `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
+| `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
+| `BOOPIE_CONFIG` | Path to the trust JSON |
+| `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json` and `audit.log` |
+| `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
+| `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
+| `LISTEN_FDS` | `1`, the admin unix socket from systemd |
+
+Audit events include session create, grant, revoke, service changes, expiry,
+end, approve, deny, approval timeout, approval request, proxy forward, and
+proxy deny. Proxy denials are at most one line per key per minute. A token
+or a credential value is not written.
+
+```ini
+# boopie.socket
+[Socket]
+ListenStream=/run/boopie/web.sock
+SocketUser=boopie
+SocketGroup=caddy
+SocketMode=0660
+DirectoryMode=0755
+
+[Install]
+WantedBy=sockets.target
+```
+
+```ini
+# boopie.service
+[Unit]
+Requires=boopie.socket
+After=boopie.socket network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/boopie
+Environment=BOOPIE_ORIGIN=https://boopie.example.com
+Environment=BOOPIE_PROXY_BIND=127.0.0.1:10255
+Environment=BOOPIE_CONFIG=/etc/boopie/trust.json
+User=boopie
+Group=boopie
+Restart=on-failure
+LoadCredential=example-api.token:/var/lib/boopie-secrets/example-api.token
+StateDirectory=boopie
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`BOOPIE_PROXY_BIND=127.0.0.1:10255` is documentation. The binary has no
+default bind address. Serve the unix socket at `BOOPIE_ORIGIN` behind a login
+gate that injects `X-Approver-Email` and strips any copy a client sends.
+Point agents at the proxy on loopback, WireGuard, or Tailscale. The proxy is
+plain TCP, so a bare LAN is not a place for it. Keep both off the public
+internet.
 
 ## License
 

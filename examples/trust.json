@@ -1,0 +1,49 @@
+{
+  "vaults": [
+    {
+      "name": "agents",
+      "services": [
+        {
+          "name": "example-api",
+          "host": "api.example.com",
+          "scheme": "https",
+          "credential": {
+            "header": "authorization",
+            "prefix": "Bearer ",
+            "value_file": "example-api.token"
+          },
+          "permission": "approval",
+          "tools": [
+            {
+              "name": "read",
+              "methods": ["GET", "HEAD"],
+              "path": "/v1/*",
+              "permission": "always"
+            },
+            {
+              "name": "write",
+              "methods": ["POST", "PUT", "PATCH", "DELETE"],
+              "path": "/v1/*",
+              "permission": "approval"
+            }
+          ],
+          "rules": [
+            {
+              "name": "no-admin",
+              "path": "/admin/*",
+              "action": "block"
+            },
+            {
+              "name": "writes-per-minute",
+              "methods": ["POST"],
+              "path": "/v1/*",
+              "action": "rate_limit",
+              "max_requests": 30,
+              "window_secs": 60
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
