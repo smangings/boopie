@@ -236,10 +236,15 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     )?;
     let identity_count = identities.as_ref().map(|ids| ids.len()).unwrap_or(0);
     if let Some(identities) = identities {
+        broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
         let token = BwsSource::read_token(&creds.join("bws_token"))?;
         let source = BwsSource::from_env(token)?;
         let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
         let svc = SecretService::open(&state, identities, source, notifier, &origin)?;
+        let weak = Arc::downgrade(&broker);
+        svc.set_deny_check(Arc::new(move |name| {
+            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
+        }));
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,

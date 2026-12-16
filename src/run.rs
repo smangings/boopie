@@ -120,6 +120,7 @@ pub async fn fetch_secrets(
     pairing: &Pairing,
     names: &[String],
     cmd: &str,
+    line: &str,
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let psk = Psk::from_hex(&pairing.psk_hex)
         .map_err(|_| "identity credential is not a pairing secret".to_string())?;
@@ -157,6 +158,7 @@ pub async fn fetch_secrets(
         cmd: cmd.to_owned(),
         nonce: random_hex(16),
         id_hash: pairing.hash.clone(),
+        line: line.to_owned(),
     };
     let encoded = secret_protocol::encode(&query)
         .map_err(|_| "cannot build the secret request".to_string())?;

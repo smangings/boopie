@@ -25,7 +25,7 @@
 //! and PSK names, so a deny-listed requester can't come back under a new
 //! fingerprint without a new PSK.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -261,6 +261,9 @@ pub struct Broker {
     relay_up: AtomicBool,
     inner: Mutex<Inner>,
     secrets: Mutex<Option<Arc<crate::secret_grant::SecretService>>>,
+    /// PSK names that authenticate `boopie run --secret`. They are not
+    /// requesters for the broker item.
+    identity_names: Mutex<HashSet<String>>,
     /// Exclusive `flock` on `broker.lock`. The file stays open so the lock
     /// lasts until this broker is dropped. Nothing else reads it.
     #[allow(dead_code)]
@@ -393,6 +396,7 @@ impl Broker {
             relay_up: AtomicBool::new(false),
             inner: Mutex::new(inner),
             secrets: Mutex::new(None),
+            identity_names: Mutex::new(HashSet::new()),
             state_lock,
         }))
     }
@@ -403,6 +407,21 @@ impl Broker {
 
     pub fn secret_service(&self) -> Option<Arc<crate::secret_grant::SecretService>> {
         lock(&self.secrets).clone()
+    }
+
+    /// Names whose pairing key is an identity credential, not a requester PSK.
+    pub fn set_identity_names(&self, names: impl IntoIterator<Item = String>) {
+        *lock(&self.identity_names) = names.into_iter().collect();
+    }
+
+    fn is_identity(&self, name: &str) -> bool {
+        !name.is_empty() && lock(&self.identity_names).contains(name)
+    }
+
+    /// True when this PSK name is on the deny-list. Used when a secret grant
+    /// is released, which can be long after the request was parked.
+    pub fn psk_name_denied(&self, name: &str) -> bool {
+        lock(&self.inner).deny.contains_psk(name)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -569,6 +588,10 @@ impl Broker {
             return;
         }
         let requester = seen.name.clone().unwrap_or_else(|| "(unknown)".into());
+        if self.is_identity(&requester) {
+            self.refuse_identity_item(&seen, &requester, &query, reply);
+            return;
+        }
         let renamed = self.confirm_pairing(&fp, &requester);
 
         let replay = match seen.replay {
@@ -1387,10 +1410,55 @@ impl Broker {
         }
     }
 
+    /// An identity credential can ask for a named secret. It cannot ask for
+    /// the broker item, and it cannot open an approval window for that item.
+    fn refuse_identity_item(
+        &self,
+        seen: &Seen,
+        requester: &str,
+        query: &CredentialQuery,
+        reply: Reply,
+    ) {
+        let _ = self.confirm_pairing(&seen.fp, requester);
+        let closed = {
+            let mut inner = lock(&self.inner);
+            inner.close_windows(|k| k.0 == seen.fp || k.1 == requester)
+        };
+        self.audit_closed(&closed, "broker");
+        let (item, reason) = match parse_query(query, &self.item.id) {
+            Ok(reason) => (self.item.id.clone(), reason),
+            Err(r) => (r.item, r.reason),
+        };
+        self.refuse(
+            seen,
+            requester,
+            Refusal {
+                why: "an identity credential cannot request the broker item",
+                item,
+                reason,
+            },
+            reply,
+            true,
+        );
+    }
+
     fn on_secret(&self, seen: &Seen, query: CredentialQuery, reply: Reply) {
         if !matches!(seen.replay, ReplayCheck::Fresh) {
             let _ = reply.send(deny_reply());
             return;
+        }
+        let name = seen.name.clone().unwrap_or_default();
+        if crate::secrets::valid_name(&name) {
+            let renamed = self.confirm_pairing(&seen.fp, &name);
+            if renamed {
+                let closed = {
+                    let mut inner = lock(&self.inner);
+                    inner.close_windows(|k| k.0 == seen.fp)
+                };
+                self.audit_closed(&closed, "broker");
+                let _ = reply.send(deny_reply());
+                return;
+            }
         }
         if lock(&self.inner)
             .denied(&seen.fp, seen.name.as_deref())
@@ -1403,7 +1471,6 @@ impl Broker {
             let _ = reply.send(deny_reply());
             return;
         };
-        let name = seen.name.clone().unwrap_or_default();
         svc.handle(&name, &query, reply);
     }
 

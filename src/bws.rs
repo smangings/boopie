@@ -1,10 +1,13 @@
-//! Fetch one secret from Bitwarden Secrets Manager with the `bws` CLI.
+//! Current secret store: Bitwarden Secrets Manager, through the `bws` CLI.
 //!
-//! The access token is placed in the child environment and nowhere else: not
-//! in an argument, a log line, a grant file, or the value returned to the
-//! client. Other secrets the CLI prints are dropped before this returns.
+//! This is one implementation of the secret-store role. The access token is
+//! placed in the child environment and nowhere else: not in an argument, a
+//! log line, a grant file, or the value returned to the client. Other secrets
+//! the CLI prints are dropped before this returns.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,7 +21,10 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 pub trait SecretSource: Send + Sync {
-    fn fetch(&self, name: &str) -> Result<Zeroizing<String>, String>;
+    fn fetch<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>>;
 }
 
 pub struct BwsSource {
@@ -129,9 +135,18 @@ fn valid_project(id: &str) -> bool {
 }
 
 impl SecretSource for BwsSource {
-    fn fetch(&self, name: &str) -> Result<Zeroizing<String>, String> {
+    fn fetch<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>> {
+        Box::pin(async move { self.fetch_async(name).await })
+    }
+}
+
+impl BwsSource {
+    async fn fetch_async(&self, name: &str) -> Result<Zeroizing<String>, String> {
         if !valid_env_name(name) {
-            return Err("bws: secret name is not an environment variable name".into());
+            return Err("secret store: name is not an environment variable name".into());
         }
         let mut cmd = Command::new(&self.bin);
         cmd.arg("secret").arg("list");
@@ -152,18 +167,18 @@ impl SecretSource for BwsSource {
             .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("bws: cannot start ({})", e.kind()))?;
+            .map_err(|e| format!("secret store: cannot start ({})", e.kind()))?;
         let mut stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "bws: no output".to_string())?;
+            .ok_or_else(|| "secret store: no output".to_string())?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
-            .name("bws-read".into())
+            .name("secret-store-read".into())
             .spawn(move || {
                 let _ = tx.send(read_capped(&mut stdout));
             })
-            .map_err(|_| "bws: cannot read its output".to_string())?;
+            .map_err(|_| "secret store: cannot read its output".to_string())?;
         let started = Instant::now();
         let mut early: Option<Zeroizing<Vec<u8>>> = None;
         let status = loop {
@@ -179,7 +194,7 @@ impl SecretSource for BwsSource {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err("bws: cannot read its output".into());
+                        return Err("secret store: cannot read its output".into());
                     }
                 }
             }
@@ -189,12 +204,12 @@ impl SecretSource for BwsSource {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = rx.recv();
-                    return Err("bws: timed out".into());
+                    return Err("secret store: timed out".into());
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => tokio::time::sleep(Duration::from_millis(20)).await,
                 Err(e) => {
                     let _ = child.kill();
-                    return Err(format!("bws: cannot wait ({})", e.kind()));
+                    return Err(format!("secret store: cannot wait ({})", e.kind()));
                 }
             }
         };
@@ -203,11 +218,11 @@ impl SecretSource for BwsSource {
             None => match rx.recv() {
                 Ok(Ok(buf)) => buf,
                 Ok(Err(err)) => return Err(err),
-                Err(_) => return Err("bws: cannot read its output".into()),
+                Err(_) => return Err("secret store: cannot read its output".into()),
             },
         };
         if !status.success() {
-            return Err("bws: secret list failed".into());
+            return Err("secret store: list failed".into());
         }
         take_one(&buf, name)
     }
@@ -275,8 +290,8 @@ mod tests {
     use super::*;
     use crate::testutil::temp_dir;
 
-    #[test]
-    fn the_token_is_not_an_argument_and_is_not_the_value() {
+    #[tokio::test]
+    async fn the_token_is_not_an_argument_and_is_not_the_value() {
         let root = temp_dir("bws");
         let bin = root.join("bws");
         let script = r#"#!/bin/sh
@@ -299,7 +314,7 @@ printf '%s' '[{"key":"FOO","value":"s3cret","id":"1"}]'
         drop(file);
         let source =
             BwsSource::new(bin, Zeroizing::new("canary-token".into()), None, None).expect("source");
-        let value = source.fetch("FOO").expect("fetch");
+        let value = source.fetch("FOO").await.expect("fetch");
         assert_eq!(value.as_str(), "s3cret");
         assert!(!value.contains("canary-token"));
     }

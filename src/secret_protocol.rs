@@ -17,6 +17,8 @@ use crate::identities::valid_env_name;
 
 pub const PREFIX: &str = "boopie-secret:v1:";
 pub const MAX_NAMES: usize = 16;
+/// Shown on the approval page. The digest still binds the real command.
+pub const MAX_COMMAND_LINE: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretQuery {
@@ -24,6 +26,8 @@ pub struct SecretQuery {
     pub cmd: String,
     pub nonce: String,
     pub id_hash: String,
+    /// Length-capped command line for the approver. Not a substitute for `cmd`.
+    pub line: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +37,8 @@ struct Wire {
     cmd: String,
     nonce: String,
     id_hash: String,
+    #[serde(default)]
+    line: String,
 }
 
 /// SHA-256 of the command line: the arguments joined by a NUL byte.
@@ -54,6 +60,37 @@ pub fn command_digest(args: &[impl AsRef<OsStr>]) -> Result<String, &'static str
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// A display form of `args`, capped at [`MAX_COMMAND_LINE`] characters.
+/// Control characters are dropped. The digest is what the grant binds.
+pub fn command_line(args: &[impl AsRef<OsStr>]) -> String {
+    let mut out = String::new();
+    for arg in args {
+        let piece: String = arg
+            .as_ref()
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if piece.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in piece.chars() {
+            if out.chars().count() >= MAX_COMMAND_LINE {
+                return out;
+            }
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        "command".into()
+    } else {
+        out
+    }
+}
+
 pub fn is_secret_query(query: &CredentialQuery) -> bool {
     matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX))
 }
@@ -66,6 +103,7 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
         cmd: query.cmd.clone(),
         nonce: query.nonce.clone(),
         id_hash: query.id_hash.clone(),
+        line: query.line.clone(),
     };
     let bytes = serde_json::to_vec(&wire).map_err(|_| "encode")?;
     if bytes.len() > 2048 {
@@ -91,6 +129,7 @@ pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
         cmd: wire.cmd,
         nonce: wire.nonce,
         id_hash: wire.id_hash,
+        line: wire.line,
     };
     validate(&query)?;
     Ok(query)
@@ -117,6 +156,10 @@ fn validate(query: &SecretQuery) -> Result<(), &'static str> {
     if !is_hex(&query.cmd, 64) || !is_hex(&query.nonce, 32) || !is_hex(&query.id_hash, 64) {
         return Err("malformed secret request");
     }
+    let line_len = query.line.chars().count();
+    if line_len == 0 || line_len > MAX_COMMAND_LINE || query.line.chars().any(|c| c.is_control()) {
+        return Err("malformed secret request");
+    }
     Ok(())
 }
 
@@ -127,7 +170,8 @@ fn is_hex(s: &str, len: usize) -> bool {
 }
 
 /// The only bytes sent back are the requested values, as a JSON object in
-/// `password`. Every other field stays empty so the bws token has nowhere to ride.
+/// `password`. Every other field stays empty so the secret-store token has
+/// nowhere to ride.
 pub fn credential_from_values(
     values: &[(String, Zeroizing<String>)],
 ) -> Result<CredentialData, &'static str> {
@@ -207,6 +251,7 @@ mod tests {
             cmd: "ab".repeat(32),
             nonce: "cd".repeat(16),
             id_hash: "ef".repeat(32),
+            line: "tool --once".into(),
         };
         let encoded = encode(&query).expect("encode");
         assert!(is_secret_query(&CredentialQuery::Id(encoded.clone())));
@@ -227,5 +272,13 @@ mod tests {
         let b = command_digest(&["tool", "two"]).expect("b");
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
+        let line = command_line(&["tool", "one"]);
+        assert_eq!(line, "tool one");
+        assert!(
+            command_line(&["x".repeat(MAX_COMMAND_LINE + 40)])
+                .chars()
+                .count()
+                <= MAX_COMMAND_LINE
+        );
     }
 }

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use zeroize::Zeroizing;
 
 use crate::broker::Decision;
@@ -28,8 +28,14 @@ const EXPIRY_SECS: u64 = 100;
 const PENDING_CAP: usize = 4;
 const MAX_GRANT: u64 = 16 * 1024;
 const NONCE_WINDOW: u64 = 24 * 60 * 60;
-const MAX_NONCES: usize = 10_000;
+/// Newest nonces kept for one identity. Older ones are dropped before the file is written.
+const NONCE_PER_IDENTITY: usize = 16;
+/// A larger or unreadable nonce file is replaced with the pruned set. Startup still succeeds.
+const MAX_NONCE_BYTES: u64 = 1024 * 1024;
+const FETCH_SLOTS: usize = 2;
 const NONCE_FILE: &str = "secret-nonces.json";
+
+type DenyCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantView {
@@ -37,6 +43,7 @@ pub struct GrantView {
     pub identity: String,
     pub names: Vec<String>,
     pub command_sha256: String,
+    pub command_line: String,
     pub status: String,
     pub secs_left: u64,
     pub by: String,
@@ -55,6 +62,7 @@ struct Stored {
     credential_hash: String,
     names: Vec<String>,
     command_sha256: String,
+    command_line: String,
     nonce: String,
     created_unix: u64,
     expires_unix: u64,
@@ -71,9 +79,14 @@ struct Waiter {
     nonce: String,
 }
 
+struct NonceRec {
+    at: u64,
+    identity: String,
+}
+
 struct State {
     waiters: HashMap<String, Waiter>,
-    nonces: HashMap<String, u64>,
+    nonces: HashMap<String, NonceRec>,
     now: Option<u64>,
 }
 
@@ -85,6 +98,9 @@ pub struct SecretService {
     notifier: Arc<dyn Notifier>,
     origin: String,
     state: Mutex<State>,
+    slots: Arc<Semaphore>,
+    runtime: tokio::runtime::Handle,
+    denied: Mutex<DenyCheck>,
 }
 
 impl SecretService {
@@ -102,7 +118,11 @@ impl SecretService {
         safe_file::require_private_dir(&state)?;
         let grants = safe_file::ensure_private_dir(&state, "secret-grants")?;
         let nonce_path = state_dir.join(NONCE_FILE);
-        let nonces = load_nonces(&nonce_path)?;
+        let mut nonces = load_nonces(&nonce_path)?;
+        prune_nonces(&mut nonces, unix_now());
+        let _ = save_nonces(&nonce_path, &nonces);
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "secret grants need a running async runtime".to_string())?;
         Ok(Arc::new(Self {
             grants,
             nonce_path,
@@ -115,12 +135,25 @@ impl SecretService {
                 nonces,
                 now: None,
             }),
+            slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
+            runtime,
+            denied: Mutex::new(Arc::new(|_: &str| false)),
         }))
     }
 
     /// Tests pin the clock. Production leaves it unset.
     pub fn set_now(&self, unix: u64) {
         lock(&self.state).now = Some(unix);
+    }
+
+    /// Called again when a parked grant is approved, so a deny-list added
+    /// after the request still stops the release.
+    pub fn set_deny_check(&self, check: DenyCheck) {
+        *lock(&self.denied) = check;
+    }
+
+    fn release_denied(&self, name: &str) -> bool {
+        lock(&self.denied)(name)
     }
 
     pub fn handle(
@@ -139,12 +172,14 @@ impl SecretService {
         let outcome = {
             let mut st = lock(&self.state);
             self.expire_locked(&mut st);
-            if !self.remember_nonce(&mut st, &parsed.nonce) {
-                Outcome::Deny(reply)
-            } else {
-                match identities::match_identity(&self.identities, psk_name, &parsed.id_hash) {
-                    Err(_) => Outcome::Deny(reply),
-                    Ok(identity) => self.decide(&mut st, identity, &parsed, reply),
+            match identities::match_identity(&self.identities, psk_name, &parsed.id_hash) {
+                Err(_) => Outcome::Deny(reply),
+                Ok(identity) => {
+                    if !self.remember_nonce(&mut st, &parsed.nonce, &identity.hash) {
+                        Outcome::Deny(reply)
+                    } else {
+                        self.decide(&mut st, identity, &parsed, reply)
+                    }
                 }
             }
         };
@@ -207,7 +242,11 @@ impl SecretService {
             }
         }
         if !approval {
-            return Outcome::Release(query.names.clone(), reply);
+            return Outcome::Release {
+                names: query.names.clone(),
+                identity: identity.name.clone(),
+                reply,
+            };
         }
         if self.pending_count(&identity.hash) >= PENDING_CAP {
             return Outcome::Deny(reply);
@@ -221,6 +260,7 @@ impl SecretService {
             credential_hash: identity.hash.clone(),
             names: query.names.clone(),
             command_sha256: query.cmd.clone(),
+            command_line: query.line.clone(),
             nonce: query.nonce.clone(),
             created_unix: now,
             expires_unix: now.saturating_add(EXPIRY_SECS),
@@ -256,24 +296,12 @@ impl SecretService {
                 Submit::Replied
             }
             Outcome::Parked(id) => Submit::Pending(id),
-            Outcome::Release(names, reply) => {
-                match self.fetch_all(&names) {
-                    Ok(values) => match secret_protocol::credential_from_values(&values) {
-                        Ok(credential) => {
-                            let _ = reply.send(CredentialRequestReply {
-                                approved: true,
-                                credential: Some(credential),
-                                credential_id: Some("boopie-secret".into()),
-                            });
-                        }
-                        Err(_) => {
-                            let _ = reply.send(denied());
-                        }
-                    },
-                    Err(_) => {
-                        let _ = reply.send(denied());
-                    }
-                }
+            Outcome::Release {
+                names,
+                identity,
+                reply,
+            } => {
+                self.release_later(names, identity, reply);
                 Submit::Replied
             }
         }
@@ -312,7 +340,7 @@ impl SecretService {
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
-            if !allow {
+            if !allow || self.release_denied(&grant.identity) {
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
                 if self.write_grant(&grant).is_err() {
@@ -324,49 +352,60 @@ impl SecretService {
             }
             grant.status = "used".into();
             grant.by = by.to_owned();
+            let names = grant.names.clone();
+            let identity = grant.identity.clone();
             if self.write_grant(&grant).is_err() {
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
             Job {
-                names: grant.names,
+                names,
+                identity,
                 reply: waiter.reply,
             }
         };
-        match self.fetch_all(&job.names) {
-            Ok(values) => match secret_protocol::credential_from_values(&values) {
-                Ok(credential) => {
-                    let _ = job.reply.send(CredentialRequestReply {
-                        approved: true,
-                        credential: Some(credential),
-                        credential_id: Some("boopie-secret".into()),
-                    });
-                    Decision::Done
-                }
-                Err(_) => {
-                    let _ = job.reply.send(denied());
-                    Decision::Failed
-                }
-            },
-            Err(_) => {
-                let _ = job.reply.send(denied());
-                Decision::Failed
-            }
-        }
+        self.release_later(job.names, job.identity, job.reply);
+        Decision::Done
     }
 
-    fn fetch_all(&self, names: &[String]) -> Result<Vec<(String, Zeroizing<String>)>, String> {
-        let mut out = Vec::new();
-        for name in names {
-            match self.source.fetch(name) {
-                Ok(value) => out.push((name.clone(), value)),
-                Err(err) => {
-                    out.clear();
-                    return Err(err);
+    /// Fetch off the caller. The relay consumer and the approval page both
+    /// return before the secret store answers.
+    fn release_later(
+        &self,
+        names: Vec<String>,
+        identity: String,
+        reply: oneshot::Sender<CredentialRequestReply>,
+    ) {
+        let source = Arc::clone(&self.source);
+        let slots = Arc::clone(&self.slots);
+        let is_denied = Arc::clone(&lock(&self.denied));
+        self.runtime.spawn(async move {
+            let Ok(_permit) = slots.acquire().await else {
+                let _ = reply.send(denied());
+                return;
+            };
+            if is_denied(&identity) {
+                let _ = reply.send(denied());
+                return;
+            }
+            match fetch_all(source.as_ref(), &names).await {
+                Ok(values) => match secret_protocol::credential_from_values(&values) {
+                    Ok(credential) => {
+                        let _ = reply.send(CredentialRequestReply {
+                            approved: true,
+                            credential: Some(credential),
+                            credential_id: Some("boopie-secret".into()),
+                        });
+                    }
+                    Err(_) => {
+                        let _ = reply.send(denied());
+                    }
+                },
+                Err(_) => {
+                    let _ = reply.send(denied());
                 }
             }
-        }
-        Ok(out)
+        });
     }
 
     fn pending_count(&self, hash: &str) -> usize {
@@ -396,21 +435,27 @@ impl SecretService {
                 st.waiters.remove(&id);
             }
         }
-        let cutoff = now.saturating_sub(NONCE_WINDOW);
-        st.nonces.retain(|_, seen| *seen >= cutoff);
+        prune_nonces(&mut st.nonces, now);
     }
 
-    fn remember_nonce(&self, st: &mut State, nonce: &str) -> bool {
+    fn remember_nonce(&self, st: &mut State, nonce: &str, identity: &str) -> bool {
         let now = now_of(st);
-        let cutoff = now.saturating_sub(NONCE_WINDOW);
-        st.nonces.retain(|_, seen| *seen >= cutoff);
+        prune_nonces(&mut st.nonces, now);
         if st.nonces.contains_key(nonce) {
             return false;
         }
-        if st.nonces.len() >= MAX_NONCES {
-            return false;
-        }
-        st.nonces.insert(nonce.to_owned(), now);
+        evict_identity(
+            &mut st.nonces,
+            identity,
+            NONCE_PER_IDENTITY.saturating_sub(1),
+        );
+        st.nonces.insert(
+            nonce.to_owned(),
+            NonceRec {
+                at: now,
+                identity: identity.to_owned(),
+            },
+        );
         save_nonces(&self.nonce_path, &st.nonces).is_ok() || {
             st.nonces.remove(nonce);
             false
@@ -458,17 +503,53 @@ impl SecretService {
     fn remove_grant(&self, id: &str) -> Result<(), String> {
         safe_file::unlink_in_dir(&self.grants, &file_name(id))
     }
+
+    #[cfg(test)]
+    fn nonce_count(&self) -> usize {
+        lock(&self.state).nonces.len()
+    }
+
+    #[cfg(test)]
+    fn nonces_for(&self, identity: &str) -> usize {
+        lock(&self.state)
+            .nonces
+            .values()
+            .filter(|rec| rec.identity == identity)
+            .count()
+    }
 }
 
 enum Outcome {
     Deny(oneshot::Sender<CredentialRequestReply>),
-    Release(Vec<String>, oneshot::Sender<CredentialRequestReply>),
+    Release {
+        names: Vec<String>,
+        identity: String,
+        reply: oneshot::Sender<CredentialRequestReply>,
+    },
     Parked(String),
 }
 
 struct Job {
     names: Vec<String>,
+    identity: String,
     reply: oneshot::Sender<CredentialRequestReply>,
+}
+
+async fn fetch_all(
+    source: &dyn SecretSource,
+    names: &[String],
+) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let mut out = Vec::new();
+    for name in names {
+        match source.fetch(name).await {
+            Ok(value) => out.push((name.clone(), value)),
+            Err(err) => {
+                out.clear();
+                return Err(err);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn denied() -> CredentialRequestReply {
@@ -486,6 +567,7 @@ fn to_view(grant: &Stored, now: u64) -> GrantView {
         identity: grant.identity.clone(),
         names: grant.names.clone(),
         command_sha256: grant.command_sha256.clone(),
+        command_line: grant.command_line.clone(),
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
@@ -504,7 +586,7 @@ fn now_of(st: &State) -> u64 {
     st.now.unwrap_or_else(unix_now)
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -519,42 +601,104 @@ struct NonceFile {
 struct NonceEntry {
     n: String,
     t: u64,
+    #[serde(default)]
+    id: String,
 }
 
-fn load_nonces(path: &Path) -> Result<HashMap<String, u64>, String> {
-    match safe_file::read_path(path, MAX_GRANT)? {
+fn load_nonces(path: &Path) -> Result<HashMap<String, NonceRec>, String> {
+    match safe_file::read_path(path, MAX_NONCE_BYTES)? {
         ReadFile::Missing => Ok(HashMap::new()),
-        ReadFile::Skip(why) => Err(format!("{NONCE_FILE}: refused ({why})")),
-        ReadFile::Bytes(bytes) => {
-            let file: NonceFile = serde_json::from_slice(&bytes).map_err(|e| {
-                format!(
-                    "{NONCE_FILE}: not the expected JSON (line {}, column {})",
-                    e.line(),
-                    e.column()
-                )
-            })?;
-            if file.entries.len() > MAX_NONCES {
-                return Err(format!("{NONCE_FILE}: too many entries"));
-            }
-            let mut out = HashMap::new();
-            for entry in file.entries {
-                if entry.n.len() != 32 || !entry.n.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                out.insert(entry.n, entry.t);
-            }
-            Ok(out)
+        ReadFile::Skip("size") => {
+            eprintln!("{NONCE_FILE}: too large; starting with an empty nonce list");
+            Ok(HashMap::new())
         }
+        ReadFile::Skip(why) => Err(format!("{NONCE_FILE}: refused ({why})")),
+        ReadFile::Bytes(bytes) => match serde_json::from_slice::<NonceFile>(&bytes) {
+            Ok(file) => {
+                let mut out = HashMap::new();
+                for entry in file.entries {
+                    if entry.id.len() != 64 || entry.n.len() != 32 {
+                        continue;
+                    }
+                    if !entry
+                        .n
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    {
+                        continue;
+                    }
+                    if !entry
+                        .id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    {
+                        continue;
+                    }
+                    out.insert(
+                        entry.n,
+                        NonceRec {
+                            at: entry.t,
+                            identity: entry.id,
+                        },
+                    );
+                }
+                Ok(out)
+            }
+            Err(_) => {
+                eprintln!("{NONCE_FILE}: not valid; starting with an empty nonce list");
+                Ok(HashMap::new())
+            }
+        },
     }
 }
 
-fn save_nonces(path: &Path, nonces: &HashMap<String, u64>) -> Result<(), String> {
+fn prune_nonces(nonces: &mut HashMap<String, NonceRec>, now: u64) {
+    let cutoff = now.saturating_sub(NONCE_WINDOW);
+    nonces.retain(|_, rec| rec.at >= cutoff);
+    let mut by_id: HashMap<String, Vec<(u64, String)>> = HashMap::new();
+    for (nonce, rec) in nonces.iter() {
+        by_id
+            .entry(rec.identity.clone())
+            .or_default()
+            .push((rec.at, nonce.clone()));
+    }
+    for entries in by_id.into_values() {
+        evict_listed(nonces, entries, NONCE_PER_IDENTITY);
+    }
+}
+
+fn evict_identity(nonces: &mut HashMap<String, NonceRec>, identity: &str, keep: usize) {
+    let listed: Vec<(u64, String)> = nonces
+        .iter()
+        .filter(|(_, rec)| rec.identity == identity)
+        .map(|(nonce, rec)| (rec.at, nonce.clone()))
+        .collect();
+    evict_listed(nonces, listed, keep);
+}
+
+fn evict_listed(
+    nonces: &mut HashMap<String, NonceRec>,
+    mut listed: Vec<(u64, String)>,
+    keep: usize,
+) {
+    if listed.len() <= keep {
+        return;
+    }
+    listed.sort_by_key(|entry| entry.0);
+    let drop_n = listed.len() - keep;
+    for (_, nonce) in listed.into_iter().take(drop_n) {
+        nonces.remove(&nonce);
+    }
+}
+
+fn save_nonces(path: &Path, nonces: &HashMap<String, NonceRec>) -> Result<(), String> {
     let file = NonceFile {
         entries: nonces
             .iter()
-            .map(|(n, t)| NonceEntry {
+            .map(|(n, rec)| NonceEntry {
                 n: n.clone(),
-                t: *t,
+                t: rec.at,
+                id: rec.identity.clone(),
             })
             .collect(),
     };
@@ -571,7 +715,7 @@ fn save_nonces(path: &Path, nonces: &HashMap<String, u64>) -> Result<(), String>
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
     use std::sync::Mutex as StdMutex;
 
     use ap_client::CredentialQuery;
@@ -589,13 +733,21 @@ mod tests {
     }
 
     impl SecretSource for MapSource {
-        fn fetch(&self, name: &str) -> Result<Zeroizing<String>, String> {
-            self.calls.lock().expect("calls").push(name.to_owned());
-            self.values
-                .get(name)
-                .cloned()
-                .map(Zeroizing::new)
-                .ok_or_else(|| "missing".into())
+        fn fetch<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
+        > {
+            let result = {
+                self.calls.lock().expect("calls").push(name.to_owned());
+                self.values
+                    .get(name)
+                    .cloned()
+                    .map(Zeroizing::new)
+                    .ok_or_else(|| "missing".into())
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -606,6 +758,9 @@ mod tests {
         hash_a: String,
         hash_b: String,
         dir: PathBuf,
+        /// Keeps the runtime that `open` captured alive for the test.
+        #[allow(dead_code)]
+        rt: tokio::runtime::Runtime,
     }
 
     fn identity(name: &str, hash: &str, grants: &[(&str, Permission)]) -> Identity {
@@ -635,6 +790,12 @@ mod tests {
             calls: StdMutex::new(Vec::new()),
         });
         let push = Arc::new(Recorder::default());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = rt.enter();
         let svc = SecretService::open(
             &dir,
             vec![
@@ -662,6 +823,7 @@ mod tests {
             hash_a,
             hash_b,
             dir,
+            rt,
         }
     }
 
@@ -671,6 +833,7 @@ mod tests {
             cmd: cmd.into(),
             nonce: nonce.into(),
             id_hash: hash.into(),
+            line: "my-tool".into(),
         };
         CredentialQuery::Id(secret_protocol::encode(&q).expect("encode"))
     }
@@ -705,14 +868,15 @@ mod tests {
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&w.svc));
         let q1 = query(&w.hash_a, &["FOO"], CMD_A, &"a1".repeat(16));
-        let mut rx = crate::broker::tests::ask_query(
+        let rx = crate::broker::tests::ask_query(
             &f.broker,
             crate::broker::tests::fp(1),
             "alpha",
             q1,
             "req-replay",
         );
-        assert_eq!(crate::broker::tests::outcome(&mut rx), Some(true));
+        let reply = rx.blocking_recv().expect("released");
+        assert!(reply.approved && reply.credential.is_some());
         let q2 = query(&w.hash_a, &["FOO"], CMD_A, &"a2".repeat(16));
         let mut rx = crate::broker::tests::ask_query(
             &f.broker,
@@ -783,7 +947,7 @@ mod tests {
             &"55".repeat(16),
         );
 
-        assert_eq!(w.svc.approve(&id, "ben@example.com"), Decision::Done);
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
         let reply = rx_a.blocking_recv().expect("approved");
         assert!(password(&reply).contains("value-bar"));
         assert!(!password(&reply).contains("canary-token"));
@@ -801,9 +965,12 @@ mod tests {
         let Submit::Pending(id) = submit else {
             panic!("pending")
         };
-        assert_eq!(w.svc.approve(&id, "ben@example.com"), Decision::Done);
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
         assert!(rx.blocking_recv().expect("once").approved);
-        assert_eq!(w.svc.approve(&id, "ben@example.com"), Decision::NotFound);
+        assert_eq!(
+            w.svc.approve(&id, "approver@example.com"),
+            Decision::NotFound
+        );
         assert_eq!(w.source.calls.lock().expect("calls").len(), 1);
 
         let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"77".repeat(16));
@@ -811,7 +978,10 @@ mod tests {
             panic!("pending")
         };
         w.svc.set_now(1_700_000_000 + EXPIRY_SECS);
-        assert_eq!(w.svc.approve(&id, "ben@example.com"), Decision::Expired);
+        assert_eq!(
+            w.svc.approve(&id, "approver@example.com"),
+            Decision::Expired
+        );
         assert!(!rx.blocking_recv().expect("expired").approved);
         assert_eq!(w.source.calls.lock().expect("calls").len(), 1);
     }
@@ -835,7 +1005,10 @@ mod tests {
         let (submit, _rx) = ask(&w, "beta", &w.hash_b, &["OTHER"], CMD_A, &"ab".repeat(16));
         assert!(matches!(submit, Submit::Pending(_)));
 
-        assert_eq!(w.svc.deny(&pending[0], "ben@example.com"), Decision::Done);
+        assert_eq!(
+            w.svc.deny(&pending[0], "approver@example.com"),
+            Decision::Done
+        );
         let (submit, _rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"cd".repeat(16));
         assert!(matches!(submit, Submit::Pending(_)));
 
@@ -893,10 +1066,234 @@ mod tests {
         )
         .expect("rewrite");
         assert_eq!(
-            w.svc.approve(&id, "ben@example.com"),
+            w.svc.approve(&id, "approver@example.com"),
             Decision::AlreadyDecided
         );
         assert!(rx.try_recv().is_err());
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn a_nonce_is_stored_only_after_the_identity_matches_and_is_capped() {
+        let w = world();
+        let (_s, rx) = ask(&w, "nope", &w.hash_a, &["FOO"], CMD_A, &"21".repeat(16));
+        assert!(!rx.blocking_recv().expect("unknown").approved);
+        assert_eq!(w.svc.nonce_count(), 0);
+
+        for n in 0..NONCE_PER_IDENTITY + 8 {
+            w.svc.set_now(1_700_000_000 + n as u64);
+            let nonce = format!("{n:032x}");
+            let (_s, rx) = ask(&w, "alpha", &w.hash_a, &["FOO"], CMD_A, &nonce);
+            assert!(rx.blocking_recv().expect("kept").approved);
+        }
+        assert_eq!(w.svc.nonces_for(&w.hash_a), NONCE_PER_IDENTITY);
+        let (_s, rx) = ask(&w, "beta", &w.hash_b, &["OTHER"], CMD_A, &"22".repeat(16));
+        let Submit::Pending(_) = _s else {
+            panic!("beta still pending")
+        };
+        drop(rx);
+        assert_eq!(w.svc.nonces_for(&w.hash_b), 1);
+
+        let early = format!("{:032x}", 0);
+        let (_s, rx) = ask(&w, "alpha", &w.hash_a, &["FOO"], CMD_A, &early);
+        assert!(
+            rx.blocking_recv()
+                .expect("evicted nonce can be used")
+                .approved
+        );
+    }
+
+    #[test]
+    fn an_oversized_or_malformed_nonce_file_still_starts() {
+        let dir = temp_dir("nonce-start");
+        let huge = dir.join("secret-nonces.json");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&huge)
+            .expect("nonce file");
+        use std::io::Write;
+        file.write_all(&vec![b'x'; (MAX_NONCE_BYTES as usize) + 64])
+            .expect("huge");
+        drop(file);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = rt.enter();
+        let source = Arc::new(MapSource {
+            values: HashMap::new(),
+            calls: StdMutex::new(Vec::new()),
+        });
+        let push = Arc::new(Recorder::default());
+        let identities = vec![identity(
+            "alpha",
+            &"aa".repeat(32),
+            &[("FOO", Permission::Always)],
+        )];
+        let svc = SecretService::open(
+            &dir,
+            identities.clone(),
+            Arc::clone(&source) as Arc<dyn SecretSource>,
+            Arc::clone(&push) as Arc<dyn Notifier>,
+            "https://aac.example.com",
+        )
+        .expect("oversized nonce file still starts");
+        assert_eq!(svc.nonce_count(), 0);
+        drop(svc);
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&huge)
+            .expect("nonce file");
+        file.write_all(b"{").expect("bad");
+        drop(file);
+        let svc = SecretService::open(&dir, identities, source, push, "https://aac.example.com")
+            .expect("malformed nonce file still starts");
+        assert_eq!(svc.nonce_count(), 0);
+    }
+
+    #[test]
+    fn a_deny_list_added_before_approval_releases_nothing() {
+        let w = world();
+        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"23".repeat(16));
+        let Submit::Pending(id) = submit else {
+            panic!("pending")
+        };
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&blocked);
+        w.svc.set_deny_check(Arc::new(move |name| {
+            flag.load(std::sync::atomic::Ordering::SeqCst) && name == "alpha"
+        }));
+        blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
+        assert!(!rx.blocking_recv().expect("refused").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn an_always_fetch_does_not_finish_inside_handle() {
+        let w = world();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Slow {
+            seen: Arc<std::sync::atomic::AtomicBool>,
+            go: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl SecretSource for Slow {
+            fn fetch<'a>(
+                &'a self,
+                _name: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a,
+                >,
+            > {
+                let seen = Arc::clone(&self.seen);
+                let go = Arc::clone(&self.go);
+                Box::pin(async move {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while !go.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Ok(Zeroizing::new("value-foo".into()))
+                })
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = rt.enter();
+        let dir = temp_dir("slow-fetch");
+        let slow = Arc::new(Slow {
+            seen: Arc::clone(&started),
+            go: Arc::clone(&release),
+        });
+        let svc = SecretService::open(
+            &dir,
+            vec![identity("alpha", &w.hash_a, &[("FOO", Permission::Always)])],
+            slow,
+            Arc::clone(&w.push) as Arc<dyn Notifier>,
+            "https://aac.example.com",
+        )
+        .expect("open");
+        let (tx, mut rx) = oneshot::channel();
+        let submit = svc.handle(
+            "alpha",
+            &query(&w.hash_a, &["FOO"], CMD_A, &"24".repeat(16)),
+            tx,
+        );
+        assert!(matches!(submit, Submit::Replied));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "fetch did not start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(rx.blocking_recv().expect("later").approved);
+        let _ = rt;
+    }
+
+    #[test]
+    fn the_page_view_keeps_the_command_line_and_the_full_digest() {
+        let w = world();
+        let (submit, _rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"25".repeat(16));
+        let Submit::Pending(id) = submit else {
+            panic!("pending")
+        };
+        let view = w.svc.view(&id).expect("view");
+        assert_eq!(view.command_line, "my-tool");
+        assert_eq!(view.command_sha256, CMD_A);
+    }
+
+    #[test]
+    fn a_secret_client_is_listed_and_a_later_deny_blocks_the_release() {
+        let w = world();
+        let f = crate::broker::tests::fixture();
+        f.broker.set_secret_service(Arc::clone(&w.svc));
+        f.broker.set_identity_names(["alpha".into()]);
+        let weak = Arc::downgrade(&f.broker);
+        w.svc.set_deny_check(Arc::new(move |name| {
+            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
+        }));
+        let q = query(&w.hash_a, &["BAR"], CMD_A, &"31".repeat(16));
+        let mut rx = crate::broker::tests::ask_query(
+            &f.broker,
+            crate::broker::tests::fp(1),
+            "alpha",
+            q,
+            "req-secret-deny",
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            f.broker
+                .overview()
+                .pairings
+                .iter()
+                .any(|p| p.name == "alpha")
+        );
+        assert!(
+            f.broker
+                .deny_list_add(&crate::broker::tests::fp(1), "approver@example.com")
+                .expect("deny")
+        );
+        let id = w.svc.list_pending().into_iter().next().expect("pending").id;
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
+        assert!(!rx.blocking_recv().expect("refused").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
     }
 }

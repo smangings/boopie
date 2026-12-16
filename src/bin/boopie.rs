@@ -165,13 +165,15 @@ fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
             }
         };
         let proxy: Box<dyn ProxyClient> = Box::new(proxy);
-        let values = match runtime.block_on(run::fetch_secrets(proxy, &pairing, &names, &digest)) {
-            Ok(values) => values,
-            Err(err) => {
-                eprintln!("boopie: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let line = aac_broker::secret_protocol::command_line(argv);
+        let values =
+            match runtime.block_on(run::fetch_secrets(proxy, &pairing, &names, &digest, &line)) {
+                Ok(values) => values,
+                Err(err) => {
+                    eprintln!("boopie: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
         drop(pairing);
         child.secrets = values;
     }

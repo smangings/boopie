@@ -5,8 +5,9 @@ without holding credentials.
 
 - **Notify, then approve.** Send a notification so you can approve or deny
   from your phone, the same remote approval as today.
-- **Run commands with secrets.** Pull secrets from Bitwarden Secrets
-  Manager (`bws`) and run a command with those credentials after approval.
+- **Run commands with secrets.** Pull a named secret from the secret store
+  and run a command with it after approval. Bitwarden Secrets Manager
+  (`bws`) is the current secret-store implementation.
 - **Host MCP servers.** Create and host MCP servers that inject credentials
   themselves. An agent connecting still raises a phone notification, so
   access stays fine-grained and the secret stays on the host.
@@ -16,8 +17,9 @@ here: the approval broker for
 [Bitwarden Agent Access](https://github.com/bitwarden/agent-access), the
 `boopie` management console (sessions, a trust model, and a proxy that
 attaches credentials), and `boopie run`, which starts a command with a
-session and, when asked, one secret fetched from Bitwarden Secrets Manager
-after approval. The console is under *Management console*. `boopie run` is
+session and, when asked, one secret fetched from the secret store after
+approval. Bitwarden Secrets Manager (`bws`) is the current implementation
+of that role. The console is under *Management console*. `boopie run` is
 under *Run a command*.
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
@@ -409,8 +411,9 @@ characters), mode 0600, in `BOOPIE_IDENTITY_FILE`.
 #### `bws_token`
 
 In `CREDENTIALS_DIRECTORY`, one line, required only when identities are
-configured. It is the Bitwarden Secrets Manager access token. The broker puts
-it in the environment of a `bws` child and nowhere else: not in a grant file,
+configured. It is the access token for the current secret store,
+Bitwarden Secrets Manager. The broker puts it in the environment of a
+`bws` child and nowhere else: not in a grant file,
 a push, a page, or the value returned to the client. Optional
 `BOOPIE_BWS_PROJECT` (a project id) and `BWS_SERVER_URL` (`http` or `https`,
 no user info, no trailing slash) select where `bws` looks. `BOOPIE_BWS_BIN`
@@ -618,7 +621,8 @@ environment variable on the command. The client's only credential is the
 identity pairing token. It sends that, the names, and a SHA-256 of the
 command line (arguments joined by NUL) over the same relay as `aac run`.
 Central boopie compares the credential hash, applies the grants, and only
-then fetches those names from Bitwarden Secrets Manager. `always` releases.
+then fetches those names from the secret store. Bitwarden Secrets Manager
+is the current implementation of that role. `always` releases.
 `approval` pushes the page URL (`/g/{id}`) and waits. `never`, or a name
 with no grant, refuses the whole request and fetches nothing. The approval
 is bound to that identity, those exact names, and that command digest. It
@@ -637,8 +641,9 @@ The command's environment does not include `BWS_ACCESS_TOKEN`,
 `BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE`, or
 `AAC_TOKEN`.
 
-There is no Postgres secret store. Bitwarden Secrets Manager is the only
-place a released secret is stored.
+There is no Postgres secret store. A released secret is fetched from the
+secret store for that one request. Bitwarden Secrets Manager is the current
+implementation of that role.
 
 ## Management console
 

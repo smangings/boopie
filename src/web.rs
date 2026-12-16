@@ -803,19 +803,17 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
 fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &str) -> String {
     let mut b = String::new();
     let _ = write!(b, "<h1>Secret grant for {}</h1>", esc(&view.identity));
-    let digest = view
-        .command_sha256
-        .get(..16)
-        .unwrap_or(&view.command_sha256);
     let _ = write!(
         b,
         "<table><tr><th>Identity</th><td>{}</td></tr>\
 <tr><th>Secrets</th><td>{}</td></tr>\
-<tr><th>Command</th><td><code>{}…</code></td></tr>\
+<tr><th>Command</th><td><code>{}</code></td></tr>\
+<tr><th>Digest</th><td><code>{}</code></td></tr>\
 <tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
         esc(&view.identity),
         esc(&view.names.join(", ")),
-        esc(digest),
+        esc(&view.command_line),
+        esc(&view.command_sha256),
         esc(&view.status),
     );
     if view.status == "pending" {

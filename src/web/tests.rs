@@ -670,6 +670,26 @@ async fn secret_grant_routes_use_the_same_gate() {
     assert!(!page.contains("Secret grants"));
 }
 
+#[test]
+fn the_grant_page_shows_the_command_and_the_full_digest() {
+    let f = fixture();
+    let digest = "ab".repeat(32);
+    let view = crate::secret_grant::GrantView {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        identity: "alpha".into(),
+        names: vec!["FOO".into()],
+        command_sha256: digest.clone(),
+        command_line: "tool --flag <in>".into(),
+        status: "pending".into(),
+        secs_left: 90,
+        by: String::new(),
+    };
+    let html = super::render_grant(&f.broker, &view, EMAIL);
+    assert!(html.contains("tool --flag &lt;in&gt;"));
+    assert!(html.contains(&digest));
+    assert!(!html.contains("ababcdabcdabcdab…"));
+}
+
 #[tokio::test]
 async fn page_escapes_requester_text() {
     let f = fixture();
