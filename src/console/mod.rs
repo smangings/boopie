@@ -3,11 +3,12 @@
 //! The admin page is the same shape of gate as the approval broker (unix
 //! socket, `X-Approver-Email`, exact `Origin`, single-use CSRF). The proxy
 //! is separate. It never forwards to a host that is not a service in the
-//! session's vault, and it reads the credential from a file only after the
-//! policy says to send the request.
+//! session's vault, and it reads the credential (a file, or a secret from
+//! the secret store) only after the policy says to send the request.
 
 mod admin;
 mod config;
+mod placement;
 mod policy;
 mod proxy;
 mod sessions;
@@ -27,11 +28,12 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::audit::AuditFile;
+use crate::bws::SecretSource;
 use crate::config::check_origin;
 use crate::push::{Notifier, Priority, Push};
 use crate::util::{ct_eq, random_hex, unix_now};
 
-use config::{Action, Permission};
+use config::{Action, Credential, Permission, Source};
 use policy::{Injection, RateDeny, Verdict};
 use sessions::{Grant, Session, SessionStore};
 
@@ -70,6 +72,8 @@ pub struct OpenOpts {
     pub approval_wait: Duration,
     pub proxy_label: String,
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
+    /// Required when a service names a `secret`. Fetched on each request.
+    pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
 }
 
 impl OpenOpts {
@@ -79,6 +83,7 @@ impl OpenOpts {
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
             notifier: None,
+            secret_store: None,
         }
     }
 }
@@ -151,6 +156,7 @@ pub struct Console {
     http: reqwest::Client,
     audit: AuditFile,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
+    secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     proxy_up: AtomicBool,
 }
 
@@ -217,6 +223,7 @@ pub(crate) struct Stop {
 
 pub(crate) struct ForwardNow {
     pub injection: Injection,
+    pub session_id: String,
 }
 
 pub(crate) struct HoldNow {
@@ -242,7 +249,18 @@ impl Console {
         check_private_dir(state)?;
         for vault in &config.vaults {
             for service in &vault.services {
-                let _ = read_credential(creds, &service.credential.value_file)?;
+                match &service.credential.source {
+                    Source::File(name) => {
+                        let _ = read_credential(creds, name)?;
+                    }
+                    Source::SecretStore(_) if opts.secret_store.is_none() => {
+                        return Err(format!(
+                            "{}/{}: the credential names a secret, and no secret store is configured",
+                            vault.name, service.name
+                        ));
+                    }
+                    Source::SecretStore(_) => {}
+                }
             }
         }
         let http = reqwest::Client::builder()
@@ -270,6 +288,7 @@ impl Console {
             http,
             audit: AuditFile::open(state)?,
             notifier: opts.notifier,
+            secret_store: opts.secret_store,
             proxy_up: AtomicBool::new(false),
         };
         console.audit(
@@ -637,7 +656,10 @@ impl Console {
                         "path": path,
                     }),
                 );
-                Start::Forward(ForwardNow { injection })
+                Start::Forward(ForwardNow {
+                    injection,
+                    session_id,
+                })
             }
             Verdict::Hold(injection) => {
                 let session_waiting = inner
@@ -663,6 +685,8 @@ impl Console {
                 let id = random_hex(16);
                 let body_len = body.len();
                 let body_sha256 = body_sha256(body);
+                let query = placement::client_query(&injection.credential.placement, query);
+                let query = query.as_ref();
                 let shown = if query.is_empty() {
                     format!("{method} {host}{path}")
                 } else {
@@ -798,16 +822,42 @@ impl Console {
         }
     }
 
-    pub(crate) fn credential_header(
+    /// The value for one forward: the file is read again, or the secret is
+    /// fetched from the secret store again. Nothing is cached, and an error
+    /// never includes the value.
+    pub(crate) async fn credential_value(
         &self,
+        credential: &Credential,
+    ) -> Result<Zeroizing<String>, String> {
+        match &credential.source {
+            Source::File(name) => read_credential(&self.creds, name),
+            Source::SecretStore(name) => {
+                let Some(store) = &self.secret_store else {
+                    return Err("no secret store is configured".into());
+                };
+                let value = store.fetch(name).await?;
+                placement::check_value(value).map_err(str::to_string)
+            }
+        }
+    }
+
+    /// The forward was allowed, and nothing was sent: the value could not be
+    /// read, fetched, or placed. The line names the service, not the value.
+    pub(crate) fn note_credential_error(
+        &self,
+        session_id: &str,
         injection: &Injection,
-    ) -> Result<reqwest::header::HeaderValue, String> {
-        let secret = read_credential(&self.creds, &injection.value_file)?;
-        let combined = Zeroizing::new(format!("{}{}", injection.prefix, secret.as_str()));
-        let mut value = reqwest::header::HeaderValue::from_str(&combined)
-            .map_err(|_| "credential is not a valid header value".to_string())?;
-        value.set_sensitive(true);
-        Ok(value)
+        error: &str,
+    ) {
+        self.audit(
+            "credential_unavailable",
+            json!({
+                "session": session_id,
+                "service": injection.service,
+                "source": injection.credential.source_kind(),
+                "error": crate::util::scrub_hex_runs(error),
+            }),
+        );
     }
 
     pub fn housekeeping(&self) {

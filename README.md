@@ -420,7 +420,8 @@ refuses to start without it, and a fetch lists only that project, so it
 does not decrypt every secret the token can read. `BWS_SERVER_URL` (`http`
 or `https`, no user info, no trailing slash) selects the server.
 `BOOPIE_BWS_BIN` overrides the `bws` binary. A secret is fetched only after
-a decision, and it is not cached.
+a decision, and it is not cached. The `boopie` console reads the same file
+and variables when a service in its trust file names a `secret`.
 
 ### `aac-broker init-identity`
 
@@ -660,8 +661,8 @@ implementation of that role.
 
 `boopie` is the second binary in this crate. An agent calls a service through
 it. The proxy checks that the session may use that service, attaches the
-credential from a file, and forwards the request. The agent does not receive
-the credential.
+credential (from a file, or fetched from the secret store), and forwards the
+request. The agent does not receive the credential.
 
 The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
 (Apache-2.0): a vault of services, a session that picks services from one
@@ -687,9 +688,10 @@ taken from that project. Three differences matter:
 `examples/trust.json` is a complete example with a fake host.
 
 A vault is a box of services. A service is one host, a scheme (`http` or
-`https`), one credential file, and a permission. Tools narrow that by method
-and a path glob (`*` matches across slashes). If a service has tools and none
-match, the configured permission is never, unless an allow rule matches.
+`https`), one credential (see *Credentials*), and a permission. Tools narrow
+that by method and a path glob (`*` matches across slashes). If a service has
+tools and none match, the configured permission is never, unless an allow
+rule matches.
 Rules on a service are checked in this order:
 
 1. The session is open, the vault has the host, and the session lists the service.
@@ -718,6 +720,54 @@ session that only expired. At most 200 sessions are stored. Closed sessions
 are removed after 7 days. A damaged or inconsistent `sessions.json` stops
 startup.
 
+### Credentials
+
+A service's `credential` says where the value comes from and where it goes on
+the upstream request. Set exactly one source:
+
+| Field | Source |
+|---|---|
+| `value_file` | A file in `CREDENTIALS_DIRECTORY`, read again on each request |
+| `secret` | A secret name in the secret store, fetched again on each request. Bitwarden Secrets Manager is the current implementation of that role |
+
+`placement` says where the value goes. It defaults to `header`, so a trust
+file written before placements existed still loads.
+
+| `placement` | Fields | The upstream request gets |
+|---|---|---|
+| `header` | `header` (lowercase name), optional `prefix` (at most 64 visible ASCII characters) | `header: prefix + value`. A client copy of that header is dropped |
+| `query` | `param` (1-64 of `A-Z a-z 0-9 - . _ ~`) | `param=value` at the end of the query, percent-encoded. Every client copy of `param` is dropped, even one with a percent-encoded name |
+| `path_template` | `template`, for example `/bot{value}` | The template, with the percent-encoded value in place of `{value}`, before the request path. `GET /getMe` goes upstream as `GET /bot<value>/getMe` |
+| `basic` | `user` (at most 64 visible ASCII characters, no `:`) | `Authorization: Basic` of `user:value`. A client `Authorization` header is dropped |
+
+```json
+{"placement": "query", "param": "api_key", "secret": "EXAMPLE_SEARCH_KEY"}
+{"placement": "path_template", "template": "/bot{value}", "secret": "EXAMPLE_BOT_TOKEN"}
+{"placement": "basic", "user": "reports", "value_file": "example-reports.password"}
+```
+
+A field for another placement (a `prefix` on `basic`, say) stops startup, as
+does a missing one. A `template` starts with `/`, holds `{value}` once, uses
+only `A-Z a-z 0-9 / - . _ ~` around it, does not end with `/`, and has no
+`//`, `.` or `..` segment. A value placed in a URL keeps `A-Z a-z 0-9 - . _ ~ :` and
+percent-encodes every other byte, so it cannot add a path segment or a query
+parameter. A value that would still make a `.` or `..` segment is not sent.
+
+Tools and rules match the path the client sent, not the templated one. The
+approval page, the push and the audit log show that same path. The page and
+the push show the client's query, with any client copy of a `query`
+parameter already dropped. The template and the injected value are added only
+to the upstream request.
+
+A value from the secret store is held to the credential file rules: one
+trailing newline is dropped, and the rest must be 1 to 4096 bytes of visible
+ASCII. It is fetched after the policy says to send the request (and after an
+approval, when one is needed), used for that one request, and not cached.
+Nothing is fetched at startup, so a secret that is missing from the store
+shows up on its first request: the proxy answers 502 `credential unavailable`,
+makes no upstream call, and writes a `credential_unavailable` audit line that
+names the session, the service, and the source, not the value.
+
 ### Proxy
 
 `BOOPIE_PROXY_BIND` must be a specific `ip:port`. `0.0.0.0` and `::` are
@@ -739,17 +789,20 @@ curl -x http://127.0.0.1:10255 \
 
 `127.0.0.1:10255` is an example, not a default. The `Host` header is ignored;
 the target host in the URL is the service host from the trust file. boopie
-connects to that service's configured scheme and replaces any client copy of
-the credential header. `X-HTTP-Method-Override`, `X-Original-URL`, and
-`X-Rewrite-URL` are dropped on the way in, and an upstream `Set-Cookie` is
-not forwarded. Redirects are not followed. Headers must finish within 10
+connects to that service's configured scheme and attaches the credential as
+*Credentials* describes, dropping any client copy of it.
+`X-HTTP-Method-Override`, `X-Original-URL`, and `X-Rewrite-URL` are dropped
+on the way in, and an upstream `Set-Cookie` is not forwarded. Redirects are
+not followed. Headers must finish within 10
 seconds and the body within 30. The upstream body is read with a running
 count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
 when it contains `%2f` or `%5c`. The request is not sent unless the path the
-URL parser will request is the path the policy saw. Query strings are
-forwarded. The approval page and the push show the query, the body length,
-and the SHA-256 of the body. The audit log does not record the query.
+URL parser will request is the path the policy saw (with a `path_template`,
+the template and the value in front of it). Query strings are forwarded. The
+approval page and the push show the query, the body length, and the SHA-256
+of the body. They never show an injected parameter or path value. The audit
+log does not record the query.
 
 | Response | When |
 |---|---|
@@ -757,7 +810,7 @@ and the SHA-256 of the body. The audit log does not record the query.
 | 403 | Policy denied the request, or approval was denied or timed out |
 | 408 | The headers did not finish within 10 seconds, or the body within 30 |
 | 429 | A rate limit is already spent (`Retry-After` is set) |
-| 502 | The credential file cannot be read, the upstream failed, or its body passed 1 MiB. The body does not include the upstream URL |
+| 502 | The credential cannot be read, fetched from the secret store, or placed (`credential unavailable`, and no upstream call), the upstream failed, or its body passed 1 MiB. The body does not include the upstream URL or the value |
 | 503 | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
 
 ### Admin page
@@ -788,11 +841,18 @@ include the credential.
 
 ### Files and environment
 
-Credential files are the names in the trust file, plus `ntfy_token` when ntfy
-is on. They are separate from the broker's item, identity, and PSK files. A
-name is a file name, not a path. The file must not be readable by group or
+Credential files are the `value_file` names in the trust file, plus
+`ntfy_token` when ntfy is on, and `bws_token` when a service names a
+`secret`. They are separate from the broker's item, identity, and PSK files.
+A name is a file name, not a path. The file must not be readable by group or
 other, and holds 1 to 4096 bytes of visible ASCII. It is read again on each
-request, then dropped.
+request, then dropped. Every `value_file` is read once at startup, and a
+missing one stops it.
+
+When any service names a `secret`, the console needs the secret store, set
+up the same way as for the broker (see `bws_token` under *Credential files*):
+`bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`. Without
+them it does not start. A trust file with no `secret` does not read either.
 
 | Variable | |
 |---|---|
@@ -802,12 +862,16 @@ request, then dropped.
 | `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json` and `audit.log` |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
+| `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
+| `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd |
 
 Audit events include session create, grant, revoke, service changes, expiry,
-end, approve, deny, approval timeout, approval request, proxy forward, and
-proxy deny. Proxy denials are at most one line per key per minute. A token
-or a credential value is not written.
+end, approve, deny, approval timeout, approval request, proxy forward, proxy
+deny, and credential unavailable (after a proxy forward, when the value could
+not be read, fetched, or placed, so nothing was sent). Proxy denials are at
+most one line per key per minute. A token or a credential value is not
+written.
 
 ```ini
 # boopie.socket
@@ -838,6 +902,10 @@ User=boopie
 Group=boopie
 Restart=on-failure
 LoadCredential=example-api.token:/var/lib/boopie-secrets/example-api.token
+LoadCredential=example-reports.password:/var/lib/boopie-secrets/example-reports.password
+# Only when a service names a secret:
+LoadCredential=bws_token:/var/lib/boopie-secrets/bws_token
+Environment=BOOPIE_BWS_PROJECT=5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37
 StateDirectory=boopie
 StateDirectoryMode=0700
 UMask=0077

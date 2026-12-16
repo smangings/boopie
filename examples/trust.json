@@ -42,6 +42,53 @@
               "window_secs": 60
             }
           ]
+        },
+        {
+          "name": "example-search",
+          "host": "search.example.com",
+          "scheme": "https",
+          "credential": {
+            "placement": "query",
+            "param": "api_key",
+            "secret": "EXAMPLE_SEARCH_KEY"
+          },
+          "permission": "always"
+        },
+        {
+          "name": "example-bot",
+          "host": "bot.example.com",
+          "scheme": "https",
+          "credential": {
+            "placement": "path_template",
+            "template": "/bot{value}",
+            "secret": "EXAMPLE_BOT_TOKEN"
+          },
+          "permission": "approval",
+          "tools": [
+            {
+              "name": "read",
+              "methods": ["GET"],
+              "path": "/get*",
+              "permission": "always"
+            },
+            {
+              "name": "send",
+              "methods": ["POST"],
+              "path": "/send*",
+              "permission": "approval"
+            }
+          ]
+        },
+        {
+          "name": "example-reports",
+          "host": "reports.example.com",
+          "scheme": "https",
+          "credential": {
+            "placement": "basic",
+            "user": "reports",
+            "value_file": "example-reports.password"
+          },
+          "permission": "approval"
         }
       ]
     }

@@ -15,7 +15,9 @@
 
 use std::collections::HashMap;
 
-use super::config::{Action, Permission, Service, Tool, TrustConfig, method_ok, path_matches};
+use super::config::{
+    Action, Credential, Permission, Service, Tool, TrustConfig, method_ok, path_matches,
+};
 use super::sessions::{Grant, Session};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,9 +25,7 @@ pub struct Injection {
     pub service: String,
     pub scheme: String,
     pub host: String,
-    pub header: String,
-    pub prefix: String,
-    pub value_file: String,
+    pub credential: Credential,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,9 +342,7 @@ fn injection_for(service: &Service) -> Injection {
         service: service.name.clone(),
         scheme: service.scheme.clone(),
         host: service.host.clone(),
-        header: service.credential.header.clone(),
-        prefix: service.credential.prefix.clone(),
-        value_file: service.credential.value_file.clone(),
+        credential: service.credential.clone(),
     }
 }
 
