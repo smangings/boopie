@@ -800,7 +800,7 @@ mod tests {
             &dir,
             vec![
                 identity(
-                    "alpha",
+                    "identity-a",
                     &hash_a,
                     &[
                         ("FOO", Permission::Always),
@@ -808,7 +808,7 @@ mod tests {
                         ("NOPE", Permission::Never),
                     ],
                 ),
-                identity("beta", &hash_b, &[("OTHER", Permission::Approval)]),
+                identity("identity-b", &hash_b, &[("OTHER", Permission::Approval)]),
             ],
             Arc::clone(&source) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
@@ -871,7 +871,7 @@ mod tests {
         let rx = crate::broker::tests::ask_query(
             &f.broker,
             crate::broker::tests::fp(1),
-            "alpha",
+            "identity-a",
             q1,
             "req-replay",
         );
@@ -881,7 +881,7 @@ mod tests {
         let mut rx = crate::broker::tests::ask_query(
             &f.broker,
             crate::broker::tests::fp(1),
-            "alpha",
+            "identity-a",
             q2,
             "req-replay",
         );
@@ -892,7 +892,7 @@ mod tests {
     #[test]
     fn always_releases_and_a_replayed_or_bad_message_does_not() {
         let w = world();
-        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["FOO"], CMD_A, &"11".repeat(16));
+        let (submit, rx) = ask(&w, "identity-a", &w.hash_a, &["FOO"], CMD_A, &"11".repeat(16));
         assert!(matches!(submit, Submit::Replied));
         let reply = rx.blocking_recv().expect("reply");
         assert!(reply.approved);
@@ -908,7 +908,7 @@ mod tests {
         );
         assert_eq!(w.source.calls.lock().expect("calls").as_slice(), ["FOO"]);
 
-        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["FOO"], CMD_A, &"11".repeat(16));
+        let (submit, rx) = ask(&w, "identity-a", &w.hash_a, &["FOO"], CMD_A, &"11".repeat(16));
         assert!(matches!(submit, Submit::Replied));
         let reply = rx.blocking_recv().expect("replay");
         assert!(!reply.approved);
@@ -916,7 +916,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         w.svc.handle(
-            "alpha",
+            "identity-a",
             &CredentialQuery::Id("boopie-secret:v1:zzzz".into()),
             tx,
         );
@@ -927,7 +927,7 @@ mod tests {
     #[test]
     fn another_identity_command_or_name_cannot_use_an_approval() {
         let w = world();
-        let (submit, rx_a) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"22".repeat(16));
+        let (submit, rx_a) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"22".repeat(16));
         let Submit::Pending(id) = submit else {
             panic!("expected a pending grant");
         };
@@ -936,11 +936,11 @@ mod tests {
         assert_eq!(pushes[0].body, format!("https://aac.example.com/g/{id}"));
         assert!(!pushes[0].body.contains("value-bar"));
 
-        let (_submit, mut rx_b) = ask(&w, "beta", &w.hash_b, &["OTHER"], CMD_A, &"33".repeat(16));
-        let (_submit, mut rx_cmd) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_B, &"44".repeat(16));
+        let (_submit, mut rx_b) = ask(&w, "identity-b", &w.hash_b, &["OTHER"], CMD_A, &"33".repeat(16));
+        let (_submit, mut rx_cmd) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_B, &"44".repeat(16));
         let (_submit, mut rx_name) = ask(
             &w,
-            "alpha",
+            "identity-a",
             &w.hash_a,
             &["FOO", "BAR"],
             CMD_A,
@@ -961,7 +961,7 @@ mod tests {
     #[test]
     fn an_approval_is_single_use_and_expires() {
         let w = world();
-        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"66".repeat(16));
+        let (submit, rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"66".repeat(16));
         let Submit::Pending(id) = submit else {
             panic!("pending")
         };
@@ -973,7 +973,7 @@ mod tests {
         );
         assert_eq!(w.source.calls.lock().expect("calls").len(), 1);
 
-        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"77".repeat(16));
+        let (submit, rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"77".repeat(16));
         let Submit::Pending(id) = submit else {
             panic!("pending")
         };
@@ -992,24 +992,24 @@ mod tests {
         let mut pending = Vec::new();
         for n in 0..PENDING_CAP {
             let nonce = format!("{n:02x}{n:02x}").repeat(8);
-            let (submit, _rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &nonce);
+            let (submit, _rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &nonce);
             let Submit::Pending(id) = submit else {
                 panic!("pending {n}")
             };
             pending.push(id);
         }
-        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"99".repeat(16));
+        let (submit, rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"99".repeat(16));
         assert!(matches!(submit, Submit::Replied));
         assert!(!rx.blocking_recv().expect("capped").approved);
 
-        let (submit, _rx) = ask(&w, "beta", &w.hash_b, &["OTHER"], CMD_A, &"ab".repeat(16));
+        let (submit, _rx) = ask(&w, "identity-b", &w.hash_b, &["OTHER"], CMD_A, &"ab".repeat(16));
         assert!(matches!(submit, Submit::Pending(_)));
 
         assert_eq!(
             w.svc.deny(&pending[0], "approver@example.com"),
             Decision::Done
         );
-        let (submit, _rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"cd".repeat(16));
+        let (submit, _rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"cd".repeat(16));
         assert!(matches!(submit, Submit::Pending(_)));
 
         let bad_id = "d".repeat(32);
@@ -1025,7 +1025,7 @@ mod tests {
             b"{",
         )
         .expect("junk");
-        let (submit, _rx) = ask(&w, "beta", &w.hash_b, &["OTHER"], CMD_B, &"ef".repeat(16));
+        let (submit, _rx) = ask(&w, "identity-b", &w.hash_b, &["OTHER"], CMD_B, &"ef".repeat(16));
         assert!(matches!(submit, Submit::Pending(_)));
         assert!(w.svc.view(&pending[1]).is_some());
     }
@@ -1033,18 +1033,18 @@ mod tests {
     #[test]
     fn never_and_a_hash_for_the_wrong_name_fetch_nothing() {
         let w = world();
-        let (_s, rx) = ask(&w, "alpha", &w.hash_a, &["NOPE"], CMD_A, &"12".repeat(16));
+        let (_s, rx) = ask(&w, "identity-a", &w.hash_a, &["NOPE"], CMD_A, &"12".repeat(16));
         assert!(!rx.blocking_recv().expect("never").approved);
         let (_s, rx) = ask(
             &w,
-            "alpha",
+            "identity-a",
             &w.hash_a,
             &["MISSING"],
             CMD_A,
             &"13".repeat(16),
         );
         assert!(!rx.blocking_recv().expect("missing").approved);
-        let (_s, rx) = ask(&w, "beta", &w.hash_a, &["FOO"], CMD_A, &"14".repeat(16));
+        let (_s, rx) = ask(&w, "identity-b", &w.hash_a, &["FOO"], CMD_A, &"14".repeat(16));
         assert!(!rx.blocking_recv().expect("wrong name").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
     }
@@ -1052,7 +1052,7 @@ mod tests {
     #[test]
     fn an_edited_grant_file_releases_nothing() {
         let w = world();
-        let (submit, mut rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"15".repeat(16));
+        let (submit, mut rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"15".repeat(16));
         let Submit::Pending(id) = submit else {
             panic!("pending")
         };
@@ -1083,19 +1083,19 @@ mod tests {
         for n in 0..NONCE_PER_IDENTITY + 8 {
             w.svc.set_now(1_700_000_000 + n as u64);
             let nonce = format!("{n:032x}");
-            let (_s, rx) = ask(&w, "alpha", &w.hash_a, &["FOO"], CMD_A, &nonce);
+            let (_s, rx) = ask(&w, "identity-a", &w.hash_a, &["FOO"], CMD_A, &nonce);
             assert!(rx.blocking_recv().expect("kept").approved);
         }
         assert_eq!(w.svc.nonces_for(&w.hash_a), NONCE_PER_IDENTITY);
-        let (_s, rx) = ask(&w, "beta", &w.hash_b, &["OTHER"], CMD_A, &"22".repeat(16));
+        let (_s, rx) = ask(&w, "identity-b", &w.hash_b, &["OTHER"], CMD_A, &"22".repeat(16));
         let Submit::Pending(_) = _s else {
-            panic!("beta still pending")
+            panic!("identity-b still pending")
         };
         drop(rx);
         assert_eq!(w.svc.nonces_for(&w.hash_b), 1);
 
         let early = format!("{:032x}", 0);
-        let (_s, rx) = ask(&w, "alpha", &w.hash_a, &["FOO"], CMD_A, &early);
+        let (_s, rx) = ask(&w, "identity-a", &w.hash_a, &["FOO"], CMD_A, &early);
         assert!(
             rx.blocking_recv()
                 .expect("evicted nonce can be used")
@@ -1129,7 +1129,7 @@ mod tests {
         });
         let push = Arc::new(Recorder::default());
         let identities = vec![identity(
-            "alpha",
+            "identity-a",
             &"aa".repeat(32),
             &[("FOO", Permission::Always)],
         )];
@@ -1161,14 +1161,14 @@ mod tests {
     #[test]
     fn a_deny_list_added_before_approval_releases_nothing() {
         let w = world();
-        let (submit, rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"23".repeat(16));
+        let (submit, rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"23".repeat(16));
         let Submit::Pending(id) = submit else {
             panic!("pending")
         };
         let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&blocked);
         w.svc.set_deny_check(Arc::new(move |name| {
-            flag.load(std::sync::atomic::Ordering::SeqCst) && name == "alpha"
+            flag.load(std::sync::atomic::Ordering::SeqCst) && name == "identity-a"
         }));
         blocked.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
@@ -1218,7 +1218,7 @@ mod tests {
         });
         let svc = SecretService::open(
             &dir,
-            vec![identity("alpha", &w.hash_a, &[("FOO", Permission::Always)])],
+            vec![identity("identity-a", &w.hash_a, &[("FOO", Permission::Always)])],
             slow,
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
@@ -1226,7 +1226,7 @@ mod tests {
         .expect("open");
         let (tx, mut rx) = oneshot::channel();
         let submit = svc.handle(
-            "alpha",
+            "identity-a",
             &query(&w.hash_a, &["FOO"], CMD_A, &"24".repeat(16)),
             tx,
         );
@@ -1248,7 +1248,7 @@ mod tests {
     #[test]
     fn the_page_view_keeps_the_command_line_and_the_full_digest() {
         let w = world();
-        let (submit, _rx) = ask(&w, "alpha", &w.hash_a, &["BAR"], CMD_A, &"25".repeat(16));
+        let (submit, _rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"25".repeat(16));
         let Submit::Pending(id) = submit else {
             panic!("pending")
         };
@@ -1262,7 +1262,7 @@ mod tests {
         let w = world();
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&w.svc));
-        f.broker.set_identity_names(["alpha".into()]);
+        f.broker.set_identity_names(["identity-a".into()]);
         let weak = Arc::downgrade(&f.broker);
         w.svc.set_deny_check(Arc::new(move |name| {
             weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
@@ -1271,7 +1271,7 @@ mod tests {
         let mut rx = crate::broker::tests::ask_query(
             &f.broker,
             crate::broker::tests::fp(1),
-            "alpha",
+            "identity-a",
             q,
             "req-secret-deny",
         );
@@ -1284,7 +1284,7 @@ mod tests {
                 .overview()
                 .pairings
                 .iter()
-                .any(|p| p.name == "alpha")
+                .any(|p| p.name == "identity-a")
         );
         assert!(
             f.broker
@@ -1302,7 +1302,7 @@ mod tests {
         let w = world();
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&w.svc));
-        f.broker.set_identity_names(["alpha".into()]);
+        f.broker.set_identity_names(["identity-a".into()]);
         let weak = Arc::downgrade(&f.broker);
         w.svc.set_deny_check(Arc::new(move |name| {
             weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
@@ -1310,7 +1310,7 @@ mod tests {
         let fp = crate::broker::tests::fp(1);
         for (n, id) in [("41", "req-always-1"), ("42", "req-always-2")] {
             let q = query(&w.hash_a, &["FOO"], CMD_A, &n.repeat(16));
-            let rx = crate::broker::tests::ask_query(&f.broker, fp, "alpha", q, id);
+            let rx = crate::broker::tests::ask_query(&f.broker, fp, "identity-a", q, id);
             let reply = rx.blocking_recv().expect("released");
             assert!(reply.approved);
             assert!(!f.push.take().iter().any(|p| p.title.contains("pairing")));
@@ -1321,7 +1321,7 @@ mod tests {
         let rx = crate::broker::tests::ask_query(
             &f.broker,
             crate::broker::tests::fp(2),
-            "alpha",
+            "identity-a",
             q,
             "req-always-new-fp",
         );
@@ -1336,7 +1336,7 @@ mod tests {
                 .expect("deny")
         );
         let q = query(&w.hash_a, &["FOO"], CMD_A, &"43".repeat(16));
-        let rx = crate::broker::tests::ask_query(&f.broker, fp, "alpha", q, "req-always-3");
+        let rx = crate::broker::tests::ask_query(&f.broker, fp, "identity-a", q, "req-always-3");
         assert!(!rx.blocking_recv().expect("refused").approved);
         assert_eq!(w.source.calls.lock().expect("calls").len(), calls);
     }

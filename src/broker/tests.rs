@@ -831,8 +831,8 @@ async fn csrf_flood_keeps_a_pending_requests_tokens() {
 #[tokio::test]
 async fn an_identity_psk_cannot_take_the_broker_item() {
     let f = fixture();
-    f.broker.set_identity_names(["alpha".into()]);
-    let mut rx = ask(&f.broker, fp(1), "alpha", &reason_id("the item"));
+    f.broker.set_identity_names(["identity-a".into()]);
+    let mut rx = ask(&f.broker, fp(1), "identity-a", &reason_id("the item"));
     assert_eq!(outcome(&mut rx), Some(false));
     assert!(f.broker.overview().windows.is_empty());
     assert!(waiting(&f.broker).is_empty());

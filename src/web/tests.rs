@@ -676,7 +676,7 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
     let digest = "ab".repeat(32);
     let view = crate::secret_grant::GrantView {
         id: "0123456789abcdef0123456789abcdef".into(),
-        identity: "alpha".into(),
+        identity: "identity-a".into(),
         names: vec!["FOO".into()],
         command_sha256: digest.clone(),
         command_line: "tool --flag <in>".into(),
