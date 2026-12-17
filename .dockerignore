@@ -2,5 +2,6 @@
 .github
 target
 secrets
+gate-secrets
 .env
 caddy.env

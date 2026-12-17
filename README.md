@@ -46,6 +46,7 @@ This repository holds:
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
+| `deploy/login-gates/` | Optional [login gates](docs/self-hosting.md#login-gate): OIDC forward-auth or Tailscale Serve instead of basic auth. |
 
 The broker is packaged as a container image (`Dockerfile`). The crate root is
 still a plain Cargo package, so it can also be built from source. Hostnames,
@@ -238,6 +239,32 @@ monitoring; it only says whether the relay is connected. The image health
 check treats any HTTP 200 as healthy, including `relay connected: no`, so a
 relay outage does not restart the process and drop approvals that are still
 waiting.
+
+### Alternative login gates
+
+Choose one `Caddyfile` and `compose.yaml` pair under `deploy/login-gates/`.
+Prepare the files and approver list in the [login gate walkthrough](docs/self-hosting.md#login-gate)
+first. Use `docker compose -f compose.yaml -f deploy/login-gates/oidc/compose.yaml up -d --build`
+(or substitute `tailscale` for `oidc`). Both replace the default `caddy.env`
+setup. Keep gate keys in `gate-secrets/`, never in `.env` or broker credentials.
+
+- `oidc/`: set `AAC_LOGIN_ISSUER` and `AAC_LOGIN_CLIENT_ID`. The `login`
+  service reads `gate-secrets/approvers`, `client_secret` and `cookie_secret`.
+  `/oauth2/start`, `/oauth2/callback` and `/oauth2/sign_out` are gate routes;
+  `/oauth2/auth` is the internal session check, not a broker endpoint.
+- `tailscale/`: set `AAC_LOGIN_NODE`, `AAC_APPROVER_LOGINS` and the full
+  MagicDNS name as `AAC_BROKER_HOST`. The override maps the node name to
+  `TS_HOSTNAME`, points `TS_AUTHKEY` at `gate-secrets/auth_key` by file
+  reference and `TS_SERVE_CONFIG` at `serve/serve.json` (`TS_CERT_DOMAIN`
+  is filled by Serve). `TS_USERSPACE`, `TS_AUTH_ONCE` and `TS_NO_LOGS_NO_SUPPORT`
+  are enabled. `TS_STATE_DIR` is on `gate-state` and holds node keys;
+  `gate-sock` shares only `gate.sock` with Caddy. No host ports.
+
+Run `tests/login-gates/run` with Docker Compose, Python 3 and OpenSSL. Its
+`compose.yaml` and `check.py` use a disposable project, a local issuer and a
+recording broker socket. It simulates Serve, not the tailnet.
+
+### Broker identity
 
 A new identity. The key is stdout and the fingerprint is stderr. Do not pass
 `-t`: stdout must not be a terminal, or the broker refuses to print the key.
@@ -718,6 +745,7 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 | `POST /deny-list/remove-psk` | `csrf`, `psk`. Takes a PSK name alone off the deny-list. |
 
 - Every route but `/healthz` needs exactly one non-empty `X-Approver-Email`.
+  Both the phone page and admin console refuse repeated or comma-joined values.
 - Only GET, HEAD and POST. Every POST needs `Origin:` equal to `AAC_BROKER_ORIGIN`
   exactly and `Sec-Fetch-Site: same-origin`, and a CSRF token issued with the page,
   bound to the request, fingerprint or PSK name it acts on and to the approver's

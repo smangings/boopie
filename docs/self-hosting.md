@@ -32,6 +32,10 @@ Credential shapes, pairing rules, and the page's routes are in the
 
 ## Configure
 
+The steps below use basic auth. For [OIDC or Tailscale](#login-gate), skip
+`caddy.env` and password setup, prepare the same broker secrets, and use the
+chosen recipe's Compose command **instead** of the default `up`.
+
 From the repository root:
 
 ```sh
@@ -243,34 +247,127 @@ is refused. `/healthz` stays open and only reports the relay.
 
 ## Login gate
 
-`deploy/Caddyfile` is HTTP basic auth, one user, taken from `caddy.env`. The proxy
-replaces any `X-Approver-Email` the client sent with the authenticated
-username. Do not also delete that header in the same `reverse_proxy` block:
-the delete runs on the value just set, and the broker then sees no approver.
+Choose **one** gate. Anyone it admits can approve; membership in an identity
+provider or a private network alone is not enough. Only Caddy may open
+`web.sock`. Never hard-code `X-Approver-Email`, append a login to a client
+header, or publish the socket through a second listener. The broker and
+console reject missing, blank, repeated and comma-joined values. Both
+alternative recipes pass only the authenticated identity and the form and
+origin headers to the broker. Neither needs provider support in boopie.
 
-To use an identity provider instead, replace the `basic_auth` block with that
-provider's forward-auth, and still set the upstream header from the
-authenticated user only. For Authelia that is `Remote-Email`:
+Use current Docker Compose (2.30+). Run from the repository root, and use
+**both** `-f` arguments for all operations with an override. Check `config`
+and `ps` for unexpected published ports. Stop the old stack with its own
+`down` before switching gates; don't use `-v` (that deletes state). Keep
+`gate-secrets/` private, separate from `secrets/` which the broker mounts.
+Never put keys in `.env`. Don't enable request, debug or callback URL logging.
 
-```
-handle {
-	forward_auth authelia:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-Email
-	}
-	reverse_proxy unix//run/aac-broker/web.sock {
-		header_up X-Approver-Email {http.request.header.Remote-Email}
-	}
-}
-```
+### Basic auth (default)
 
-Do not hard-code the header to a constant. Anyone who could open the port
-could then approve.
+`deploy/Caddyfile` takes one user from `caddy.env`. Caddy replaces any
+`X-Approver-Email` the client sent with the authenticated username. Do not
+also delete that header in the same `reverse_proxy` block: the delete runs
+on the value just set. This is a password check, not a second factor.
 
-TODO: introduce a login-gate trait. boopie only reads the approver header a
-proxy sets. Still missing: native OIDC in boopie, and documented
-forward-auth setups for Authelia, Authentik, oauth2-proxy, and Caddy with an
-OIDC plugin.
+### OIDC forward-auth
+
+Use this if the phone can reach the site and a trusted OIDC issuer. Register
+a confidential authorization-code client with PKCE (S256), nonce support
+and exactly `https://example.com/oauth2/callback` as its redirect URI.
+Replace `example.com` throughout with `AAC_BROKER_HOST`, including any port.
+Use an issuer that supplies a verified, stable `email` and `email_verified`
+claim and doesn't let users choose another person's address. The client
+rejects `false` but a missing verification claim isn't proof of ownership.
+
+1. Set `AAC_LOGIN_ISSUER` (the exact HTTPS issuer URL) and
+   `AAC_LOGIN_CLIENT_ID` (the public client ID) in `.env`. Set the broker
+   host and port as above. Keep this port on the LAN or VPN.
+2. Create `gate-secrets/` with mode 0700. Write the client secret without a
+   trailing newline to `client_secret` there. Put **only** allowed addresses
+   in `approvers`, one per line (for example `approver@example.com`). The
+   comparison is case-insensitive. Never add `--email-domain=*` or a domain
+   alongside the file: these are alternative ways to get in.
+3. Generate a fresh cookie key once, then make the three files readable
+   only by the login container's uid (adjust for user namespaces):
+
+   ```sh
+   umask 077
+   openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > gate-secrets/cookie_secret
+   chmod 400 gate-secrets/approvers gate-secrets/client_secret gate-secrets/cookie_secret
+   sudo chown 65532:65532 gate-secrets/approvers gate-secrets/client_secret gate-secrets/cookie_secret
+   docker compose -f compose.yaml -f deploy/login-gates/oidc/compose.yaml up -d --build
+   ```
+
+Trust Caddy's local CA on the phone as above. oauth2-proxy listens only
+inside Caddy's network namespace. Caddy sends a bodyless GET to `/oauth2/auth`
+before forwarding the original request. The Caddyfile expands `forward_auth`
+so renewed `Set-Cookie` fields go back to the browser, not the broker. Only
+an accepted check with `X-Auth-Request-Email` sets `X-Approver-Email`. A 401
+starts login at `/oauth2/start` with a local return path, not the query or
+POST body. Reopen the page before submitting again after a login.
+
+The secure, HTTP-only `__Host-approvals` cookie has `SameSite=Lax`, a 12-hour
+lifetime and a one-hour refresh interval. Refresh depends on issuer support
+and can extend a session. This isn't a revocation deadline: existing sessions
+can outlive an issuer outage or account change. `/oauth2/sign_out` clears the
+browser session, not the issuer login or a stolen cookie. To revoke access,
+remove the address and recreate `login` with `up -d --force-recreate login`
+using the same two files. Rotate the cookie key to invalidate all sessions.
+
+**Verify:** In a fresh browser, `/healthz` works and `/` requires login. A
+forged `X-Approver-Email` or `X-Auth-Request-Email` must not change that.
+Try an unlisted user (403), then follow a test approval link as a listed
+user, deny it and check the audit identity. Sign out and retry in a fresh
+browser. Stopping `login` must block the page, not bypass it.
+
+For another forward-auth gateway (such as Authelia or Authentik), enforce
+the same allowlist and verified identity there. For example, the equivalent
+identity mapping for a gateway returning `Remote-Email` on success is
+`copy_headers Remote-Email>X-Approver-Email` inside `forward_auth`. Do not
+trust a client-supplied `Remote-Email`.
+
+### Tailscale Serve identity headers
+
+Use this when the phone is a user-owned device on a private tailnet. Enable
+MagicDNS and HTTPS certificates. Restrict TCP 443 on the destination to
+approvers with a tailnet grant; remove broader grants. Don't share the node
+or enable Funnel. The certificate name is public in transparency logs.
+
+1. In `.env`, set `AAC_LOGIN_NODE` to the short node name and
+   `AAC_BROKER_HOST` to its full MagicDNS name (no scheme, port or path).
+   Set `AAC_APPROVER_LOGINS` to exact, space-separated ASCII login names,
+   for example `approver@example.com backup@example.com`. Use plain logins,
+   not Caddy expressions, quotes within the list or wildcards. They are
+   inserted into the Caddyfile as configuration. Matching is case-sensitive.
+2. Write a short-lived, single-use enrollment key to `gate-secrets/auth_key`
+   (directory 0700, file 0400, readable by container root). Start the stack:
+
+   ```sh
+   docker compose -f compose.yaml -f deploy/login-gates/tailscale/compose.yaml up -d --build
+   docker compose -f compose.yaml -f deploy/login-gates/tailscale/compose.yaml exec login tailscale serve status
+   ```
+
+Serve substitutes the actual certificate name for `${TS_CERT_DOMAIN}` in
+`serve/serve.json`. Check it matches the broker host exactly; correct `.env`
+and recreate the stack if the name was disambiguated. HTTPS ends at Serve,
+so no local CA is needed. No host port is published. Protect `gate-state`
+like a credential: it holds node keys across restarts. Only Serve and Caddy
+share the mode-0600 `gate.sock` on `gate-sock`. Anyone who can open it can
+impersonate Serve. Don't replace it with a host loopback TCP port.
+
+Serve strips incoming identity headers and supplies `Tailscale-User-Login`.
+Caddy checks the whole login before mapping it. Missing identities (including
+tagged sources), encoded non-ASCII logins and Funnel requests are refused
+for approvals. This authenticates the device owner, not the person currently
+using an unlocked device. Revoke a lost device in the tailnet immediately.
+
+**Verify:** Check `serve status` for private HTTPS only. From a listed
+device, open a test approval, deny it and verify the audit identity. From
+an unlisted or tagged source, expect a network refusal or 403 even with
+`Tailscale-User-Login: approver@example.com` and `X-Approver-Email` supplied
+by the client. Only `/healthz` should work without identity on the tailnet.
+The automated tests exercise Caddy at the socket; this real-device check
+also verifies Serve's header stripping and your network policy.
 
 ## Postgres
 

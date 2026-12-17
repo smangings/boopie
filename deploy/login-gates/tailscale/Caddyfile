@@ -1,0 +1,29 @@
+{
+	admin off
+	log default {
+		output discard
+	}
+}
+
+# Only Serve may connect. It strips client identity headers and terminates TLS.
+http:// {
+	bind unix//run/boopie-gate/gate.sock|0600
+	route {
+		@funnel header Tailscale-Funnel-Request *
+		respond @funnel 403
+		reverse_proxy /healthz unix//run/aac-broker/web.sock {
+			header_up -*
+		}
+		# Compare the whole value (including any joined duplicates), not
+		# just the first matching field. No wildcards or domain matches.
+		@approver vars {http.request.header.Tailscale-User-Login} {$AAC_APPROVER_LOGINS}
+		reverse_proxy @approver unix//run/aac-broker/web.sock {
+			header_up -*
+			header_up X-Approver-Email {http.request.header.Tailscale-User-Login}
+			header_up Content-Type {http.request.header.Content-Type}
+			header_up Origin {http.request.header.Origin}
+			header_up Sec-Fetch-Site {http.request.header.Sec-Fetch-Site}
+		}
+		respond 403
+	}
+}

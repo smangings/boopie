@@ -28,7 +28,7 @@ able to take another.
 | Role | What it does | Example implementation |
 |---|---|---|
 | Notifier | Delivers an approval prompt with a link | ntfy |
-| Login gate | Authenticates the approver and sets the approver header | Any reverse proxy with basic auth or forward-auth, such as Caddy with an OIDC provider |
+| Login gate | Authenticates the approver and sets the approver header | Caddy with basic auth, OIDC forward-auth or Tailscale Serve identity headers |
 | Secret store | Holds secrets that boopie fetches on demand | Bitwarden Secrets Manager |
 | Relay | Carries requester traffic to the broker | The Agent Access relay |
 
