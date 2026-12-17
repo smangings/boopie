@@ -83,6 +83,474 @@ impl  GetOverviewOutput  {
 
 #[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct ListMachinesOutput  {
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub body: ::aws_smithy_types::Blob,
+}
+impl  ListMachinesOutput  {
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub fn body(&self) -> &::aws_smithy_types::Blob {
+        &self.body
+    }
+}
+static SHAPE_LIST_MACHINES_OUTPUT_MEMBER_BODY_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_LIST_MACHINES_OUTPUT_MEMBER_BODY: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ListMachinesOutput$body",
+                                "com.smangings.boopie.console",
+                                "ListMachinesOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "body",
+                            0,
+                        )
+    .with_http_payload()
+    .with_media_type("text/html; charset=utf-8")
+    .with_traits(&SHAPE_LIST_MACHINES_OUTPUT_MEMBER_BODY_TRAITS);
+static SHAPE_LIST_MACHINES_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ListMachinesOutput", "com.smangings.boopie.console", "ListMachinesOutput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_LIST_MACHINES_OUTPUT_MEMBER_BODY],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/machines", None))
+    .with_original_name("ListMachinesOutput");
+impl crate::output::ListMachinesOutput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_LIST_MACHINES_OUTPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::output::ListMachinesOutput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.body;
+                                ser.write_blob(&SHAPE_LIST_MACHINES_OUTPUT_MEMBER_BODY, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl ListMachinesOutput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::output::ListMachinesOutput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::output::list_machines_output::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.body = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    builder.build().map_err(|violation| ::aws_smithy_schema::serde::SerdeError::custom(violation.to_string()))
+                }
+            }
+impl  ListMachinesOutput  {
+    /// Creates a new builder-style object to manufacture [`ListMachinesOutput`](crate::output::ListMachinesOutput).
+    pub fn builder() -> crate::output::list_machines_output::Builder  {
+        crate::output::list_machines_output::Builder::default()
+    }
+}
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct CreateMachineOutput  {
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub body: ::aws_smithy_types::Blob,
+}
+impl  CreateMachineOutput  {
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub fn body(&self) -> &::aws_smithy_types::Blob {
+        &self.body
+    }
+}
+static SHAPE_CREATE_MACHINE_OUTPUT_MEMBER_BODY_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CREATE_MACHINE_OUTPUT_MEMBER_BODY: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#CreateMachineOutput$body",
+                                "com.smangings.boopie.console",
+                                "CreateMachineOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "body",
+                            0,
+                        )
+    .with_http_payload()
+    .with_media_type("text/html; charset=utf-8")
+    .with_traits(&SHAPE_CREATE_MACHINE_OUTPUT_MEMBER_BODY_TRAITS);
+static SHAPE_CREATE_MACHINE_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#CreateMachineOutput", "com.smangings.boopie.console", "CreateMachineOutput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_CREATE_MACHINE_OUTPUT_MEMBER_BODY],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/machines", None))
+    .with_original_name("CreateMachineOutput");
+impl crate::output::CreateMachineOutput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_CREATE_MACHINE_OUTPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::output::CreateMachineOutput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.body;
+                                ser.write_blob(&SHAPE_CREATE_MACHINE_OUTPUT_MEMBER_BODY, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl CreateMachineOutput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::output::CreateMachineOutput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::output::create_machine_output::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.body = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    builder.build().map_err(|violation| ::aws_smithy_schema::serde::SerdeError::custom(violation.to_string()))
+                }
+            }
+impl  CreateMachineOutput  {
+    /// Creates a new builder-style object to manufacture [`CreateMachineOutput`](crate::output::CreateMachineOutput).
+    pub fn builder() -> crate::output::create_machine_output::Builder  {
+        crate::output::create_machine_output::Builder::default()
+    }
+}
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct ChangeMachineOutput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub location: ::std::string::String,
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub body: ::aws_smithy_types::Blob,
+}
+impl  ChangeMachineOutput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn location(&self) -> &str {
+        use std::ops::Deref; self.location.deref()
+    }
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub fn body(&self) -> &::aws_smithy_types::Blob {
+        &self.body
+    }
+}
+static SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_LOCATION_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_LOCATION: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ChangeMachineOutput$location",
+                                "com.smangings.boopie.console",
+                                "ChangeMachineOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "location",
+                            0,
+                        )
+    .with_http_header("Location")
+    .with_traits(&SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_LOCATION_TRAITS);
+static SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_BODY_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_BODY: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ChangeMachineOutput$body",
+                                "com.smangings.boopie.console",
+                                "ChangeMachineOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "body",
+                            1,
+                        )
+    .with_http_payload()
+    .with_media_type("text/html; charset=utf-8")
+    .with_traits(&SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_BODY_TRAITS);
+static SHAPE_CHANGE_MACHINE_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ChangeMachineOutput", "com.smangings.boopie.console", "ChangeMachineOutput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_LOCATION, &SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_BODY],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/machines/{id}/{action}", Some(303)))
+    .with_original_name("ChangeMachineOutput");
+impl crate::output::ChangeMachineOutput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_CHANGE_MACHINE_OUTPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::output::ChangeMachineOutput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.location;
+                                ser.write_string(&SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_LOCATION, val)?;
+                            }
+{
+                                let val = &self.body;
+                                ser.write_blob(&SHAPE_CHANGE_MACHINE_OUTPUT_MEMBER_BODY, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl ChangeMachineOutput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::output::ChangeMachineOutput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::output::change_machine_output::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.location = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?;  } else { builder.body = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    builder.build().map_err(|violation| ::aws_smithy_schema::serde::SerdeError::custom(violation.to_string()))
+                }
+            }
+impl  ChangeMachineOutput  {
+    /// Creates a new builder-style object to manufacture [`ChangeMachineOutput`](crate::output::ChangeMachineOutput).
+    pub fn builder() -> crate::output::change_machine_output::Builder  {
+        crate::output::change_machine_output::Builder::default()
+    }
+}
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct GetConnectionOutput  {
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub body: ::aws_smithy_types::Blob,
+}
+impl  GetConnectionOutput  {
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub fn body(&self) -> &::aws_smithy_types::Blob {
+        &self.body
+    }
+}
+static SHAPE_GET_CONNECTION_OUTPUT_MEMBER_BODY_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_GET_CONNECTION_OUTPUT_MEMBER_BODY: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetConnectionOutput$body",
+                                "com.smangings.boopie.console",
+                                "GetConnectionOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "body",
+                            0,
+                        )
+    .with_http_payload()
+    .with_media_type("text/html; charset=utf-8")
+    .with_traits(&SHAPE_GET_CONNECTION_OUTPUT_MEMBER_BODY_TRAITS);
+static SHAPE_GET_CONNECTION_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#GetConnectionOutput", "com.smangings.boopie.console", "GetConnectionOutput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_GET_CONNECTION_OUTPUT_MEMBER_BODY],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/connect/{id}", None))
+    .with_original_name("GetConnectionOutput");
+impl crate::output::GetConnectionOutput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_GET_CONNECTION_OUTPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::output::GetConnectionOutput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.body;
+                                ser.write_blob(&SHAPE_GET_CONNECTION_OUTPUT_MEMBER_BODY, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl GetConnectionOutput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::output::GetConnectionOutput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::output::get_connection_output::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.body = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    builder.build().map_err(|violation| ::aws_smithy_schema::serde::SerdeError::custom(violation.to_string()))
+                }
+            }
+impl  GetConnectionOutput  {
+    /// Creates a new builder-style object to manufacture [`GetConnectionOutput`](crate::output::GetConnectionOutput).
+    pub fn builder() -> crate::output::get_connection_output::Builder  {
+        crate::output::get_connection_output::Builder::default()
+    }
+}
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct DecideConnectionOutput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub location: ::std::string::String,
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub body: ::aws_smithy_types::Blob,
+}
+impl  DecideConnectionOutput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn location(&self) -> &str {
+        use std::ops::Deref; self.location.deref()
+    }
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub fn body(&self) -> &::aws_smithy_types::Blob {
+        &self.body
+    }
+}
+static SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_LOCATION_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_LOCATION: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideConnectionOutput$location",
+                                "com.smangings.boopie.console",
+                                "DecideConnectionOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "location",
+                            0,
+                        )
+    .with_http_header("Location")
+    .with_traits(&SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_LOCATION_TRAITS);
+static SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_BODY_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_BODY: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideConnectionOutput$body",
+                                "com.smangings.boopie.console",
+                                "DecideConnectionOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "body",
+                            1,
+                        )
+    .with_http_payload()
+    .with_media_type("text/html; charset=utf-8")
+    .with_traits(&SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_BODY_TRAITS);
+static SHAPE_DECIDE_CONNECTION_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#DecideConnectionOutput", "com.smangings.boopie.console", "DecideConnectionOutput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_LOCATION, &SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_BODY],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/connect/{id}/{action}", Some(303)))
+    .with_original_name("DecideConnectionOutput");
+impl crate::output::DecideConnectionOutput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_DECIDE_CONNECTION_OUTPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::output::DecideConnectionOutput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.location;
+                                ser.write_string(&SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_LOCATION, val)?;
+                            }
+{
+                                let val = &self.body;
+                                ser.write_blob(&SHAPE_DECIDE_CONNECTION_OUTPUT_MEMBER_BODY, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl DecideConnectionOutput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::output::DecideConnectionOutput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::output::decide_connection_output::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.location = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?;  } else { builder.body = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    builder.build().map_err(|violation| ::aws_smithy_schema::serde::SerdeError::custom(violation.to_string()))
+                }
+            }
+impl  DecideConnectionOutput  {
+    /// Creates a new builder-style object to manufacture [`DecideConnectionOutput`](crate::output::DecideConnectionOutput).
+    pub fn builder() -> crate::output::decide_connection_output::Builder  {
+        crate::output::decide_connection_output::Builder::default()
+    }
+}
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct ListSessionsOutput  {
     /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
     pub body: ::aws_smithy_types::Blob,
@@ -2006,6 +2474,348 @@ pub mod get_overview_output {
         fn build_enforcing_all_constraints(self) -> Result<crate::output::GetOverviewOutput , ConstraintViolation> {
             Ok(
                 crate::output::GetOverviewOutput {
+                    body: self.body
+                        .ok_or(ConstraintViolation::MissingBody)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`ListMachinesOutput`](crate::output::ListMachinesOutput).
+pub mod list_machines_output {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `body` was not provided but it is required when building `ListMachinesOutput`.
+        MissingBody,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingBody => write!(f, "`body` was not provided but it is required when building `ListMachinesOutput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl  ::std::convert::TryFrom<Builder > for crate::output::ListMachinesOutput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`ListMachinesOutput`](crate::output::ListMachinesOutput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) body: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+        pub fn body(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.body =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// Consumes the builder and constructs a [`ListMachinesOutput`](crate::output::ListMachinesOutput).
+        ///
+        /// The builder fails to construct a [`ListMachinesOutput`](crate::output::ListMachinesOutput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::output::ListMachinesOutput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::output::ListMachinesOutput , ConstraintViolation> {
+            Ok(
+                crate::output::ListMachinesOutput {
+                    body: self.body
+                        .ok_or(ConstraintViolation::MissingBody)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`CreateMachineOutput`](crate::output::CreateMachineOutput).
+pub mod create_machine_output {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `body` was not provided but it is required when building `CreateMachineOutput`.
+        MissingBody,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingBody => write!(f, "`body` was not provided but it is required when building `CreateMachineOutput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl  ::std::convert::TryFrom<Builder > for crate::output::CreateMachineOutput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`CreateMachineOutput`](crate::output::CreateMachineOutput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) body: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+        pub fn body(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.body =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// Consumes the builder and constructs a [`CreateMachineOutput`](crate::output::CreateMachineOutput).
+        ///
+        /// The builder fails to construct a [`CreateMachineOutput`](crate::output::CreateMachineOutput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::output::CreateMachineOutput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::output::CreateMachineOutput , ConstraintViolation> {
+            Ok(
+                crate::output::CreateMachineOutput {
+                    body: self.body
+                        .ok_or(ConstraintViolation::MissingBody)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`ChangeMachineOutput`](crate::output::ChangeMachineOutput).
+pub mod change_machine_output {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `location` was not provided but it is required when building `ChangeMachineOutput`.
+        MissingLocation,
+        /// `body` was not provided but it is required when building `ChangeMachineOutput`.
+        MissingBody,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingLocation => write!(f, "`location` was not provided but it is required when building `ChangeMachineOutput`"),
+                ConstraintViolation::MissingBody => write!(f, "`body` was not provided but it is required when building `ChangeMachineOutput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl  ::std::convert::TryFrom<Builder > for crate::output::ChangeMachineOutput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`ChangeMachineOutput`](crate::output::ChangeMachineOutput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) location: ::std::option::Option<::std::string::String>,
+        pub(crate) body: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn location(mut self, input: ::std::string::String) -> Self {
+            self.location =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+        pub fn body(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.body =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// Consumes the builder and constructs a [`ChangeMachineOutput`](crate::output::ChangeMachineOutput).
+        ///
+        /// The builder fails to construct a [`ChangeMachineOutput`](crate::output::ChangeMachineOutput) if a [`ConstraintViolation`] occurs.
+        ///
+        /// If the builder fails, it will return the _first_ encountered [`ConstraintViolation`].
+        pub fn build(self) -> Result<crate::output::ChangeMachineOutput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::output::ChangeMachineOutput , ConstraintViolation> {
+            Ok(
+                crate::output::ChangeMachineOutput {
+                    location: self.location
+                        .ok_or(ConstraintViolation::MissingLocation)?
+                    ,
+                    body: self.body
+                        .ok_or(ConstraintViolation::MissingBody)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`GetConnectionOutput`](crate::output::GetConnectionOutput).
+pub mod get_connection_output {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `body` was not provided but it is required when building `GetConnectionOutput`.
+        MissingBody,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingBody => write!(f, "`body` was not provided but it is required when building `GetConnectionOutput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl  ::std::convert::TryFrom<Builder > for crate::output::GetConnectionOutput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`GetConnectionOutput`](crate::output::GetConnectionOutput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) body: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+        pub fn body(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.body =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// Consumes the builder and constructs a [`GetConnectionOutput`](crate::output::GetConnectionOutput).
+        ///
+        /// The builder fails to construct a [`GetConnectionOutput`](crate::output::GetConnectionOutput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::output::GetConnectionOutput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::output::GetConnectionOutput , ConstraintViolation> {
+            Ok(
+                crate::output::GetConnectionOutput {
+                    body: self.body
+                        .ok_or(ConstraintViolation::MissingBody)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`DecideConnectionOutput`](crate::output::DecideConnectionOutput).
+pub mod decide_connection_output {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `location` was not provided but it is required when building `DecideConnectionOutput`.
+        MissingLocation,
+        /// `body` was not provided but it is required when building `DecideConnectionOutput`.
+        MissingBody,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingLocation => write!(f, "`location` was not provided but it is required when building `DecideConnectionOutput`"),
+                ConstraintViolation::MissingBody => write!(f, "`body` was not provided but it is required when building `DecideConnectionOutput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl  ::std::convert::TryFrom<Builder > for crate::output::DecideConnectionOutput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`DecideConnectionOutput`](crate::output::DecideConnectionOutput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) location: ::std::option::Option<::std::string::String>,
+        pub(crate) body: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn location(mut self, input: ::std::string::String) -> Self {
+            self.location =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+        pub fn body(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.body =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// Consumes the builder and constructs a [`DecideConnectionOutput`](crate::output::DecideConnectionOutput).
+        ///
+        /// The builder fails to construct a [`DecideConnectionOutput`](crate::output::DecideConnectionOutput) if a [`ConstraintViolation`] occurs.
+        ///
+        /// If the builder fails, it will return the _first_ encountered [`ConstraintViolation`].
+        pub fn build(self) -> Result<crate::output::DecideConnectionOutput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::output::DecideConnectionOutput , ConstraintViolation> {
+            Ok(
+                crate::output::DecideConnectionOutput {
+                    location: self.location
+                        .ok_or(ConstraintViolation::MissingLocation)?
+                    ,
                     body: self.body
                         .ok_or(ConstraintViolation::MissingBody)?
                     ,

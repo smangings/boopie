@@ -1323,7 +1323,8 @@ reserved. Neither `--secret` nor a bundle can set them. If a secret has one
 of these names, map it to a different variable.
 
 The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
-`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE` or
+`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_MACHINE_KEY_FILE`,
+`BOOPIE_SESSION_FILE` or
 `AAC_TOKEN` from the parent. Explicit grants can still deliver secrets as
 `BWS_ACCESS_TOKEN` or `AAC_TOKEN`.
 
@@ -1557,15 +1558,103 @@ approved once.
 
 One session belongs to one vault and lists services from that vault. Creating
 one requires at least one service. The token is 32 random bytes, shown once
-as 64 hex characters, and only its SHA-256 is stored. It is kept in memory
-for the person who created it, for 5 minutes, and the create form redirects
+as 64 hex characters, and only its SHA-256 is stored. For a session created
+on the admin page, it is kept in memory for the creator for 5 minutes, and the create form redirects
 to the page that shows it so a refresh does not create another session.
 Ending a session is final. Moving the end time (1 to 2160 hours) reopens a
-session that only expired. At most 200 sessions are stored. Closed sessions
+session that only expired, except for machine sessions. At most 200 sessions are stored. Closed sessions
 are removed after 7 days. A damaged or inconsistent `sessions.json` stops
 startup. Changes to the trust config are handled separately: startup and
 reload both remove obsolete services and revalidate grants before serving
 (see *Reload the trust config*).
+
+### Machine sessions and agent connect
+
+There are two ways to get a session without an existing token. A machine
+key is for unattended jobs with a fixed limit. `boopie connect` is for a
+person starting an agent without a machine key. Neither command prints the
+session token or gives the agent a standing grant or approval window.
+
+**Enable the issuer on the console.** This is a separate HTTPS listener,
+off unless `BOOPIE_ISSUER_BIND` is set to a specific `IP:port`. Bind it on a
+private network and restrict access to intended agents. Anyone who can reach
+it can ask for a connect prompt. Set `BOOPIE_ISSUER_CERT_FILE` (PEM server
+certificate and chain, leaf first) and `BOOPIE_ISSUER_KEY_FILE` (matching
+unencrypted PEM private key). Use absolute paths to private, single-link
+regular files owned by the console user (0600, no symlinks, at most 128 KiB
+each), **outside the service credentials directory**. Restart to rotate.
+Use a separate server identity, not the proxy interception CA. The issuer
+serves no admin pages and does not accept plaintext HTTP. This protects
+issuance, not the later proxy hop: keep that hop protected too (see *Proxy*).
+
+**On the agent**, set `BOOPIE_ISSUER_URL` to the HTTPS origin matching the
+certificate, with no path or trailing slash. By default the client uses system
+trust. For a private issuer set `BOOPIE_ISSUER_CA_FILE` to its trusted PEM CA
+certificate instead. The client checks the certificate and host, ignores
+proxy settings and follows no redirects. Set `BOOPIE_SESSION_FILE` to an
+absolute path in an existing private directory (0700, owned by this user,
+no symlinks). For example:
+
+```sh
+export BOOPIE_ISSUER_URL=https://example.com:8443
+export BOOPIE_SESSION_FILE=/run/boopie/session
+# Choose one:
+BOOPIE_MACHINE_KEY_FILE=/run/boopie/machine boopie sessions create --service example-api --hours 2
+boopie connect
+```
+
+Both commands replace `BOOPIE_SESSION_FILE` atomically (private 0600 file,
+via a random `.boopie-*.tmp` in the same directory) only on receipt of a
+valid token. A denial or error leaves the previous file in place. Check the
+exit code before using it: 0 success, 1 transport/file error or rate limit,
+2 usage, 5 refused or expired. A lost reply or local write failure can leave
+an issued session on the console; end it on the admin page. `boopie run`,
+`exec` and `status` still need `BOOPIE_PROXY_URL` to use the saved session.
+
+**Machines.** On the admin page, open **Machines** (`GET /machines`). Give
+the machine a unique name (1–64 letters, digits, `.`, `_`, `-`, starting
+with a letter or digit), pick services in one vault, set a maximum session
+length (1–2160 hours) and key lifetime (1–365 days, default 90). `POST
+/machines` shows a random 256-bit key **once**. Transfer it securely to the
+agent as `BOOPIE_MACHINE_KEY_FILE` (absolute path, private regular file,
+0600, single link, owned by the reader, no symlinks). Keep it separate from
+the session file and inaccessible to untrusted children. Removing the file
+variable from the child environment does not isolate files from the same UID.
+
+- `boopie sessions create --service NAME [--service NAME ...] [--hours N]`
+  requests an explicit subset, default one hour. No vault override. An
+  unknown service, an excessive lifetime or an end past key expiry refuses
+  the whole request. Normal call policy still applies, including approvals.
+  Machine sessions can be shortened or narrowed, not extended or expanded.
+- `POST /machines/{id}/pause` stops issuance but leaves existing sessions
+  alone. `POST /machines/{id}/resume` only works before expiry. `POST
+  /machines/{id}/revoke` ends all sessions from that machine and permanently
+  removes the key. Reusing the name creates a different identity.
+- `STATE_DIRECTORY/machines.json` (version 1, 0600, at most 200 machines and
+  1 MiB) stores only key SHA-256 hashes and metadata. Expired rows are pruned
+  on creation. `sessions.json` links children by immutable `machine_id`.
+  State export does not include machine keys or their hashes. Provision new
+  machines after restoring to a fresh console.
+
+**Connect.** Configure a console notifier (see *Admin page*). `boopie connect`
+prints an eight-character comparison code on stderr. The push links to
+`GET /connect/{id}` behind the login gate. **Deny unexpected requests or a
+code mismatch.** If the code matches the requesting terminal, select services
+from one vault and an end time (1–2160 hours from approval). The forms post
+to `/connect/{id}/approve` or `/connect/{id}/deny`. All machine and connect
+admin actions require the same origin checks and single-use, action-bound
+CSRF tokens as session forms.
+
+The issuer accepts JSON POSTs to `/sessions/create`, `/connect/start` and
+`/connect/poll`. Requests are limited to 16 KiB, 32 concurrent connections
+and 10 seconds each. Limits per rolling minute are 60 creations, 4 starts and
+600 polls across all agents. At most 16 connect requests wait in memory for
+five minutes. The ID and code cannot redeem one. A separate random polling
+secret (only its hash held by the console) claims the approved session once.
+The token is issued at redemption, not on the page. Denial, timeout, trust
+reload or restart invalidates the request. The audit log records machine
+changes, session creation, connection requests, decisions, expiry, redemption
+and refusals without keys, polling secrets or session tokens.
 
 ### Credentials
 
@@ -2584,7 +2673,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
 | `BOOPIE_METRICS_BIND` | Optional separate `ip:port` for [metrics](#metrics). Requires `metrics_token`. |
 | `BOOPIE_CONFIG` | Path to the trust JSON. `boopie config` reads it when `--config` is not given |
-| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
+| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NOTIFIERS` | Optional. `ntfy`, `slack`, or `ntfy,slack`, as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither. Both are required when `BOOPIE_NOTIFIERS` lists `ntfy` |

@@ -11,6 +11,9 @@ mod admin;
 mod admin_socket;
 mod agent_routes;
 mod config;
+mod connections;
+mod issuance;
+mod machines;
 mod metrics;
 mod oauth;
 mod placement;
@@ -29,6 +32,7 @@ mod ops_tests;
 pub use admin::router;
 pub use admin_socket::{bind as bind_admin_socket, serve as serve_admin_socket};
 pub use config::TrustConfig;
+pub use issuance::Issuer;
 pub use oauth::{ConnectionView, OAuthAppView};
 pub use policy::Target;
 pub use proxy::serve as serve_proxy;
@@ -173,6 +177,8 @@ struct Inner {
     /// Changed under the request lock whenever access can be withdrawn.
     generation: u64,
     sessions: SessionStore,
+    machines: machines::Machines,
+    connections: connections::Connections,
     windows: Windows,
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
@@ -374,11 +380,19 @@ impl Console {
         let audit = AuditFile::open(state)?;
         let mut sessions = SessionStore::load(state)?;
         let changes = sessions.reconcile(&config, None)?;
+        let machines = machines::Machines::load(
+            state_dir
+                .try_clone()
+                .map_err(|_| "cannot open machine state")?,
+            &sessions,
+        )?;
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
             inner: Mutex::new(Inner {
                 generation: 0,
                 sessions,
+                machines,
+                connections: Default::default(),
                 config: Arc::new(config),
                 windows: Windows::default(),
                 csrf: HashMap::new(),
@@ -616,24 +630,38 @@ impl Console {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
-        let (id, token, audit) = {
-            let mut inner = lock(&self.inner);
-            let (session, token) =
-                sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
-                    .map_err(OpError::invalid)?;
-            let id = session.id.clone();
-            let audit = json!({
-                "id": id,
-                "label": label,
-                "by": by,
-                "vault": vault,
-                "services": services,
-                "ends_unix": session.ends_unix,
-            });
-            inner.sessions.insert(session).map_err(OpError::failed)?;
-            (id, Zeroizing::new(token), audit)
-        };
-        self.audit("session_create", audit);
+        let mut inner = lock(&self.inner);
+        let (session, token) =
+            sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
+                .map_err(OpError::invalid)?;
+        self.insert_session(&mut inner, session, token)
+    }
+
+    /// All issuers hold the same lock from authorization through insertion.
+    /// Only the web session form adds a token to the reveal cache.
+    fn insert_session(
+        &self,
+        inner: &mut Inner,
+        session: Session,
+        token: String,
+    ) -> Result<(String, Zeroizing<String>), OpError> {
+        let id = session.id.clone();
+        let token = Zeroizing::new(token);
+        let fields = json!({
+            "id": id, "label": session.label, "by": session.started_by,
+            "machine": session.machine_id, "vault": session.vault,
+            "services": session.services, "ends_unix": session.ends_unix,
+        });
+        // Record authorization before changing state. An unwritable audit log
+        // must not leave a new active session or disclose a token.
+        self.audit
+            .write("session_authorized", fields.clone())
+            .map_err(|_| OpError::failed("cannot audit session creation"))?;
+        if let Err(err) = inner.sessions.insert(session) {
+            self.audit("session_create_failed", json!({"id": id}));
+            return Err(OpError::failed(err));
+        }
+        self.audit("session_create", fields);
         Ok((id, token))
     }
 
@@ -1520,6 +1548,7 @@ impl Console {
                 .reveals
                 .retain(|_, reveal| reveal.issued.elapsed() < Duration::from_secs(5 * 60));
             inner.rates.prune(now);
+            self.expire_connections(&mut inner.connections);
             inner
                 .deny_log
                 .retain(|_, last| now.saturating_sub(*last) < 60);

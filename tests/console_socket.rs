@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "console_socket/issuance.rs"]
+mod issuance;
+
 const CREDENTIAL: &str = "console-socket-credential-canary";
 
 fn temp_dir(name: &str) -> PathBuf {

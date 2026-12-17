@@ -438,6 +438,7 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
         "BOOPIE_IDENTITY_FILE",
         "BOOPIE_IDENTITIES_FILE",
         "BOOPIE_SESSION_FILE",
+        "BOOPIE_MACHINE_KEY_FILE",
         "AAC_TOKEN",
     ] {
         cmd.env_remove(key);

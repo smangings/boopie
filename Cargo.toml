@@ -28,6 +28,8 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 httparse = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 listenfd = "1"
 memchr = "2"
 rand = "0.8.6"

@@ -63,6 +63,564 @@ impl crate::constrained::Constrained for crate::input::GetOverviewInput {
 
 #[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct ListMachinesInput  {
+}
+static SHAPE_LIST_MACHINES_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ListMachinesInput", "com.smangings.boopie.console", "ListMachinesInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/machines", None))
+    .with_no_body_members()
+    .with_original_name("ListMachinesInput");
+impl crate::input::ListMachinesInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_LIST_MACHINES_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::ListMachinesInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+
+                    Ok(())
+                }
+            }
+impl ListMachinesInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::ListMachinesInput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::list_machines_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder.build())
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for ListMachinesInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    Ok(value)
+                }
+            }
+impl  ListMachinesInput  {
+    /// Creates a new builder-style object to manufacture [`ListMachinesInput`](crate::input::ListMachinesInput).
+    pub fn builder() -> crate::input::list_machines_input::Builder  {
+        crate::input::list_machines_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::ListMachinesInput {
+                type Unconstrained = crate::input::list_machines_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct CreateMachineInput  {
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub form: ::aws_smithy_types::Blob,
+}
+impl  CreateMachineInput  {
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub fn form(&self) -> &::aws_smithy_types::Blob {
+        &self.form
+    }
+}
+static SHAPE_CREATE_MACHINE_INPUT_MEMBER_FORM_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CREATE_MACHINE_INPUT_MEMBER_FORM: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#CreateMachineInput$form",
+                                "com.smangings.boopie.console",
+                                "CreateMachineInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "form",
+                            0,
+                        )
+    .with_http_payload()
+    .with_traits(&SHAPE_CREATE_MACHINE_INPUT_MEMBER_FORM_TRAITS);
+static SHAPE_CREATE_MACHINE_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#CreateMachineInput", "com.smangings.boopie.console", "CreateMachineInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_CREATE_MACHINE_INPUT_MEMBER_FORM],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/machines", None))
+    .with_no_body_members()
+    .with_original_name("CreateMachineInput");
+impl crate::input::CreateMachineInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_CREATE_MACHINE_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::CreateMachineInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.form;
+                                ser.write_blob(&SHAPE_CREATE_MACHINE_INPUT_MEMBER_FORM, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl CreateMachineInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::create_machine_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::create_machine_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.form = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for CreateMachineInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  CreateMachineInput  {
+    /// Creates a new builder-style object to manufacture [`CreateMachineInput`](crate::input::CreateMachineInput).
+    pub fn builder() -> crate::input::create_machine_input::Builder  {
+        crate::input::create_machine_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::CreateMachineInput {
+                type Unconstrained = crate::input::create_machine_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct ChangeMachineInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub id: ::std::string::String,
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub form: ::aws_smithy_types::Blob,
+    #[allow(missing_docs)] // documentation missing in model
+    pub action: ::std::string::String,
+}
+impl  ChangeMachineInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn id(&self) -> &str {
+        use std::ops::Deref; self.id.deref()
+    }
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub fn form(&self) -> &::aws_smithy_types::Blob {
+        &self.form
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn action(&self) -> &str {
+        use std::ops::Deref; self.action.deref()
+    }
+}
+static SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ID_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ID: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ChangeMachineInput$id",
+                                "com.smangings.boopie.console",
+                                "ChangeMachineInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "id",
+                            0,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ID_TRAITS);
+static SHAPE_CHANGE_MACHINE_INPUT_MEMBER_FORM_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CHANGE_MACHINE_INPUT_MEMBER_FORM: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ChangeMachineInput$form",
+                                "com.smangings.boopie.console",
+                                "ChangeMachineInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "form",
+                            1,
+                        )
+    .with_http_payload()
+    .with_traits(&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_FORM_TRAITS);
+static SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ACTION_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ACTION: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ChangeMachineInput$action",
+                                "com.smangings.boopie.console",
+                                "ChangeMachineInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "action",
+                            2,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ACTION_TRAITS);
+static SHAPE_CHANGE_MACHINE_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ChangeMachineInput", "com.smangings.boopie.console", "ChangeMachineInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ID, &SHAPE_CHANGE_MACHINE_INPUT_MEMBER_FORM, &SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ACTION],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/machines/{id}/{action}", Some(303)))
+    .with_no_body_members()
+    .with_original_name("ChangeMachineInput");
+impl crate::input::ChangeMachineInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_CHANGE_MACHINE_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::ChangeMachineInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.id;
+                                ser.write_string(&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ID, val)?;
+                            }
+{
+                                let val = &self.form;
+                                ser.write_blob(&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_FORM, val.clone())?;
+                            }
+{
+                                let val = &self.action;
+                                ser.write_string(&SHAPE_CHANGE_MACHINE_INPUT_MEMBER_ACTION, val)?;
+                            }
+                    Ok(())
+                }
+            }
+impl ChangeMachineInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::change_machine_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::change_machine_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.id = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?;  } else { builder.form = Some(deser.read_blob(member)?); } }
+Some(2) => { if deser.is_null() { deser.read_null()?;  } else { builder.action = Some(deser.read_string(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for ChangeMachineInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  ChangeMachineInput  {
+    /// Creates a new builder-style object to manufacture [`ChangeMachineInput`](crate::input::ChangeMachineInput).
+    pub fn builder() -> crate::input::change_machine_input::Builder  {
+        crate::input::change_machine_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::ChangeMachineInput {
+                type Unconstrained = crate::input::change_machine_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct GetConnectionInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub id: ::std::string::String,
+}
+impl  GetConnectionInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn id(&self) -> &str {
+        use std::ops::Deref; self.id.deref()
+    }
+}
+static SHAPE_GET_CONNECTION_INPUT_MEMBER_ID_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_GET_CONNECTION_INPUT_MEMBER_ID: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetConnectionInput$id",
+                                "com.smangings.boopie.console",
+                                "GetConnectionInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "id",
+                            0,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_GET_CONNECTION_INPUT_MEMBER_ID_TRAITS);
+static SHAPE_GET_CONNECTION_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#GetConnectionInput", "com.smangings.boopie.console", "GetConnectionInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_GET_CONNECTION_INPUT_MEMBER_ID],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/connect/{id}", None))
+    .with_no_body_members()
+    .with_original_name("GetConnectionInput");
+impl crate::input::GetConnectionInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_GET_CONNECTION_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::GetConnectionInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.id;
+                                ser.write_string(&SHAPE_GET_CONNECTION_INPUT_MEMBER_ID, val)?;
+                            }
+                    Ok(())
+                }
+            }
+impl GetConnectionInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::get_connection_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::get_connection_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.id = Some(deser.read_string(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for GetConnectionInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  GetConnectionInput  {
+    /// Creates a new builder-style object to manufacture [`GetConnectionInput`](crate::input::GetConnectionInput).
+    pub fn builder() -> crate::input::get_connection_input::Builder  {
+        crate::input::get_connection_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::GetConnectionInput {
+                type Unconstrained = crate::input::get_connection_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct DecideConnectionInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub id: ::std::string::String,
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub form: ::aws_smithy_types::Blob,
+    #[allow(missing_docs)] // documentation missing in model
+    pub action: ::std::string::String,
+}
+impl  DecideConnectionInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn id(&self) -> &str {
+        use std::ops::Deref; self.id.deref()
+    }
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub fn form(&self) -> &::aws_smithy_types::Blob {
+        &self.form
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn action(&self) -> &str {
+        use std::ops::Deref; self.action.deref()
+    }
+}
+static SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ID_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ID: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideConnectionInput$id",
+                                "com.smangings.boopie.console",
+                                "DecideConnectionInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "id",
+                            0,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ID_TRAITS);
+static SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_FORM_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_FORM: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideConnectionInput$form",
+                                "com.smangings.boopie.console",
+                                "DecideConnectionInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "form",
+                            1,
+                        )
+    .with_http_payload()
+    .with_traits(&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_FORM_TRAITS);
+static SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ACTION_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ACTION: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideConnectionInput$action",
+                                "com.smangings.boopie.console",
+                                "DecideConnectionInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "action",
+                            2,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ACTION_TRAITS);
+static SHAPE_DECIDE_CONNECTION_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#DecideConnectionInput", "com.smangings.boopie.console", "DecideConnectionInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ID, &SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_FORM, &SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ACTION],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/connect/{id}/{action}", Some(303)))
+    .with_no_body_members()
+    .with_original_name("DecideConnectionInput");
+impl crate::input::DecideConnectionInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_DECIDE_CONNECTION_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::DecideConnectionInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.id;
+                                ser.write_string(&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ID, val)?;
+                            }
+{
+                                let val = &self.form;
+                                ser.write_blob(&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_FORM, val.clone())?;
+                            }
+{
+                                let val = &self.action;
+                                ser.write_string(&SHAPE_DECIDE_CONNECTION_INPUT_MEMBER_ACTION, val)?;
+                            }
+                    Ok(())
+                }
+            }
+impl DecideConnectionInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::decide_connection_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::decide_connection_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.id = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?;  } else { builder.form = Some(deser.read_blob(member)?); } }
+Some(2) => { if deser.is_null() { deser.read_null()?;  } else { builder.action = Some(deser.read_string(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for DecideConnectionInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  DecideConnectionInput  {
+    /// Creates a new builder-style object to manufacture [`DecideConnectionInput`](crate::input::DecideConnectionInput).
+    pub fn builder() -> crate::input::decide_connection_input::Builder  {
+        crate::input::decide_connection_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::DecideConnectionInput {
+                type Unconstrained = crate::input::decide_connection_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct ListSessionsInput  {
 }
 static SHAPE_LIST_SESSIONS_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
@@ -2127,6 +2685,503 @@ pub mod get_overview_input {
         fn build_enforcing_all_constraints(self) -> crate::input::GetOverviewInput {
             crate::input::GetOverviewInput {
             }
+        }
+    }
+
+
+
+
+}
+/// See [`ListMachinesInput`](crate::input::ListMachinesInput).
+pub mod list_machines_input {
+
+    impl ::std::convert::From<Builder > for crate::input::ListMachinesInput  {
+                    fn from(builder: Builder) -> Self {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`ListMachinesInput`](crate::input::ListMachinesInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+    }
+    impl  Builder  {
+        /// Consumes the builder and constructs a [`ListMachinesInput`](crate::input::ListMachinesInput).
+        pub fn build(self) -> crate::input::ListMachinesInput {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> crate::input::ListMachinesInput {
+            crate::input::ListMachinesInput {
+            }
+        }
+    }
+
+
+
+
+}
+/// See [`CreateMachineInput`](crate::input::CreateMachineInput).
+pub mod create_machine_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `form` was not provided but it is required when building `CreateMachineInput`.
+        MissingForm,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingForm => write!(f, "`form` was not provided but it is required when building `CreateMachineInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingForm => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/form' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/form",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::CreateMachineInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::CreateMachineInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`CreateMachineInput`](crate::input::CreateMachineInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) form: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        pub fn form(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.form =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        #[allow(dead_code)]
+        pub(crate) fn set_form(mut self, input: impl ::std::convert::Into<::aws_smithy_types::Blob>) -> Self {
+            self.form = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`CreateMachineInput`](crate::input::CreateMachineInput).
+        ///
+        /// The builder fails to construct a [`CreateMachineInput`](crate::input::CreateMachineInput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::input::CreateMachineInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::CreateMachineInput , ConstraintViolation> {
+            Ok(
+                crate::input::CreateMachineInput {
+                    form: self.form
+                        .ok_or(ConstraintViolation::MissingForm)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`ChangeMachineInput`](crate::input::ChangeMachineInput).
+pub mod change_machine_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `id` was not provided but it is required when building `ChangeMachineInput`.
+        MissingId,
+        /// `form` was not provided but it is required when building `ChangeMachineInput`.
+        MissingForm,
+        /// `action` was not provided but it is required when building `ChangeMachineInput`.
+        MissingAction,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingId => write!(f, "`id` was not provided but it is required when building `ChangeMachineInput`"),
+                ConstraintViolation::MissingForm => write!(f, "`form` was not provided but it is required when building `ChangeMachineInput`"),
+                ConstraintViolation::MissingAction => write!(f, "`action` was not provided but it is required when building `ChangeMachineInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingId => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/id' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/id",
+                                            },
+            ConstraintViolation::MissingForm => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/form' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/form",
+                                            },
+            ConstraintViolation::MissingAction => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/action' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/action",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::ChangeMachineInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::ChangeMachineInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`ChangeMachineInput`](crate::input::ChangeMachineInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) id: ::std::option::Option<::std::string::String>,
+        pub(crate) form: ::std::option::Option<::aws_smithy_types::Blob>,
+        pub(crate) action: ::std::option::Option<::std::string::String>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn id(mut self, input: ::std::string::String) -> Self {
+            self.id =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_id(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.id = Some(input.into());
+                            self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        pub fn form(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.form =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        #[allow(dead_code)]
+        pub(crate) fn set_form(mut self, input: impl ::std::convert::Into<::aws_smithy_types::Blob>) -> Self {
+            self.form = Some(input.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn action(mut self, input: ::std::string::String) -> Self {
+            self.action =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_action(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.action = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`ChangeMachineInput`](crate::input::ChangeMachineInput).
+        ///
+        /// The builder fails to construct a [`ChangeMachineInput`](crate::input::ChangeMachineInput) if a [`ConstraintViolation`] occurs.
+        ///
+        /// If the builder fails, it will return the _first_ encountered [`ConstraintViolation`].
+        pub fn build(self) -> Result<crate::input::ChangeMachineInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::ChangeMachineInput , ConstraintViolation> {
+            Ok(
+                crate::input::ChangeMachineInput {
+                    id: self.id
+                        .ok_or(ConstraintViolation::MissingId)?
+                    ,
+                    form: self.form
+                        .ok_or(ConstraintViolation::MissingForm)?
+                    ,
+                    action: self.action
+                        .ok_or(ConstraintViolation::MissingAction)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`GetConnectionInput`](crate::input::GetConnectionInput).
+pub mod get_connection_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `id` was not provided but it is required when building `GetConnectionInput`.
+        MissingId,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingId => write!(f, "`id` was not provided but it is required when building `GetConnectionInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingId => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/id' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/id",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::GetConnectionInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::GetConnectionInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`GetConnectionInput`](crate::input::GetConnectionInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) id: ::std::option::Option<::std::string::String>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn id(mut self, input: ::std::string::String) -> Self {
+            self.id =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_id(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.id = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`GetConnectionInput`](crate::input::GetConnectionInput).
+        ///
+        /// The builder fails to construct a [`GetConnectionInput`](crate::input::GetConnectionInput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::input::GetConnectionInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::GetConnectionInput , ConstraintViolation> {
+            Ok(
+                crate::input::GetConnectionInput {
+                    id: self.id
+                        .ok_or(ConstraintViolation::MissingId)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`DecideConnectionInput`](crate::input::DecideConnectionInput).
+pub mod decide_connection_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `id` was not provided but it is required when building `DecideConnectionInput`.
+        MissingId,
+        /// `form` was not provided but it is required when building `DecideConnectionInput`.
+        MissingForm,
+        /// `action` was not provided but it is required when building `DecideConnectionInput`.
+        MissingAction,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingId => write!(f, "`id` was not provided but it is required when building `DecideConnectionInput`"),
+                ConstraintViolation::MissingForm => write!(f, "`form` was not provided but it is required when building `DecideConnectionInput`"),
+                ConstraintViolation::MissingAction => write!(f, "`action` was not provided but it is required when building `DecideConnectionInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingId => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/id' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/id",
+                                            },
+            ConstraintViolation::MissingForm => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/form' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/form",
+                                            },
+            ConstraintViolation::MissingAction => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/action' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/action",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::DecideConnectionInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::DecideConnectionInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`DecideConnectionInput`](crate::input::DecideConnectionInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) id: ::std::option::Option<::std::string::String>,
+        pub(crate) form: ::std::option::Option<::aws_smithy_types::Blob>,
+        pub(crate) action: ::std::option::Option<::std::string::String>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn id(mut self, input: ::std::string::String) -> Self {
+            self.id =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_id(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.id = Some(input.into());
+                            self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        pub fn form(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.form =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        #[allow(dead_code)]
+        pub(crate) fn set_form(mut self, input: impl ::std::convert::Into<::aws_smithy_types::Blob>) -> Self {
+            self.form = Some(input.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn action(mut self, input: ::std::string::String) -> Self {
+            self.action =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_action(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.action = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`DecideConnectionInput`](crate::input::DecideConnectionInput).
+        ///
+        /// The builder fails to construct a [`DecideConnectionInput`](crate::input::DecideConnectionInput) if a [`ConstraintViolation`] occurs.
+        ///
+        /// If the builder fails, it will return the _first_ encountered [`ConstraintViolation`].
+        pub fn build(self) -> Result<crate::input::DecideConnectionInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::DecideConnectionInput , ConstraintViolation> {
+            Ok(
+                crate::input::DecideConnectionInput {
+                    id: self.id
+                        .ok_or(ConstraintViolation::MissingId)?
+                    ,
+                    form: self.form
+                        .ok_or(ConstraintViolation::MissingForm)?
+                    ,
+                    action: self.action
+                        .ok_or(ConstraintViolation::MissingAction)?
+                    ,
+                }
+            )
         }
     }
 
