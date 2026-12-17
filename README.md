@@ -904,8 +904,8 @@ Approval waits up to 3 minutes, then the request is not sent. A person
 approving does not ask again for that same call. Block, never, and the rate
 limit are checked again before it is sent.
 
-One session belongs to one vault and lists services from that vault. Creating
-one requires at least one service. The token is 32 random bytes, shown once
+One session belongs to one vault and lists services and SSH keys (see *SSH
+keys*) from that vault. Creating one requires at least one service or key. The token is 32 random bytes, shown once
 as 64 hex characters, and only its SHA-256 is stored. It is kept in memory
 for the person who created it, for 5 minutes, and the create form redirects
 to the page that shows it so a refresh does not create another session.
@@ -1009,6 +1009,84 @@ in `src/console/config/templates/`, built into the binary. Each one is shaped
 like a service in the trust file, without `name`, `permission`, `rules`, or a
 credential source. The agent routes and `boopie services` do not say whether
 a service came from a template.
+
+### SSH keys
+
+A vault can also hold SSH keys. boopie signs SSH logins and git commits with
+them, and the private key stays with the console: the agent gets a signature,
+never the key. A session lists the keys it may use, as it lists services, and
+the same three permissions decide each signature. Only `ssh-ed25519` keys are
+supported, for both the key and the hosts.
+
+```json
+"ssh_keys": [
+  {
+    "name": "deploy",
+    "value_file": "deploy.key",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGc4WybAY1b/ahRVyquK0yhk98MR3GF3v2qMzaWzHfrK",
+    "hosts": [
+      {"name": "build", "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKTjGxSufsWmNg1kvJVk0iIorbiQKube3DEZ5Mk6xEFp", "users": ["deploy"], "permission": "approval"}
+    ],
+    "repos": [
+      {"repo": "git.example.com/team/release", "permission": "never"},
+      {"repo": "git.example.com/team/*", "permission": "always"}
+    ]
+  }
+]
+```
+
+| Field | |
+|---|---|
+| `name` | 1-64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. Unique in the vault |
+| `value_file` or `secret` | Exactly one. The private key, as an unencrypted OpenSSH key file (`ssh-keygen -t ed25519 -N ''`), in a credential file or the secret store. A file can be sealed as `<name>.sealed`. At most 4096 bytes |
+| `public_key` | The key's public line, `ssh-ed25519 <base64> [comment]`. Unique in the vault |
+| `hosts` | Where the key signs in. Each entry has a `name` (a label for the approval page, unique for the key), the host's own `host_key`, optional `users` (1-64 of `A-Z a-z 0-9 . _ - @`; missing or empty means any user), and a `permission` |
+| `repos` | What the key signs git commits and tags for. Each entry has a `repo` pattern and a `permission`. The first entry that matches decides, so put narrow entries first |
+
+A key lists at least one host or repo, and at most 64 of each. A `repo`
+pattern is `*` or `host/path`, where `*` stands for any run of characters,
+across slashes too (`git.example.com/team/*`). The host is lower case.
+
+Every `value_file` key is read at startup, and the console does not start if
+one is missing, encrypted, not ed25519, or not the key `public_key` names.
+A key from the secret store is checked the same way on each signature, and a
+mismatch is a `credential_unavailable` refusal. Like a credential, the key is
+read for one signature, then dropped, and not cached.
+
+A login is signed only when all of these hold, in this order:
+
+1. The session is open and lists the key.
+2. The data is an SSH public-key login for that key. Other data, such as a
+   git signature sent through the agent, is refused (`use_git_sign`).
+3. The SSH client sent `session-bind@openssh.com` (OpenSSH 8.9 or later).
+   The chain has at most 16 distinct session IDs. Only the last binding is
+   a login; ending on a forwarding hop is refused (`forwarding_hop`).
+4. Each host's signature over its session ID verifies. The login matches
+   the last session ID and, for a hostbound login, its host key too.
+5. Every forwarding host key is in the signing key's `hosts` with a
+   permission other than `never`. Otherwise the console refuses with
+   `hop_not_allowed`. A hop names no user and does not prompt separately.
+6. The final host key is listed and allows the login user. Its permission
+   decides: `always` signs, `approval` asks, `never` refuses.
+
+The agent keeps the bindings in order on each socket connection. Repeating
+an identical binding is harmless. The agent refuses the binding and closes
+the connection if a key or forwarding flag changes for the same session ID,
+a new binding follows a login, a signature fails, or the chain is too long.
+
+A git signature is signed when the session lists the key, the namespace is
+`git`, and the first matching `repos` entry allows it. The console builds
+the SSH signature over the commit or tag itself, so the approval page shows
+what is signed: the object (commit, tag, or push certificate), its first
+line, and its author. The repository name is the requester's word, because
+a commit does not say which repository it is for. A `repos` entry limits
+what an honest agent signs. It cannot stop an agent that lies about the
+repository.
+
+Session grants do not apply to SSH keys. An approval waits as long as a
+proxied request does. The console checks the session and key again after
+approval and immediately before signing, so ending a session
+or removing a key during a slow key fetch stops the signature.
 
 ### Proxy
 
@@ -1135,18 +1213,18 @@ An origin-form request under `/.boopie/` is answered by the proxy itself. An
 absolute `http://host/...` target is always a service call, and so is an
 origin-form `/r/...` path, so none of them collide. Both agent routes need
 the session token in the same header as a call through the proxy
-(`Proxy-Authorization` or `X-Boopie-Session`, not `Authorization`). They answer only about the session that token matches. Neither one
-connects to a service, reads a credential file, fetches from the secret
-store, counts against a rate limit, or creates an approval. Neither returns
-the token, the approver, or anything about a service's credential: its
-source (file or secret name) or its placement (header, prefix, query
-parameter, path template, or basic-auth user). They write no audit line,
-except a refused token, which is a `proxy_deny` line like any other refused
-token.
+(`Proxy-Authorization` or `X-Boopie-Session`, not `Authorization`). They answer only about the session that token matches. The session and check
+routes do not connect to a service, read a credential file, fetch from the
+secret store, count against a rate limit, or create an approval. No route
+returns the token, the approver, a private key, or anything about a
+credential's source (file or secret name) or its placement (header, prefix,
+query parameter, path template, or basic-auth user). The session and check
+routes write no audit line, except a refused token, which is a `proxy_deny`
+line like any other refused token.
 
 | Route | Answer |
 |---|---|
-| `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, and its `services`. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). A session that is not open lists no services |
+| `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, its `services`, and its `ssh_keys` when it has any. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). Each SSH key has `name`, `public_key`, `fingerprint` (`SHA256:...`), `hosts` (`name`, `host_key_fingerprint`, `users`, `permission`), and `repos` (`repo`, `permission`). A session that is not open lists no services and no keys |
 | `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `tools`, `permission`, `retry_after`, and a `message` |
 
 A listed `permission` is the session's: a session grant replaces the
@@ -1171,6 +1249,24 @@ answers for one call.
 `check` does not count approvals already waiting or requests in flight, so a
 call it reports as `allow` or `approval` can still get `busy`.
 
+Two more routes sign with the session's SSH keys. `boopie ssh-agent` and
+`boopie -Y sign` call them (see *SSH agent and git signing*). Byte fields
+are standard base64. A refusal is a proxy refusal with an
+`X-Boopie-Decision` header, and an `ssh_deny` audit line names its reason.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /.boopie/v1/ssh/sign` | `public_key` (the key blob), `data` (what the SSH client asked the agent to sign), and `binds`: an ordered array of up to 16 bindings, each with `host_key`, `session_id`, `signature`, and `forwarding` (true for hops, false for the final login). At most 64 KiB | `{"signature": ...}`, the SSH signature blob |
+| `POST /.boopie/v1/git/sign` | `public_key`, `namespace` (`git`), `repo` (`host/path`), and `payload`, the commit or tag (at most 256 KiB before encoding) | `{"signature": ...}`, the armored `SSH SIGNATURE` that git stores |
+
+A signing refusal's `reason` in the audit log is one of `session_ended`,
+`key_not_in_session`, `use_git_sign`, `no_host_binding`, `forwarding_hop`,
+`session_mismatch`, `host_unverified`, `hop_not_allowed`, `host_not_allowed`,
+`user_not_allowed`, `repo_not_allowed`, or `never`. An empty chain gives
+`no_host_binding`. A repeated session ID, a non-final login binding, too
+many bindings, a login for a different key, another namespace, or a
+repository that is not `host/path` gives 400 `bad_request`.
+
 ### Agent commands
 
 These ask the agent routes. They read `BOOPIE_PROXY_URL`, and the token from
@@ -1182,6 +1278,7 @@ printed. Control characters in a table or TSV cell become spaces.
 ```sh
 boopie status
 boopie services [NAME]
+boopie ssh-keys
 boopie check <METHOD> <URL>
 ```
 
@@ -1194,6 +1291,9 @@ boopie check <METHOD> <URL>
   scheme, and permission, and each tool's methods, path glob, and permission.
   `boopie services NAME` lists one, and exits 3 when the session does not
   have it. `*` in the methods column means any method.
+- `boopie ssh-keys` lists the session's SSH keys with their fingerprints,
+  one line for each host (`SIGNS` is `login`) and each repo (`git`), with
+  the users and the permission. `*` in the users column means any user.
 - `boopie check GET http://api.example.com/v1/items` prints the outcome and
   the step, reason, and rule that decided it. It sends nothing to the service
   and creates no approval. The method may be lower case. The URL is the one
@@ -1203,9 +1303,10 @@ boopie check <METHOD> <URL>
 In JSON, `status` is an object with `state`, `proxy_url`, `token_source`
 (`BOOPIE_SESSION_FILE` or `BOOPIE_SESSION`), `session_file`, `proxy` (`up`,
 `down`, or `unknown`), `session` (`id`, `label`, `vault`, `state`,
-`ends_unix`, `ends`, and the number of `services`), and `message` when
-something is wrong. `services` is an array of services, shaped as in the
-session route. `check` is the check route's answer.
+`ends_unix`, `ends`, the number of `services`, and the number of
+`ssh_keys`), and `message` when something is wrong. `services` and
+`ssh-keys` are arrays, shaped as in the session route. `check` is the check
+route's answer.
 
 `-o` / `--output` is `json`, `table`, `tsv`, or `none`. The default is a
 table when stdout is a terminal, and JSON when it is piped. TSV has a header
@@ -1224,6 +1325,84 @@ to stderr in every format.
 
 `run` and `exec` exit with the command's own code (see *Run a command*).
 
+### SSH agent and git signing
+
+```sh
+boopie ssh-agent -- <command> [args...]
+boopie ssh-agent --socket <PATH>
+boopie -Y sign -n git -f <public key file> <file>
+```
+
+`boopie ssh-agent` is an SSH agent whose keys stay with the console. It
+reads the session as the agent commands do. `ssh-add -L` lists the session's
+keys, and a sign request goes to the console, which applies the checks in
+*SSH keys*. Adding, removing, and locking keys are refused, as there are no
+keys in the agent.
+
+- `boopie ssh-agent -- ssh deploy@build.example.com` runs the command with
+  `SSH_AUTH_SOCK` set to a new socket in a private directory (mode 0700,
+  under `XDG_RUNTIME_DIR` when it is set), and removes it when the command
+  ends. The command's exit code is boopie's. As with `boopie exec`, the
+  command gets the token as `BOOPIE_SESSION` instead of the session file, so
+  a `git commit -S` inside it signs too. `HTTP_PROXY` is not set.
+- `boopie ssh-agent --socket PATH` serves on `PATH` (mode 0600) until it is
+  stopped, and says so on stderr. Handing on just the socket keeps the
+  session token out of the recipient's environment. Anyone who can open it
+  can request SSH logins under the session's policy.
+
+Use OpenSSH 8.9 or later and ed25519 host keys throughout the chain
+(`HostKeyAlgorithms ssh-ed25519`). **Prefer `ssh -A` to `ssh -R`.** With
+`ssh -A`, the trusted local SSH client records the first forwarding hop
+before handing over each connection. The recipient can request onward
+logins, but cannot erase that hop. The approval page, push and audit log
+name the recorded hops in order (`via`).
+
+Host signatures cover session IDs, not the forwarding flags or the chain.
+A raw socket mount or `ssh -R` does not record a hop. A session token holder
+can call `POST /.boopie/v1/ssh/sign` directly and choose which bindings to
+supply. The console still checks signatures and the destination, but cannot
+know about omitted hops. Only forward to hosts you trust.
+
+The agent serves 32 simultaneous connections and logs a line to stderr when
+it drops an extra one. It closes idle connections after 30 seconds. Once a
+message starts, the rest must arrive within 10 seconds. These limits do not
+cut short an approval wait.
+
+To sign git commits, point git at boopie and give it the public key:
+
+```sh
+git config gpg.format ssh
+git config gpg.ssh.program boopie
+git config user.signingkey "key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGc4WybAY1b/ahRVyquK0yhk98MR3GF3v2qMzaWzHfrK"
+git config commit.gpgsign true
+```
+
+`user.signingkey` may also be the path of a `.pub` file. boopie refuses a
+private key file there. git runs `boopie -Y sign -n git -f <key> <file>`,
+and boopie sends the public key, the repository name, and the payload to
+the console, then writes the armored signature to `<file>.sig`, mode 0644.
+Every other `-Y` operation, such as `verify` for `git log --show-signature`,
+runs `ssh-keygen` with the same arguments.
+
+The repository name is `BOOPIE_GIT_REPO` when it is set, otherwise the
+`origin` remote turned into `host/path`: `git@git.example.com:team/app.git`
+and `https://git.example.com/team/app` are both `git.example.com/team/app`.
+A user name, password, or token in the remote URL is dropped before anything
+is sent. A local path or `file://` remote has no name, so set
+`BOOPIE_GIT_REPO`.
+
+| Variable | |
+|---|---|
+| `BOOPIE_GIT_REPO` | The repository name to sign for, `host/path` |
+| `BOOPIE_SSH_KEYGEN` | The `ssh-keygen` that other `-Y` operations run. Default `ssh-keygen` |
+| `SSH_AUTH_SOCK` | Set by `boopie ssh-agent -- <command>` for the command |
+
+Both exit 2 without a usable session and 1 when the proxy does not answer.
+On a policy refusal, `boopie -Y sign` checks the session again: it exits 2
+if the session has expired or ended. It exits 5 for a policy denial in an
+open session, a denied approval or an approval timeout. It prints the
+console's reason and waits up to 4 minutes for an approval.
+
 ### Admin page
 
 The routes are `ConsoleService` in `model/console.smithy`, generated into
@@ -1240,19 +1419,33 @@ single-use CSRF token on each form, and on every response the security headers
 and CSP. Request bodies are limited to 16 KiB and must arrive within 30
 seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
 listener of its own. There is no script. Pages: an overview, the list of agent
-sessions, a new session, a session (services, grants, end time, end session),
-the one-time token, and an approval. `GET /healthz` needs no approver. It says
+sessions, a new session, a session (services, SSH keys, grants, end time,
+end session), the one-time token, and an approval. The overview lists each
+vault's SSH keys with their fingerprints, hosts, and repos. An SSH approval
+names the key and its fingerprint, and the host, its host key fingerprint,
+and the user for a login, or the repository, object, first line, and author
+for a git signature. `GET /healthz` needs no approver. It says
 `proxy: yes` or `proxy: no`.
 
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high
 priority with a link to its page. The text names the session, method, host,
-path, query, service, body length, and the SHA-256 of the body. It does not
-include the credential.
+path, query, service, body length, and the SHA-256 of the body. For an SSH
+signature it names the session, the key and its fingerprint, and the host and
+user, or the repository and commit line. It does not include the credential
+or the private key.
 
 ### Files and environment
 
-Credential files are the `value_file` names in the trust file, plus
+**Upgrades and rollback.** Older `sessions.json` files load without changes.
+Once a session lists SSH keys, even an ended session can have an `ssh_keys`
+field that prevents an older console from starting. To roll back, stop boopie
+and restore a compatible trust file. Remove the `ssh_keys` fields from
+`sessions.json` or move the file aside before restarting. Moving it aside
+ends every session.
+
+Credential files are the `value_file` names in the trust file (services and
+SSH keys), plus
 `ntfy_token` when ntfy is on, and `bws_token` when a service names a
 `secret`. They are separate from the broker's item, identity, and PSK files.
 Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
@@ -1264,7 +1457,7 @@ other, and holds 1 to 4096 bytes of visible ASCII. It is read again on each
 request, then dropped. Every `value_file` is read once at startup, and a
 missing one stops it.
 
-When any service names a `secret`, the console needs the secret store, set
+When any service or SSH key names a `secret`, the console needs the secret store, set
 up the same way as for the broker (see `bws_token` under *Credential files*):
 `bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`. Without
 them it does not start. A trust file with no `secret` does not read either.
@@ -1283,10 +1476,14 @@ them it does not start. A trust file with no `secret` does not read either.
 
 Audit events include session create, grant, revoke, service changes, expiry,
 end, approve, deny, approval timeout, approval request, proxy forward, proxy
-deny, and credential unavailable (after a proxy forward, when the value could
-not be read, fetched, or placed, so nothing was sent). Proxy denials are at
-most one line per key per minute. A token or a credential value is not
-written.
+deny, `ssh_sign`, `ssh_deny`, and credential unavailable (after a proxy
+forward, when the value could not be read, fetched, or placed, so nothing
+was sent, or when an SSH key could not be read). An SSH line names the key,
+its fingerprint, and the host, host key fingerprint, forwarding hops and
+user, or the repository and object. It does not record the commit message.
+Repeated denials are logged at most once per minute per session and message
+(and reason for SSH), so different refused destinations remain visible.
+A token, a credential value, or a private key is not written.
 
 ```ini
 # boopie.socket
@@ -1318,6 +1515,7 @@ Group=boopie
 Restart=on-failure
 LoadCredential=example-api.token:/var/lib/boopie-secrets/example-api.token
 LoadCredential=example-reports.password:/var/lib/boopie-secrets/example-reports.password
+LoadCredential=deploy.key:/var/lib/boopie-secrets/deploy.key
 # Only when a service names a secret:
 LoadCredential=bws_token:/var/lib/boopie-secrets/bws_token
 Environment=BOOPIE_BWS_PROJECT=5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37

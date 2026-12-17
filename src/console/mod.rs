@@ -1,10 +1,13 @@
-//! Management console: vaults, agent sessions, and the injecting proxy.
+//! Management console: vaults, agent sessions, the injecting proxy, and the
+//! SSH keys it signs logins and git commits with.
 //!
 //! The admin page is the same shape of gate as the approval broker (unix
 //! socket, `X-Approver-Email`, exact `Origin`, single-use CSRF). The proxy
 //! is separate. It never forwards to a host that is not a service in the
 //! session's vault, and it reads the credential (a file, or a secret from
-//! the secret store) only after the policy says to send the request.
+//! the secret store) only after the policy says to send the request. An SSH
+//! key's private half is read the same way: only to sign, after the policy
+//! (and a person, when the key's entry says so) allows it.
 
 mod admin;
 mod agent_routes;
@@ -13,6 +16,10 @@ mod placement;
 mod policy;
 mod proxy;
 mod sessions;
+mod ssh;
+mod ssh_keys;
+#[cfg(test)]
+mod ssh_tests;
 
 pub use admin::router;
 pub use config::TrustConfig;
@@ -37,6 +44,7 @@ use crate::util::{ct_eq, random_hex, unix_now};
 
 use config::{Action, Credential, Permission, Source};
 use policy::{Injection, RateDeny, Verdict};
+pub use sessions::Picked;
 use sessions::{Grant, Session, SessionStore};
 
 const MAX_PENDING: usize = 16;
@@ -106,13 +114,7 @@ struct Pending {
     id: String,
     session_id: String,
     session_label: String,
-    service: String,
-    method: String,
-    host: String,
-    path: String,
-    query: String,
-    body_len: usize,
-    body_sha256: String,
+    subject: Subject,
     deadline: Instant,
     tx: oneshot::Sender<bool>,
 }
@@ -121,15 +123,135 @@ struct Decided {
     id: String,
     session_id: String,
     session_label: String,
-    service: String,
-    method: String,
-    host: String,
-    path: String,
-    query: String,
-    body_len: usize,
-    body_sha256: String,
+    subject: Subject,
     outcome: &'static str,
     by: String,
+}
+
+/// What an approval is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    /// A call the proxy holds.
+    Http(HttpCall),
+    /// A signature with an SSH key the console holds.
+    Ssh(SshAsk),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpCall {
+    pub service: String,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub query: String,
+    pub body_len: usize,
+    pub body_sha256: String,
+}
+
+/// The key, and what it would sign. Names and fingerprints only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshAsk {
+    pub key: String,
+    pub key_fingerprint: String,
+    pub target: SshTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshTarget {
+    /// An SSH login to a host the trust file names, matched by its host key.
+    Login {
+        host: String,
+        host_fingerprint: String,
+        user: String,
+        via: Vec<String>,
+    },
+    /// A git signature. `repo` is the requester's word; `object`, `title`,
+    /// and `author` come from the bytes being signed.
+    Git {
+        repo: String,
+        object: String,
+        title: String,
+        author: String,
+    },
+}
+
+impl SshTarget {
+    fn via_suffix(&self) -> String {
+        match self {
+            Self::Login { via, .. } if !via.is_empty() => format!(" via {}", via.join(", ")),
+            _ => String::new(),
+        }
+    }
+}
+
+impl Subject {
+    pub fn http(&self) -> Option<&HttpCall> {
+        match self {
+            Self::Http(call) => Some(call),
+            Self::Ssh(_) => None,
+        }
+    }
+
+    /// One line for the overview, the push, and the session label.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Http(call) => {
+                let target = if call.query.is_empty() {
+                    format!("{}{}", call.host, call.path)
+                } else {
+                    format!("{}{}?{}", call.host, call.path, call.query)
+                };
+                format!("{} {target} ({})", call.method, call.service)
+            }
+            Self::Ssh(ask) => match &ask.target {
+                SshTarget::Login { host, user, .. } => {
+                    format!(
+                        "SSH login to {host}{} as {user} with key {}",
+                        ask.target.via_suffix(),
+                        ask.key
+                    )
+                }
+                SshTarget::Git { repo, object, .. } => {
+                    format!("git {object} signature for {repo} with key {}", ask.key)
+                }
+            },
+        }
+    }
+
+    /// The audit fields that name what was asked. Never a value.
+    fn audit_fields(&self, fields: &mut serde_json::Map<String, Value>) {
+        match self {
+            Self::Http(call) => {
+                fields.insert("service".into(), json!(call.service));
+                fields.insert("method".into(), json!(call.method));
+                fields.insert("host".into(), json!(call.host));
+                fields.insert("path".into(), json!(call.path));
+            }
+            Self::Ssh(ask) => {
+                fields.insert("ssh_key".into(), json!(ask.key));
+                fields.insert("key_fingerprint".into(), json!(ask.key_fingerprint));
+                match &ask.target {
+                    SshTarget::Login {
+                        host,
+                        host_fingerprint,
+                        user,
+                        via,
+                    } => {
+                        fields.insert("kind".into(), json!("ssh_login"));
+                        fields.insert("ssh_host".into(), json!(host));
+                        fields.insert("host_fingerprint".into(), json!(host_fingerprint));
+                        fields.insert("user".into(), json!(user));
+                        fields.insert("via".into(), json!(via));
+                    }
+                    SshTarget::Git { repo, object, .. } => {
+                        fields.insert("kind".into(), json!("git_sign"));
+                        fields.insert("repo".into(), json!(repo));
+                        fields.insert("object".into(), json!(object));
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -168,6 +290,7 @@ pub struct SessionView {
     pub started_by: String,
     pub vault: String,
     pub services: Vec<String>,
+    pub ssh_keys: Vec<String>,
     pub grants: Vec<Grant>,
     pub ends_unix: u64,
     pub open: bool,
@@ -191,6 +314,17 @@ pub struct ServiceView {
 pub struct VaultView {
     pub name: String,
     pub services: Vec<ServiceView>,
+    pub ssh_keys: Vec<SshKeyView>,
+}
+
+/// A key as the admin page lists it: names, fingerprints, and permissions.
+pub struct SshKeyView {
+    pub name: String,
+    pub fingerprint: String,
+    /// `name (users): permission`, one per host.
+    pub hosts: Vec<String>,
+    /// `pattern: permission`, one per repo entry.
+    pub repos: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,13 +339,7 @@ pub struct ApprovalView {
     pub id: String,
     pub session_id: String,
     pub session_label: String,
-    pub service: String,
-    pub method: String,
-    pub host: String,
-    pub path: String,
-    pub query: String,
-    pub body_len: usize,
-    pub body_sha256: String,
+    pub subject: Subject,
     pub state: ApprovalState,
     pub by: String,
     pub secs_left: u64,
@@ -260,6 +388,21 @@ impl Console {
                         return Err(format!(
                             "{}/{}: the credential names a secret, and no secret store is configured",
                             vault.name, service.name
+                        ));
+                    }
+                    Source::SecretStore(_) => {}
+                }
+            }
+            for key in &vault.ssh_keys {
+                match &key.source {
+                    Source::File(_) => {
+                        ssh::key_from_file(creds, key)
+                            .map_err(|e| format!("{}/{}: {e}", vault.name, key.name))?;
+                    }
+                    Source::SecretStore(_) if opts.secret_store.is_none() => {
+                        return Err(format!(
+                            "{}/{}: the ssh key names a secret, and no secret store is configured",
+                            vault.name, key.name
                         ));
                     }
                     Source::SecretStore(_) => {}
@@ -408,6 +551,7 @@ impl Console {
             && entry.issued.elapsed() < Duration::from_secs(30 * 60)
     }
 
+    /// A new session with `services` only. See [`Console::create_session_with`].
     pub fn create_session(
         &self,
         label: &str,
@@ -416,11 +560,22 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<String, OpError> {
+        self.create_session_with(label, by, vault, &Picked::services(services), hours)
+    }
+
+    pub fn create_session_with(
+        &self,
+        label: &str,
+        by: &str,
+        vault: &str,
+        picked: &Picked,
+        hours: u64,
+    ) -> Result<String, OpError> {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
         let (session, token) =
-            sessions::new_session(&self.config, label, by, vault, services, hours, unix_now())
+            sessions::new_session(&self.config, label, by, vault, picked, hours, unix_now())
                 .map_err(OpError::invalid)?;
         let id = session.id.clone();
         let audit = json!({
@@ -428,7 +583,8 @@ impl Console {
             "label": label,
             "by": by,
             "vault": vault,
-            "services": services,
+            "services": session.services,
+            "ssh_keys": session.ssh_keys,
             "ends_unix": session.ends_unix,
         });
         {
@@ -511,16 +667,16 @@ impl Console {
         Ok(())
     }
 
-    pub fn set_services(&self, id: &str, by: &str, services: &[String]) -> Result<(), OpError> {
+    pub fn set_services(&self, id: &str, by: &str, picked: &Picked) -> Result<(), OpError> {
         lock(&self.inner)
             .sessions
             .update(id, |session| {
-                sessions::set_services(&self.config, session, services)
+                sessions::set_services(&self.config, session, picked)
             })
             .map_err(OpError::invalid)?;
         self.audit(
             "session_services",
-            json!({"id": id, "by": by, "services": services}),
+            json!({"id": id, "by": by, "services": picked.services, "ssh_keys": picked.ssh_keys}),
         );
         Ok(())
     }
@@ -561,25 +717,16 @@ impl Console {
             let outcome = if allow { "approved" } else { "denied" };
             record(&mut inner, &pending, outcome, by);
             let _ = pending.tx.send(allow);
-            (
-                pending.session_id,
-                pending.service,
-                pending.method,
-                pending.host,
-                pending.path,
-            )
+            let mut fields = serde_json::Map::new();
+            fields.insert("id".into(), json!(id));
+            fields.insert("by".into(), json!(by));
+            fields.insert("session".into(), json!(pending.session_id));
+            pending.subject.audit_fields(&mut fields);
+            fields
         };
         self.audit(
             if allow { "approve" } else { "deny" },
-            json!({
-                "id": id,
-                "by": by,
-                "session": decided.0,
-                "service": decided.1,
-                "method": decided.2,
-                "host": decided.3,
-                "path": decided.4,
-            }),
+            Value::Object(decided),
         );
         Ok(())
     }
@@ -590,18 +737,14 @@ impl Console {
             let Some(pending) = inner.pending.remove(id) else {
                 return;
             };
-            let fields = json!({
-                "id": id,
-                "session": pending.session_id,
-                "service": pending.service,
-                "method": pending.method,
-                "host": pending.host,
-                "path": pending.path,
-            });
+            let mut fields = serde_json::Map::new();
+            fields.insert("id".into(), json!(id));
+            fields.insert("session".into(), json!(pending.session_id));
+            pending.subject.audit_fields(&mut fields);
             record(&mut inner, &pending, "timed out", "");
             fields
         };
-        self.audit("approval_timeout", fields);
+        self.audit("approval_timeout", Value::Object(fields));
     }
 
     pub(crate) fn start_request(
@@ -666,42 +809,10 @@ impl Console {
                 })
             }
             Verdict::Hold(injection) => {
-                let session_waiting = inner
-                    .pending
-                    .values()
-                    .filter(|pending| pending.session_id == session.id)
-                    .count();
-                if session_waiting >= MAX_PENDING_PER_SESSION {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting for this session".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
-                }
-                if inner.pending.len() >= MAX_PENDING {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
-                }
-                let (tx, rx) = oneshot::channel();
-                let id = random_hex(16);
                 let body_len = body.len();
                 let body_sha256 = body_sha256(body);
                 let query = placement::client_query(&injection.credential.placement, query);
-                let query = query.as_ref();
-                let shown = if query.is_empty() {
-                    format!("{method} {host}{path}")
-                } else {
-                    format!("{method} {host}{path}?{query}")
-                };
-                let pending = Pending {
-                    id: id.clone(),
-                    session_id: session.id.clone(),
-                    session_label: session.label.clone(),
+                let call = HttpCall {
                     service: injection.service.clone(),
                     method: method.to_string(),
                     host: host.to_string(),
@@ -709,40 +820,16 @@ impl Console {
                     query: query.to_string(),
                     body_len,
                     body_sha256: body_sha256.clone(),
-                    deadline: Instant::now() + self.approval_wait,
-                    tx,
                 };
-                let push = Push {
-                    title: "boopie: approval needed".into(),
-                    body: format!(
-                        "{} wants {shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
-                        pending.session_label, pending.service
-                    ),
-                    priority: Priority::High,
-                    click: Some(format!("{}/approvals/{id}", self.origin)),
-                };
-                let session_id = session.id.clone();
-                inner.pending.insert(id.clone(), pending);
-                drop(inner);
-                if let Some(notifier) = &self.notifier {
-                    notifier.send(push);
-                }
-                self.audit(
-                    "approval_request",
-                    json!({
-                        "id": id,
-                        "session": session_id,
-                        "service": injection.service,
-                        "method": method,
-                        "host": host,
-                        "path": path,
-                    }),
+                let push_body = format!(
+                    "{} wants {}, body {body_len} bytes, sha256 {body_sha256}",
+                    session.label,
+                    Subject::Http(call.clone()).summary()
                 );
-                Start::Hold(HoldNow {
-                    approval_id: id,
-                    rx,
-                    session_id,
-                })
+                match self.hold(inner, &session, Subject::Http(call), push_body) {
+                    Ok(hold) => Start::Hold(hold),
+                    Err(stop) => Start::Stop(stop),
+                }
             }
             Verdict::Deny { status, message } => {
                 let session_id = session.id.clone();
@@ -869,6 +956,71 @@ impl Console {
         );
     }
 
+    /// Queue an approval for `subject`, push it, and audit it. Refused with
+    /// 503 when this session, or the console, already has too many waiting.
+    fn hold(
+        &self,
+        mut inner: MutexGuard<'_, Inner>,
+        session: &Session,
+        subject: Subject,
+        push_body: String,
+    ) -> Result<HoldNow, Stop> {
+        let session_waiting = inner
+            .pending
+            .values()
+            .filter(|pending| pending.session_id == session.id)
+            .count();
+        if session_waiting >= MAX_PENDING_PER_SESSION {
+            return Err(Stop {
+                status: 503,
+                message: "too many approvals are already waiting for this session".into(),
+                retry_after: None,
+                decision: Decision::Busy,
+            });
+        }
+        if inner.pending.len() >= MAX_PENDING {
+            return Err(Stop {
+                status: 503,
+                message: "too many approvals are already waiting".into(),
+                retry_after: None,
+                decision: Decision::Busy,
+            });
+        }
+        let (tx, rx) = oneshot::channel();
+        let id = random_hex(16);
+        let mut fields = serde_json::Map::new();
+        fields.insert("id".into(), json!(id));
+        fields.insert("session".into(), json!(session.id));
+        subject.audit_fields(&mut fields);
+        let push = Push {
+            title: "boopie: approval needed".into(),
+            body: push_body,
+            priority: Priority::High,
+            click: Some(format!("{}/approvals/{id}", self.origin)),
+        };
+        inner.pending.insert(
+            id.clone(),
+            Pending {
+                id: id.clone(),
+                session_id: session.id.clone(),
+                session_label: session.label.clone(),
+                subject,
+                deadline: Instant::now() + self.approval_wait,
+                tx,
+            },
+        );
+        drop(inner);
+        if let Some(notifier) = &self.notifier {
+            notifier.send(push);
+        }
+        self.audit("approval_request", Value::Object(fields));
+        Ok(HoldNow {
+            approval_id: id,
+            rx,
+            session_id: session.id.clone(),
+        })
+    }
+
     pub fn housekeeping(&self) {
         let now = unix_now();
         let mut inner = lock(&self.inner);
@@ -889,6 +1041,11 @@ impl Console {
     }
 
     fn audit_deny(&self, key: &str, fields: Value) {
+        self.audit_deny_as("proxy_deny", key, fields);
+    }
+
+    /// A refusal, written at most once a minute per key.
+    fn audit_deny_as(&self, event: &str, key: &str, fields: Value) {
         let now = unix_now();
         let emit = {
             let mut inner = lock(&self.inner);
@@ -902,7 +1059,7 @@ impl Console {
             fresh
         };
         if emit {
-            self.audit("proxy_deny", fields);
+            self.audit(event, fields);
         }
     }
 }
@@ -946,13 +1103,7 @@ fn record(inner: &mut Inner, pending: &Pending, outcome: &'static str, by: &str)
             id: pending.id.clone(),
             session_id: pending.session_id.clone(),
             session_label: pending.session_label.clone(),
-            service: pending.service.clone(),
-            method: pending.method.clone(),
-            host: pending.host.clone(),
-            path: pending.path.clone(),
-            query: pending.query.clone(),
-            body_len: pending.body_len,
-            body_sha256: pending.body_sha256.clone(),
+            subject: pending.subject.clone(),
             outcome,
             by: by.to_string(),
         },
@@ -965,13 +1116,7 @@ fn pending_view(pending: &Pending) -> ApprovalView {
         id: pending.id.clone(),
         session_id: pending.session_id.clone(),
         session_label: pending.session_label.clone(),
-        service: pending.service.clone(),
-        method: pending.method.clone(),
-        host: pending.host.clone(),
-        path: pending.path.clone(),
-        query: pending.query.clone(),
-        body_len: pending.body_len,
-        body_sha256: pending.body_sha256.clone(),
+        subject: pending.subject.clone(),
         state: ApprovalState::Waiting,
         by: String::new(),
         secs_left: pending
@@ -991,13 +1136,7 @@ fn decided_view(item: &Decided) -> ApprovalView {
         id: item.id.clone(),
         session_id: item.session_id.clone(),
         session_label: item.session_label.clone(),
-        service: item.service.clone(),
-        method: item.method.clone(),
-        host: item.host.clone(),
-        path: item.path.clone(),
-        query: item.query.clone(),
-        body_len: item.body_len,
-        body_sha256: item.body_sha256.clone(),
+        subject: item.subject.clone(),
         state,
         by: item.by.clone(),
         secs_left: 0,
@@ -1011,6 +1150,7 @@ fn session_view(session: &Session, now: u64) -> SessionView {
         started_by: session.started_by.clone(),
         vault: session.vault.clone(),
         services: session.services.clone(),
+        ssh_keys: session.ssh_keys.clone(),
         grants: session.grants.clone(),
         ends_unix: session.ends_unix,
         open: session.is_open(now),
@@ -1022,6 +1162,31 @@ fn vault_view(vault: &config::Vault) -> VaultView {
     VaultView {
         name: vault.name.clone(),
         services: vault.services.iter().map(service_view).collect(),
+        ssh_keys: vault.ssh_keys.iter().map(ssh_key_view).collect(),
+    }
+}
+
+fn ssh_key_view(key: &config::SshKey) -> SshKeyView {
+    SshKeyView {
+        name: key.name.clone(),
+        fingerprint: key.public.fingerprint(),
+        hosts: key
+            .hosts
+            .iter()
+            .map(|host| {
+                let users = if host.users.is_empty() {
+                    "any user".to_string()
+                } else {
+                    host.users.join(", ")
+                };
+                format!("{} ({users}): {}", host.name, host.permission.label())
+            })
+            .collect(),
+        repos: key
+            .repos
+            .iter()
+            .map(|repo| format!("{}: {}", repo.repo, repo.permission.label()))
+            .collect(),
     }
 }
 
@@ -1096,6 +1261,26 @@ pub fn ntfy_notifier(
 /// A credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.
 /// Read again on each call. Both are held to the same text rules.
 pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
+    let mut text = read_private_text(dir, name)?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.is_empty() || !text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(format!(
+            "{name}: must be visible ASCII, with at most one trailing newline"
+        ));
+    }
+    Ok(text)
+}
+
+/// A credential file's text, `<name>` or `<name>.sealed`: a regular file, no
+/// group or other access, 1 to 4096 bytes of UTF-8. An error names the file,
+/// never its text. An SSH key file is multi-line, so line rules are the
+/// caller's.
+pub(crate) fn read_private_text(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
     use std::os::unix::fs::PermissionsExt;
     if !crate::secrets::valid_name(name) || name == crate::sealed::KEY_FILE {
         return Err(format!("{name}: not a credential file name"));
@@ -1129,19 +1314,6 @@ pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String
     if bytes.is_empty() || bytes.len() > 4096 {
         return Err(format!("{name}: must be 1 to 4096 bytes"));
     }
-    let mut text = Zeroizing::new(
-        String::from_utf8(bytes.to_vec()).map_err(|_| format!("{name}: must be text"))?,
-    );
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
-    }
-    if text.is_empty() || !text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err(format!(
-            "{name}: must be visible ASCII, with at most one trailing newline"
-        ));
-    }
-    Ok(text)
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: must be text"))?;
+    Ok(Zeroizing::new(text.to_string()))
 }

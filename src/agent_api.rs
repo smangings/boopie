@@ -1,8 +1,10 @@
 //! What the proxy tells an agent about its own session, shared by the proxy
-//! (`console::proxy`) and `boopie status`, `services`, and `check`.
+//! (`console::proxy`) and `boopie status`, `services`, `check`, `ssh-keys`,
+//! `ssh-agent`, and `-Y sign`.
 //!
-//! Names, hosts, permissions, and state only. No type here holds a session
-//! token or a credential value, and no field names a credential file.
+//! Names, hosts, permissions, state, public keys, and what to sign. No type
+//! here holds a session token, a credential value, or a private key, and no
+//! field names a credential file or secret.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +23,16 @@ pub const CHECK_ROUTE: &str = "/.boopie/v1/check";
 pub const DECISION_HEADER: &str = "x-boopie-decision";
 /// Largest check request body the proxy reads.
 pub const MAX_CHECK_BODY: usize = 4096;
+/// `POST` an [`SshSignRequest`]: sign an SSH login with a key the session lists.
+pub const SSH_SIGN_ROUTE: &str = "/.boopie/v1/ssh/sign";
+/// `POST` a [`GitSignRequest`]: sign a git commit or tag with a key the session lists.
+pub const GIT_SIGN_ROUTE: &str = "/.boopie/v1/git/sign";
+/// Largest SSH sign request body the proxy reads.
+pub const MAX_SSH_SIGN_BODY: usize = 64 * 1024;
+/// Largest git payload (a commit or tag object) boopie signs.
+pub const MAX_GIT_PAYLOAD: usize = 256 * 1024;
+/// Largest git sign request body: the payload in base64, and the rest.
+pub const MAX_GIT_SIGN_BODY: usize = MAX_GIT_PAYLOAD / 3 * 4 + 8 * 1024;
 
 /// Why the proxy answered instead of the service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +127,90 @@ pub struct SessionReport {
     pub ends_unix: u64,
     pub ends: String,
     pub services: Vec<ServiceInfo>,
+    /// SSH keys the session lists. Older proxies leave this out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<SshKeyInfo>,
+}
+
+/// One SSH key the session may sign with: its public half, and where it
+/// may sign. Nothing here names the private key's file or secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyInfo {
+    pub name: String,
+    /// `ssh-ed25519 AAAA... <name>`, as in a `.pub` file.
+    pub public_key: String,
+    pub fingerprint: String,
+    pub hosts: Vec<SshHostInfo>,
+    pub repos: Vec<SshRepoInfo>,
+}
+
+/// A host the key may sign a login for, by its host key. `users` empty
+/// means any user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostInfo {
+    pub name: String,
+    pub host_key_fingerprint: String,
+    pub users: Vec<String>,
+    pub permission: Permission,
+}
+
+/// A repository pattern the key may sign commits and tags for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRepoInfo {
+    pub repo: String,
+    pub permission: Permission,
+}
+
+/// The body of `POST /.boopie/v1/ssh/sign`: what an SSH client asked the
+/// agent to sign, and all `session-bind@openssh.com` bindings in order
+/// on that connection. Byte fields are standard base64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshSignRequest {
+    /// The key's wire blob.
+    pub public_key: String,
+    /// The data to sign: an SSH user-authentication request.
+    pub data: String,
+    #[serde(default)]
+    pub binds: Vec<SshBind>,
+}
+
+/// `session-bind@openssh.com`: the host key, the session ID, the host's
+/// signature over it, and whether that hop only forwards the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshBind {
+    pub host_key: String,
+    pub session_id: String,
+    pub signature: String,
+    pub forwarding: bool,
+}
+
+/// The SSH signature blob, in standard base64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSignReply {
+    pub signature: String,
+}
+
+/// The body of `POST /.boopie/v1/git/sign`. `repo` is `host/path`, the
+/// requester's word: a commit does not name its repository. The console
+/// hashes `payload` itself, so what it shows is what it signs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitSignRequest {
+    /// The key's wire blob, in standard base64.
+    pub public_key: String,
+    /// `git`, the namespace git signs in.
+    pub namespace: String,
+    pub repo: String,
+    /// The commit or tag object, in standard base64.
+    pub payload: String,
+}
+
+/// The armored SSHSIG, as `ssh-keygen -Y sign` writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSignReply {
+    pub signature: String,
 }
 
 /// One service in the session. `permission` is this session's: a session
@@ -212,6 +308,9 @@ mod tests {
     fn routes_live_under_the_prefix() {
         assert!(SESSION_ROUTE.starts_with(ROUTE_PREFIX));
         assert!(CHECK_ROUTE.starts_with(ROUTE_PREFIX));
+        assert!(SSH_SIGN_ROUTE.starts_with(ROUTE_PREFIX));
+        assert!(GIT_SIGN_ROUTE.starts_with(ROUTE_PREFIX));
+        const { assert!(MAX_GIT_SIGN_BODY > MAX_GIT_PAYLOAD * 4 / 3) };
         let json = serde_json::to_string(&Outcome::RateLimited).expect("encode");
         assert_eq!(json, "\"rate_limited\"");
     }

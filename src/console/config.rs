@@ -1,6 +1,7 @@
-//! Trust-model configuration: vaults, services, tools, and rules.
+//! Trust-model configuration: vaults, services, tools, rules, and SSH keys.
 //!
-//! A vault is a box of services. A service is one upstream host and one
+//! A vault is a box of services and SSH keys (see `ssh_keys`). A service is
+//! one upstream host and one
 //! credential. Permissions are `always`, `approval`, or `never`. Rules on a
 //! service are the stricter overlay: block, approval, allow, and a per-vault
 //! rate limit. Nothing here is a credential value: each service names a file
@@ -20,6 +21,7 @@ use serde::Deserialize;
 use crate::identities::valid_env_name;
 use crate::secrets::valid_name;
 
+pub use super::ssh_keys::SshKey;
 pub use crate::permission::Permission;
 
 /// What a matching rule does. Several rules may match; see `policy`.
@@ -110,6 +112,7 @@ pub struct Service {
 pub struct Vault {
     pub name: String,
     pub services: Vec<Service>,
+    pub ssh_keys: Vec<SshKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,12 +155,22 @@ impl TrustConfig {
             .find(|s| s.name == service)
     }
 
-    /// True when some service takes its credential from the secret store.
+    pub fn ssh_key<'a>(&'a self, vault: &str, key: &str) -> Option<&'a SshKey> {
+        self.vault(vault)?.ssh_keys.iter().find(|k| k.name == key)
+    }
+
+    /// True when some service or SSH key comes from the secret store.
     pub fn uses_secret_store(&self) -> bool {
-        self.vaults
-            .iter()
-            .flat_map(|vault| &vault.services)
-            .any(|service| matches!(service.credential.source, Source::SecretStore(_)))
+        self.vaults.iter().any(|vault| {
+            vault
+                .services
+                .iter()
+                .any(|service| matches!(service.credential.source, Source::SecretStore(_)))
+                || vault
+                    .ssh_keys
+                    .iter()
+                    .any(|key| matches!(key.source, Source::SecretStore(_)))
+        })
     }
 }
 
@@ -262,6 +275,8 @@ struct RawVault {
     name: String,
     #[serde(default)]
     services: Vec<RawService>,
+    #[serde(default)]
+    ssh_keys: Vec<super::ssh_keys::RawSshKey>,
 }
 
 #[derive(Deserialize)]
@@ -370,9 +385,11 @@ impl RawVault {
             }
             services.push(service);
         }
+        let ssh_keys = super::ssh_keys::parse_keys(self.ssh_keys, label)?;
         Ok(Vault {
             name: self.name,
             services,
+            ssh_keys,
         })
     }
 }
@@ -776,6 +793,16 @@ mod tests {
                 }
             )
         );
+        let key = cfg.ssh_key("agents", "deploy").expect("ssh key");
+        assert_eq!(key.source, Source::File("deploy.key".into()));
+        assert_eq!(key.hosts[0].name, "build");
+        assert!(key.hosts[0].allows_user("deploy"));
+        assert!(!key.hosts[0].allows_user("root"));
+        let release = key.repo("git.example.com/team/release").expect("listed");
+        assert_eq!(release.permission, Permission::Never);
+        let other = key.repo("git.example.com/team/tools").expect("listed");
+        assert_eq!(other.permission, Permission::Always);
+        assert!(key.repo("git.example.com/other/tools").is_none());
         let git = vault
             .services
             .iter()

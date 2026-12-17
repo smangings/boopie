@@ -1,11 +1,11 @@
-//! What the proxy answers about the caller's own session: its state and
-//! services (`GET /.boopie/v1/session`), and what the policy would do with
-//! one call (`POST /.boopie/v1/check`).
+//! What the proxy answers about the caller's own session: its state,
+//! services, and SSH keys (`GET /.boopie/v1/session`), and what the policy
+//! would do with one call (`POST /.boopie/v1/check`).
 //!
 //! Both need the session token and answer only for the session it matches.
 //! Neither dials an upstream, reads a credential, counts against a rate
 //! limit, or creates an approval. A service's credential header, prefix and
-//! file name are not included.
+//! file name are not included, and neither is an SSH key's file or secret.
 
 use serde_json::json;
 
@@ -13,7 +13,8 @@ use super::policy::{self, Verdict, Why};
 use super::sessions::Session;
 use super::{Console, Stop, config, lock, rate_stop};
 use crate::agent_api::{
-    CheckReport, Decision, Outcome, ServiceInfo, SessionReport, SessionState, ToolInfo,
+    CheckReport, Decision, Outcome, ServiceInfo, SessionReport, SessionState, SshHostInfo,
+    SshKeyInfo, SshRepoInfo, ToolInfo,
 };
 use crate::util::{rfc3339, unix_now};
 
@@ -22,21 +23,30 @@ impl Console {
         let now = unix_now();
         let session = self.session_for(token, route)?;
         let state = session_state(&session, now);
-        let services = if state == SessionState::Open {
-            self.config
-                .vault(&session.vault)
-                .map(|vault| {
-                    vault
-                        .services
-                        .iter()
-                        .filter(|service| session.services.contains(&service.name))
-                        .map(|service| service_info(&session, service))
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let vault = self
+            .config
+            .vault(&session.vault)
+            .filter(|_| state == SessionState::Open);
+        let services = vault
+            .map(|vault| {
+                vault
+                    .services
+                    .iter()
+                    .filter(|service| session.services.contains(&service.name))
+                    .map(|service| service_info(&session, service))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ssh_keys = vault
+            .map(|vault| {
+                vault
+                    .ssh_keys
+                    .iter()
+                    .filter(|key| session.ssh_keys.contains(&key.name))
+                    .map(ssh_key_info)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(SessionReport {
             id: session.id.clone(),
             label: session.label.clone(),
@@ -45,6 +55,7 @@ impl Console {
             ends_unix: session.ends_unix,
             ends: rfc3339(session.ends_unix),
             services,
+            ssh_keys,
         })
     }
 
@@ -124,6 +135,32 @@ fn service_info(session: &Session, service: &config::Service) -> ServiceInfo {
     }
 }
 
+fn ssh_key_info(key: &config::SshKey) -> SshKeyInfo {
+    SshKeyInfo {
+        name: key.name.clone(),
+        public_key: key.public.line(&key.name),
+        fingerprint: key.public.fingerprint(),
+        hosts: key
+            .hosts
+            .iter()
+            .map(|host| SshHostInfo {
+                name: host.name.clone(),
+                host_key_fingerprint: host.host_key.fingerprint(),
+                users: host.users.clone(),
+                permission: host.permission,
+            })
+            .collect(),
+        repos: key
+            .repos
+            .iter()
+            .map(|repo| SshRepoInfo {
+                repo: repo.repo.clone(),
+                permission: repo.permission,
+            })
+            .collect(),
+    }
+}
+
 fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str) -> CheckReport {
     let (outcome, message, retry_after) = match verdict {
         Verdict::Forward(_) => (Outcome::Allow, describe(&why, "allowed"), None),
@@ -173,6 +210,7 @@ mod tests {
             started_by: "a@example.com".into(),
             vault: "agents".into(),
             services: vec!["example-api".into()],
+            ssh_keys: Vec::new(),
             grants: Vec::new(),
             ends_unix,
             stopped,

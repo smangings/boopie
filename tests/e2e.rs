@@ -883,3 +883,576 @@ mod sealing {
         assert!(!resp.contains(VALUE), "the value reached the agent");
     }
 }
+
+// ---- SSH keys: the agent socket and git commit signing, with the real commands ----
+
+mod ssh_signing {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::{Command, Output, Stdio};
+    use std::sync::Arc;
+
+    use aac_broker::console::{Console, OpenOpts, Picked, TrustConfig, serve_proxy};
+    use aac_broker::ssh::PrivateKey;
+
+    use super::temp_dir;
+
+    /// Stands in for a token someone left in a remote URL.
+    const CANARY: &str = "e2e-remote-token-canary";
+    const BOOPIE: &str = env!("CARGO_BIN_EXE_boopie");
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .expect("file");
+        file.write_all(bytes).expect("write");
+    }
+
+    fn have(tool: &str) -> bool {
+        Command::new(tool)
+            .arg("-?")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    struct Agent {
+        env: Vec<(String, String)>,
+        token: String,
+        key_text: String,
+        seed: [u8; 32],
+        state: std::path::PathBuf,
+        console: Arc<Console>,
+    }
+
+    impl Agent {
+        fn command(&self, program: &str) -> Command {
+            let mut cmd = Command::new(program);
+            for key in [
+                "BOOPIE_PROXY_URL",
+                "BOOPIE_SESSION_FILE",
+                "BOOPIE_SESSION",
+                "BOOPIE_GIT_REPO",
+                "SSH_AUTH_SOCK",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_CONFIG_SYSTEM",
+            ] {
+                cmd.env_remove(key);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(Stdio::null());
+            for (key, value) in &self.env {
+                cmd.env(key, value);
+            }
+            cmd
+        }
+
+        async fn run(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Output {
+            let mut cmd = self.command(program);
+            cmd.args(args);
+            if let Some(dir) = dir {
+                cmd.current_dir(dir);
+            }
+            tokio::task::spawn_blocking(move || cmd.output().expect("run"))
+                .await
+                .expect("join")
+        }
+    }
+
+    /// The login that the real-sshd test makes: the user this test runs as.
+    fn local_user() -> String {
+        Command::new("id")
+            .arg("-un")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|name| name.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    async fn start() -> Agent {
+        start_with_seed([31; 32]).await
+    }
+
+    async fn start_with_seed(seed: [u8; 32]) -> Agent {
+        let key = PrivateKey::from_seed(&seed);
+        let user = local_user();
+        let state = temp_dir("e2e-ssh-state");
+        let creds = temp_dir("e2e-ssh-creds");
+        let key_text = key.to_openssh("").to_string();
+        write_private(&creds.join("deploy.key"), key_text.as_bytes());
+        let host = PrivateKey::from_seed(&[32; 32]);
+        let config = TrustConfig::parse(
+            format!(
+                r#"{{"vaults":[{{"name":"lab","ssh_keys":[{{"name":"deploy","value_file":"deploy.key",
+                "public_key":"{}",
+                "hosts":[{{"name":"build","host_key":"{}","users":["{user}"],"permission":"always"}},
+                         {{"name":"local","host_key":"{}","users":["{user}"],"permission":"always"}}],
+                "repos":[{{"repo":"example.com/team/*","permission":"always"}}]}}]}}]}}"#,
+                key.public().line(""),
+                host.public().line(""),
+                PrivateKey::from_seed(&[33; 32]).public().line(""),
+            )
+            .as_bytes(),
+        )
+        .expect("config");
+        let console = Console::open(
+            config,
+            &state,
+            &creds,
+            OpenOpts::new("https://boopie.example.com", "127.0.0.1:9"),
+        )
+        .expect("console");
+        let picked = Picked {
+            services: Vec::new(),
+            ssh_keys: vec!["deploy".into()],
+        };
+        let id = console
+            .create_session_with("agent", "approver@example.com", "lab", &picked, 1)
+            .expect("session");
+        let token = console
+            .take_reveal(&id, "approver@example.com")
+            .expect("token");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy");
+        let proxy_url = format!("http://{}", listener.local_addr().expect("proxy addr"));
+        let background = Arc::clone(&console);
+        tokio::spawn(async move { serve_proxy(background, listener).await });
+        let session_file = temp_dir("e2e-ssh-session").join("session");
+        write_private(&session_file, format!("{token}\n").as_bytes());
+        Agent {
+            env: vec![
+                ("BOOPIE_PROXY_URL".into(), proxy_url),
+                (
+                    "BOOPIE_SESSION_FILE".into(),
+                    session_file.to_string_lossy().into_owned(),
+                ),
+            ],
+            token,
+            key_text,
+            seed,
+            state,
+            console,
+        }
+    }
+
+    fn assert_clean(agent: &Agent, outputs: &[Output]) {
+        use base64::Engine;
+        let mut secrets = vec![
+            agent.token.clone(),
+            CANARY.to_string(),
+            hex::encode(agent.seed),
+            base64::engine::general_purpose::STANDARD.encode(agent.seed),
+        ];
+        secrets.extend(
+            agent
+                .key_text
+                .lines()
+                .filter(|l| !l.starts_with("-----"))
+                .map(str::to_string),
+        );
+        let audit = std::fs::read_to_string(agent.state.join("audit.log")).expect("audit");
+        let sessions =
+            std::fs::read_to_string(agent.state.join("sessions.json")).expect("sessions");
+        for secret in &secrets {
+            assert!(
+                !sessions.contains(secret.as_str()),
+                "sessions contain a secret"
+            );
+            assert!(
+                !audit.contains(secret.as_str()),
+                "the audit log holds a secret"
+            );
+            for out in outputs {
+                for stream in [&out.stdout, &out.stderr] {
+                    assert!(
+                        !String::from_utf8_lossy(stream).contains(secret.as_str()),
+                        "a command printed a secret"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_lists_what_the_session_may_sign() {
+        let agent = start().await;
+        let public = PrivateKey::from_seed(&[31; 32]).public();
+        let listed = agent.run(BOOPIE, &["ssh-keys", "-o", "json"], None).await;
+        assert_eq!(listed.status.code(), Some(0), "{listed:?}");
+        let keys: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("json");
+        assert_eq!(keys[0]["name"], "deploy");
+        assert_eq!(keys[0]["fingerprint"], public.fingerprint());
+        assert_eq!(keys[0]["hosts"][0]["name"], "build");
+        assert_eq!(keys[0]["repos"][0]["repo"], "example.com/team/*");
+        let table = agent.run(BOOPIE, &["ssh-keys", "-o", "table"], None).await;
+        let text = String::from_utf8_lossy(&table.stdout).into_owned();
+        assert!(text.contains("FINGERPRINT"), "{text}");
+        assert!(text.contains("login"), "{text}");
+        assert!(text.contains("git"), "{text}");
+        assert_clean(&agent, &[listed, table]);
+    }
+
+    // The socket server is read from with blocking calls while the
+    // console answers on another worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_agent_socket_offers_the_session_keys() {
+        let agent = start().await;
+        if !have("ssh-add") {
+            eprintln!("skipped: ssh-add is not installed");
+            return;
+        }
+        let line = PrivateKey::from_seed(&[31; 32]).public().line("deploy");
+        let mut outputs = Vec::new();
+
+        // Wrapped: the command gets SSH_AUTH_SOCK and its exit status passes through.
+        let wrapped = agent
+            .run(BOOPIE, &["ssh-agent", "--", "ssh-add", "-L"], None)
+            .await;
+        assert_eq!(wrapped.status.code(), Some(0), "{wrapped:?}");
+        assert_eq!(String::from_utf8_lossy(&wrapped.stdout).trim(), line);
+        let code = agent
+            .run(
+                BOOPIE,
+                &[
+                    "ssh-agent",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "test -S \"$SSH_AUTH_SOCK\" && exit 7",
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(code.status.code(), Some(7), "{code:?}");
+        outputs.push(wrapped);
+
+        // A socket path, served until the process ends.
+        let socket = temp_dir("e2e-ssh-socket").join("agent.sock");
+        let socket_text = socket.to_string_lossy().into_owned();
+        let mut serving = agent.command(BOOPIE);
+        serving
+            .args(["ssh-agent", "--socket", &socket_text])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = serving.spawn().expect("ssh-agent");
+        let mut first = String::new();
+        BufReader::new(child.stderr.take().expect("stderr"))
+            .read_line(&mut first)
+            .expect("listening line");
+        assert!(first.contains("listening on"), "{first}");
+        let mode = std::fs::metadata(&socket).expect("socket").permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let mut list = agent.command("ssh-add");
+        list.arg("-L").env("SSH_AUTH_SOCK", &socket);
+        let listed = tokio::task::spawn_blocking(move || list.output().expect("ssh-add"))
+            .await
+            .expect("join");
+        assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), line);
+        // The agent holds no key to add or remove.
+        let mut add = agent.command("ssh-add");
+        add.arg("-D").env("SSH_AUTH_SOCK", &socket);
+        let refused = tokio::task::spawn_blocking(move || add.output().expect("ssh-add"))
+            .await
+            .expect("join");
+        assert!(!refused.status.success());
+        let _ = child.kill();
+        let _ = child.wait();
+        outputs.push(listed);
+        outputs.push(refused);
+        assert_clean(&agent, &outputs);
+    }
+
+    fn git(agent: &Agent, dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = agent.command("git");
+        cmd.arg("-C").arg(dir).args(args);
+        cmd
+    }
+
+    async fn output(mut cmd: Command) -> Output {
+        tokio::task::spawn_blocking(move || cmd.output().expect("git"))
+            .await
+            .expect("join")
+    }
+
+    #[tokio::test]
+    async fn git_signs_commits_through_boopie_only_for_listed_repos() {
+        if !have("git") || !have("ssh-keygen") {
+            eprintln!("skipped: git or ssh-keygen is not installed");
+            return;
+        }
+        let agent = start().await;
+        let public = PrivateKey::from_seed(&[31; 32]).public();
+        let repo = temp_dir("e2e-ssh-repo");
+        let signers = repo.join("allowed_signers");
+        std::fs::write(&signers, format!("agent@example.com {}\n", public.line("")))
+            .expect("signers");
+        let signers_text = signers.to_string_lossy().into_owned();
+        let signing_key = format!("key::{}", public.line(""));
+        let remote = format!("https://x-access-token:{CANARY}@example.com/team/project.git");
+        let mut outputs = Vec::new();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "Agent"],
+            vec!["config", "user.email", "agent@example.com"],
+            vec!["config", "gpg.format", "ssh"],
+            vec!["config", "gpg.ssh.program", BOOPIE],
+            vec!["config", "user.signingkey", &signing_key],
+            vec!["config", "gpg.ssh.allowedSignersFile", &signers_text],
+            vec!["remote", "add", "origin", &remote],
+        ] {
+            let out = output(git(&agent, &repo, &args)).await;
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        }
+
+        let signed = output(git(
+            &agent,
+            &repo,
+            &["commit", "-q", "-S", "--allow-empty", "-m", "Fix the build"],
+        ))
+        .await;
+        assert!(signed.status.success(), "{signed:?}");
+        let verified = output(git(&agent, &repo, &["verify-commit", "HEAD"])).await;
+        assert!(verified.status.success(), "{verified:?}");
+        let audit = std::fs::read_to_string(agent.state.join("audit.log")).expect("audit");
+        assert!(
+            audit.contains("\"repo\":\"example.com/team/project\""),
+            "{audit}"
+        );
+        outputs.push(signed);
+        outputs.push(verified);
+
+        // Another repository is refused, and nothing is committed.
+        let elsewhere = "https://example.com/other/project.git";
+        let out = output(git(
+            &agent,
+            &repo,
+            &["remote", "set-url", "origin", elsewhere],
+        ))
+        .await;
+        assert!(out.status.success());
+        let refused = output(git(
+            &agent,
+            &repo,
+            &["commit", "-q", "-S", "--allow-empty", "-m", "Not here"],
+        ))
+        .await;
+        assert!(!refused.status.success(), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(
+            stderr.contains("does not sign for example.com/other/project"),
+            "{stderr}"
+        );
+        outputs.push(refused);
+
+        // Git maps signing failures to its own code. Check the signer directly too.
+        std::fs::write(repo.join("key.pub"), public.line("")).expect("public key");
+        let sign = ["-Y", "sign", "-n", "git", "-f", "key.pub", "-"];
+        let denied = agent.run(BOOPIE, &sign, Some(&repo)).await;
+        assert_eq!(denied.status.code(), Some(5));
+        assert!(denied.stdout.is_empty());
+        outputs.push(denied);
+
+        // BOOPIE_GIT_REPO names the repository when the remote does not.
+        let mut named = git(
+            &agent,
+            &repo,
+            &["commit", "-q", "-S", "--allow-empty", "-m", "Named"],
+        );
+        named.env("BOOPIE_GIT_REPO", "example.com/team/named");
+        let named = output(named).await;
+        assert!(named.status.success(), "{named:?}");
+        outputs.push(named);
+
+        // Once the session ends, nothing is signed.
+        let (open, _) = agent.console.sessions();
+        agent
+            .console
+            .stop_session(&open[0].id, "approver@example.com")
+            .expect("end");
+        let ended = output(git(
+            &agent,
+            &repo,
+            &["commit", "-q", "-S", "--allow-empty", "-m", "Too late"],
+        ))
+        .await;
+        assert!(!ended.status.success(), "{ended:?}");
+        outputs.push(ended);
+        let ended = agent.run(BOOPIE, &sign, Some(&repo)).await;
+        assert_eq!(ended.status.code(), Some(2));
+        assert!(ended.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&ended.stderr).contains("the session is ended"));
+        outputs.push(ended);
+        let log = output(git(&agent, &repo, &["log", "--format=%s"])).await;
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout),
+            "Named\nFix the build\n"
+        );
+        assert_clean(&agent, &outputs);
+    }
+
+    /// A real sshd on a loopback port, and a real ssh client signing in
+    /// through `boopie ssh-agent`. sshd wants its privilege separation
+    /// directory and a free port, so this runs only when asked:
+    /// `BOOPIE_TEST_SSHD=1 cargo test --test e2e`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_ssh_login_is_signed_for_a_listed_host_only() {
+        let sshd = "/usr/sbin/sshd";
+        if std::env::var("BOOPIE_TEST_SSHD").as_deref() != Ok("1")
+            || !Path::new(sshd).exists()
+            || !have("ssh")
+        {
+            eprintln!("skipped: set BOOPIE_TEST_SSHD=1 with sshd and ssh installed");
+            return;
+        }
+        // Never authorize a predictable test key on a listening daemon.
+        let agent = start_with_seed(rand::random()).await;
+        let local = PrivateKey::from_seed(&rand::random());
+        let identity = temp_dir("e2e-ssh-local").join("key");
+        write_private(&identity, local.to_openssh("").as_bytes());
+        let user = local_user();
+        let authorized = PrivateKey::from_seed(&agent.seed).public().line("");
+        let (mut listed, listed_port, listed_known) = spawn_sshd(sshd, 33, &authorized).await;
+        let (mut jump, jump_port, jump_known) = spawn_sshd(sshd, 32, &authorized).await;
+        let (mut unlisted, unlisted_port, unlisted_known) = spawn_sshd(
+            sshd,
+            34,
+            &format!("{authorized}\n{}", local.public().line("")),
+        )
+        .await;
+        let login = |port: u16, known: &Path, onward: bool| {
+            let independent = onward && port == unlisted_port;
+            let port = port.to_string();
+            let known = format!("UserKnownHostsFile={}", known.display());
+            let target = format!("{user}@127.0.0.1");
+            let mut cmd = agent.command(BOOPIE);
+            cmd.args(["ssh-agent", "--", "ssh"]);
+            if independent {
+                // Authenticate with only the throwaway key, keeping the
+                // agent available for forwarding (IdentityAgent=none does not).
+                cmd.args(["-o", "IdentitiesOnly=yes", "-i"]).arg(&identity);
+            } else {
+                cmd.args(["-o", "IdentityFile=none"]);
+            }
+            if onward {
+                cmd.arg("-A");
+            }
+            cmd.args([
+                "-F",
+                "/dev/null",
+                "-p",
+                &port,
+                "-o",
+                &known,
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "HostKeyAlgorithms=ssh-ed25519",
+                &target,
+            ]);
+            if onward {
+                let known = listed_known.to_string_lossy().replace('\'', "'\\''");
+                cmd.arg(format!(
+                    "ssh -F /dev/null -p {listed_port} -o 'UserKnownHostsFile={known}' \
+                    -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentityFile=none \
+                    -o HostKeyAlgorithms=ssh-ed25519 127.0.0.1 echo signed-in"
+                ));
+            } else {
+                cmd.args(["echo", "signed-in"]);
+            }
+            cmd
+        };
+        let signed = output(login(listed_port, &listed_known, false)).await;
+        let refused = output(login(unlisted_port, &unlisted_known, false)).await;
+        let forwarded = output(login(jump_port, &jump_known, true)).await;
+        let blocked = output(login(unlisted_port, &unlisted_known, true)).await;
+        for daemon in [&mut listed, &mut unlisted, &mut jump] {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+        }
+        assert!(signed.status.success(), "{signed:?}");
+        assert_eq!(String::from_utf8_lossy(&signed.stdout).trim(), "signed-in");
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(forwarded.status.success(), "{forwarded:?}");
+        assert_eq!(forwarded.stdout, b"signed-in\n");
+        assert!(!blocked.status.success(), "{blocked:?}");
+        let audit = std::fs::read_to_string(agent.state.join("audit.log")).expect("audit");
+        assert!(
+            audit.lines().any(|line| line.contains("ssh_sign")
+                && line.contains("\"via\":[\"build\"]")
+                && line.contains("\"ssh_host\":\"local\"")),
+            "{audit}"
+        );
+        assert!(
+            audit.contains("\"reason\":\"hop_not_allowed\""),
+            "{blocked:?}: {audit}"
+        );
+        assert!(audit.contains("\"event\":\"ssh_sign\""), "{audit}");
+        assert!(audit.contains("\"ssh_host\":\"local\""), "{audit}");
+        assert!(audit.contains("\"reason\":\"host_not_allowed\""), "{audit}");
+        assert_clean(&agent, &[signed, refused, forwarded, blocked]);
+    }
+
+    /// sshd on a free loopback port with the host key from `seed`, and a
+    /// known_hosts file that names it.
+    async fn spawn_sshd(
+        sshd: &str,
+        seed: u8,
+        authorized: &str,
+    ) -> (std::process::Child, u16, std::path::PathBuf) {
+        let dir = temp_dir("e2e-sshd");
+        let host = PrivateKey::from_seed(&[seed; 32]);
+        write_private(&dir.join("host_key"), host.to_openssh("").as_bytes());
+        std::fs::write(dir.join("authorized_keys"), format!("{authorized}\n")).expect("keys");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(
+            dir.join("sshd_config"),
+            format!(
+                "ListenAddress 127.0.0.1:{port}\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\n\
+StrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+PubkeyAuthentication yes\nPermitRootLogin prohibit-password\n",
+                path("host_key"),
+                path("authorized_keys"),
+                path("sshd.pid")
+            ),
+        )
+        .expect("sshd config");
+        let known = dir.join("known_hosts");
+        std::fs::write(
+            &known,
+            format!("[127.0.0.1]:{port} {}\n", host.public().line("")),
+        )
+        .expect("known hosts");
+        let daemon = Command::new(sshd)
+            .args(["-D", "-e", "-f", &path("sshd_config")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sshd");
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        (daemon, port, known)
+    }
+}

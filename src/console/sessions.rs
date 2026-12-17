@@ -1,7 +1,7 @@
 //! Agent sessions. The token is shown once and only its SHA-256 is stored.
 //!
-//! One session belongs to one vault and lists services from that vault. A
-//! grant changes the permission for that session only. Ending a session is
+//! One session belongs to one vault and lists services and SSH keys from
+//! that vault. A grant changes a service's permission for that session only. Ending a session is
 //! final; moving the end time reopens a session that merely expired.
 
 use std::io::Write;
@@ -36,6 +36,10 @@ pub struct Session {
     pub started_by: String,
     pub vault: String,
     pub services: Vec<String>,
+    /// SSH keys from the vault this session may sign with. A file written
+    /// before keys existed has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<String>,
     pub grants: Vec<Grant>,
     pub ends_unix: u64,
     /// Set when someone ends the session. An expired end time is not this.
@@ -203,6 +207,14 @@ pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<()
             ));
         }
     }
+    for name in &session.ssh_keys {
+        if !vault.ssh_keys.iter().any(|k| k.name == *name) {
+            return Err(format!(
+                "{SESSION_FILE}: session {} lists unknown ssh key {name}",
+                session.id
+            ));
+        }
+    }
     for grant in &session.grants {
         if !session.services.iter().any(|s| s == &grant.service) {
             return Err(format!(
@@ -296,30 +308,60 @@ impl SessionStore {
     }
 }
 
+/// What a session lists: services and SSH keys, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picked {
+    pub services: Vec<String>,
+    pub ssh_keys: Vec<String>,
+}
+
+impl Picked {
+    pub fn services(services: &[String]) -> Self {
+        Self {
+            services: services.to_vec(),
+            ssh_keys: Vec::new(),
+        }
+    }
+}
+
+/// The names in `picked`, without repeats, each checked against the vault.
+fn check_picked(config: &TrustConfig, vault: &str, picked: &Picked) -> Result<Picked, String> {
+    let mut out = Picked::default();
+    for name in &picked.services {
+        if !valid_name(name) || config.service(vault, name).is_none() {
+            return Err(format!("{name} is not a service in vault {vault}"));
+        }
+        if !out.services.contains(name) {
+            out.services.push(name.clone());
+        }
+    }
+    for name in &picked.ssh_keys {
+        if !valid_name(name) || config.ssh_key(vault, name).is_none() {
+            return Err(format!("{name} is not an SSH key in vault {vault}"));
+        }
+        if !out.ssh_keys.contains(name) {
+            out.ssh_keys.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
 pub fn new_session(
     config: &TrustConfig,
     label: &str,
     started_by: &str,
     vault: &str,
-    services: &[String],
+    picked: &Picked,
     hours: u64,
     now: u64,
 ) -> Result<(Session, String), String> {
     if config.vault(vault).is_none() {
         return Err(format!("unknown vault {vault}"));
     }
-    if services.is_empty() {
-        return Err("pick at least one service".into());
+    if picked.services.is_empty() && picked.ssh_keys.is_empty() {
+        return Err("pick at least one service or SSH key".into());
     }
-    let mut names = Vec::new();
-    for name in services {
-        if !valid_name(name) || config.service(vault, name).is_none() {
-            return Err(format!("{name} is not a service in vault {vault}"));
-        }
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
+    let picked = check_picked(config, vault, picked)?;
     if !(1..=2160).contains(&hours) {
         return Err("hours must be 1 to 2160".into());
     }
@@ -330,7 +372,8 @@ pub fn new_session(
         label: label.to_string(),
         started_by: started_by.to_string(),
         vault: vault.to_string(),
-        services: names,
+        services: picked.services,
+        ssh_keys: picked.ssh_keys,
         grants: Vec::new(),
         ends_unix: now.saturating_add(hours.saturating_mul(3600)),
         stopped: false,
@@ -384,21 +427,14 @@ pub fn revoke_grant(
 pub fn set_services(
     config: &TrustConfig,
     session: &mut Session,
-    services: &[String],
+    picked: &Picked,
 ) -> Result<(), String> {
     if session.stopped {
         return Err("this session has ended".into());
     }
-    let mut names = Vec::new();
-    for name in services {
-        if config.service(&session.vault, name).is_none() {
-            return Err(format!("{name} is not a service in this vault"));
-        }
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    session.services = names;
+    let picked = check_picked(config, &session.vault, picked)?;
+    session.services = picked.services;
+    session.ssh_keys = picked.ssh_keys;
     session
         .grants
         .retain(|g| session.services.iter().any(|s| s == &g.service));

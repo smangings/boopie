@@ -1,5 +1,5 @@
-//! `boopie status`, `boopie services`, and `boopie check`: what an agent can
-//! learn about its own access before it makes a call.
+//! `boopie status`, `boopie services`, `boopie check`, and `boopie ssh-keys`:
+//! what an agent can learn about its own access before it makes a call.
 //!
 //! Each command asks the proxy's own routes (`agent_api`) with the session
 //! token and prints names, hosts, permissions, and state. It never prints the
@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::agent_api::{
     CHECK_ROUTE, CheckReport, CheckRequest, DECISION_HEADER, Decision, Outcome, SESSION_ROUTE,
-    ServiceInfo, SessionReport, SessionState,
+    ServiceInfo, SessionReport, SessionState, SshKeyInfo,
 };
 use crate::permission::Permission;
 use crate::run;
@@ -99,6 +99,7 @@ pub enum Command {
     Status,
     Services { name: Option<String> },
     Check { method: String, url: String },
+    SshKeys,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +150,8 @@ pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
             method: method.to_ascii_uppercase(),
             url: url.clone(),
         },
+        ("ssh-keys", []) => Command::SshKeys,
+        ("ssh-keys", _) => return Err("ssh-keys takes no arguments".into()),
         ("status", _) => return Err("status takes no arguments".into()),
         ("services", _) => return Err("services takes at most one service name".into()),
         ("check", _) => return Err("check needs <METHOD> <URL>".into()),
@@ -171,6 +174,7 @@ pub fn run_command(env: &AgentEnv, command: &Command, format: Format) -> Ran {
         Command::Status => status(env, format),
         Command::Services { name } => services(env, name.as_deref(), format),
         Command::Check { method, url } => check(env, method, url, format),
+        Command::SshKeys => ssh_keys(env, format),
     };
     let scrub = |text: String| match &token {
         Some(token) if text.contains(token.as_str()) => text.replace(token.as_str(), "[token]"),
@@ -239,7 +243,7 @@ fn setup_hint() -> String {
 }
 
 /// Proxy URL and token, or the exit code and message for a missing one.
-fn session_setup(env: &AgentEnv) -> Result<(String, Zeroizing<String>), (u8, String)> {
+pub(crate) fn session_setup(env: &AgentEnv) -> Result<(String, Zeroizing<String>), (u8, String)> {
     let Some(url) = &env.proxy_url else {
         return Err((exit::USAGE, setup_hint()));
     };
@@ -251,19 +255,19 @@ fn session_setup(env: &AgentEnv) -> Result<(String, Zeroizing<String>), (u8, Str
     }
 }
 
-struct Reply {
-    status: u16,
-    decision: Option<Decision>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) decision: Option<Decision>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Reply {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         clean_text(&String::from_utf8_lossy(&self.body), 200)
     }
 }
 
-enum CallError {
+pub(crate) enum CallError {
     /// Nothing answered at the proxy address.
     Unreachable(String),
     /// Something answered, but not with HTTP this client can read.
@@ -271,21 +275,33 @@ enum CallError {
 }
 
 impl CallError {
-    fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Unreachable(m) | Self::Garbled(m) => m,
         }
     }
 }
 
-/// One request to the proxy's own routes. The token is sent in
-/// `Proxy-Authorization` and is not kept after the write.
 fn call(
     proxy_url: &str,
     method: &str,
     path: &str,
     token: Option<&str>,
     body: Option<&[u8]>,
+) -> Result<Reply, CallError> {
+    call_proxy(proxy_url, method, path, token, body, IO_TIMEOUT)
+}
+
+/// One request to the proxy's own routes. The token is sent in
+/// `Proxy-Authorization` and is not kept after the write. `wait` bounds each
+/// read, so a call the proxy holds for approval needs a longer one.
+pub(crate) fn call_proxy(
+    proxy_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&[u8]>,
+    wait: Duration,
 ) -> Result<Reply, CallError> {
     let authority = proxy_url.strip_prefix("http://").unwrap_or(proxy_url);
     let (host, port) = authority
@@ -314,7 +330,7 @@ fn call(
         CallError::Unreachable(format!("the proxy at {proxy_url} does not answer ({last})"))
     })?;
     let io = |e: std::io::Error| CallError::Unreachable(format!("proxy connection ({})", e.kind()));
-    sock.set_read_timeout(Some(IO_TIMEOUT)).map_err(io)?;
+    sock.set_read_timeout(Some(wait)).map_err(io)?;
     sock.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
     let mut head = Zeroizing::new(format!(
         "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/json\r\n"
@@ -390,7 +406,7 @@ fn parse_reply(raw: &[u8]) -> Result<Reply, CallError> {
 }
 
 /// The exit code and message for a reply that is not a 200.
-fn refused(reply: &Reply) -> (u8, String) {
+pub(crate) fn refused(reply: &Reply) -> (u8, String) {
     match (reply.status, reply.decision) {
         (407, Some(Decision::Unauthenticated)) => (
             exit::USAGE,
@@ -416,7 +432,7 @@ fn refused(reply: &Reply) -> (u8, String) {
     }
 }
 
-fn fetch_session(url: &str, token: &str) -> Result<SessionReport, (u8, String)> {
+pub(crate) fn fetch_session(url: &str, token: &str) -> Result<SessionReport, (u8, String)> {
     let reply = call(url, "GET", SESSION_ROUTE, Some(token), None)
         .map_err(|e| (exit::ERROR, e.message().to_string()))?;
     if reply.status != 200 {
@@ -460,6 +476,7 @@ struct SessionSummary {
     ends_unix: u64,
     ends: String,
     services: usize,
+    ssh_keys: usize,
 }
 
 fn status(env: &AgentEnv, format: Format) -> (u8, String, String) {
@@ -554,6 +571,7 @@ fn status_into(env: &AgentEnv, report: &mut StatusReport) -> u8 {
     };
     report.session = Some(SessionSummary {
         services: session.services.len(),
+        ssh_keys: session.ssh_keys.len(),
         id: session.id,
         label: session.label,
         vault: session.vault,
@@ -598,6 +616,10 @@ fn status_rows(report: &StatusReport) -> Vec<(&'static str, String)> {
     rows.push((
         "services",
         session.map_or("-".into(), |s| s.services.to_string()),
+    ));
+    rows.push((
+        "ssh_keys",
+        session.map_or("-".into(), |s| s.ssh_keys.to_string()),
     ));
     rows.push(("message", opt(&report.message)));
     rows
@@ -654,6 +676,69 @@ fn services(env: &AgentEnv, name: Option<&str>, format: Format) -> (u8, String, 
         Format::None => String::new(),
     };
     (exit::OK, stdout, String::new())
+}
+
+// ---- ssh-keys --------------------------------------------------------------
+
+fn ssh_keys(env: &AgentEnv, format: Format) -> (u8, String, String) {
+    let (url, token) = match session_setup(env) {
+        Ok(found) => found,
+        Err((code, message)) => return fail(code, &message),
+    };
+    let session = match fetch_session(&url, &token) {
+        Ok(session) => session,
+        Err((code, message)) => return fail(code, &message),
+    };
+    if session.state != SessionState::Open {
+        return fail(exit::USAGE, &closed_message(session.state));
+    }
+    let stdout = match format {
+        Format::Json => json_line(&session.ssh_keys),
+        Format::Table => grid(&ssh_key_rows(&session.ssh_keys)),
+        Format::Tsv => tsv(&ssh_key_rows(&session.ssh_keys)),
+        Format::None => String::new(),
+    };
+    (exit::OK, stdout, String::new())
+}
+
+/// One line per host and per repo entry. `SIGNS` is `login` or `git`.
+fn ssh_key_rows(keys: &[SshKeyInfo]) -> Vec<Vec<String>> {
+    let mut rows = vec![vec![
+        "KEY".to_string(),
+        "FINGERPRINT".into(),
+        "SIGNS".into(),
+        "FOR".into(),
+        "USERS".into(),
+        "PERMISSION".into(),
+    ]];
+    for key in keys {
+        for host in &key.hosts {
+            let users = if host.users.is_empty() {
+                "*".to_string()
+            } else {
+                host.users.join(",")
+            };
+            rows.push(vec![
+                key.name.clone(),
+                key.fingerprint.clone(),
+                "login".into(),
+                host.name.clone(),
+                users,
+                permission_text(host.permission),
+            ]);
+        }
+        for repo in &key.repos {
+            rows.push(vec![
+                key.name.clone(),
+                key.fingerprint.clone(),
+                "git".into(),
+                repo.repo.clone(),
+                String::new(),
+                permission_text(repo.permission),
+            ]);
+        }
+    }
+    rows
 }
 
 fn methods_text(methods: &[String]) -> String {

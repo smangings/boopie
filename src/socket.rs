@@ -34,26 +34,29 @@ pub fn parse_mode(raw: Option<&str>) -> Result<u32, String> {
 /// Bind `path`, replacing a leftover socket from a previous run. A symlink or
 /// any other existing file is left in place and startup fails.
 pub fn bind_socket(value: &str, mode: u32) -> Result<UnixListener, String> {
+    bind_socket_as(SOCKET_VAR, value, mode)
+}
+
+/// [`bind_socket`] for a socket that is not the broker's. `label` names it
+/// in errors.
+pub fn bind_socket_as(label: &str, value: &str, mode: u32) -> Result<UnixListener, String> {
     let mode = checked_mode(mode)?;
-    let path = check_absolute(SOCKET_VAR, value)?;
+    let path = check_absolute(label, value)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("{SOCKET_VAR}: has no directory"))?;
+        .ok_or_else(|| format!("{label}: has no directory"))?;
     match std::fs::symlink_metadata(parent) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!("{SOCKET_VAR}: directory must not be a symlink"));
+            return Err(format!("{label}: directory must not be a symlink"));
         }
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(format!("{SOCKET_VAR}: parent is not a directory")),
+        Ok(_) => return Err(format!("{label}: parent is not a directory")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{SOCKET_VAR}: directory does not exist"));
+            return Err(format!("{label}: directory does not exist"));
         }
         Err(e) => {
-            return Err(format!(
-                "{SOCKET_VAR}: cannot use the directory ({})",
-                e.kind()
-            ));
+            return Err(format!("{label}: cannot use the directory ({})", e.kind()));
         }
     }
     match std::fs::symlink_metadata(&path) {
@@ -62,42 +65,39 @@ pub fn bind_socket(value: &str, mode: u32) -> Result<UnixListener, String> {
             // would strand that listener and let this process take its name.
             Ok(_) => {
                 return Err(format!(
-                    "{SOCKET_VAR}: already in use; refusing to replace a live socket"
+                    "{label}: already in use; refusing to replace a live socket"
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 std::fs::remove_file(&path).map_err(|e| {
-                    format!(
-                        "{SOCKET_VAR}: cannot replace the previous socket ({})",
-                        e.kind()
-                    )
+                    format!("{label}: cannot replace the previous socket ({})", e.kind())
                 })?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!(
-                    "{SOCKET_VAR}: cannot check whether the socket is in use ({})",
+                    "{label}: cannot check whether the socket is in use ({})",
                     e.kind()
                 ));
             }
         },
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!("{SOCKET_VAR}: refusing to replace a symlink"));
+            return Err(format!("{label}: refusing to replace a symlink"));
         }
         Ok(_) => {
             return Err(format!(
-                "{SOCKET_VAR}: already exists and is not a socket; refusing to replace it"
+                "{label}: already exists and is not a socket; refusing to replace it"
             ));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{SOCKET_VAR}: cannot stat ({})", e.kind())),
+        Err(e) => return Err(format!("{label}: cannot stat ({})", e.kind())),
     }
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| format!("{SOCKET_VAR}: cannot bind ({})", e.kind()))?;
+    let listener =
+        UnixListener::bind(&path).map_err(|e| format!("{label}: cannot bind ({})", e.kind()))?;
     if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
         let _ = std::fs::remove_file(&path);
         return Err(format!(
-            "{SOCKET_VAR}: cannot set the socket mode ({})",
+            "{label}: cannot set the socket mode ({})",
             e.kind()
         ));
     }
