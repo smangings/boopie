@@ -77,23 +77,12 @@ impl Format {
     }
 }
 
-/// The parts of the environment these commands read.
-#[derive(Clone, Debug, Default)]
+/// Resolved proxy settings. May hold a bearer token; never log these.
+#[derive(Clone, Default)]
 pub struct AgentEnv {
     pub proxy_url: Option<String>,
     pub session_file: Option<String>,
     pub session: Option<String>,
-}
-
-impl AgentEnv {
-    pub fn from_process() -> Self {
-        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        Self {
-            proxy_url: var(run::proxy_url_var()),
-            session_file: var(run::session_file_var()),
-            session: var(SESSION_VAR),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,14 +172,17 @@ pub struct Ran {
 }
 
 pub fn run_command(env: &AgentEnv, command: &Command, format: Format) -> Ran {
-    let token = session_token(env).ok().flatten().map(|(token, _)| token);
+    // Scrub the very token sent, even if its file rotates during a request.
+    let session = session_token(env);
     let (code, stdout, stderr) = match command {
-        Command::Status => status(env, format),
-        Command::Services { name } => services(env, name.as_deref(), format),
-        Command::Check { method, url } => check(env, method, url, format),
+        Command::Status => status(env, &session, format),
+        Command::Services { name } => services(env, &session, name.as_deref(), format),
+        Command::Check { method, url } => check(env, &session, method, url, format),
     };
-    let scrub = |text: String| match &token {
-        Some(token) if text.contains(token.as_str()) => text.replace(token.as_str(), "[token]"),
+    let scrub = |text: String| match &session {
+        Ok(Some((token, _))) if text.contains(token.as_str()) => {
+            text.replace(token.as_str(), "[token]")
+        }
         _ => text,
     };
     Ran {
@@ -222,9 +214,10 @@ impl Source {
     }
 }
 
-/// The session token: `BOOPIE_SESSION_FILE` if set, else `BOOPIE_SESSION`.
-/// `Ok(None)` when neither is set.
-fn session_token(env: &AgentEnv) -> Result<Option<(Zeroizing<String>, Source)>, String> {
+type Session = Result<Option<(Zeroizing<String>, Source)>, String>;
+
+/// Read the resolved session source. `Ok(None)` when neither is set.
+fn session_token(env: &AgentEnv) -> Session {
     if let Some(path) = &env.session_file {
         return run::read_session(Path::new(path)).map(|token| Some((token, Source::File)));
     }
@@ -256,15 +249,18 @@ fn setup_hint() -> String {
 }
 
 /// Proxy URL and token, or the exit code and message for a missing one.
-fn session_setup(env: &AgentEnv) -> Result<(String, Zeroizing<String>), (u8, String)> {
+fn session_setup<'a>(
+    env: &'a AgentEnv,
+    session: &'a Session,
+) -> Result<(&'a str, &'a str), (u8, String)> {
     let Some(url) = &env.proxy_url else {
         return Err((exit::USAGE, setup_hint()));
     };
     run::check_proxy_url(url).map_err(|e| (exit::USAGE, e))?;
-    match session_token(env) {
-        Ok(Some((token, _))) => Ok((url.clone(), token)),
+    match session {
+        Ok(Some((token, _))) => Ok((url, token)),
         Ok(None) => Err((exit::USAGE, setup_hint())),
-        Err(e) => Err((exit::USAGE, e)),
+        Err(e) => Err((exit::USAGE, e.clone())),
     }
 }
 
@@ -327,9 +323,8 @@ fn call(
             Err(e) => last = format!("{}", e.kind()),
         }
     }
-    let mut sock = sock.ok_or_else(|| {
-        CallError::Unreachable(format!("the proxy at {proxy_url} does not answer ({last})"))
-    })?;
+    let mut sock =
+        sock.ok_or_else(|| CallError::Unreachable(format!("the proxy does not answer ({last})")))?;
     let io = |e: std::io::Error| CallError::Unreachable(format!("proxy connection ({})", e.kind()));
     sock.set_read_timeout(Some(IO_TIMEOUT)).map_err(io)?;
     sock.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
@@ -479,17 +474,17 @@ struct SessionSummary {
     services: usize,
 }
 
-fn status(env: &AgentEnv, format: Format) -> (u8, String, String) {
+fn status(env: &AgentEnv, session: &Session, format: Format) -> (u8, String, String) {
     let mut report = StatusReport {
         state: "not_configured",
-        proxy_url: env.proxy_url.clone(),
+        proxy_url: None,
         token_source: None,
-        session_file: env.session_file.clone(),
+        session_file: None,
         proxy: "unknown",
         session: None,
         message: None,
     };
-    let code = status_into(env, &mut report);
+    let code = status_into(env, session, &mut report);
     let stdout = match format {
         Format::Json => json_line(&report),
         Format::Table => kv_table(&status_rows(&report)),
@@ -499,7 +494,7 @@ fn status(env: &AgentEnv, format: Format) -> (u8, String, String) {
     (code, stdout, String::new())
 }
 
-fn status_into(env: &AgentEnv, report: &mut StatusReport) -> u8 {
+fn status_into(env: &AgentEnv, session: &Session, report: &mut StatusReport) -> u8 {
     let Some(url) = &env.proxy_url else {
         report.message = Some(setup_hint());
         return exit::USAGE;
@@ -508,19 +503,23 @@ fn status_into(env: &AgentEnv, report: &mut StatusReport) -> u8 {
         report.message = Some(e);
         return exit::USAGE;
     }
-    let token = match session_token(env) {
-        Ok(found) => found,
+    report.proxy_url = Some(url.clone());
+    let token = match session {
+        Ok(found) => found.as_ref(),
         Err(e) => {
-            report.message = Some(e);
+            report.message = Some(e.clone());
             None
         }
     };
-    report.token_source = token.as_ref().map(|(_, source)| source.name());
+    if let Some((_, source)) = token {
+        report.token_source = Some(source.name());
+        report.session_file.clone_from(&env.session_file);
+    }
     let reply = call(
         url,
         "GET",
         SESSION_ROUTE,
-        token.as_ref().map(|(t, _)| t.as_str()),
+        token.map(|(t, _)| t.as_str()),
         None,
     );
     let reply = match reply {
@@ -642,12 +641,17 @@ fn relative(at: u64, now: u64) -> String {
 
 // ---- services --------------------------------------------------------------
 
-fn services(env: &AgentEnv, name: Option<&str>, format: Format) -> (u8, String, String) {
-    let (url, token) = match session_setup(env) {
+fn services(
+    env: &AgentEnv,
+    session: &Session,
+    name: Option<&str>,
+    format: Format,
+) -> (u8, String, String) {
+    let (url, token) = match session_setup(env, session) {
         Ok(found) => found,
         Err((code, message)) => return fail(code, &message),
     };
-    let session = match fetch_session(&url, &token) {
+    let session = match fetch_session(url, token) {
         Ok(session) => session,
         Err((code, message)) => return fail(code, &message),
     };
@@ -774,8 +778,14 @@ fn services_tsv(list: &[ServiceInfo]) -> String {
 
 // ---- check -----------------------------------------------------------------
 
-fn check(env: &AgentEnv, method: &str, url: &str, format: Format) -> (u8, String, String) {
-    let (proxy, token) = match session_setup(env) {
+fn check(
+    env: &AgentEnv,
+    session: &Session,
+    method: &str,
+    url: &str,
+    format: Format,
+) -> (u8, String, String) {
+    let (proxy, token) = match session_setup(env, session) {
         Ok(found) => found,
         Err((code, message)) => return fail(code, &message),
     };
@@ -786,7 +796,7 @@ fn check(env: &AgentEnv, method: &str, url: &str, format: Format) -> (u8, String
         Ok(body) => body,
         Err(_) => return fail(exit::ERROR, "cannot encode the check"),
     };
-    let reply = match call(&proxy, "POST", CHECK_ROUTE, Some(&token), Some(&body)) {
+    let reply = match call(proxy, "POST", CHECK_ROUTE, Some(token), Some(&body)) {
         Ok(reply) => reply,
         Err(e) => return fail(exit::ERROR, e.message()),
     };

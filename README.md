@@ -1236,6 +1236,65 @@ an attempt, not completion. Each file
 is replaced atomically, not the whole directory. If a write fails, check the
 reported files, fix the error and repeat the import before restarting.
 
+## Client profiles
+
+`status`, `services`, `check`, `secrets`, `run` and `exec` can read
+`$HOME/.config/boopie/config.toml`. This optional file is separate from the
+console's trust config (`BOOPIE_CONFIG`). Boopie never searches the working
+folder. With no profile selected, it uses the environment alone. A selected
+profile must exist, even if the environment provides every setting.
+
+```toml
+default_profile = "local"
+
+[profiles.local]
+proxy_url = "http://127.0.0.1:10255"
+session_file = "/run/boopie/local.session"
+
+[profiles.tools]
+proxy_url = "http://127.0.0.1:10256"
+session_file = "/run/boopie/tools.session"
+relay_url = "wss://example.com/"
+identity_file = "/run/boopie/tools.identity"
+```
+
+```sh
+boopie status
+boopie --profile tools services
+BOOPIE_PROFILE=tools boopie secrets --identity-file /run/boopie/alternate.identity
+boopie run --profile tools -- my-tool --once
+```
+
+Keep **only URLs and file paths** in each profile, never a token. Use
+`http://host:port` for the proxy and `wss://host[:port]` for the relay
+(optional trailing slash). No user information, path, query or fragment.
+Use absolute file paths without `..` or symlinks; `~` and variables are not
+expanded in TOML. The config (at most 64 KiB), session and identity files
+must be ordinary files owned by the reader, mode 0600 or 0400, with no other
+links. Malformed or unsafe config, unknown keys and unknown selected profiles
+are errors. Keep the directory private too: it controls where tokens go.
+
+- Put client options before or after the command name, before `--`.
+  `--profile NAME` overrides `BOOPIE_PROFILE`, then `default_profile`.
+  There is no implicit first profile. Names are 1–64 ASCII letters, digits,
+  `.`, `_` or `-`, starting with a letter or digit.
+- `BOOPIE_PROXY_URL` overrides `proxy_url`. The session comes from
+  `BOOPIE_SESSION_FILE`, then `BOOPIE_SESSION`, then `session_file`. Changing
+  the proxy URL requires an explicit session source in the environment:
+  boopie won't forward the profile's token to another proxy. Set
+  `BOOPIE_PROXY_URL` alongside `BOOPIE_SESSION` so an inherited token never
+  picks up a destination from a profile. To switch to a profile's session,
+  unset all three proxy and session variables first.
+- `BOOPIE_RELAY_URL` overrides `relay_url`. `--identity-file PATH` overrides
+  `BOOPIE_IDENTITY_FILE`, then `identity_file`. Only `secrets` and
+  `run --secret` or `--bundle` open the identity file. These can use a
+  relay-only profile without a proxy or session. For a relay mounted at a
+  subpath, use `BOOPIE_RELAY_URL` rather than putting a path in the config.
+- `run` and `exec` pass the effective `BOOPIE_PROXY_URL` with the session
+  and, unless `--no-inherit-env` is given, the selected `BOOPIE_PROFILE`.
+  They don't pass credential file paths. This is not a sandbox: a command
+  running as you can still open files you can read.
+
 ## Run a command
 
 `boopie run` starts a command. With no `--secret` or `--bundle`, the command receives a
@@ -1315,8 +1374,10 @@ A stolen identity credential works from another machine, and only within
 that identity's grants. `approval` still needs a phone approval.
 `always` does not.
 
-`HTTP_PROXY`, `http_proxy`, `BOOPIE_SESSION` and `PATH` are reserved. Neither
-`--secret` nor a bundle can set them. If a secret has one of these names,
+`HTTP_PROXY`, `http_proxy`, `BOOPIE_SESSION`, `BOOPIE_PROXY_URL`,
+`BOOPIE_SESSION_FILE`, `BOOPIE_PROFILE`, `BOOPIE_RELAY_URL`,
+`BOOPIE_IDENTITY_FILE` and `PATH` are reserved. The client refuses to set
+these through `--secret` or a bundle. If a secret has one of these names,
 map it to a different variable.
 
 The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
@@ -1348,9 +1409,9 @@ bundle gives the credential holder standing access to every member.
 ### A clean environment, and a shell
 
 - `--no-inherit-env` starts the command with only `PATH` and the variables
-  boopie sets: `HTTP_PROXY`, `http_proxy` and `BOOPIE_SESSION` when there is
-  a session, and the released secrets. Nothing else in boopie's environment
-  reaches the command.
+  boopie sets: `HTTP_PROXY`, `http_proxy`, `BOOPIE_PROXY_URL` and
+  `BOOPIE_SESSION` when there is a session, and the released secrets.
+  Nothing else in boopie's environment reaches the command.
 - `--shell SH` runs the one string after `--` as `SH -c STRING`, for pipes and
   redirections: `boopie run --shell /bin/sh --secret API_TOKEN -- 'my-tool
   --once | tee out.log'`. Without it, boopie runs the command's arguments
@@ -2111,11 +2172,10 @@ call it reports as `allow` or `approval` can still get `busy`.
 
 ### Agent commands
 
-These ask the agent routes. They read `BOOPIE_PROXY_URL`, and the token from
-`BOOPIE_SESSION_FILE` or, when that is not set, `BOOPIE_SESSION`, as
-`boopie run` does. None of them prints the token. As a last guard, any copy
-of the token in text from the proxy is replaced with `[token]` before it is
-printed. Control characters in a table or TSV cell become spaces.
+These ask the agent routes. They use the same proxy and session settings
+as `boopie run` (see [Client profiles](#client-profiles)). None of them
+prints the token. As a last guard, any copy of the token in text from the
+proxy is replaced with `[token]` before it is printed. Control characters in a table or TSV cell become spaces.
 
 ```sh
 boopie status

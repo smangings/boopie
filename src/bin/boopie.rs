@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use aac_broker::admin_cli;
-use aac_broker::agent_cli::{self, AgentEnv, Format};
+use aac_broker::agent_cli::{self, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
+use aac_broker::client_config::ClientConfig;
 use aac_broker::config_cli;
 use aac_broker::console::{
     Console, OpenOpts, TrustConfig, bind_admin_socket, notifier, router, serve_admin_socket,
@@ -42,6 +43,12 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
        boopie --version
 
+Client options for status, services, check, secrets, exec and run:
+  --profile NAME        select a profile in ~/.config/boopie/config.toml
+  --identity-file PATH  use this private pairing file for relay requests
+Give them before or after the command name, before --. Options override
+BOOPIE_PROFILE and BOOPIE_IDENTITY_FILE. Environment overrides the profile.
+
 status, services and check ask the proxy about this session: its state,
 its services and their permissions, and what the policy would do with one
 call. check sends nothing and asks nobody. They never print the session
@@ -50,8 +57,7 @@ terminal, JSON when piped.
 
 secrets asks central boopie which secrets and bundles this identity may
 request, with each one's permission (always or approval). It never shows a
-value. It needs BOOPIE_RELAY_URL and BOOPIE_IDENTITY_FILE, as run --secret
-does.
+value. It needs a relay URL and identity file, as run --secret does.
 
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. It never fetches a secret, so the command holds no
@@ -143,7 +149,9 @@ fn main() -> ExitCode {
         }
         Some("admin") => admin_cmd(args),
         Some("audit-verify") => aac_broker::audit::verify_command(args),
-        Some("run") => run_cmd(args, Mode::Run),
+        Some(arg) if is_client(arg) || client_option(arg).is_some() => {
+            client_cmd(std::iter::once(first).chain(args))
+        }
         Some("update") => update_cmd(args),
         Some("healthcheck") => {
             if args.next().is_some() {
@@ -152,9 +160,6 @@ fn main() -> ExitCode {
             }
             healthcheck()
         }
-        Some("exec") => run_cmd(args, Mode::Exec),
-        Some("secrets") => secrets_cmd(args),
-        Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
         Some("config") => config_cmd(args),
         _ => {
             eprintln!("{USAGE}");
@@ -196,18 +201,85 @@ fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
     ExitCode::from(agent_cli::emit(&ran))
 }
 
-fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
+fn is_client(name: &str) -> bool {
+    matches!(
+        name,
+        "run" | "exec" | "secrets" | "status" | "services" | "check"
+    )
+}
+
+fn client_option(arg: &str) -> Option<(&str, Option<&str>)> {
+    let (key, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(k, v)| (k, Some(v)));
+    matches!(key, "--profile" | "--identity-file").then_some((key, value))
+}
+
+fn client_cmd(mut args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut profile = None;
+    let mut identity = None;
     let mut words = Vec::new();
-    for arg in args {
-        let Some(word) = arg.to_str() else {
-            eprintln!("boopie: arguments must be UTF-8");
-            return ExitCode::from(agent_cli::exit::USAGE);
-        };
-        if word == "--help" || word == "-h" {
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            words.push(arg);
+            words.extend(args);
+            break;
+        }
+        if arg == "--help" || arg == "-h" {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        words.push(word.to_owned());
+        let Some((key, inline)) = arg.to_str().and_then(client_option) else {
+            words.push(arg);
+            continue;
+        };
+        let slot = if key == "--profile" {
+            &mut profile
+        } else {
+            &mut identity
+        };
+        let value = inline
+            .map(String::from)
+            .or_else(|| args.next().and_then(|s| s.into_string().ok()));
+        if slot.is_some()
+            || value
+                .as_ref()
+                .is_none_or(|s| s.is_empty() || s.starts_with('-'))
+        {
+            eprintln!("boopie: give {key} once with a value");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+        *slot = value;
+    }
+    let mut words = words.into_iter();
+    let command = words.next();
+    let Some(name) = command
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .filter(|s| is_client(s))
+    else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(agent_cli::exit::USAGE);
+    };
+    let profile = match ClientConfig::load(profile, identity) {
+        Ok(profile) => profile,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if matches!(name, "run" | "exec") {
+        return run_cmd(words.collect(), name == "run", &profile);
+    }
+    let Ok(words) = words
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("boopie: arguments must be UTF-8");
+        return ExitCode::from(agent_cli::exit::USAGE);
+    };
+    if name == "secrets" {
+        return secrets_cmd(&words, &profile);
     }
     let parsed = match agent_cli::parse_args(name, &words) {
         Ok(parsed) => parsed,
@@ -217,7 +289,14 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
         }
     };
     let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
-    let ran = agent_cli::run_command(&AgentEnv::from_process(), &parsed.command, format);
+    let env = match profile.agent() {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let ran = agent_cli::run_command(&env, &parsed.command, format);
     ExitCode::from(agent_cli::emit(&ran))
 }
 
@@ -344,27 +423,15 @@ fn healthcheck() -> ExitCode {
 }
 
 /// `boopie secrets`: what this identity may ask central boopie for.
-fn secrets_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let mut words = Vec::new();
-    for arg in args {
-        let Some(word) = arg.to_str() else {
-            eprintln!("boopie: arguments must be UTF-8");
-            return ExitCode::from(agent_cli::exit::USAGE);
-        };
-        if word == "--help" || word == "-h" {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        words.push(word.to_owned());
-    }
-    let format = match agent_cli::parse_output_only("secrets", &words) {
+fn secrets_cmd(words: &[String], profile: &ClientConfig) -> ExitCode {
+    let format = match agent_cli::parse_output_only("secrets", words) {
         Ok(format) => format.unwrap_or_else(Format::default_for_stdout),
         Err(err) => {
             eprintln!("boopie: {err}\n\n{USAGE}");
             return ExitCode::from(agent_cli::exit::USAGE);
         }
     };
-    let relay = match Relay::from_env() {
+    let relay = match Relay::from_profile(profile) {
         Ok(relay) => relay,
         Err((code, err)) => {
             eprintln!("boopie: {err}");
@@ -404,19 +471,10 @@ struct Relay {
 }
 
 impl Relay {
-    fn from_env() -> Result<Self, (u8, String)> {
-        let path = match std::env::var(run::identity_file_var()) {
-            Ok(path) if !path.is_empty() => path,
-            _ => {
-                return Err((
-                    agent_cli::exit::USAGE,
-                    format!("{} is not set", run::identity_file_var()),
-                ));
-            }
-        };
-        let pairing =
-            run::read_pairing(Path::new(&path)).map_err(|e| (agent_cli::exit::ERROR, e))?;
-        let proxy = run::proxy_from_env().map_err(|e| (agent_cli::exit::USAGE, e))?;
+    fn from_profile(profile: &ClientConfig) -> Result<Self, (u8, String)> {
+        let (path, url) = profile.relay().map_err(|e| (agent_cli::exit::USAGE, e))?;
+        let pairing = run::read_pairing(&path).map_err(|e| (agent_cli::exit::ERROR, e))?;
+        let proxy = ap_client::DefaultProxyClient::from_url(url);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -434,20 +492,8 @@ impl Relay {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Run,
-    /// `run` with no `--secret` or `--bundle`: the proxy path only.
-    Exec,
-}
-
-fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
-    let args: Vec<OsString> = args.collect();
-    if args.first().is_some_and(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    let parsed = match run::parse_run_args(&args, mode == Mode::Run) {
+fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> ExitCode {
+    let parsed = match run::parse_run_args(&args, allow_secrets) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("boopie: {err}\n\n{USAGE}");
@@ -463,13 +509,20 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
         }
     };
 
+    let env = match profile.agent() {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
     let mut child = ChildEnv {
+        profile: profile.name.clone(),
         proxy: None,
         session: None,
         secrets: Vec::new(),
         inherit_env: parsed.inherit_env,
     };
-    let env = AgentEnv::from_process();
     match (&env.proxy_url, agent_cli::read_token(&env)) {
         (Some(url), Ok(Some(session))) => {
             if let Err(err) = run::check_proxy_url(url) {
@@ -500,7 +553,7 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
             pairing,
             proxy,
             runtime,
-        } = match Relay::from_env() {
+        } = match Relay::from_profile(profile) {
             Ok(relay) => relay,
             Err((code, err)) => {
                 eprintln!("boopie: {err}");

@@ -36,6 +36,17 @@ fn io_msg(err: rustix::io::Errno) -> String {
 /// `..` is refused. The directory's own mode is checked by the caller when
 /// the directory is state: a parent such as `/etc` may be mode 0755.
 pub fn open_dir(path: &Path) -> Result<OwnedFd, String> {
+    open_dir_if_present(path)?.ok_or_else(|| {
+        format!(
+            "cannot open a directory {}",
+            io_msg(rustix::io::Errno::NOENT)
+        )
+    })
+}
+
+/// For optional configuration: only a missing component means absent. In
+/// particular, a dangling symlink isn't a missing directory.
+pub(crate) fn open_dir_if_present(path: &Path) -> Result<Option<OwnedFd>, String> {
     if !path.is_absolute() {
         return Err("path must be absolute".into());
     }
@@ -50,18 +61,21 @@ pub fn open_dir(path: &Path) -> Result<OwnedFd, String> {
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                fd = openat(
+                fd = match openat(
                     &fd,
                     name,
                     flags(OFlags::RDONLY | OFlags::DIRECTORY),
                     Mode::empty(),
-                )
-                .map_err(|e| format!("cannot open a directory {}", io_msg(e)))?;
+                ) {
+                    Ok(next) => next,
+                    Err(rustix::io::Errno::NOENT) => return Ok(None),
+                    Err(e) => return Err(format!("cannot open a directory {}", io_msg(e))),
+                };
             }
             _ => return Err("path must not contain . or ..".into()),
         }
     }
-    Ok(fd)
+    Ok(Some(fd))
 }
 
 /// The directory is owned by this user and group and other have no access.

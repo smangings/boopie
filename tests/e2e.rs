@@ -704,6 +704,7 @@ mod secret_release {
             writeln!(file, "{}_{}", ci.to_hex(), util::fp_hex(&broker_fp)).expect("write");
         }
         let pairing = run::read_pairing(&token_path).expect("pairing");
+        let pairing_secret = ci.to_hex();
 
         // boopie secrets: names and permissions, no value, nothing fetched.
         let listing = run::list_secrets(Box::new(hub.client()), &pairing)
@@ -807,14 +808,16 @@ mod secret_release {
                 ("NPM_CONFIG_TOKEN", NPM_VALUE)
             ]
         );
-        assert!(
-            push.take()
-                .iter()
-                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
-        );
-
-        let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
-        for value in [NPM_VALUE, DEPLOY_VALUE] {
+        let pushes = push.take();
+        let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit log");
+        for value in [NPM_VALUE, DEPLOY_VALUE, &pairing_secret] {
+            assert!(!html.contains(value), "the page holds a value");
+            assert!(
+                pushes.iter().all(|p| !p.body.contains(value)
+                    && !p.title.contains(value)
+                    && !p.click.as_deref().unwrap_or_default().contains(value)),
+                "a push holds a value"
+            );
             assert!(!audit.contains(value), "the audit log holds a value");
         }
         // The listing is not audited as a release; the two releases are.
@@ -868,6 +871,8 @@ mod agent_commands {
                 "BOOPIE_SESSION",
                 "BOOPIE_IDENTITY_FILE",
                 "BOOPIE_RELAY_URL",
+                "BOOPIE_PROFILE",
+                "HOME",
             ] {
                 cmd.env_remove(key);
             }
@@ -951,6 +956,72 @@ mod agent_commands {
         ];
         let target = |path: &str| format!("http://127.0.0.1:{port}{path}");
         let mut outputs = Vec::new();
+
+        // A profile chosen on the command line must also work inside a
+        // nested client, even when the default points elsewhere.
+        let config_dir = session_dir.join(".config/boopie");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        let wrong = std::net::TcpListener::bind("127.0.0.1:0").expect("other proxy");
+        let other_url = format!("http://{}", wrong.local_addr().expect("other addr"));
+        let other_path = session_dir.join("other");
+        let other_token = "ab".repeat(32);
+        write_private(&other_path, &other_token);
+        write_private(
+            &config_dir.join("config.toml"),
+            &format!(
+                r#"default_profile = "other"
+            [profiles.other]
+            proxy_url = "{other_url}"
+            session_file = "{}"
+            [profiles.active]
+            proxy_url = "{proxy_url}"
+            session_file = "{session_path}"
+            identity_file = "/not-used""#,
+                other_path.display()
+            ),
+        );
+        let home = session_dir.to_str().expect("home");
+        let selected = [("HOME", home), ("BOOPIE_PROFILE", "active")];
+        for args in [
+            vec!["services"],
+            vec!["check", "GET", &target("/v1/items")],
+            vec!["status"],
+        ] {
+            let out = boopie(&args, &selected).await;
+            assert!(out.status.success());
+            outputs.push(out);
+        }
+        for command in ["run", "exec"] {
+            let clean = command == "exec";
+            let mut args = vec!["--profile", "active", command];
+            if clean {
+                args.push("--no-inherit-env");
+            }
+            args.extend(["--", env!("CARGO_BIN_EXE_boopie"), "status"]);
+            let out = boopie(&args, &[("HOME", home), ("BOOPIE_PROFILE", "other")]).await;
+            assert!(out.status.success());
+            assert_eq!(json(&out)["session"]["id"], id.as_str());
+            assert_eq!(json(&out)["token_source"], "BOOPIE_SESSION");
+            outputs.push(out);
+        }
+        let unbound = boopie(&["status"], &[("HOME", home), ("BOOPIE_SESSION", &token)]).await;
+        assert!(!unbound.status.success());
+        outputs.push(unbound);
+        let mismatch = boopie(
+            &["status", "--profile", "active"],
+            &[("HOME", home), ("BOOPIE_PROXY_URL", &other_url)],
+        )
+        .await;
+        assert!(!mismatch.status.success());
+        outputs.push(mismatch);
+        wrong.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(
+            wrong
+                .accept()
+                .expect_err("wrong proxy was contacted")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
 
         // Piped, so JSON without -o.
         let status = boopie(&["status"], &env).await;
@@ -1059,7 +1130,16 @@ mod agent_commands {
             .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_owned()))
             .collect();
         keys.sort();
-        assert_eq!(keys, ["BOOPIE_SESSION", "HTTP_PROXY", "PATH", "http_proxy"]);
+        assert_eq!(
+            keys,
+            [
+                "BOOPIE_PROXY_URL",
+                "BOOPIE_SESSION",
+                "HTTP_PROXY",
+                "PATH",
+                "http_proxy"
+            ]
+        );
 
         // --shell runs one string through the shell.
         let shelled = boopie(
@@ -1113,12 +1193,17 @@ mod agent_commands {
             for stream in [&out.stdout, &out.stderr] {
                 let text = String::from_utf8_lossy(stream);
                 assert!(!text.contains(&token), "the session token was printed");
+                assert!(!text.contains(&other_token), "the other token was printed");
                 assert!(!text.contains(CREDENTIAL), "the credential was printed");
                 assert!(!text.contains("up.token"), "the credential file was named");
             }
         }
         let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
         assert!(!audit.contains(&token), "the audit log holds the token");
+        assert!(
+            !audit.contains(&other_token),
+            "the audit log holds the other token"
+        );
         assert!(
             !audit.contains(CREDENTIAL),
             "the audit log holds the credential"
