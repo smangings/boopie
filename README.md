@@ -118,21 +118,36 @@ this README, and the license.
 | macOS Intel | `x86_64-apple-darwin` | Nothing extra |
 | macOS Apple silicon | `aarch64-apple-darwin` | Nothing extra |
 
-Debian 12 and Ubuntu 22.04 or later meet the Linux needs. Check the archive
-before you install it:
+Debian 12 and Ubuntu 22.04 or later meet the Linux needs. Use a current,
+authenticated [GitHub CLI](https://cli.github.com/) in an empty directory.
+Set the published tag and your target below. The checks require GitHub-hosted
+runners, this repository's release workflow and that exact tag. Don't install
+if verification fails or if the download is an `unreleased` Actions artifact.
 
 ```sh
-v=0.1.0 target=x86_64-unknown-linux-gnu
-gh release download "v$v" --repo smangings/boopie \
-  --pattern "boopie-v$v-$target.tar.gz" --pattern SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
-gh attestation verify "boopie-v$v-$target.tar.gz" --repo smangings/boopie
-tar -xzf "boopie-v$v-$target.tar.gz"
-sudo install -m 0755 "boopie-v$v-$target/aac-broker" "boopie-v$v-$target/boopie" /usr/local/bin/
+(
+  set -eu
+  tag=v0.1.0 target=x86_64-unknown-linux-gnu
+  dir="boopie-$tag-$target"
+  gh release download "$tag" --repo smangings/boopie \
+    --pattern "$dir.tar.gz" --pattern SHA256SUMS
+  for file in SHA256SUMS "$dir.tar.gz"; do
+    gh attestation verify "$file" --repo smangings/boopie \
+      --signer-workflow smangings/boopie/.github/workflows/release.yml \
+      --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+  done
+  if command -v sha256sum >/dev/null; then
+    sha256sum --check --ignore-missing SHA256SUMS
+  else
+    awk -v file="$dir.tar.gz" '$2 == file' SHA256SUMS | shasum -a 256 -c
+  fi
+  tar -xzf "$dir.tar.gz"
+  sudo install -m 0755 "$dir/aac-broker" "$dir/boopie" /usr/local/bin/
+)
 ```
 
-`gh attestation verify` checks that the archive was built by this
-repository's release workflow from the tagged commit.
+You can also [verify an installed binary](docs/releasing.md#verify-a-release)
+without running it. Report suspected tampering [privately](SECURITY.md).
 
 The macOS binaries are not signed or notarized. A file downloaded with a
 browser is quarantined and Gatekeeper refuses it. `gh release download` and
@@ -148,6 +163,9 @@ cargo test --locked
 cargo clippy --all-targets -- -D warnings
 cargo build --release --locked      # target/release/aac-broker and target/release/boopie
 ```
+
+Packagers: use **stable Rust only**, never nightly, `-C target-cpu=native`
+or AVX-512 overrides. See [release security](docs/releasing.md#release-security).
 
 The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
 check phase can run them directly. Smithy CLI 1.74.1 is needed only when
