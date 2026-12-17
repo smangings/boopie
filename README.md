@@ -28,7 +28,7 @@ Credential files can be kept encrypted on disk: *Sealed credential files*.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
 copy of **one** vault item and releases it to a paired `aac run` only after
 someone approves the request on a web page behind your login gate. Each request
-is pushed through a notifier, [ntfy](https://ntfy.sh), a Slack incoming
+is pushed through a notifier: ntfy, a Slack incoming
 webhook, or both, with a link to that page. The broker has no vault, no `bw`
 and no Bitwarden login.
 
@@ -84,7 +84,7 @@ What the broker is built to prevent:
   the audit log or a push, and neither the broker nor
   `aac-broker-run` prints a PSK, token or key.
 - **One item only.** `items.json` holds exactly one item. The broker denies at
-  once, pushes and logs each of these:
+  once and reports these refusals (repeats are rate-limited; see *Pushes*):
   - any other item ID, or a search;
   - a request without a reason;
   - a replayed request ID;
@@ -322,6 +322,8 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
+For Slack alone, set `AAC_BROKER_NOTIFIERS=slack`, load `slack_webhook_url`,
+and remove the ntfy `ConditionPathExists`, `LoadCredential` and environment lines.
 Don't set `RuntimeDirectory=`: stopping the service would delete the socket.
 
 **Reverse proxy:** serve the socket at `AAC_BROKER_ORIGIN` behind a login gate.
@@ -424,7 +426,8 @@ newline is fine), 1-256 visible ASCII characters. Sent as
 When Slack is a notifier. The incoming webhook's URL, one line (a trailing
 newline is fine), 1-2048 visible ASCII characters. It must start with
 `https://`, and must not carry a user name, a password or a `#fragment`. The
-host is not fixed. A Slack webhook is `https://hooks.slack.com/services/...`.
+host is not fixed. Expect the `hooks` subdomain of Slack's public domain
+and a `/services/` path, for example `https://hooks.example.com/services/...`.
 Anyone holding the URL can post to that channel, so it is a credential: it is
 never an environment variable, and it is not logged, pushed or shown. Errors
 about it say what is wrong without quoting it.
@@ -648,7 +651,7 @@ redirected file.
 ### Requests
 
 Requesters call `aac run --id "<item id>::<reason>" …`. The broker splits on the
-first `::`. It denies at once, pushes and audits when:
+first `::`. It denies at once and reports the refusal (see *Pushes*) when:
 
 - the ID part isn't the item in `items.json`, or the request is `--domain`/search;
 - the reason is missing or blank (control characters are removed; it's cut to
@@ -758,22 +761,36 @@ default for approvals, releases under a window, expiries and page actions.
 | Notifier | What is sent |
 |---|---|
 | `ntfy` | Plain text to `$AAC_BROKER_NTFY_URL/$AAC_BROKER_NTFY_TOPIC`, with `X-Click` and a `view` action to the request's page, and the priority as `X-Priority`. |
-| `slack` | A Block Kit message to the webhook in `slack_webhook_url`: the title in bold and the text, then an **Open** button that links to the request's page. High priority starts with `:rotating_light:`, and with `@here` too when `AAC_BROKER_SLACK_MENTION=here`. |
+| `slack` | A Block Kit message to the webhook in `slack_webhook_url`: a header and body, with an **Open** button when there is a page link. High priority starts with 🚨. Only `AAC_BROKER_SLACK_MENTION=here` adds `@here` to high-priority broker pushes. |
 
 Approval stays on the page behind the login gate. A Slack message has no
 approve or deny button, because Slack would need a public endpoint to call
-back. Leave interactivity off on the Slack app.
+back. Leave interactivity off and use a private channel for approvers only.
+Anyone with the webhook URL can post as the app. Sign in only at your own
+origin. If the URL leaks, revoke it, generate a new one, replace the file and
+restart each service that uses it.
 
-In a Slack message, `&`, `<` and `>` are escaped in the title and the text,
-which holds everything a requester controls. A reason such as `<!channel>` or
-`<https://example.com|docs>` shows as typed and is not a mention or a link.
-The text is sent with `verbatim`, so Slack does not turn bare names or URLs
-into links either, and link previews are off. The title is cut at 150
-characters and the text at 2500.
+Slack receives the same details as ntfy, including reasons, names, labels,
+page links and **console query strings**. Workspace retention rules apply.
+Keep sensitive data out of reasons and queries. Both notifiers honor
+`HTTPS_PROXY`; a CONNECT proxy sees the destination host and port, not the
+path or message, unless it intercepts TLS.
+
+Slack titles and bodies use `plain_text` with `&`, `<` and `>` escaped.
+A reason like `<!channel>` or `<https://example.com|docs>` cannot add a
+mention or link. Direction overrides and common invisible format characters
+become `�`. The header is limited to 150 characters and the body to 2500.
+Link previews are off. The notification fallback contains no requester text.
 
 Sending never blocks a request or an approval. Each notifier has its own queue
-of 32 pushes and one sender. When a queue is full, that notifier drops the
-push, and the others still get it. Each send times out after 10 s. A 429
+of 32 pushes and one sender. Pending approvals and reminders go first, then
+other high-priority pushes, then default pushes, oldest first within each
+group. A full queue drops the oldest lower-priority push, or the new push if
+none ranks lower. Immediate denials, including unmatched request IDs, use the
+audit throttle for both notifiers: at most one push per fingerprint and
+refusal reason per minute. Every request still gets its own decision.
+
+Each send times out after 10 s. A 429
 (Slack rate-limits webhooks) pauses that sender for the server's
 `Retry-After`, at most 30 s, then the push is tried once more. Failures are
 logged by notifier name and status, such as
@@ -1301,7 +1318,8 @@ Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
 request, and all of them are opened once at startup, so a missing key or a
 file that does not open stops the console.
 A name is a file name, not a path. The file must not be readable by group or
-other, and holds 1 to 4096 bytes of visible ASCII. It is read again on each
+other, and holds 1 to 4096 bytes of visible ASCII. Notifier credentials are
+read at startup; restart after rotation. Each `value_file` is read again on
 request, then dropped. Every `value_file` is read once at startup, and a
 missing one stops it.
 

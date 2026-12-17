@@ -42,7 +42,7 @@ impl Slack {
     pub fn new(webhook_url: &str, options: SlackOptions) -> Result<Self, String> {
         Ok(Self {
             client: super::https_client()?,
-            webhook: check_webhook_url(webhook_url)?,
+            webhook: checked_https_url(webhook_url)?,
             options,
         })
     }
@@ -51,6 +51,7 @@ impl Slack {
     #[cfg(test)]
     pub(crate) fn for_tests(webhook_url: &str, options: SlackOptions) -> Self {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(super::DELIVERY_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -66,7 +67,7 @@ impl Slack {
 
 /// `https://` with a host and no user info or fragment. The host is not
 /// fixed, so a deployment can use any Slack-compatible webhook.
-pub(crate) fn check_webhook_url(url: &str) -> Result<reqwest::Url, String> {
+fn checked_https_url(url: &str) -> Result<reqwest::Url, String> {
     let Some(rest) = url.strip_prefix("https://") else {
         return Err("must start with https://".into());
     };
@@ -114,7 +115,9 @@ pub(crate) fn message(push: &Push, options: SlackOptions) -> Value {
             "text": {"type": "mrkdwn", "text": "<!here>", "verbatim": true},
         }));
     }
-    if !push.body.is_empty() {
+    // Some pushes use just the approval URL as their ntfy body. In Slack
+    // the URL belongs only on the button, never in a text field.
+    if !push.body.is_empty() && push.click.as_deref() != Some(push.body.as_str()) {
         blocks.push(json!({
             "type": "section",
             "text": {"type": "plain_text", "text": escape(&push.body, MAX_BODY), "emoji": false},
@@ -145,24 +148,23 @@ pub(crate) fn message(push: &Push, options: SlackOptions) -> Value {
 /// The page link, as boopie builds it: `https://`, no spaces or angle
 /// brackets, within Slack's limit.
 fn link_ok(url: &str) -> bool {
-    url.len() <= MAX_LINK
-        && check_webhook_url(url).is_ok()
-        && !url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '|'))
+    url.len() <= MAX_LINK && !url.contains(['<', '>', '|']) && checked_https_url(url).is_ok()
 }
 
 /// Slack's escaping for `&`, `<` and `>`. Control characters other than a
 /// newline become spaces. At most `max` characters: a longer text is cut
 /// between escapes and ends with `…`.
 fn escape(s: &str, max: usize) -> String {
-    let pieces: Vec<std::borrow::Cow<'static, str>> = s
-        .chars()
-        .map(|c| match c {
-            '&' => "&amp;".into(),
-            '<' => "&lt;".into(),
-            '>' => "&gt;".into(),
-            '\n' => "\n".into(),
+    let mut out = String::with_capacity(s.len().min(max));
+    let mut chars = s.chars().peekable();
+    let mut used = 0;
+    while let Some(c) = chars.next() {
+        let mut buf = [0; 4];
+        let piece = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '\n' => "\n",
             // Make invisible characters and direction overrides visible.
             '\u{00ad}'
             | '\u{061c}'
@@ -170,25 +172,17 @@ fn escape(s: &str, max: usize) -> String {
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => "�".into(),
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => " ".into(),
-            c => String::from(c).into(),
-        })
-        .collect();
-    let len = |p: &str| p.chars().count();
-    if pieces.iter().map(|p| len(p)).sum::<usize>() <= max {
-        return pieces.concat();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for piece in pieces {
-        if used + len(&piece) > max.saturating_sub(1) {
+            | '\u{feff}' => "�",
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => " ",
+            c => c.encode_utf8(&mut buf),
+        };
+        used += piece.chars().count();
+        if used > max || (used == max && chars.peek().is_some()) {
+            out.push('…');
             break;
         }
-        used += len(&piece);
-        out.push_str(&piece);
+        out.push_str(piece);
     }
-    out.push('…');
     out
 }
 
@@ -287,7 +281,7 @@ mod tests {
         p.title = "&".repeat(200);
         p.priority = Priority::High;
         let msg = message(&p, quiet());
-        let title = msg["blocks"][0]["text"]["text"].as_str().unwrap();
+        let title = msg["blocks"][0]["text"]["text"].as_str().expect("header");
         assert!(title.chars().count() <= MAX_TITLE);
         assert!(title.ends_with("&amp;…"));
     }
@@ -301,7 +295,7 @@ mod tests {
             .chain(0x2060..=0x2064)
             .chain(0x2066..=0x2069)
         {
-            let c = char::from_u32(code).unwrap();
+            let c = char::from_u32(code).expect("format character");
             assert_eq!(escape(&format!("a{c}b"), 3), "a�b");
         }
     }
@@ -336,7 +330,7 @@ mod tests {
         assert_eq!(blocks.len(), 3);
         let button = &blocks[2]["elements"][0];
         assert_eq!(blocks[2]["type"], "actions");
-        assert_eq!(blocks[2]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(blocks[2]["elements"].as_array().expect("actions").len(), 1);
         assert_eq!(button["type"], "button");
         assert_eq!(button["url"], LINK);
         assert_eq!(button["text"]["text"], "Open");
@@ -355,6 +349,13 @@ mod tests {
             let msg = message(&push("body", Priority::High, Some(odd)), quiet());
             assert_eq!(msg["blocks"].as_array().expect("blocks").len(), 2, "{odd}");
         }
+    }
+
+    #[test]
+    fn a_link_only_grant_has_no_inline_url() {
+        let msg = message(&push(LINK, Priority::High, Some(LINK)), quiet());
+        assert_eq!(msg["blocks"][1]["elements"][0]["url"], LINK);
+        assert_eq!(msg.to_string().matches(LINK).count(), 1);
     }
 
     #[test]
@@ -445,6 +446,20 @@ mod tests {
         );
         let sent: Value = serde_json::from_str(&seen[0].body).expect("json");
         assert_eq!(sent["blocks"][2]["elements"][0]["url"], LINK);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_or_echo_cannot_disclose_the_webhook() {
+        let target = Server::start(200).await;
+        let location = format!("location: {}\r\n", target.url("/redirect"));
+        let server = Server::answering(302, &location, "echoed_secret").await;
+        let slack = Slack::for_tests(&server.url("/services/echoed_secret"), quiet());
+        let err = slack
+            .deliver(&push("body", Priority::Default, None))
+            .await
+            .expect_err("redirect");
+        assert_eq!(err.to_string(), "answered 302");
+        assert!(target.requests().is_empty());
     }
 
     #[tokio::test]

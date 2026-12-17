@@ -530,8 +530,11 @@ mod tests {
                 .map(|s| s.as_str()),
             Some(secret.as_str())
         );
-        assert_eq!(load_ntfy_token(&dir).unwrap().as_str(), ntfy);
-        assert_eq!(load_slack_webhook_url(&dir).unwrap().as_str(), webhook);
+        assert_eq!(load_ntfy_token(&dir).expect("ntfy").as_str(), ntfy);
+        assert_eq!(
+            load_slack_webhook_url(&dir).expect("webhook").as_str(),
+            webhook
+        );
         assert_eq!(
             loaded.identity.identity().fingerprint(),
             identity.identity().fingerprint()

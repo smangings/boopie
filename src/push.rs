@@ -51,8 +51,7 @@ pub trait Notifier: Send + Sync {
 /// or a response body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Any non-success status but 429. `code` is a short error code from the
-    /// body (`[a-z_]`, at most 64), when the server sent one.
+    /// Any non-success status but 429. Only recognized codes are logged.
     Status {
         status: u16,
         code: Option<String>,
@@ -137,10 +136,10 @@ async fn post(req: reqwest::RequestBuilder) -> Result<(), Failure> {
 async fn short_body(mut resp: reqwest::Response) -> Option<String> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.ok()? {
-        buf.extend_from_slice(&chunk);
-        if buf.len() > MAX_CODE + 2 {
+        if buf.len() + chunk.len() > MAX_CODE + 2 {
             return None;
         }
+        buf.extend_from_slice(&chunk);
     }
     String::from_utf8(buf).ok()
 }
@@ -148,14 +147,21 @@ async fn short_body(mut resp: reqwest::Response) -> Option<String> {
 /// Longest error code kept from a response body.
 const MAX_CODE: usize = 64;
 
-/// A body that is only a short error code, such as `no_service`. Anything
-/// else is dropped, so a log line can't carry what the server echoed.
+/// Never log arbitrary response text: even a short lowercase string could
+/// be a credential echoed by the server.
 fn error_code(body: &str) -> Option<String> {
-    let body = body.trim();
-    (!body.is_empty()
-        && body.len() <= MAX_CODE
-        && body.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-    .then(|| body.to_owned())
+    match body.trim() {
+        code @ ("no_service"
+        | "no_service_id"
+        | "no_team"
+        | "invalid_token"
+        | "invalid_payload"
+        | "action_prohibited"
+        | "channel_not_found"
+        | "channel_is_archived"
+        | "rollup_error") => Some(code.to_owned()),
+        _ => None,
+    }
 }
 
 pub struct Ntfy {
@@ -185,6 +191,7 @@ impl Ntfy {
     #[cfg(test)]
     pub(crate) fn for_tests(url: &str, token: &str) -> Self {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(DELIVERY_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -304,6 +311,7 @@ mod tests {
         assert_eq!(error_code(""), None);
         assert_eq!(error_code("https://example.com/x"), None);
         assert_eq!(error_code("Invalid token"), None);
+        assert_eq!(error_code("echoed_credential"), None);
         assert_eq!(error_code(&"a".repeat(65)), None);
     }
 

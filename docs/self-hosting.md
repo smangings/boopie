@@ -154,11 +154,12 @@ Without a local build, the image has the same commands:
 `docker run --rm -i aac-broker seal --to "$pub" <name>` with the value on
 stdin. `--log-driver none` keeps the private key out of Docker's log.
 
-Seal each file:
+Seal each file, including the credentials of the notifiers you use:
 
 ```sh
 pub=$(cat secrets/seal.pub)
-for f in items.json ntfy_token identity psks.json; do
+for f in items.json identity psks.json ntfy_token slack_webhook_url; do
+  [ -f "secrets/$f" ] || continue
   target/release/aac-broker seal --to "$pub" "$f" < "secrets/$f" > "secrets/$f.sealed"
   chmod 600 "secrets/$f.sealed"
 done
@@ -360,18 +361,29 @@ because that would need a public endpoint for Slack to call.
    add a webhook for the channel approvals should go to. Use a private channel
    that only approvers are in. Leave **Interactivity** off.
 2. Write the webhook URL to `secrets/slack_webhook_url`, one line, mode `600`.
-   It looks like `https://hooks.slack.com/services/...`. Anyone with that URL
-   can post to the channel, so treat it as a secret. Do not put it in `.env`.
+   Check for the `hooks` subdomain of Slack's public domain and a `/services/`
+   path (`https://hooks.example.com/services/...` is a placeholder). The host
+   is configurable; only HTTPS without user info or fragments is accepted.
+   Do not put the URL in `.env`.
 3. Set `AAC_BROKER_NOTIFIERS=slack` in `.env`, or `ntfy,slack` to keep ntfy as
    well, and restart the broker.
 
-High-priority pushes (new requests, reminders, denials the broker made
-itself, and new pairings) start with `:rotating_light:`. Set `AAC_BROKER_SLACK_MENTION=here` to
-add `@here` to them as well. Text a requester controls, such as the reason, is
-escaped, so it cannot mention anyone or add a link.
+Anyone with the URL can post as the app. Check the origin before signing in:
+only sign in at your own approval page. To rotate, revoke the old webhook,
+generate a new one, replace the credential file and restart the broker (and
+the console if it uses the same webhook).
 
-Requester names, item labels, reasons, and the page link pass through Slack's
-servers. If that is not acceptable for your deployment, use ntfy alone.
+High-priority pushes start with 🚨. Set `AAC_BROKER_SLACK_MENTION=here` to
+add `@here` to those pushes only. Requester text is escaped and sent as plain
+text, not markup. Approval prompts go ahead of informational notices. Repeated
+immediate denials share the audit throttle, including for ntfy.
+
+Slack receives what an ntfy server would: requester names, labels, reasons,
+page links and, for console prompts, request paths and **query strings**.
+Slack keeps messages according to workspace retention settings. Use ntfy alone
+if those details must stay on your servers. The notifier honors `HTTPS_PROXY`;
+a CONNECT proxy sees the host and port, not the webhook path or the message,
+unless it intercepts TLS.
 
 Slack rate-limits webhooks. When it answers 429, the broker waits for the
 `Retry-After` it sends (at most 30 s) and tries that push once more. Failures

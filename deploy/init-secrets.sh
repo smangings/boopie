@@ -78,22 +78,23 @@ if [ -z "$notifiers" ] && [ -f "$root/.env" ]; then
 	notifiers=$(sed -n 's/^AAC_BROKER_NOTIFIERS=//p' "$root/.env" | tail -n 1 | tr -d '"'"'"' \r')
 fi
 notifiers=${notifiers:-ntfy}
+set -f # Never expand a configured notifier name as a shell glob.
 for notifier in $(printf '%s' "$notifiers" | tr ',' ' '); do
 	case $notifier in
 	ntfy)
-		if [ ! -s "$dest/ntfy_token" ]; then
+		if [ ! -s "$dest/ntfy_token" ] && [ ! -s "$dest/ntfy_token.sealed" ]; then
 			echo "write secrets/ntfy_token as one line: the ntfy access token, mode 600" >&2
 			missing=1
 		fi
 		;;
 	slack)
-		if [ ! -s "$dest/slack_webhook_url" ]; then
+		if [ ! -s "$dest/slack_webhook_url" ] && [ ! -s "$dest/slack_webhook_url.sealed" ]; then
 			echo "write secrets/slack_webhook_url as one line: the Slack incoming webhook URL, mode 600" >&2
 			missing=1
 		fi
 		;;
 	*)
-		echo "AAC_BROKER_NOTIFIERS: unknown notifier $notifier (known: ntfy, slack)" >&2
+		echo "AAC_BROKER_NOTIFIERS: unknown notifier (known: ntfy, slack)" >&2
 		missing=1
 		;;
 	esac

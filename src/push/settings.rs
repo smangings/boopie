@@ -138,11 +138,7 @@ fn parse_list(var: &str, list: &str) -> Result<(bool, bool), String> {
             "ntfy" => &mut ntfy,
             "slack" => &mut slack,
             "" => return Err(format!("{var}: has an empty entry")),
-            other => {
-                return Err(format!(
-                    "{var}: unknown notifier {other:?} (known: ntfy, slack)"
-                ));
-            }
+            _ => return Err(format!("{var}: unknown notifier (known: ntfy, slack)")),
         };
         if *seen {
             return Err(format!("{var}: {name} is listed twice"));
@@ -235,11 +231,15 @@ mod tests {
             ("slack,slack", "BOOPIE_NOTIFIERS: slack is listed twice"),
             (
                 "email",
-                "BOOPIE_NOTIFIERS: unknown notifier \"email\" (known: ntfy, slack)",
+                "BOOPIE_NOTIFIERS: unknown notifier (known: ntfy, slack)",
+            ),
+            (
+                "https://hooks.example.com/SECRET",
+                "BOOPIE_NOTIFIERS: unknown notifier (known: ntfy, slack)",
             ),
             (
                 "Slack",
-                "BOOPIE_NOTIFIERS: unknown notifier \"Slack\" (known: ntfy, slack)",
+                "BOOPIE_NOTIFIERS: unknown notifier (known: ntfy, slack)",
             ),
         ] {
             assert_eq!(

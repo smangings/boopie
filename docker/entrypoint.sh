@@ -159,15 +159,27 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 				copy_in "$cred/$name" "$name"
 			fi
 		done
-		# The broker requires a credential for each listed notifier only.
-		# Copy both forms if present, so conflicting files fail closed.
-		for name in ntfy_token ntfy_token.sealed slack_webhook_url slack_webhook_url.sealed; do
-			if [ -L "$cred/$name" ]; then
-				printf 'aac-broker: refusing symlinked %s\n' "$name" >&2
-				exit 1
-			elif [ -e "$cred/$name" ]; then
-				copy_in "$cred/$name" "$name"
-			fi
+		# Only copy listed notifier credentials. Copy both forms if present,
+		# so the broker refuses conflicting files rather than using a stale one.
+		notifiers=$(printf '%s' "${AAC_BROKER_NOTIFIERS:-ntfy}" | tr -d '[:space:]')
+		for notifier in ntfy slack; do
+			case ",$notifiers," in
+			*,"$notifier",*) ;;
+			*) continue ;;
+			esac
+			case $notifier in
+			ntfy) file=ntfy_token ;;
+			slack) file=slack_webhook_url ;;
+			esac
+			for name in "$file" "$file.sealed"; do
+				if [ -L "$cred/$name" ] || { [ -e "$cred/$name" ] && [ ! -f "$cred/$name" ]; }; then
+					printf 'aac-broker: expected a regular file for %s\n' "$name" >&2
+					exit 1
+				fi
+				if [ -f "$cred/$name" ]; then
+					copy_in "$cred/$name" "$name"
+				fi
+			done
 		done
 		# Optional. Present only when central boopie releases named secrets.
 		for name in identity_psks.json identity_psks.json.sealed bws_token bws_token.sealed; do

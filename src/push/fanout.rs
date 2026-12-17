@@ -455,11 +455,25 @@ mod tests {
         assert!(queue.enqueue(push(100)));
         assert!(queue.enqueue(alert(101)));
         assert!(queue.enqueue(alert(102))); // cannot replace an equal rank
-        assert_eq!(queue.next().await.unwrap().title, push(100).title);
+        // Close before draining so a lost entry fails the test instead of waiting.
+        queue.pending.lock().expect("queue").closed = true;
+        assert_eq!(queue.next().await.expect("prompt").title, push(100).title);
         for n in 2..QUEUE_LEN {
-            assert_eq!(queue.next().await.unwrap().title, push(n).title);
+            assert_eq!(queue.next().await.expect("notice").title, push(n).title);
         }
-        assert_eq!(queue.next().await.unwrap().title, push(101).title);
+        assert_eq!(queue.next().await.expect("alert").title, push(101).title);
+        assert!(queue.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_sender_drains_and_releases_the_notifier() {
+        let fake = Arc::new(Fake::default());
+        let fan = FanOut::new(vec![fake.clone()]);
+        fan.send(push(1));
+        drop(fan);
+        tokio::task::yield_now().await;
+        assert_eq!(fake.got(), [push(1).title]);
+        assert_eq!(Arc::strong_count(&fake), 1);
     }
 
     #[tokio::test(start_paused = true)]
