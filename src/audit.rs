@@ -1,20 +1,22 @@
 //! The audit log: JSON lines in `$STATE_DIRECTORY/audit.log`, never a value.
 //!
 //! Size rotation keeps `audit.log` plus `audit.log.1` … `audit.log.{KEEP}`,
-//! each up to `MAX_BYTES`: 176 MiB in all. A request that is asked, approved
-//! and released writes about 0.9 KB, so a few hundred a day is well over a
-//! year. Refusals go through [`Throttle`], so a looping requester can't
-//! rotate the history out quickly; see the README for the numbers.
+//! each up to `MAX_BYTES`: 176 MiB in all. Refusals go through [`Throttle`].
+
+mod chain;
+pub use chain::verify_command;
+use chain::{Head, digest};
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::hash::Hash;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use serde_json::{Map, Value};
+use rustix::fs::{FlockOperation, OFlags, flock};
+use serde_json::{Value, json};
 use tokio::time::{Duration, Instant};
 
 use crate::util::{rfc3339, unix_now};
@@ -22,9 +24,11 @@ use crate::util::{rfc3339, unix_now};
 pub const AUDIT_FILE: &str = "audit.log";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const KEEP: u32 = 10;
+const MAX_LINE: usize = 1024 * 1024;
 
 pub struct AuditFile {
     inner: Mutex<Inner>,
+    _lock: File,
 }
 
 struct Inner {
@@ -32,16 +36,32 @@ struct Inner {
     file: Option<File>,
     size: u64,
     max_bytes: u64,
+    head: Head,
 }
 
-fn open(path: &Path) -> std::io::Result<(File, u64)> {
+fn log_name(n: u32) -> String {
+    if n == 0 {
+        AUDIT_FILE.into()
+    } else {
+        format!("{AUDIT_FILE}.{n}")
+    }
+}
+
+// In particular, never follow a link into the credentials directory when
+// reopening the disk queue. NONBLOCK keeps a substituted FIFO from hanging us.
+fn regular(path: &Path, append: bool) -> io::Result<File> {
     let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+        .read(true)
+        .create(append)
+        .append(append)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .mode(0o600)
         .open(path)?;
-    let size = file.metadata()?.len();
-    Ok((file, size))
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 impl AuditFile {
@@ -50,39 +70,53 @@ impl AuditFile {
     }
 
     fn open_with_limit(dir: &Path, max_bytes: u64) -> Result<Self, String> {
+        let lock = regular(&dir.join("audit.lock"), true).map_err(|_| "cannot open audit.lock")?;
+        flock(&lock, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| "cannot lock audit.lock; check for another writer")?;
         let path = dir.join(AUDIT_FILE);
-        let (file, size) =
-            open(&path).map_err(|e| format!("{AUDIT_FILE}: cannot open ({})", e.kind()))?;
-        Ok(Self {
+        let file = regular(&path, true).map_err(|_| "cannot open audit.log")?;
+        let (head, start) = chain::resume(dir).map_err(|_| "cannot recover audit log")?;
+        let size = file.metadata().map_err(|_| "cannot stat audit.log")?.len();
+        let audit = Self {
             inner: Mutex::new(Inner {
                 path,
                 file: Some(file),
                 size,
                 max_bytes,
+                head,
             }),
-        })
+            _lock: lock,
+        };
+        if let Some(why) = start {
+            audit.write("chain_start", json!({"why": why}))?;
+        }
+        Ok(audit)
     }
 
     /// Append one line: `{"ts": …, "unix": …, "event": …, …fields}`.
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
         let now = unix_now();
-        let mut obj = Map::new();
+        let mut obj = match fields {
+            Value::Object(extra) => extra,
+            _ => Default::default(),
+        };
         obj.insert("ts".into(), Value::String(rfc3339(now)));
         obj.insert("unix".into(), Value::from(now));
         obj.insert("event".into(), Value::String(event.to_owned()));
-        if let Value::Object(extra) = fields {
-            for (k, v) in extra {
-                obj.insert(k, v);
-            }
+        let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
+        let seq = inner
+            .head
+            .seq
+            .checked_add(1)
+            .ok_or("audit: sequence exhausted")?;
+        obj.insert("seq".into(), seq.into());
+        obj.insert("prev".into(), inner.head.hash.clone().into());
+        let mut line = serde_json::to_vec(&obj).map_err(|_| "audit: cannot encode")?;
+        if line.len() > MAX_LINE {
+            return Err("audit: line too large".into());
         }
-        let mut line = serde_json::to_string(&Value::Object(obj))
-            .map_err(|_| "audit: cannot encode".to_string())?;
-        line.push('\n');
-
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| "audit: lock poisoned".to_string())?;
+        let hash = digest(&line);
+        line.push(b'\n');
         if inner.size + line.len() as u64 > inner.max_bytes && inner.size > 0 {
             inner.rotate()?;
         }
@@ -90,9 +124,14 @@ impl AuditFile {
             Some(f) => f,
             None => return Err("audit: log not open".into()),
         };
-        file.write_all(line.as_bytes())
-            .map_err(|e| format!("audit: write failed ({})", e.kind()))?;
+        if let Err(e) = file.write_all(&line) {
+            // Don't concatenate another record onto a possible partial write.
+            // Reopening will delimit and recover the torn tail.
+            inner.file = None;
+            return Err(format!("audit: write failed ({})", e.kind()));
+        }
         inner.size += line.len() as u64;
+        inner.head = Head { seq, hash };
         Ok(())
     }
 }
@@ -115,10 +154,8 @@ impl Inner {
         }
         std::fs::rename(&self.path, name(1))
             .map_err(|e| format!("audit: rotate failed ({})", e.kind()))?;
-        let (file, size) =
-            open(&self.path).map_err(|e| format!("audit: reopen failed ({})", e.kind()))?;
-        self.file = Some(file);
-        self.size = size;
+        self.file = Some(regular(&self.path, true).map_err(|_| "audit: reopen failed")?);
+        self.size = 0;
         Ok(())
     }
 }
@@ -311,10 +348,11 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).expect("each line is JSON"))
             .collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0]["event"], "request");
-        assert_eq!(lines[0]["requester"], "mac");
-        assert!(lines[1]["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["event"], "chain_start");
+        assert_eq!(lines[1]["event"], "request");
+        assert_eq!(lines[1]["requester"], "mac");
+        assert!(lines[2]["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
     }
 
     #[test]
@@ -322,9 +360,7 @@ mod tests {
         let dir = temp_dir("audit-rotate");
         let audit = AuditFile::open_with_limit(&dir, 200).expect("opens");
         for i in 0..40 {
-            audit
-                .write("request", json!({"n": i, "pad": "x".repeat(80)}))
-                .expect("writes");
+            audit.write("request", json!({"n": i})).expect("writes");
         }
         assert!(dir.join("audit.log.1").exists());
         assert!(dir.join(format!("audit.log.{KEEP}")).exists());

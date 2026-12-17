@@ -21,6 +21,7 @@ use serde_json::json;
 
 const USAGE: &str = "\
 usage: aac-broker                 serve
+       aac-broker audit-verify [DIR|-]  verify retained audit files or stdin
        aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
        aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)
        aac-broker seal-key        new unseal key: private key on stdout, public key on stderr
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         [] => serve(),
+        ["audit-verify", ..] => aac_broker::audit::verify_command(std::env::args_os().skip(2)),
         ["init-identity"] => init_identity(),
         ["healthcheck"] => healthcheck(),
         [name, rest @ ..] if aac_broker::sealed::is_command(name) => {

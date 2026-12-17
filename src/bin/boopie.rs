@@ -18,6 +18,7 @@ use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (started by systemd)
+       boopie audit-verify [DIR|-]  verify retained audit files or stdin
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
@@ -84,6 +85,7 @@ fn main() -> ExitCode {
             }
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
+        Some("audit-verify") => aac_broker::audit::verify_command(args),
         Some("run") => run_cmd(args, Mode::Run),
         Some("exec") => run_cmd(args, Mode::Exec),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),

@@ -1,0 +1,107 @@
+use super::*;
+use crate::audit::{AUDIT_FILE, AuditFile};
+use crate::testutil::{temp_dir, write_private};
+use serde_json::json;
+use std::fs;
+
+#[test]
+fn rotation_restart_and_exclusion() {
+    let dir = temp_dir("chain");
+    for n in [40, 3] {
+        let log = AuditFile::open_with_limit(&dir, 200).expect("open");
+        assert!(AuditFile::open(&dir).is_err());
+        for _ in 0..n {
+            log.write("request", json!({"seq":0,"prev":"","event":"fake"}))
+                .expect("write");
+        }
+    }
+    let summary = verify(&dir).expect("chain");
+    assert!(summary.contains("seq 34..44"), "{summary}");
+    fs::rename(dir.join(AUDIT_FILE), dir.join("audit.log.1")).expect("simulate rotation");
+    let log = AuditFile::open(&dir).expect("recover from .1");
+    log.write("request", json!({})).expect("write");
+    assert!(
+        fs::read_to_string(dir.join(AUDIT_FILE))
+            .expect("read")
+            .contains("\"seq\":45")
+    );
+}
+
+#[test]
+fn changes_fail_at_the_next_broken_link_without_echoing_content() {
+    let dir = temp_dir("edit");
+    let log = AuditFile::open(&dir).expect("open");
+    for i in 0..4 {
+        log.write("request", json!({"n":i})).expect("write");
+    }
+    let text = fs::read_to_string(dir.join(AUDIT_FILE)).expect("read");
+    let lines: Vec<_> = text.lines().collect();
+    let fails = |text: String, at: &str| {
+        let mut check = Check::default();
+        let Err(Failure::Broken(msg)) = check.read("log", text.as_bytes()) else {
+            panic!("expected break");
+        };
+        assert!(msg.starts_with(at), "{msg}");
+        assert!(!msg.contains("marker"));
+    };
+    fails(
+        text.replacen("request", "requesT", 1),
+        "log:3: seq 3: prev mismatch",
+    );
+    fails(
+        text.replace(&format!("{}\n", lines[1]), ""),
+        "log:2: seq 3: seq gap",
+    );
+    let mut swapped = lines.clone();
+    swapped.swap(1, 2);
+    fails(swapped.join("\n"), "log:2:");
+    fails(
+        text.replace(lines[1], &format!("{0}\n{0}", lines[1])),
+        "log:3:",
+    );
+    fails(text.replace("\"seq\":2", "\"seq\":7"), "log:2:");
+    fails(text.replace(lines[1], "marker"), "log:2:");
+    fails(text.replace(lines[1], "{\"marker\":"), "log:2:");
+}
+
+#[test]
+fn upgrade_torn_tail_and_unlinked() {
+    let dir = temp_dir("upgrade");
+    let path = dir.join(AUDIT_FILE);
+    let legacy = br#"{"unix":0,"event":"start"}"#;
+    write_private(&path, legacy);
+    let log = AuditFile::open(&dir).expect("upgrade");
+    log.write("request", json!({})).expect("write");
+    drop(log);
+    let text = fs::read_to_string(&path).expect("read");
+    assert!(text.contains(&digest(legacy)));
+    write_private(&path, &text.as_bytes()[..text.len() - 7]);
+    assert!(verify(&dir).is_err());
+    let log = AuditFile::open(&dir).expect("resume");
+    log.write("stop", json!({})).expect("write");
+    assert!(verify(&dir).expect("intact").contains("legacy 1 torn 1"));
+    drop(log);
+    write_private(&path, b"garbage");
+    let _log = AuditFile::open(&dir).expect("unlinked");
+    assert!(
+        fs::read_to_string(&path)
+            .expect("read")
+            .contains("unlinked")
+    );
+    assert!(verify(&dir).is_err());
+}
+
+#[test]
+fn no_long_hex_runs() {
+    let dir = temp_dir("hashes");
+    let log = AuditFile::open(&dir).expect("open");
+    for _ in 0..1000 {
+        log.write("request", json!({})).expect("write");
+    }
+    let text = fs::read(dir.join(AUDIT_FILE)).expect("read");
+    assert!(
+        !text
+            .windows(64)
+            .any(|w| w.iter().all(u8::is_ascii_hexdigit))
+    );
+}
