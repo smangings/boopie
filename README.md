@@ -857,6 +857,10 @@ credential is the identity pairing token. The client key is derived from that to
 run of the same credential presents the same fingerprint. It sends that, the
 names, and a SHA-256 of the
 command line (arguments joined by NUL) over the same relay as `aac run`.
+Plain names use version 1 of the release request. A different variable name
+or a bundle requires version 2, so an older broker refuses the request before
+fetching anything. Upgrade central boopie first.
+
 Central boopie compares the credential hash, applies the grants, and only
 then fetches those names from the secret store. Several names are one
 request: the strictest of their permissions decides it, so one `approval`

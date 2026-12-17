@@ -88,10 +88,10 @@ pub enum Request {
     List(ListQuery),
 }
 
-/// `names` stays required, and is empty for a bundle, so a broker that does
-/// not know bundles refuses one. `env` is sent only when a variable differs
-/// from its secret's name.
+/// The routing prefix stays the same. Older brokers check the body version
+/// but ignore unknown fields, so mappings and bundles must not use v1.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Wire {
     v: u32,
     names: Vec<String>,
@@ -195,6 +195,14 @@ pub fn is_list_query(query: &CredentialQuery) -> bool {
     matches!(query, CredentialQuery::Id(id) if id.starts_with(LIST_PREFIX))
 }
 
+fn release_version(env: &[String], bundle: Option<&str>) -> u32 {
+    if env.is_empty() && bundle.is_none() {
+        1
+    } else {
+        2
+    }
+}
+
 pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
     validate(query)?;
     let (names, env, bundle) = match &query.release {
@@ -210,7 +218,7 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
         }
     };
     let wire = Wire {
-        v: 1,
+        v: release_version(&env, bundle.as_deref()),
         names,
         env,
         bundle,
@@ -252,7 +260,7 @@ fn body(raw: &str, prefix: &str) -> Result<Vec<u8>, &'static str> {
 pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
     let bytes = body(raw, PREFIX)?;
     let wire: Wire = serde_json::from_slice(&bytes).map_err(|_| "malformed secret request")?;
-    if wire.v != 1 {
+    if wire.v != release_version(&wire.env, wire.bundle.as_deref()) {
         return Err("malformed secret request");
     }
     let release = match wire.bundle {
@@ -344,7 +352,9 @@ fn validate(query: &SecretQuery) -> Result<(), &'static str> {
     let line_len = query.line.chars().count();
     if line_len == 0
         || line_len > MAX_COMMAND_LINE
-        || query.line_len.is_some_and(|n| n.min(MAX_COMMAND_LINE) != line_len)
+        || query
+            .line_len
+            .is_some_and(|n| n.min(MAX_COMMAND_LINE) != line_len)
         || query.line.chars().any(|c| c.is_control())
     {
         return Err("malformed secret request");
@@ -529,6 +539,43 @@ mod tests {
         assert!(values_from_credential(&data, Some(&foo)).is_err());
         let text = data.password.expect("password");
         assert!(!text.contains("canary-token"));
+    }
+
+    #[test]
+    fn only_plain_releases_pass_the_legacy_version_check() {
+        // An older broker ignores unknown fields, including `env`. Its
+        // version check must reject the request before it uses `names`.
+        #[derive(Deserialize)]
+        struct Legacy {
+            v: u32,
+            names: Vec<String>,
+        }
+        fn legacy_names(raw: &str) -> Option<Vec<String>> {
+            let wire: Legacy = serde_json::from_slice(&body(raw, PREFIX).ok()?).ok()?;
+            (wire.v == 1).then_some(wire.names)
+        }
+        let plain = Release::Secrets(vec![Mapping::same("KEY")]);
+        let mapped = Release::Secrets(vec![Mapping {
+            env: "TOKEN".into(),
+            secret: "KEY".into(),
+        }]);
+        for (request, version) in [
+            (plain, 1),
+            (mapped, 2),
+            (Release::Bundle("deploy".into()), 2),
+        ] {
+            let query = release(request);
+            let raw = encode(&query).expect("encode");
+            let mut wire = wire_of(&raw);
+            assert_eq!(wire["v"], version);
+            assert_eq!(legacy_names(&raw).is_some(), version == 1);
+            assert_eq!(decode(&raw).expect("round trip"), query);
+            for bad in [3 - version, 3] {
+                wire["v"] = bad.into();
+                let forged = format!("{PREFIX}{}", hex::encode(wire.to_string()));
+                assert!(decode(&forged).is_err());
+            }
+        }
     }
 
     #[test]
