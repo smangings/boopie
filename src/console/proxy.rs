@@ -611,12 +611,56 @@ fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
 
 fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
     !is_hop(name)
+        && !is_provenance(name)
         && name != "host"
         && name != "content-length"
         && credential.is_none_or(|header| name != header)
         && name != "x-http-method-override"
         && name != "x-original-url"
         && name != "x-rewrite-url"
+}
+
+/// Headers that a proxy, CDN, or login gate sets to tell the next hop who the
+/// client is, which host or scheme it asked for, or which user it signed in
+/// as. Only a hop that saw the client can say those things, and boopie does
+/// not send them, so a client copy is a claim no one checked. An upstream
+/// that trusts the hop in front of it would believe the claim. `name` is
+/// already lowercase.
+fn is_provenance(name: &str) -> bool {
+    const PREFIXES: &[&str] = &["x-forwarded-", "x-auth-request-"];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "forwarded"
+                | "via"
+                | "x-forwarded"
+                | "x-real-ip"
+                | "x-client-ip"
+                | "client-ip"
+                | "true-client-ip"
+                | "cf-connecting-ip"
+                | "cf-connecting-ipv6"
+                | "fastly-client-ip"
+                | "x-cluster-client-ip"
+                | "x-original-forwarded-for"
+                | "x-originating-ip"
+                | "x-remote-ip"
+                | "x-remote-addr"
+                | "x-envoy-external-address"
+                | "x-envoy-internal"
+                | "x-azure-clientip"
+                | "x-azure-socketip"
+                | "x-host"
+                | "x-original-host"
+                | "x-http-host-override"
+                | "x-original-uri"
+                | "x-approver-email"
+                | "remote-user"
+                | "remote-email"
+                | "remote-groups"
+                | "remote-name"
+                | "x-remote-user"
+        )
 }
 
 fn forward_response_header(name: &str) -> bool {
@@ -1152,6 +1196,104 @@ mod tests {
         assert!(!forward_response_header("set-cookie"));
     }
 
+    /// Client-claimed provenance headers, as `parse_head` stores them.
+    const PROVENANCE: &[&str] = &[
+        "forwarded",
+        "via",
+        "x-forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-prefix",
+        "x-forwarded-port",
+        "x-forwarded-server",
+        "x-forwarded-user",
+        "x-forwarded-email",
+        "x-forwarded-access-token",
+        "x-real-ip",
+        "x-client-ip",
+        "client-ip",
+        "true-client-ip",
+        "cf-connecting-ip",
+        "cf-connecting-ipv6",
+        "fastly-client-ip",
+        "x-cluster-client-ip",
+        "x-original-forwarded-for",
+        "x-originating-ip",
+        "x-remote-ip",
+        "x-remote-addr",
+        "x-envoy-external-address",
+        "x-envoy-internal",
+        "x-azure-clientip",
+        "x-azure-socketip",
+        "x-host",
+        "x-original-host",
+        "x-http-host-override",
+        "x-original-uri",
+        "x-auth-request-user",
+        "x-auth-request-email",
+        "x-approver-email",
+        "remote-user",
+        "remote-email",
+        "remote-groups",
+        "remote-name",
+        "x-remote-user",
+    ];
+
+    #[test]
+    fn provenance_headers_are_not_forwarded() {
+        for name in PROVENANCE {
+            for credential in [Some("authorization"), Some("x-api-key"), None] {
+                assert!(
+                    !forward_request_header(name, credential),
+                    "{name} would be forwarded with {credential:?}"
+                );
+            }
+        }
+        for name in [
+            "accept",
+            "content-type",
+            "user-agent",
+            "x-from-agent",
+            "x-api-version",
+            "idempotency-key",
+            "forwarded-by-agent",
+            "x-forwardedish",
+        ] {
+            assert!(
+                forward_request_header(name, Some("authorization")),
+                "{name} would be dropped"
+            );
+        }
+    }
+
+    /// `parse_head` only accepts lowercase letters, digits, and `-` once
+    /// lowercased, so a mixed-case or underscore spelling cannot slip past
+    /// the exact-name checks.
+    #[test]
+    fn provenance_spellings_are_lowercased_or_refused() {
+        let token = "a".repeat(64);
+        let head = format!(
+            "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
+X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\n"
+        );
+        let parsed = parse_head(&head).expect("head");
+        let names: Vec<&str> = parsed.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"x-forwarded-for"), "{names:?}");
+        assert!(names.contains(&"x-real-ip"), "{names:?}");
+        assert!(names.contains(&"forwarded"), "{names:?}");
+        for (name, _) in &parsed.headers {
+            if name != "proxy-authorization" {
+                assert!(!forward_request_header(name, None), "{name}");
+            }
+        }
+        let underscore = format!(
+            "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
+X_Forwarded_For: 1.2.3.4\r\n\r\n"
+        );
+        assert!(parse_head(&underscore).is_err());
+    }
+
     struct Running {
         console: Arc<Console>,
         proxy: std::net::SocketAddr,
@@ -1224,8 +1366,16 @@ mod tests {
         let hex = text
             .split(|c: char| !c.is_ascii_hexdigit())
             .any(|run| run.len() >= 64);
+        let names: Vec<String> = text
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(key, _)| key.trim().to_ascii_lowercase())
+            .collect();
+        let names = names.join(",");
+        let marker = text.contains(SPOOF);
         let body = format!(
-            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\n"
+            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\nnames={names}\nmarker={marker}\n"
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nset-cookie: session=nope\r\nx-boopie-decision: denied\r\nconnection: close\r\n\r\n{body}",
@@ -1414,6 +1564,147 @@ X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /ad
         );
         assert!(!resp.contains("client-supplied"), "{resp}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+    }
+
+    const SPOOF: &str = "spoof-203.0.113.7";
+
+    /// Header lines that claim every provenance header in `PROVENANCE`, in
+    /// batches that stay under `MAX_HEADERS` with the proxy's own headers.
+    fn spoofed_batches() -> Vec<String> {
+        PROVENANCE
+            .chunks(30)
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|name| format!("{name}: {SPOOF}\r\n"))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn assert_no_provenance(resp: &str) {
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        assert!(resp.contains("from=keep-me\n"), "{resp}");
+        assert!(resp.contains("marker=false\n"), "{resp}");
+        let names = resp
+            .lines()
+            .find_map(|line| line.strip_prefix("names="))
+            .expect("names line");
+        let names: Vec<&str> = names.split(',').collect();
+        assert!(names.contains(&"x-from-agent"), "{names:?}");
+        for name in PROVENANCE {
+            assert!(!names.contains(name), "{name} reached the upstream");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_provenance_headers_do_not_reach_the_upstream() {
+        let run = running(Duration::from_secs(3)).await;
+        let batches = spoofed_batches();
+        for spoofed in &batches {
+            let resp = call(
+                &run,
+                "GET",
+                "/v1/items",
+                &format!("X-From-Agent: keep-me\r\n{spoofed}"),
+            )
+            .await;
+            assert_no_provenance(&resp);
+        }
+        let mixed = call(
+            &run,
+            "GET",
+            "/v1/items",
+            &format!(
+                "X-From-Agent: keep-me\r\nX-FORWARDED-FOR: {SPOOF}\r\nX-Forwarded-Host: {SPOOF}\r\n\
+Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
+            ),
+        )
+        .await;
+        assert_no_provenance(&mixed);
+        assert_eq!(run.hits.load(Ordering::SeqCst), batches.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn held_requests_drop_client_provenance_headers() {
+        let run = running(Duration::from_secs(3)).await;
+        let proxy = run.proxy;
+        let token = run.token.clone();
+        let port = run.port;
+        let spoofed = spoofed_batches().swap_remove(0);
+        let task = tokio::spawn(async move {
+            let request = format!(
+                "POST http://127.0.0.1:{port}/v1/items HTTP/1.1\r\nHost: ignored.example\r\nProxy-Authorization: Bearer {token}\r\nX-From-Agent: keep-me\r\n{spoofed}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            raw(proxy, &request).await
+        });
+        let mut id = None;
+        for _ in 0..50 {
+            if let Some(approval) = run
+                .console
+                .approvals()
+                .into_iter()
+                .find(|a| a.state == crate::console::ApprovalState::Waiting)
+            {
+                id = Some(approval.id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let id = id.expect("approval waiting");
+        run.console
+            .decide_approval(&id, "a@example.com", true)
+            .expect("approve");
+        let resp = task.await.expect("task");
+        assert_no_provenance(&resp);
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// The `/r/` route forwards through the same filter, both straight away
+    /// and after an approval. Its own `Authorization` (the session) is not
+    /// forwarded either.
+    #[tokio::test]
+    async fn the_reverse_route_drops_client_provenance_headers() {
+        let run = running(Duration::from_secs(3)).await;
+        let batches = spoofed_batches();
+        for spoofed in &batches {
+            let resp = reverse(
+                &run,
+                "GET",
+                "/v1/items",
+                &format!("X-From-Agent: keep-me\r\n{spoofed}"),
+            )
+            .await;
+            assert_no_provenance(&resp);
+            assert!(resp.contains("auth=Bearer file-token\n"), "{resp}");
+            assert!(resp.contains("hex=false\n"), "{resp}");
+        }
+        let mixed = reverse(
+            &run,
+            "GET",
+            "/v1/items",
+            &format!(
+                "X-From-Agent: keep-me\r\nX-FORWARDED-FOR: {SPOOF}\r\nX-Forwarded-Host: {SPOOF}\r\n\
+Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
+            ),
+        )
+        .await;
+        assert_no_provenance(&mixed);
+
+        let proxy = run.proxy;
+        let request = format!(
+            "POST /r/127.0.0.1:{}/v1/items HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\nX-From-Agent: keep-me\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+            run.port, run.token, batches[0]
+        );
+        let held = tokio::spawn(async move { raw(proxy, &request).await });
+        let approval = waiting_approval(&run.console).await;
+        run.console
+            .decide_approval(&approval.id, "a@example.com", true)
+            .expect("approve");
+        let resp = held.await.expect("task");
+        assert_no_provenance(&resp);
+        assert!(resp.contains("hex=false\n"), "{resp}");
+        assert_eq!(run.hits.load(Ordering::SeqCst), batches.len() + 2);
     }
 
     #[tokio::test]
