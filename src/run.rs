@@ -7,6 +7,8 @@
 //! file. The identity credential and the secret-store token are not given to
 //! the command.
 
+mod https;
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -460,6 +462,13 @@ pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]);
     prepare(&mut cmd, env);
+    let _https = match https::prepare(&mut cmd, env) {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("boopie: {message}");
+            return ExitCode::from(2);
+        }
+    };
     match cmd.status() {
         Ok(status) => ExitCode::from(child_exit_code(status)),
         Err(err) => {

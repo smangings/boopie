@@ -3,9 +3,8 @@
 //! The agent sends an absolute `http://<service-host>/<path>` request with
 //! `Proxy-Authorization: Bearer <session>`. boopie connects to the service's
 //! configured scheme (http or https) and attaches the credential: a header,
-//! a query parameter, a path prefix, or basic auth. `CONNECT`
-//! and `https://` targets are refused: this is not a TLS intercepting proxy,
-//! and it will not open a tunnel that hides the bytes it cannot see.
+//! a query parameter, a path prefix, or basic auth. Optional CONNECT
+//! terminates TLS here for a single service call; never a blind tunnel.
 //!
 //! A tool that cannot be pointed at a proxy calls the proxy as if it were
 //! the service instead: origin-form `/r/<service-host>/<path>` with
@@ -24,10 +23,16 @@
 //!
 //! The listener is plain TCP. Bind it to loopback, WireGuard, or Tailscale.
 
+mod authority;
+mod connect;
+
+pub(crate) use authority::Authority;
+pub(crate) use connect::adapter_request;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use zeroize::Zeroize;
@@ -77,7 +82,7 @@ pub async fn serve(console: Arc<Console>, listener: TcpListener) {
             Err(_) => {
                 tokio::spawn(async move {
                     let client = Client {
-                        stream: sock,
+                        stream: Box::new(sock),
                         series: &console.metrics.unmatched,
                     };
                     let _ =
@@ -94,45 +99,56 @@ fn log_line(err: &str) -> String {
     format!("boopie proxy: {}", crate::util::scrub_hex_runs(err))
 }
 
-// One response per connection. Record the final decision at the writer,
-// not at policy evaluation (an approval or a forward can still fail).
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+// One service response per connection. Record the final decision at the
+// writer, not at policy evaluation (an approval or forward can still fail).
 struct Client<'a> {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     series: &'a ServiceMetrics,
+}
+
+async fn receive_head(sock: &mut Client<'_>) -> Result<Option<Vec<u8>>, String> {
+    let (status, message, decision) =
+        match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock.stream)).await {
+            Ok(Ok(buf)) => return Ok(Some(buf)),
+            Ok(Err(HeadRead::TooLarge)) => (400, "headers are too large", Decision::BadRequest),
+            Ok(Err(HeadRead::Closed)) => return Ok(None),
+            Ok(Err(HeadRead::Failed(err))) => return Err(err),
+            Err(_) => (408, "header read timed out", Decision::Timeout),
+        };
+    write_text_ref(sock, status, message, None, decision).await?;
+    Ok(None)
 }
 
 async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     let mut sock = Client {
-        stream,
+        stream: Box::new(stream),
         series: &console.metrics.unmatched,
     };
-    let head_buf = match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock.stream)).await
-    {
-        Ok(Ok(buf)) => buf,
-        Ok(Err(HeadRead::TooLarge)) => {
-            write_text(
-                sock,
-                400,
-                "headers are too large",
-                None,
-                Decision::BadRequest,
-            )
-            .await?;
-            return Ok(());
-        }
-        Ok(Err(HeadRead::Closed)) => return Ok(()),
-        Ok(Err(HeadRead::Failed(err))) => return Err(err),
-        Err(_) => {
-            write_text(sock, 408, "header read timed out", None, Decision::Timeout).await?;
-            return Ok(());
-        }
+    let Some(mut buf) = receive_head(&mut sock).await? else {
+        return Ok(());
     };
-    let head_end = header_end(&head_buf).ok_or_else(|| "headers did not end".to_string())?;
-    let mut buf = head_buf;
+    let mut binding = None;
+    if buf.starts_with(b"CONNECT ")
+        && let Some(ca) = &console.interception
+    {
+        let Some((client, service)) = connect::accept(console, ca, sock, &buf).await? else {
+            return Ok(());
+        };
+        sock = client;
+        binding = Some(service);
+        let Some(inner) = receive_head(&mut sock).await? else {
+            return Ok(());
+        };
+        buf = inner;
+    }
+    let head_end = header_end(&buf).ok_or_else(|| "headers did not end".to_string())?;
     let rest = buf.split_off(head_end);
     let head = std::str::from_utf8(&buf).map_err(|_| "headers are not utf-8".to_string())?;
     let via = Via::of(head);
-    let parsed = match parse_head(head) {
+    let parsed = match parse_head(head, binding.as_ref()) {
         Ok(parsed) => parsed,
         Err(message) => {
             let (status, decision) = if message == "session token required" {
@@ -167,6 +183,7 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
         }
     };
     let request = Request {
+        binding: binding.map(|service| service.config),
         via: parsed.via,
         method: parsed.method,
         host,
@@ -328,15 +345,16 @@ struct Head {
     content_length: Option<usize>,
 }
 
-struct Request {
+pub(super) struct Request {
     via: Via,
-    method: String,
-    host: String,
-    path: String,
-    query: String,
-    token: String,
+    pub(super) binding: Option<Arc<super::TrustConfig>>,
+    pub(super) method: String,
+    pub(super) host: String,
+    pub(super) path: String,
+    pub(super) query: String,
+    pub(super) token: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 async fn dispatch<'a>(
@@ -344,16 +362,10 @@ async fn dispatch<'a>(
     mut sock: Client<'a>,
     request: Request,
 ) -> Result<(), String> {
-    let (start, series) = console.start_metered(
-        &request.token,
-        &request.method,
-        &request.host,
-        &request.path,
-        &request.query,
-        &request.body,
-    );
+    let (start, series) = console.start_metered(&request);
     sock.series = series;
     let Request {
+        binding,
         via,
         method,
         host,
@@ -390,7 +402,7 @@ async fn dispatch<'a>(
                     .await;
                 }
             }
-            match console.release_request(&session_id, &method, &host, &path) {
+            match console.release_bound(&session_id, &method, &host, &path, binding.as_ref()) {
                 Ok(permit) => permit,
                 Err(stop) => return write_stop(sock, &stop, via).await,
             }
@@ -855,12 +867,16 @@ enum HeadRead {
     Failed(String),
 }
 
-async fn read_headers(sock: &mut TcpStream) -> Result<Vec<u8>, HeadRead> {
+async fn read_headers(sock: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, HeadRead> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 2048];
     loop {
-        if header_end(&buf).is_some() {
-            return Ok(buf);
+        if let Some(end) = header_end(&buf) {
+            return if end <= MAX_HEAD {
+                Ok(buf)
+            } else {
+                Err(HeadRead::TooLarge)
+            };
         }
         if buf.len() > MAX_HEAD {
             return Err(HeadRead::TooLarge);
@@ -880,7 +896,7 @@ fn header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_head(head: &str) -> Result<Head, &'static str> {
+fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'static str> {
     let mut lines = head.split("\r\n");
     let request = lines.next().ok_or("empty request")?;
     let mut parts = request.split(' ');
@@ -900,7 +916,30 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         return Err("method is not accepted");
     }
     let raw_target = target;
-    let (target, via) = if target.starts_with(ROUTE_PREFIX) || target == "/metrics" {
+    let (target, via) = if let Some(service) = binding {
+        if version != "HTTP/1.1"
+            || !target.starts_with('/')
+            || target.starts_with(ROUTE_PREFIX)
+            || target.starts_with(REVERSE_PREFIX)
+            || target == "/metrics"
+        {
+            return Err("expected a service path over HTTP/1.1");
+        }
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if !valid_query(query) {
+            return Err("query is not accepted");
+        }
+        let host = service.host.clone();
+        let path = normalize_path(&host, path, query)?;
+        (
+            Target::Service {
+                host,
+                path,
+                query: query.into(),
+            },
+            Via::Proxy,
+        )
+    } else if target.starts_with(ROUTE_PREFIX) || target == "/metrics" {
         if target.len() > 64 || !target.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("no such proxy route");
         }
@@ -960,7 +999,12 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         }
         headers.push((name, value.to_string()));
     }
-    let token = session_token(&headers, via)?;
+    let token = if let Some(service) = binding {
+        service.check_headers(&headers)?;
+        service.token.clone()
+    } else {
+        session_token(&headers, via)?
+    };
     reject_token_in_url(raw_target, &token)?;
     if via == Via::Reverse {
         headers.retain(|(name, _)| name != "authorization");
@@ -1185,7 +1229,7 @@ fn safe_token(value: &str) -> bool {
 }
 
 async fn read_body(
-    sock: &mut TcpStream,
+    sock: &mut (impl AsyncRead + Unpin),
     mut got: Vec<u8>,
     length: Option<usize>,
 ) -> Result<Vec<u8>, &'static str> {
@@ -1279,7 +1323,7 @@ async fn write_text_ref(
 }
 
 async fn write_response(
-    sock: &mut TcpStream,
+    sock: &mut (impl AsyncWrite + Unpin),
     status: u16,
     reason: &str,
     headers: &[(String, String)],
@@ -1321,6 +1365,9 @@ fn reason(status: u16) -> &'static str {
         _ => "Error",
     }
 }
+
+#[cfg(test)]
+mod https_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1468,7 +1515,7 @@ mod tests {
             "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
 X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\n"
         );
-        let parsed = parse_head(&head).expect("head");
+        let parsed = parse_head(&head, None).expect("head");
         let names: Vec<&str> = parsed.headers.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"x-forwarded-for"), "{names:?}");
         assert!(names.contains(&"x-real-ip"), "{names:?}");
@@ -1482,7 +1529,7 @@ X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\
             "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
 X_Forwarded_For: 1.2.3.4\r\n\r\n"
         );
-        assert!(parse_head(&underscore).is_err());
+        assert!(parse_head(&underscore, None).is_err());
     }
 
     struct Running {
@@ -1767,7 +1814,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         writeln!(file, "{value}").expect("write");
     }
 
-    async fn raw(addr: std::net::SocketAddr, request: &str) -> String {
+    pub(super) async fn raw(addr: std::net::SocketAddr, request: &str) -> String {
         let mut sock = TcpStream::connect(addr).await.expect("connect");
         sock.write_all(request.as_bytes()).await.expect("write");
         let mut buf = Vec::new();
@@ -2563,7 +2610,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         )
     }
 
-    async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
+    pub(super) async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
         for _ in 0..100 {
             if let Some(approval) = console
                 .approvals()

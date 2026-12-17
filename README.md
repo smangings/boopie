@@ -1251,7 +1251,8 @@ BOOPIE_SESSION_FILE=/run/boopie/session \
 
 `BOOPIE_PROXY_URL` is `http://host:port` with no user, path, or query.
 `BOOPIE_SESSION_FILE` is 64 lowercase hex characters, mode 0600, owned by the
-reader. The session is placed in `BOOPIE_SESSION`.
+reader. The session is placed in `BOOPIE_SESSION`. For HTTPS tools, see
+[Opt-in HTTPS interception](#opt-in-https-interception).
 
 Instead of `BOOPIE_SESSION_FILE`, the token may be in `BOOPIE_SESSION`, the
 variable `boopie run` sets on its command, so a nested `boopie run` or
@@ -1315,9 +1316,11 @@ A stolen identity credential works from another machine, and only within
 that identity's grants. `approval` still needs a phone approval.
 `always` does not.
 
-`HTTP_PROXY`, `http_proxy`, `BOOPIE_SESSION` and `PATH` are reserved. Neither
-`--secret` nor a bundle can set them. If a secret has one of these names,
-map it to a different variable.
+`HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`, `NO_PROXY`,
+`no_proxy`, `BOOPIE_PROXY_CA_FILE`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+`NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, `BOOPIE_SESSION` and `PATH` are
+reserved. Neither `--secret` nor a bundle can set them. If a secret has one
+of these names, map it to a different variable.
 
 The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
 `BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE` or
@@ -1349,8 +1352,8 @@ bundle gives the credential holder standing access to every member.
 
 - `--no-inherit-env` starts the command with only `PATH` and the variables
   boopie sets: `HTTP_PROXY`, `http_proxy` and `BOOPIE_SESSION` when there is
-  a session, and the released secrets. Nothing else in boopie's environment
-  reaches the command.
+  a session, the HTTPS proxy and bundle variables when enabled, and the
+  released secrets. Nothing else in boopie's environment reaches the command.
 - `--shell SH` runs the one string after `--` as `SH -c STRING`, for pipes and
   redirections: `boopie run --shell /bin/sh --secret API_TOKEN -- 'my-tool
   --once | tee out.log'`. Without it, boopie runs the command's arguments
@@ -1416,11 +1419,11 @@ taken from that project. Three differences matter:
   A block rule still denies. An approval rule still holds the request even
   when the grant says always. A grant of never still denies. An allow rule can skip the service's own approval, but
   not a grant of approval or never, and not a block or a spent rate limit.
-- **No TLS interception and no tunnel.** The agent sends
-  `http://<service-host>/<path>` to the proxy, or calls
-  `http://<proxy>/r/<service-host>/<path>` when its tool ignores proxy
-  settings. `CONNECT` and `https://` targets are refused. boopie dials the
-  scheme configured for that service, which may be `https`.
+- **No blind tunnel.** By default the agent sends `http://<service-host>/<path>`
+  to the proxy, or calls `http://<proxy>/r/<service-host>/<path>` when its
+  tool ignores proxy settings. boopie dials the configured service scheme,
+  which may be `https`. Optional HTTPS interception terminates TLS at the
+  proxy so it can still check every request.
 
 ### Trust model
 
@@ -1834,8 +1837,8 @@ or one of boopie's own: `no_answer`, `server_error`, `refused`, `not_json`,
 ### Proxy
 
 `BOOPIE_PROXY_BIND` must be a specific `ip:port`. `0.0.0.0` and `::` are
-refused, and there is no default address. The proxy is plain TCP: the
-connection to the agent is not TLS. Bind it to loopback, or to a WireGuard
+refused, and there is no default address. The listener is plain TCP, even
+for the initial `CONNECT`. Bind it to loopback, or to a WireGuard
 or Tailscale address. Do not put it on a bare LAN. Anyone who can open a
 TCP connection can present a session token.
 
@@ -1874,7 +1877,7 @@ when it contains `%2f` or `%5c`. The request is not sent unless the path the
 URL parser will request is the path the policy saw (with a `path_template`,
 the template and the value in front of it). Query strings are forwarded.
 
-**Keep secrets out of URLs.** Both proxy forms and `boopie check` refuse a
+**Keep secrets out of URLs.** All proxy forms and `boopie check` refuse a
 URL containing the presented session token before policy evaluation. The
 comparison ignores case and also checks the URL after one pass of decoding
 percent-encoded unreserved characters. A refusal echoes no URL, sends no
@@ -1899,7 +1902,7 @@ A block writes `proxy_deny` and a spent rate limit writes
 `proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
 (`global`, `vault`, or `service`) along with the session ID, method, host,
 path and message. Repeated refusals on arrival for the same session and rule
-write at most one line in 60 seconds, across both proxy forms. A refusal on
+write at most one line in 60 seconds, across all proxy forms. A refusal on
 rechecking policy after human approval always gets a separate line with
 `approved: true`. Denials without a matching rule omit the rule fields. A
 policy preview spends no budget and writes no refusal for the simulated call.
@@ -1912,7 +1915,7 @@ have no decision header.
 
 | Response | `X-Boopie-Decision` | When |
 |---|---|---|
-| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
+| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, disabled or malformed `CONNECT`, an absolute `https://` target, or a malformed header |
 | 404 | `not_found` | An unknown path under `/.boopie/` |
 | 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
 | 407 | `unauthenticated` | No token, or a token that does not match a session |
@@ -1925,6 +1928,66 @@ have no decision header.
 | 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, minted from an OAuth refresh token, or placed. Nothing is sent |
 | 502 | `upstream_error` | The upstream failed, its body passed 1 MiB, or it sent a compressed body that boopie cannot check. The body does not include the upstream URL or the value |
 | 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
+
+### Opt-in HTTPS interception
+
+Off by default. For tools that use an HTTPS URL and support an HTTP proxy:
+
+1. Set `"intercept_https": true` at the top level of the console trust JSON,
+   alongside `vaults`, and restart the console. Changing this switch on reload
+   is refused. The first enabled start creates `proxy-ca.key` (private PKCS#8
+   DER) and `proxy-ca.pem` (public certificate) in the console's private
+   `STATE_DIRECTORY`, both mode 0600. Missing half a pair, mismatched keys
+   and unsafe files stop startup. `boopie state export` includes neither.
+2. Copy **only `proxy-ca.pem`** to the client over an authenticated channel.
+   Protect the copy against replacement. Do not give the agent access to the
+   console state directory, install this CA system-wide, or add it to the
+   console's upstream trust store.
+3. Set `BOOPIE_PROXY_CA_FILE` to the absolute path of that public PEM bundle
+   (at most 2 MiB). For example:
+
+   ```sh
+   BOOPIE_PROXY_URL=http://127.0.0.1:10255 \
+   BOOPIE_SESSION_FILE=/run/boopie/session \
+   BOOPIE_PROXY_CA_FILE=/run/boopie/proxy-ca.pem \
+     boopie exec -- curl https://api.example.com/v1/items
+   ```
+
+`run` and `exec` set `HTTPS_PROXY` and `https_proxy` to an authenticated
+loopback adapter that exits with the command. Ordinary clients send Basic
+proxy auth from the URL. The password is random per command, **not** the
+session token. Keep the URL private. The adapter only connects to
+`BOOPIE_PROXY_URL`, replacing Basic with `Proxy-Authorization: Bearer <session>`
+on `CONNECT`. The command still has `BOOPIE_SESSION` for the existing HTTP
+flow. **Protect the console hop**: the bearer travels before TLS starts.
+
+Both commands remove `NO_PROXY` and `no_proxy` and set `SSL_CERT_FILE`,
+`REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE` to the
+bundle, even with `--no-inherit-env`. Some tools replace their default roots;
+others add to them. Clients that ignore these variables or pin certificates
+may not work. These settings are not network isolation.
+
+The console accepts only a bodyless HTTP/1.1 `CONNECT <dns-name>:443` with
+matching `Host` and one Bearer proxy header. The live session must include an
+unambiguous HTTPS service in its vault (host with or without `:443`). No IP
+literals, other ports or passthrough. The TLS handshake has 10 seconds; SNI
+and the single inner `Host` must match. boopie reads one HTTP/1.1 request
+with an origin-form path. It rejects session overrides, nested CONNECT and
+proxy routes. Normal path checks, rules, limits, approvals, credential
+injection and response scrubbing apply. A trust reload before evaluation or
+while awaiting approval requires a new connection. boopie makes a separate,
+certificate-verified TLS connection to the configured upstream.
+
+**CA compromise.** The proxy caches up to 64 single-host, one-day leaf
+certificates and their keys in memory only. The installation CA is not
+name-constrained: the service list changes on reload, embedding it would
+expose other vaults' hosts, and clients differ in how they enforce constraints
+on trust anchors. Exact host checks protect the running proxy, not a stolen
+key. With the CA key and a position on the network, an attacker could
+impersonate **any site** to a client trusting that CA. To rotate, remove
+trust in the old CA from clients, stop the console, remove both CA files,
+restart and distribute the new public certificate. After a compromise,
+revoke exposed sessions and rotate affected credentials too.
 
 ### Reverse route
 

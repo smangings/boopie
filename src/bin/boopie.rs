@@ -54,7 +54,8 @@ value. It needs BOOPIE_RELAY_URL and BOOPIE_IDENTITY_FILE, as run --secret
 does.
 
 exec starts the command with a session token and HTTP_PROXY / http_proxy
-pointed at the proxy. It never fetches a secret, so the command holds no
+pointed at the proxy. Set BOOPIE_PROXY_CA_FILE to the public PEM bundle to
+also set HTTPS_PROXY. It never fetches a secret, so the command holds no
 service credential. run with no --secret or --bundle does the same.
 
 --secret NAME asks central boopie for that value, set as variable NAME on

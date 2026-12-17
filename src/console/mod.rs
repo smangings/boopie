@@ -11,12 +11,12 @@ mod admin;
 mod admin_socket;
 mod agent_routes;
 mod config;
-mod oauth;
 mod metrics;
+mod oauth;
 mod placement;
 mod policy;
 pub mod policy_cases;
-mod proxy;
+pub(crate) mod proxy;
 mod reload;
 mod scrub;
 pub(crate) mod sessions;
@@ -199,6 +199,7 @@ pub struct Console {
     approval_wait: Duration,
     proxy_label: String,
     http: reqwest::Client,
+    interception: Option<proxy::Authority>,
     audit: std::sync::Arc<AuditFile>,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
@@ -366,6 +367,10 @@ impl Console {
             .no_proxy()
             .build()
             .map_err(|_| "cannot build the HTTP client".to_string())?;
+        let interception = config
+            .intercept_https
+            .then(|| proxy::Authority::open(&state_dir))
+            .transpose()?;
         let audit = AuditFile::open(state)?;
         let mut sessions = SessionStore::load(state)?;
         let changes = sessions.reconcile(&config, None)?;
@@ -395,6 +400,7 @@ impl Console {
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
             http,
+            interception,
             audit: std::sync::Arc::new(audit),
             _state_lock: state_lock,
             notifier: opts.notifier,
@@ -1067,22 +1073,32 @@ impl Console {
         body: &[u8],
     ) -> Start {
         let mut matched = None;
-        self.start_inner(token, method, host, path, client_query, body, &mut matched)
+        self.start_inner(
+            token,
+            method,
+            host,
+            path,
+            client_query,
+            body,
+            None,
+            &mut matched,
+        )
     }
 
     /// [`Console::start_request`], and the series the call's outcome is
     /// counted in: its vault and service, once the policy names one.
-    fn start_metered(
-        &self,
-        token: &str,
-        method: &str,
-        host: &str,
-        path: &str,
-        client_query: &str,
-        body: &[u8],
-    ) -> (Start, &metrics::ServiceMetrics) {
+    fn start_metered(&self, call: &proxy::Request) -> (Start, &metrics::ServiceMetrics) {
         let mut matched = None;
-        let start = self.start_inner(token, method, host, path, client_query, body, &mut matched);
+        let start = self.start_inner(
+            &call.token,
+            &call.method,
+            &call.host,
+            &call.path,
+            &call.query,
+            &call.body,
+            call.binding.as_ref(),
+            &mut matched,
+        );
         let series = match &matched {
             Some((vault, service)) => self.metrics.matched(vault, service.as_deref()),
             None => &self.metrics.unmatched,
@@ -1099,6 +1115,7 @@ impl Console {
         path: &str,
         client_query: &str,
         body: &[u8],
+        binding: Option<&Arc<TrustConfig>>,
         matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
         let now = unix_now();
@@ -1117,7 +1134,8 @@ impl Console {
                 decision: Decision::Unauthenticated,
             });
         };
-        let config = Arc::clone(&inner.config);
+        // A CONNECT authorized a specific service and scheme. Never apply a
+        // new definition to that connection, even after waiting for approval.
         let query = policy::Query {
             method,
             host,
@@ -1126,6 +1144,16 @@ impl Console {
             approved: false,
             standing: false,
         };
+        if binding.is_some_and(|config| !Arc::ptr_eq(config, &inner.config)) {
+            drop(inner);
+            return Start::Stop(self.refusal(
+                &session.id,
+                query,
+                None,
+                deny_stop(403, "service configuration changed".into()),
+            ));
+        }
+        let config = Arc::clone(&inner.config);
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         *matched = Some((session.vault.clone(), why.service.clone()));
         let window_until = match (&verdict, &held) {
@@ -1266,14 +1294,26 @@ impl Console {
         }
     }
 
-    /// A person already approved this call. Block, never, and the rate limit
-    /// are checked again; the approval permission is not.
-    pub(crate) fn release_request(
+    #[cfg(test)]
+    fn release_request(
         &self,
         session_id: &str,
         method: &str,
         host: &str,
         path: &str,
+    ) -> Result<ForwardNow, Stop> {
+        self.release_bound(session_id, method, host, path, None)
+    }
+
+    /// A person already approved this call. Block, never, and the rate limit
+    /// are checked again; the approval permission is not.
+    fn release_bound(
+        &self,
+        session_id: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        binding: Option<&Arc<TrustConfig>>,
     ) -> Result<ForwardNow, Stop> {
         let query = policy::Query {
             method,
@@ -1293,6 +1333,15 @@ impl Console {
                 deny_stop(403, "session ended".into()),
             ));
         };
+        if binding.is_some_and(|config| !Arc::ptr_eq(config, &inner.config)) {
+            drop(inner);
+            return Err(self.refusal(
+                session_id,
+                query,
+                None,
+                deny_stop(403, "service configuration changed".into()),
+            ));
+        }
         let config = Arc::clone(&inner.config);
         let (verdict, why) = policy::decide_and_count(&config, &session, query, &mut inner.rates);
         let generation = inner.generation;
