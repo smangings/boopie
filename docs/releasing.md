@@ -53,6 +53,9 @@ Set these once in the repository settings:
 
   The key reaches `openssl` on a pipe in the publish job and is never
   written to disk there.
+- **Image visibility.** A new registry package may start private. After the
+  first image push, link the package to this repository and make it public
+  for unauthenticated pulls. Otherwise chart users need `imagePullSecrets`.
 
 ## Cut a release
 
@@ -97,12 +100,14 @@ Run it on `main` before tagging if anything merged after the version bump.
 | Binaries run | `aac-broker --version` or `boopie --version` on its own platform does not print the version |
 | Release key | A tag build, and `release/public-key.pem` has no key |
 | Signature | `RELEASE_SIGNING_KEY` is missing, or its signature does not verify with `release/public-key.pem` (the key the binaries trust) |
+| Release assets | `scripts/release-assets dist` finds duplicate, unlisted or missing files, or checksum verification fails |
 | Image | A binary in the image does not print the version |
 
 ## When a release fails
 
-No release exists until the last job, so a failure before it is fixed by
-moving the tag. With the tag ruleset in place, this needs a ruleset bypass.
+Check whether the release was published before touching the tag. Publication
+precedes the image jobs. Only for an unpublished release, moving the tag
+requires a ruleset bypass.
 
 ```sh
 git push --delete origin v0.2.0
@@ -146,6 +151,7 @@ Never move a tag once its release is published. Release a new patch version.
 ## Not released here
 
 - **The Helm chart.** Install it from a checkout of the tag
-  (`deploy/helm/boopie`); its default image tag is the chart's `appVersion`,
-  so bump that with the `Cargo.toml` version.
+  (`deploy/helm/boopie`). Verify the image attestation and pin `image.digest`
+  as described in the chart README. Only development installs may opt into a
+  mutable tag, which defaults to the chart's `appVersion`.
 - **crates.io.** Every crate is `publish = false`.

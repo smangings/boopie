@@ -46,6 +46,7 @@ This repository holds:
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
 | `deploy/helm/boopie/` | A Helm chart for the broker and the console, each behind a login gate. Its own `README.md` lists the values. |
+| `scripts/release-assets` | Checks the release directory against the signed checksum list and prints each upload path once. |
 | `install.sh`, `release/public-key.pem`, `scripts/release-keygen` | The installer for release binaries, the release public key, and the script that makes that key. See *Download a release* and [docs/releasing.md](docs/releasing.md). |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
 
@@ -133,13 +134,22 @@ Debian 12 and Ubuntu 22.04 or later meet the Linux needs.
 curl -fsSL https://raw.githubusercontent.com/smangings/boopie/main/install.sh | sh
 ```
 
-`install.sh` needs `curl` and OpenSSL 3 (on macOS, Homebrew's `openssl@3`
+`install.sh` needs `awk`, `curl` and OpenSSL 3 (on macOS, Homebrew's `openssl@3`
 first on `PATH`; the system `openssl` is LibreSSL). Before it installs anything, the
 signature must check out against the key written into the script, each binary
 must match its line in `SHA256SUMS`, and each must print its name and the
 release version when run with `--version`. The new files are written beside
 the old ones and renamed over them, so a running binary is never half
 written. It never asks for a password or a token.
+
+Use a trusted script and install directory. By default the installer runs each
+existing requested binary with `--version` and an empty environment. It
+rejects an unreadable version or a signed release older than **any** of them,
+and changes nothing if all are current. Pin `BOOPIE_VERSION` to reinstall or
+intentionally downgrade. A fresh install has no local version to compare:
+pin a known release if the mirror might serve stale data. Targets must be
+regular files, not directories or symlinks. Redirects must use HTTPS, even
+from a local HTTP mirror.
 
 | Variable | |
 |---|---|
@@ -198,7 +208,13 @@ points to. Nothing is replaced unless all of this holds:
    `--version`.
 
 Then `aac-broker` is renamed into place, then `boopie`. A running service
-keeps the old file open; restart it to use the new one.
+keeps the old file open; restart it to use the new one. HTTP redirects are
+allowed only within the original loopback HTTP origin, never from HTTPS.
+
+Both installation methods make hard-link backups before replacing files and
+roll back earlier renames if a later rename fails. If recovery fails, check
+the reported backup location before retrying. Renames are atomic per file,
+not across a crash. Run only one installer or updater at a time.
 
 | Flag | |
 |---|---|
@@ -342,26 +358,38 @@ binary, and a login gate sidecar. The gate is the only thing that reaches the
 unix socket, and an Ingress (or anything else that ends TLS) reaches the gate.
 
 ```sh
-helm install boopie deploy/helm/boopie \
+# Verify the image index first as described in deploy/helm/boopie/README.md.
+helm install boopie deploy/helm/boopie -f my-values.yaml \
+  --set-string image.digest="$digest" \
   --set broker.origin=https://aac.example.com \
-  --set broker.ntfy.url=https://ntfy.example.com \
-  --set broker.ntfy.topic=approvals \
+  --set broker.notifier.url=https://ntfy.example.com \
+  --set broker.notifier.topic=approvals \
   --set broker.credentialsSecret=boopie-broker-credentials \
   --set loginGate.envSecret=boopie-approver
 ```
 
+- **Pin the image.** Set `image.digest` to the verified release digest.
+  Only development installs should use `image.allowUnpinnedTag: true`.
+  Configure notifications with `broker.notifier` and `console.notifier`
+  (`url` and `topic`), not provider-specific chart keys.
 - **No secret in values.** Credentials are Secrets you create; the chart
   names them and renders none. The init container copies each key to a
   memory volume as a regular file, mode 0400, owned by the pod's user, because
-  both binaries refuse the symlinks a Secret volume holds.
+  both binaries refuse the symlinks a Secret volume holds. After rotating
+  credentials, restart each affected Deployment with `kubectl rollout restart`
+  and check `kubectl rollout status`. Old credentials may work until then.
 - **Locked-down pods.** Every container is non-root, has a read-only root
   filesystem, drops all capabilities, and cannot gain privileges. There is
   no service account token. The gate's admin API is off.
 - **State is kept.** The state directory and audit log are on a volume claim
   that `helm uninstall` leaves in place.
-- The console's proxy is a ClusterIP service, plain TCP. Set
-  `networkPolicy.enabled` and `networkPolicy.proxyFrom` to limit who reaches
-  it.
+- **Restrict access.** In `my-values.yaml`, set `networkPolicy.gateFrom`
+  for your TLS ingress and `networkPolicy.proxyFrom` for trusted agents.
+  `networkPolicy.enabled` defaults to true and both lists default to deny all.
+  Use a CNI that enforces policies and protect the plain TCP hops separately.
+  With `ingress.enabled`, supply `ingress.brokerTlsSecret` and, for the console,
+  `ingress.consoleTlsSecret`. Only set `ingress.tlsTerminatedUpstream: true`
+  when an upstream already enforces HTTPS.
 
 `deploy/helm/boopie/README.md` lists every value and the Secrets' keys.
 
@@ -1146,8 +1174,14 @@ the target host in the URL is the service host from the trust file. boopie
 connects to that service's configured scheme and attaches the credential as
 *Credentials* describes, dropping any client copy of it.
 `X-HTTP-Method-Override`, `X-Original-URL`, and `X-Rewrite-URL` are dropped
-on the way in, and an upstream `Set-Cookie` is not forwarded. Redirects are
-not followed. Headers must finish within 10
+on the way in, and an upstream `Set-Cookie` is not forwarded. Headers that a
+proxy, CDN, or login gate uses to name the client, its host or scheme, or a
+signed-in user are also dropped: `Forwarded`, `Via`, every `X-Forwarded-*`,
+`X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+`X-Original-Host`, `X-Approver-Email`, `Remote-User`, and similar
+(`is_provenance` in `src/console/proxy.rs` has the list). boopie does not set
+them itself, so an upstream sees boopie's own address and no client claim.
+Redirects are not followed. Headers must finish within 10
 seconds and the body within 30. The upstream body is read with a running
 count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
@@ -1229,7 +1263,9 @@ audit log show it the same way. The credential is placed as
 
 The listener is the same plain-TCP one, with the same binding advice. A
 client can use `https://<proxy>/r/...` only when a TLS terminator sits in
-front of it and passes the request through unchanged.
+front of it and passes the request through unchanged. The `Forwarded` and
+`X-Forwarded-*` headers such a terminator adds are dropped like any client
+copy, as *Proxy* says; boopie does not pass them on to the service.
 
 ### Agent routes
 
