@@ -17,6 +17,7 @@ aac-broker-server = { path = "crates/aac-broker-server" }
 boopie-console-server = { path = "crates/boopie-console-server" }
 ap-client = "=0.11.0"
 ap-proxy-protocol = "=0.11.0"
+apollo-parser = "0.8.8"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"

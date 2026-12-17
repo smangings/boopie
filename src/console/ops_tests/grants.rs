@@ -29,6 +29,80 @@ fn check(f: &Fix, method: &str, path: &str) -> crate::agent_api::CheckReport {
 }
 
 #[test]
+fn body_rules_survive_windows_grants_release_and_the_send_fence() {
+    let mut config: Value = serde_json::from_str(FULL).expect("config");
+    config["rules"] = json!([{"name":"guard", "path":"/v1/*", "action":"block",
+        "json_equals":{"pointer":"/action", "value":"remove"}}]);
+    config["vaults"][0]["rules"] = json!([{"name":"ask", "path":"/v1/*", "action":"approval",
+        "json_equals":{"pointer":"/action", "value":"edit"}}]);
+    let f = fixture(&config.to_string());
+    let path = "/v1/a";
+    let send = |action: &str| {
+        f.console.start_request(
+            &f.token,
+            "POST",
+            HOST,
+            path,
+            "",
+            json!({"action":action}).to_string().as_bytes(),
+        )
+    };
+    let first = held(send("read"));
+    f.console
+        .approve(
+            &first.approval_id,
+            EMAIL,
+            ApproveMode::Window { minutes: 1 },
+        )
+        .expect("window");
+    let permit = forwarded(send("read"));
+    assert!(f.console.fence(&permit, "POST", path));
+    denied(send("remove"));
+    denied(start(&f, "POST", path));
+    let report = check(&f, "POST", path);
+    assert_eq!(
+        (report.outcome, report.reason.as_str()),
+        (Outcome::Deny, "body_unavailable")
+    );
+    let edit = held(send("edit"));
+    assert!(
+        !f.console
+            .approval(&edit.approval_id)
+            .expect("held")
+            .standing
+    );
+    f.console
+        .approve(&edit.approval_id, EMAIL, ApproveMode::Once)
+        .expect("once");
+    let Ok(approved) = f
+        .console
+        .release_request(&f.id, "POST", HOST, path, edit.evidence)
+    else {
+        panic!("release")
+    };
+    grant(&f, None, Permission::Always);
+    denied(send("remove"));
+    denied(start(&f, "POST", path));
+    let held = held(send("edit"));
+    f.console
+        .approve(&held.approval_id, EMAIL, ApproveMode::Once)
+        .expect("once");
+    reload(&f, &config.to_string());
+    assert!(f.console.fence(&approved, "POST", path));
+    // A changed rule of the same name cannot use the old non-match bit.
+    config["rules"][0]["json_equals"]["value"] = json!("edit");
+    reload(&f, &config.to_string());
+    assert!(!f.console.fence(&approved, "POST", path));
+    assert!(
+        f.console
+            .release_request(&f.id, "POST", HOST, path, held.evidence)
+            .is_err()
+    );
+    denied(send("edit"));
+    forwarded(send("remove"));
+}
+
+#[test]
 fn legacy_never_applies_to_every_tool_without_being_rebound() {
     let mut f = fixture(FULL);
     let mut file = session_file(&f);
@@ -70,7 +144,7 @@ fn current_whole_grants_cannot_open_unmatched_paths_but_restrict_allow_rules() {
         denied(start(&f, "GET", "/other"));
         assert!(
             f.console
-                .release_request(&f.id, "GET", HOST, "/other")
+                .release_request(&f.id, "GET", HOST, "/other", Arc::default())
                 .is_err()
         );
         let report = check(&f, "GET", "/other");
@@ -86,7 +160,7 @@ fn current_whole_grants_cannot_open_unmatched_paths_but_restrict_allow_rules() {
         .expect("once");
     assert!(
         f.console
-            .release_request(&f.id, "GET", HOST, "/health")
+            .release_request(&f.id, "GET", HOST, "/health", hold.evidence)
             .is_ok()
     );
 }
@@ -108,7 +182,7 @@ fn adding_tools_keeps_the_approval_requirement_but_not_access_to_unmatched_paths
         denied(start_on(f, OTHER, "GET", "/other"));
         assert!(
             f.console
-                .release_request(&f.id, "GET", OTHER, "/other")
+                .release_request(&f.id, "GET", OTHER, "/other", Arc::default())
                 .is_err()
         );
     };
@@ -224,6 +298,7 @@ fn stale_grants_only_tighten_policy_before_and_after_approval() {
                             now: unix_now(),
                             approved,
                             standing: false,
+                            evidence: None,
                         };
                         let rank = |s: &Session| match policy::evaluate(
                             &inner.config,

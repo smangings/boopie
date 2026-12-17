@@ -249,6 +249,8 @@ struct RawCase {
     session: Option<RawSession>,
     method: String,
     url: String,
+    #[serde(default, deserialize_with = "super::config::present")]
+    body: Option<String>,
     #[serde(default)]
     sent_before: u64,
     #[serde(default)]
@@ -414,20 +416,30 @@ fn decide_case(
         reason: raw.reason.clone(),
         rule: raw.rule.clone(),
     };
-    let rates = policy::seed_rates(config, session, method, &host, &path, NOW, raw.sent_before);
-    let (verdict, why) = policy::decide(
-        config,
-        session,
-        Query {
-            method,
-            host: &host,
-            path: &path,
-            now: NOW,
-            approved: raw.approved,
-            standing: false,
-        },
-        Some(&rates),
-    );
+    let mut query = Query {
+        method,
+        host: &host,
+        path: &path,
+        now: NOW,
+        approved: raw.approved,
+        standing: false,
+        evidence: None,
+    };
+    let evidence = raw.body.as_ref().map(|body| {
+        policy::inspect(
+            config,
+            session,
+            query,
+            super::body::Input {
+                bytes: body.as_bytes(),
+                json: true,
+                has_query: raw.url.split_once('?').is_some_and(|(_, q)| !q.is_empty()),
+            },
+        )
+    });
+    query.evidence = evidence.as_ref();
+    let rates = policy::seed_rates(config, session, query, raw.sent_before);
+    let (verdict, why) = policy::decide(config, session, query, Some(&rates));
     let got = agent_routes::check_report(verdict, why, method, &host, &path);
     let mut failures = Vec::new();
     if got.outcome != want.outcome {

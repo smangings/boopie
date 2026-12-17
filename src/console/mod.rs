@@ -10,9 +10,10 @@
 mod admin;
 mod admin_socket;
 mod agent_routes;
+mod body;
 mod config;
-mod oauth;
 mod metrics;
+mod oauth;
 mod placement;
 mod policy;
 pub mod policy_cases;
@@ -142,6 +143,8 @@ struct Pending {
     query: String,
     body_len: usize,
     body_sha256: String,
+    // Only configured rules and match bits, for the standing-approval recheck.
+    evidence: Arc<body::Evidence>,
     /// The one service and tool this call maps to, if it maps to one.
     target: Option<Target>,
     /// Present only for a permission hold that supports standing approval.
@@ -330,12 +333,14 @@ pub(crate) struct ForwardNow {
     generation: u64,
     approved: bool,
     via_window: bool,
+    evidence: Arc<body::Evidence>,
 }
 
 pub(crate) struct HoldNow {
     pub approval_id: String,
     pub rx: oneshot::Receiver<bool>,
     pub session_id: String,
+    evidence: Arc<body::Evidence>,
 }
 
 pub(crate) enum Start {
@@ -940,6 +945,7 @@ impl Console {
                         &pending.method,
                         &pending.host,
                         &pending.path,
+                        Some(&pending.evidence),
                         unix_now(),
                     );
                     held.is_some_and(|h| {
@@ -1066,8 +1072,13 @@ impl Console {
         client_query: &str,
         body: &[u8],
     ) -> Start {
-        let mut matched = None;
-        self.start_inner(token, method, host, path, client_query, body, &mut matched)
+        let input = body::Input {
+            bytes: body,
+            json: true,
+            has_query: !client_query.is_empty(),
+        };
+        self.start_metered(token, method, host, path, client_query, input)
+            .0
     }
 
     /// [`Console::start_request`], and the series the call's outcome is
@@ -1079,10 +1090,10 @@ impl Console {
         host: &str,
         path: &str,
         client_query: &str,
-        body: &[u8],
+        input: body::Input<'_>,
     ) -> (Start, &metrics::ServiceMetrics) {
         let mut matched = None;
-        let start = self.start_inner(token, method, host, path, client_query, body, &mut matched);
+        let start = self.start_inner(token, method, host, path, client_query, input, &mut matched);
         let series = match &matched {
             Some((vault, service)) => self.metrics.matched(vault, service.as_deref()),
             None => &self.metrics.unmatched,
@@ -1098,10 +1109,34 @@ impl Console {
         host: &str,
         path: &str,
         client_query: &str,
-        body: &[u8],
+        input: body::Input<'_>,
         matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
-        let now = unix_now();
+        let body = input.bytes;
+        let call = policy::Query {
+            method,
+            host,
+            path,
+            now: unix_now(),
+            approved: false,
+            standing: false,
+            evidence: None,
+        };
+        let snapshot = if input.json && !body.is_empty() {
+            let inner = lock(&self.inner);
+            inner
+                .sessions
+                .find_token(token)
+                .map(|s| (Arc::clone(&inner.config), s.clone()))
+        } else {
+            None
+        };
+        let evidence = Arc::new(
+            snapshot.map_or_else(body::Evidence::default, |(config, session)| {
+                policy::inspect(&config, &session, call, input)
+            }),
+        );
+        // Reauthenticate and use current policy after unlocked inspection.
         let mut inner = lock(&self.inner);
         let Some(session) = inner.sessions.find_token(token).cloned() else {
             drop(inner);
@@ -1119,12 +1154,9 @@ impl Console {
         };
         let config = Arc::clone(&inner.config);
         let query = policy::Query {
-            method,
-            host,
-            path,
-            now,
-            approved: false,
-            standing: false,
+            evidence: Some(&evidence),
+            now: unix_now(),
+            ..call
         };
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         *matched = Some((session.vault.clone(), why.service.clone()));
@@ -1165,6 +1197,7 @@ impl Console {
                     generation,
                     approved: false,
                     via_window: window_until.is_some(),
+                    evidence,
                 })
             }
             Verdict::Hold(injection) => {
@@ -1207,6 +1240,7 @@ impl Console {
                     query: query.to_string(),
                     body_len,
                     body_sha256: body_sha256.clone(),
+                    evidence: Arc::clone(&evidence),
                     target,
                     basis,
                     deadline: Instant::now() + self.approval_wait,
@@ -1248,6 +1282,7 @@ impl Console {
                     approval_id: id,
                     rx,
                     session_id,
+                    evidence,
                 })
             }
             Verdict::Deny { status, message } => {
@@ -1268,14 +1303,16 @@ impl Console {
 
     /// A person already approved this call. Block, never, and the rate limit
     /// are checked again; the approval permission is not.
-    pub(crate) fn release_request(
+    fn release_request(
         &self,
         session_id: &str,
         method: &str,
         host: &str,
         path: &str,
+        evidence: Arc<body::Evidence>,
     ) -> Result<ForwardNow, Stop> {
         let query = policy::Query {
+            evidence: Some(&evidence),
             method,
             host,
             path,
@@ -1317,6 +1354,7 @@ impl Console {
                     generation,
                     approved: true,
                     via_window: false,
+                    evidence,
                 })
             }
             Verdict::Deny { status, message } => {
@@ -1357,6 +1395,7 @@ impl Console {
                         path,
                         now,
                         approved: forward.approved,
+                        evidence: Some(&forward.evidence),
                         standing: false,
                     };
                     let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
@@ -1625,9 +1664,11 @@ fn decide_now(
     method: &str,
     host: &str,
     path: &str,
+    evidence: Option<&body::Evidence>,
     now: u64,
 ) -> (Verdict, policy::Why, Option<Held>) {
     let query = policy::Query {
+        evidence,
         method,
         host,
         path,
@@ -1932,7 +1973,12 @@ fn rule_label(rule: &config::Rule) -> String {
             window_secs,
         } => format!("{max_requests} per {}", policy::window_name(*window_secs)),
     };
-    format!("{} ({action})", rule.name)
+    let condition = if rule.needs_body() {
+        ", body condition"
+    } else {
+        ""
+    };
+    format!("{} ({action}{condition})", rule.name)
 }
 
 fn permission_name(permission: Permission) -> &'static str {

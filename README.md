@@ -1448,7 +1448,8 @@ through `boopie run --secret`. Identity grants control those releases.
 Rules can be written in three places. Each `rules` list can have at most
 256 entries; a longer list stops startup. Each takes the same rule fields:
 `name`, `methods` (omitted or `["*"]` for any), `path`, `action`, and, for a
-rate limit, `max_requests` and `window_secs`.
+rate limit, `max_requests` and `window_secs`. Optional `json_equals` and
+`graphql_operation` conditions narrow a rule to matching request bodies.
 
 | Where | The rule covers |
 |---|---|
@@ -1486,10 +1487,66 @@ explicitly or omit `methods` to cover every method.
 }
 ```
 
+**Body conditions.** For example, with permission `approval` and no grants
+or tools, these service rules let the specified create action through without
+asking and block removal. The GraphQL rule still asks about a named
+operation with a public flag even if a grant later changes to `always`:
+
+```json
+[
+  {"name":"create", "methods":["POST"], "path":"/rpc", "action":"allow",
+   "json_equals":{"pointer":"/action", "value":"issues.create"}},
+  {"name":"no-removal", "methods":["POST"], "path":"/rpc", "action":"block",
+   "json_equals":{"pointer":"/action", "value":"repo.delete"}},
+  {"name":"review", "methods":["POST"], "path":"/graphql", "action":"approval",
+   "graphql_operation":"CreateIssue",
+   "json_equals":{"pointer":"/variables/public", "value":true}}
+]
+```
+
+Method, normalized path and all supplied conditions must match. A non-match
+leaves other rules and permissions in force: an `allow` condition alone is
+**not** a restriction on an `always` grant. Only use these checks with an
+upstream that interprets the fields the same way. Keep predicate values
+non-sensitive; callers can observe the result of the comparison.
+
+- `json_equals` uses a nonempty JSON Pointer starting with `/` (up to 256
+  bytes and 32 segments; `~0` means `~`, `~1` means `/`, arrays start at 0).
+  Compare a string of 1–1024 bytes, a boolean or an integer from −(2⁵³−1)
+  to 2⁵³−1 exactly, without case folding or coercion. A missing field,
+  different type, null, fraction or unsafe integer cannot satisfy `allow` and
+  denies the request for a block, approval or rate rule. A different value of
+  the same supported type is a non-match.
+- `graphql_operation` compares a case-sensitive GraphQL name (1–128 ASCII
+  letters, digits or underscores, not starting with a digit). Send a JSON
+  object with `query` containing one named operation and optional fragments.
+  Optional `operationName` must agree; `variables` may be an object or null.
+  No other fields, batches, persisted requests or URL query strings. The
+  document limit is 32 KiB, 4096 parser tokens and recursion limit 32.
+  **The caller chooses the name.** A destructive mutation can be renamed.
+  This checks syntax and the operation name, not the selected fields,
+  schema or effects. Enforce those permissions upstream.
+
+When any body rule covers the method and path, both proxy routes require
+one `Content-Type: application/json` (optionally `charset=utf-8`) and no
+`Content-Encoding` except a single `identity`. `Content-Transfer-Encoding`
+is not accepted. The UTF-8 JSON limit is
+256 KiB, 32 levels below the root and 8192 values including containers.
+Malformed, missing, duplicate-key, ambiguous or unsupported input denies
+before approval, charging or credential lookup, even with a broader allow
+or open window. `boopie check` has no request body and reports `deny` with
+`body_unavailable` in this case. Calls without a candidate body rule keep
+the normal proxy limits and need not be JSON.
+
+The proxy forwards the original bytes. Inspection adds no body contents to
+logs, prompts or history. Rechecks use only the answers for the original
+rules; after a reload a new or changed body condition without an answer
+fails closed. Retry the request against the new policy.
+
 A call is checked in this order. The first step that decides wins:
 
 1. The session is open, the vault has the host, and the session lists the service.
-2. A block rule denies. A grant cannot override it.
+2. Unavailable required body evidence or a block rule denies. A grant cannot override it.
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
    A window is 60, 3600, or 86400 seconds.
@@ -2095,7 +2152,7 @@ with tools, a path no tool matches is `never` unless an allow rule matches.
 | `step` | `reason` |
 |---|---|
 | 1 | `session_ended`, `no_service`, `service_not_in_session` |
-| 2 | `block_rule` |
+| 2 | `block_rule`, `body_unavailable` |
 | 3 | `grant_never` |
 | 4 | `rate_limit` |
 | 5 | `grant_approval`, `approval_window` |
@@ -2229,10 +2286,11 @@ them:
 |---|---|
 | `name` | Optional. Defaults to `cases[N]`. No Unicode controls, line or paragraph separators, format characters or default-ignorable code points |
 | `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`. Uppercase only, as on the proxy request line |
-| `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is accepted and, as in the proxy, not matched |
+| `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is not matched; GraphQL operation checks refuse a nonempty query |
 | `expect` | `allow`, `approval`, `deny`, or `rate_limited`, the outcomes of `boopie check` |
 | `reason` | Optional. The `reason` that must decide it, from the table under *Agent routes*. 1–64 lowercase ASCII letters or underscores |
 | `rule` | Optional. The rule that must decide it. As in the trust file, use 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit |
+| `body` | Optional string of raw JSON bytes as UTF-8, for example `"{\"action\":\"issues.create\"}"`. Simulates `application/json` without encoding, including for `sent_before`. Omit for the bodyless preview. The report omits this field; use synthetic data only |
 | `sent_before` | Optional, 0 to 1000000. How many calls that match the same rate rules were already forwarded in the current window. The default is 0, and no counter is spent |
 | `approved` | Optional boolean, default `false`. Set `true` to simulate the proxy's recheck after approval. Block rules, grants of `never` and spent rate limits still apply |
 | `session` | Optional. The session to decide the call in. It replaces the file's `session`; the two are not merged |
@@ -2264,7 +2322,8 @@ another outcome, reason, or rule fails with exit code 4.
   and grant lists in the same order to reuse a definition.
 - 50,000,000 estimated work units. Before expanding sessions or deciding
   calls, `test` accounts for session validation, vault and service lookups,
-  session membership, method and path matching, grant scans and reporting.
+  session membership, method and path matching, sample bodies and body
+  conditions, grant scans and reporting.
   The estimate includes all patterns on the target service even if a rule
   would stop the call early. The error identifies the largest cost.
 - 250,000 matched tool names across all results, counting each occurrence.
