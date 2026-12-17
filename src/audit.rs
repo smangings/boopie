@@ -41,6 +41,7 @@ struct Inner {
     file: Option<File>,
     size: u64,
     max_bytes: u64,
+    generation: i64,
     head: Head,
 }
 
@@ -89,6 +90,7 @@ impl AuditFile {
                 file: Some(file),
                 size,
                 max_bytes,
+                generation: 0,
                 head,
             }),
             _lock: lock,
@@ -148,11 +150,8 @@ impl AuditFile {
 impl Inner {
     fn rotate(&mut self) -> Result<(), String> {
         self.file = None;
-        let name = |n: u32| -> PathBuf {
-            let mut p = self.path.clone().into_os_string();
-            p.push(format!(".{n}"));
-            PathBuf::from(p)
-        };
+        self.generation += 1;
+        let name = |n| self.path.with_file_name(log_name(n));
         let _ = std::fs::remove_file(name(KEEP));
         for n in (1..KEEP).rev() {
             let from = name(n);

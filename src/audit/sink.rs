@@ -1,10 +1,9 @@
 //! Each sink has one consumer and a durable cursor, not a second log or an
 //! unbounded channel. The writer publishes only a wake-up. Never hold its
 //! mutex during a scan, checkpoint, or network operation.
-use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -63,6 +62,51 @@ trait AuditSink: Send + Sync {
 pub struct Sinks(Vec<Box<dyn AuditSink>>);
 
 impl Sinks {
+    pub fn broker(creds: &Path) -> Result<Self, String> {
+        Self::from_env("aac-broker", "AAC_BROKER", creds)
+    }
+
+    pub fn console(creds: &Path) -> Result<Self, String> {
+        Self::from_env("boopie", "BOOPIE", creds)
+    }
+
+    fn from_env(app: &'static str, prefix: &str, creds: &Path) -> Result<Self, String> {
+        let setting = |suffix: &str| {
+            let name = format!("{prefix}_AUDIT_{suffix}");
+            match std::env::var(&name) {
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Ok(s) if !s.is_empty() => Ok(Some(s)),
+                _ => Err(format!("{name}: expected a nonempty UTF-8 value")),
+            }
+        };
+        Self::configure(
+            app,
+            creds,
+            setting("SYSLOG")?.as_deref(),
+            setting("SYSLOG_CA")?.as_deref(),
+            setting("OTLP_URL")?.as_deref(),
+        )
+    }
+
+    pub(crate) fn configure(
+        app: &'static str,
+        creds: &Path,
+        syslog: Option<&str>,
+        ca: Option<&str>,
+        otlp: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut sinks = Self::default();
+        if let Some(addr) = syslog {
+            sinks.0.push(Box::new(syslog::Syslog::new(app, addr, ca)?));
+        } else if ca.is_some() {
+            return Err("audit syslog: CA requires a TLS destination".into());
+        }
+        if let Some(url) = otlp {
+            sinks.0.push(Box::new(otlp::Otlp::new(app, creds, url)?));
+        }
+        Ok(sinks)
+    }
+
     pub fn names(&self) -> Vec<&'static str> {
         self.0.iter().map(|s| s.kind()).collect()
     }
@@ -92,7 +136,7 @@ impl Checkpoint {
 // the acknowledged line so even the fast path rechecks its hash.
 #[derive(Clone, Copy)]
 struct Position {
-    inode: u64,
+    generation: i64,
     offset: u64,
 }
 
@@ -100,26 +144,12 @@ struct Position {
 struct Batch {
     lines: Vec<Line>,
     last: Option<Position>,
+    gap: Option<(u64, u64)>,
 }
 
 enum ReadResult {
     Batch(Batch),
     Reset,
-    Gap(u64, u64),
-}
-
-fn snapshot(log: &AuditFile) -> io::Result<(Vec<File>, u64)> {
-    // Pin the files across renames and bound the active one at the last
-    // completed write. A slow consumer never holds these over a send.
-    let inner = log.inner.lock().map_err(|_| io::ErrorKind::Other)?;
-    let mut files = Vec::new();
-    for i in (0..=KEEP).rev() {
-        match regular(&inner.path.with_file_name(log_name(i)), false) {
-            Err(e) if i != 0 && e.kind() == io::ErrorKind::NotFound => continue,
-            result => files.push(result?),
-        }
-    }
-    Ok((files, inner.size))
 }
 
 fn read_batch(
@@ -128,26 +158,48 @@ fn read_batch(
     hint: Option<Position>,
     limit: usize,
 ) -> io::Result<ReadResult> {
-    let (files, active_size) = snapshot(log)?;
-    let mut start = 0;
-    let mut offset = 0;
-    if let Some(pos) = hint {
-        for (i, file) in files.iter().enumerate() {
-            if file.metadata()?.ino() == pos.inode {
-                start = i;
-                offset = pos.offset;
-                break;
-            }
+    // Snapshot under the mutex, but do all I/O outside it. Generation zero
+    // is the file active at startup, -1 its predecessor, etc. Unlike an inode
+    // this identity can't be reused after a long outage.
+    let (path, generation, active_size) = {
+        let inner = log.inner.lock().map_err(|_| io::ErrorKind::Other)?;
+        (inner.path.clone(), inner.generation, inner.size)
+    };
+    let mut files = Vec::new();
+    for i in (0..=KEEP).rev() {
+        let id = generation - i64::from(i);
+        if hint.is_some_and(|p| id < p.generation) {
+            continue;
         }
+        let file = match regular(&path.with_file_name(log_name(i)), false) {
+            Err(e) if i != 0 && e.kind() == io::ErrorKind::NotFound => continue,
+            result => result,
+        };
+        files.push((id, file));
+    }
+    // If a rename raced the opens, retry on the writer's wake-up. Otherwise
+    // the descriptors pin the same records even across subsequent rotations.
+    if log
+        .inner
+        .lock()
+        .map_err(|_| io::ErrorKind::Other)?
+        .generation
+        != generation
+    {
+        return Ok(ReadResult::Batch(Batch::default()));
     }
     let mut pending = cursor;
     let mut batch = Batch::default();
     let mut bytes = 0;
     let mut buf = Vec::new();
-    let active = files.len() - 1;
-    for (i, mut file) in files.into_iter().enumerate().skip(start) {
-        let meta = file.metadata()?;
-        let end = if i == active { active_size } else { meta.len() };
+    for (id, file) in files {
+        let mut file = file?;
+        let mut offset = hint.filter(|p| p.generation == id).map_or(0, |p| p.offset);
+        let end = if id == generation {
+            active_size
+        } else {
+            file.metadata()?.len()
+        };
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::new(file.take(end.saturating_sub(offset)));
         loop {
@@ -156,7 +208,7 @@ fn read_batch(
                 break;
             }
             let pos = Position {
-                inode: meta.ino(),
+                generation: id,
                 offset,
             };
             offset += n as u64;
@@ -176,9 +228,8 @@ fn read_batch(
                 }
                 // Cursor itself may just have rotated out.
                 if record.seq > h.seq + 1 {
-                    return Ok(ReadResult::Gap(h.seq + 1, record.seq - 1));
-                }
-                if record.prev != h.hash {
+                    batch.gap = Some((h.seq + 1, record.seq - 1));
+                } else if record.prev != h.hash {
                     return Ok(ReadResult::Reset);
                 }
                 pending = None;
@@ -195,7 +246,6 @@ fn read_batch(
                 return Ok(ReadResult::Batch(batch));
             }
         }
-        offset = 0;
     }
     if pending.is_some_and(|h| h.seq != 0) {
         return Ok(ReadResult::Reset);
@@ -268,18 +318,23 @@ impl Worker {
             .map_err(|_| SinkError::Queue)?;
         let batch = match result {
             ReadResult::Batch(batch) => batch,
-            other => {
+            ReadResult::Reset => {
                 self.cursor = None;
                 self.hint = None;
-                match other {
-                    ReadResult::Gap(from, to) => {
-                        self.event("sink_gap", json!({"from":from,"to":to}))
-                    }
-                    _ => self.event("sink_cursor_reset", json!({})),
-                }
+                self.event("sink_cursor_reset", json!({}));
                 return Ok(None);
             }
         };
+        if let Some((from, to)) = batch.gap {
+            // Keep the batch: writing the gap event itself can rotate away
+            // the oldest retained file. Do not persist until send succeeds.
+            self.cursor = Some(Head {
+                seq: to,
+                hash: batch.lines[0].record.prev.clone(),
+            });
+            self.hint = None;
+            self.event("sink_gap", json!({"from":from,"to":to}));
+        }
         let Some(last) = batch.lines.last() else {
             return Ok(None);
         };

@@ -234,7 +234,9 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let own_fp = identity.identity().fingerprint();
     let psk_names: Vec<String> = psks.iter().map(|p| p.name.clone()).collect();
     let item_label = item.label.clone();
+    let sinks = aac_broker::audit::Sinks::broker(&creds)?;
     let start = json!({
+        "sinks": sinks.names(),
         "fingerprint": fp_grouped(&own_fp), "item_id": item.id, "item_label": item.label,
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
         "origin": origin,
@@ -260,6 +262,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     // After the state directory is known-good, and before `start` is audited,
     // so a failure to bind does not record a broker that never listened.
     let listener = open_listener(inherited)?;
+    broker.start_audit_sinks(sinks)?;
     broker.audit("start", start)?;
     eprintln!(
         "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}",

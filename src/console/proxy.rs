@@ -1932,6 +1932,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     /// a POST for approval; `gone` names a secret the store does not have,
     /// and `bad` one whose value cannot go in a header.
     async fn placements() -> Placements {
+        placements_with_collector(None).await
+    }
+
+    async fn placements_with_collector(collector: Option<(&str, &str)>) -> Placements {
         let hits = Arc::new(AtomicUsize::new(0));
         let names = ["hdr", "qry", "bot", "basic", "gone", "bad"];
         let mut ports = HashMap::new();
@@ -2010,6 +2014,15 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         .expect("a secret without a secret store is refused");
         assert!(refused.contains("no secret store"), "{refused}");
         opts.secret_store = Some(Arc::clone(&store) as Arc<dyn SecretSource>);
+        if let Some((url, marker)) = collector {
+            crate::testutil::write_private(
+                &creds.join("audit_otlp_headers"),
+                format!("Authorization: {marker}").as_bytes(),
+            );
+            opts.audit_sinks =
+                crate::audit::Sinks::configure("boopie", &creds, None, None, Some(url))
+                    .expect("audit sink");
+        }
         let console = Console::open(config, &state, &creds, opts).expect("console");
         assert!(
             store.calls.lock().expect("calls").is_empty(),
@@ -2211,7 +2224,17 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
 
     #[tokio::test]
     async fn injected_values_stay_out_of_pages_pushes_and_the_audit_log() {
-        let run = placements().await;
+        // The collector never completes its TLS handshake. This must not
+        // interfere with approvals, or expose its endpoint or credential.
+        let listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("collector");
+        let url = format!(
+            "https://{}/v1/logs",
+            listener.local_addr().expect("address")
+        );
+        let marker = "private-collector-marker";
+        let run = placements_with_collector(Some((&url, marker))).await;
+        assert!(audit_text(&run).contains("\"sinks\":[\"otlp\"]"));
         for (service, target) in [
             ("hdr", "/v1/items"),
             ("basic", "/v1/report"),
@@ -2284,6 +2307,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         }
         shown.push(admin_page(&run.console, "/").await);
         shown.push(audit_text(&run));
+        assert!(
+            shown
+                .iter()
+                .all(|s| !s.contains(marker) && !s.contains(&url))
+        );
         for form in value_forms() {
             for text in &shown {
                 assert!(!text.contains(&form), "{form} was shown: {text}");

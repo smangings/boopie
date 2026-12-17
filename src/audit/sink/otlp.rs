@@ -78,14 +78,15 @@ impl Otlp {
     pub fn new(app: &'static str, dir: &Path, address: &str) -> Result<Self, String> {
         let invalid = "audit OTLP: expected HTTPS without userinfo, query or fragment";
         let url = Url::parse(address).map_err(|_| invalid)?;
-        if !address.starts_with("https://")
+        let authority = address
+            .strip_prefix("https://")
+            .and_then(|s| s.split('/').next())
+            .ok_or(invalid)?;
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.ends_with(':')
             || address.chars().any(|c| c.is_whitespace() || c.is_control())
             || address.contains('\\')
-            || address[8..].starts_with('/')
-            || address[8..]
-                .split('/')
-                .next()
-                .is_some_and(|s| s.contains('@'))
             || url.host().is_none()
             || url.port() == Some(0)
             || url.query().is_some()
@@ -139,14 +140,13 @@ fn accepted(body: &[u8]) -> Result<(), SinkError> {
     if !v.is_object() {
         return Err(SinkError::Response);
     }
-    if let Some(partial) = v.get("partialSuccess") {
-        if !partial.is_object()
+    if let Some(partial) = v.get("partialSuccess")
+        && (!partial.is_object()
             || partial
                 .get("rejectedLogRecords")
-                .is_some_and(|n| n != 0 && n != "0")
-        {
-            return Err(SinkError::Response);
-        }
+                .is_some_and(|n| n != 0 && n != "0"))
+    {
+        return Err(SinkError::Response);
     }
     Ok(())
 }

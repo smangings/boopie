@@ -353,6 +353,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
+    opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
     match (
         std::env::var("BOOPIE_NTFY_URL"),
         std::env::var("BOOPIE_NTFY_TOPIC"),

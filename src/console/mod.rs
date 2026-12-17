@@ -73,6 +73,7 @@ pub struct OpenOpts {
     pub origin: String,
     pub approval_wait: Duration,
     pub proxy_label: String,
+    pub audit_sinks: crate::audit::Sinks,
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
@@ -84,6 +85,7 @@ impl OpenOpts {
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
+            audit_sinks: Default::default(),
             notifier: None,
             secret_store: None,
         }
@@ -156,7 +158,7 @@ pub struct Console {
     approval_wait: Duration,
     proxy_label: String,
     http: reqwest::Client,
-    audit: AuditFile,
+    audit: std::sync::Arc<AuditFile>,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     proxy_up: AtomicBool,
@@ -289,15 +291,17 @@ impl Console {
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
             http,
-            audit: AuditFile::open(state)?,
+            audit: std::sync::Arc::new(AuditFile::open(state)?),
             notifier: opts.notifier,
             secret_store: opts.secret_store,
             proxy_up: AtomicBool::new(false),
         };
-        console.audit(
+        let sinks = opts.audit_sinks.names();
+        opts.audit_sinks.start(&console.audit)?;
+        console.audit.write(
             "start",
-            json!({"origin": console.origin, "proxy": console.proxy_label}),
-        );
+            json!({"origin": console.origin, "proxy": console.proxy_label, "sinks": sinks}),
+        )?;
         Ok(std::sync::Arc::new(console))
     }
 

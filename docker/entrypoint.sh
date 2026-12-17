@@ -59,6 +59,10 @@ empty_dir() {
 }
 
 case ${1:-} in
+audit-verify)
+	export STATE_DIRECTORY="${STATE_DIRECTORY:-/var/lib/aac-broker}"
+	drop "$@"
+	;;
 init-identity|healthcheck|--version|seal-key|seal-pub|seal|reseal)
 	drop "$@"
 	;;
@@ -156,6 +160,17 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 				copy_in "$cred/$name.sealed" "$name.sealed"
 			fi
 			if [ -e "$cred/$name" ] || [ ! -e "$cred/$name.sealed" ]; then
+				copy_in "$cred/$name" "$name"
+			fi
+		done
+		# Optional audit credentials. Refuse unsafe inputs rather than
+		# silently switching the collector to unauthenticated requests.
+		for name in audit_otlp_headers audit_otlp_headers.sealed; do
+			if [ -L "$cred/$name" ] || { [ -e "$cred/$name" ] && [ ! -f "$cred/$name" ]; }; then
+				printf 'aac-broker: refusing unsafe audit credential\n' >&2
+				exit 1
+			fi
+			if [ -f "$cred/$name" ]; then
 				copy_in "$cred/$name" "$name"
 			fi
 		done

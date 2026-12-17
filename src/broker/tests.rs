@@ -596,6 +596,24 @@ async fn csrf_tokens_are_single_use_and_bound() {
 #[tokio::test]
 async fn audit_log_and_pushes_hold_no_secret_and_no_hex_runs() {
     let f = fixture();
+    let creds = crate::testutil::temp_dir("audit-creds");
+    let marker = "collector-private-marker";
+    crate::testutil::write_private(
+        &creds.join("audit_otlp_headers"),
+        format!("Authorization: {marker}").as_bytes(),
+    );
+    let sinks = crate::audit::Sinks::configure(
+        "aac-broker",
+        &creds,
+        None,
+        None,
+        Some("https://example.com/v1/logs"),
+    )
+    .expect("configure");
+    // Don't contact a collector in this test. Only the names reach startup.
+    f.broker
+        .audit("start", json!({"sinks":sinks.names()}))
+        .expect("start");
     let mut rx = ask(&f.broker, fp(0xab), "mac", &reason_id("check"));
     let id = waiting(&f.broker).pop().expect("waiting");
     assert_eq!(f.broker.approve(&id, EMAIL, Some(5)), Decision::Done);
@@ -606,9 +624,11 @@ async fn audit_log_and_pushes_hold_no_secret_and_no_hex_runs() {
     f.broker.deny_list_add(&fp(0xab), EMAIL).expect("deny-list");
     let log = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit log");
     assert!(!log.contains(&f.secret));
+    assert!(!log.contains(marker));
     assert!(!has_hex_run(&log, 64), "audit log holds a 64-hex run");
     for p in f.push.take() {
         assert!(!p.body.contains(&f.secret) && !p.title.contains(&f.secret));
+        assert!(!p.body.contains(marker) && !p.title.contains(marker));
         assert!(!has_hex_run(&p.body, 64));
     }
 }

@@ -92,6 +92,20 @@ fn upgrade_torn_tail_and_unlinked() {
 }
 
 #[test]
+fn lock_and_log_never_follow_links() {
+    let dir = temp_dir("links");
+    let other = dir.join("private");
+    write_private(&other, b"marker");
+    for name in ["audit.lock", AUDIT_FILE, "audit.log.1"] {
+        let path = dir.join(name);
+        std::os::unix::fs::symlink(&other, &path).expect("symlink");
+        assert!(AuditFile::open(&dir).is_err());
+        assert_eq!(fs::read(&other).expect("unchanged"), b"marker");
+        fs::remove_file(path).expect("remove link");
+    }
+}
+
+#[test]
 fn no_long_hex_runs() {
     let dir = temp_dir("hashes");
     let log = AuditFile::open(&dir).expect("open");

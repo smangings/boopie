@@ -35,6 +35,7 @@ impl Syslog {
                 || path.starts_with("//")
                 || path.ends_with('/')
                 || path.contains('\0')
+                || std::os::unix::net::SocketAddr::from_pathname(path).is_err()
             {
                 return Err(invalid.into());
             }

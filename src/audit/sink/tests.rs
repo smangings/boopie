@@ -2,6 +2,7 @@ use super::*;
 use crate::audit::AUDIT_FILE;
 use crate::testutil::temp_dir;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +11,7 @@ struct Fake {
     received: Mutex<Vec<String>>,
     fail: AtomicBool,
     hang: AtomicBool,
+    reject_large: AtomicBool,
     attempted: tokio::sync::Notify,
 }
 
@@ -26,6 +28,9 @@ impl AuditSink for Arc<Fake> {
         if self.fail.load(Ordering::SeqCst) {
             self.attempted.notify_one();
             return Err(SinkError::Status(503));
+        }
+        if self.reject_large.load(Ordering::SeqCst) && lines.len() > 1 {
+            return Err(SinkError::Status(413));
         }
         assert!(lines.len() <= BATCH);
         assert!(lines.iter().map(|l| l.raw.len()).sum::<usize>() <= MAX_LINE);
@@ -80,6 +85,24 @@ async fn first_enable_then_restart_in_an_outage_and_resume() {
 }
 
 #[tokio::test]
+async fn split_oversized_batches_without_advancing_on_rejection() {
+    let dir = temp_dir("split");
+    let log = Arc::new(AuditFile::open(&dir).expect("open"));
+    let fake = Arc::new(Fake::default());
+    fake.reject_large.store(true, Ordering::SeqCst);
+    let mut w = worker(&log, &fake);
+    log.write("start", json!({})).expect("write");
+    assert_eq!(w.step().await, Err(SinkError::Status(413)));
+    assert_eq!(w.step().await, Ok(Some(1)));
+    assert_eq!(w.step().await, Ok(Some(0)));
+    let text = fs::read_to_string(dir.join(AUDIT_FILE)).expect("read");
+    assert_eq!(
+        fake.received.lock().expect("lock").join("\n"),
+        text.trim_end()
+    );
+}
+
+#[tokio::test]
 async fn rotation_gap_and_restore_reset_are_reported() {
     let dir = temp_dir("gap");
     let log = Arc::new(AuditFile::open_with_limit(&dir, 200).expect("open"));
@@ -91,7 +114,8 @@ async fn rotation_gap_and_restore_reset_are_reported() {
     }
     w.step().await.expect("gap");
     let text = fs::read_to_string(dir.join(AUDIT_FILE)).expect("read");
-    assert!(text.contains("sink_gap") && text.contains("\"from\":2"));
+    assert!(text.contains("sink_gap") && text.contains("\"from\":2") && text.contains("\"to\":20"));
+    assert!(fake.received.lock().expect("lock")[1].contains("\"seq\":21"));
     w.step().await.expect("resume");
     let mut bad = w.cursor.clone().expect("cursor");
     bad.hash = digest(b"restored");

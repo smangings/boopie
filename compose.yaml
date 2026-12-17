@@ -19,6 +19,10 @@ services:
       AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:-https://ntfy.example.com}"
       AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:-approvals}"
       AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:-wss://ap.lesspassword.dev}"
+      # Optional audit sinks. Keep authorization in audit_otlp_headers.
+      # AAC_BROKER_AUDIT_SYSLOG: "tls://example.com:6514"
+      # AAC_BROKER_AUDIT_SYSLOG_CA: /credentials/collector-ca.pem
+      # AAC_BROKER_AUDIT_OTLP_URL: "https://example.com/v1/logs"
       # Caddy below is in this group, so it can open the 0660 socket.
       AAC_BROKER_SOCKET_GID: "1000"
       # Sealed credential files (<name>.sealed in ./secrets) need the unseal

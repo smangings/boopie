@@ -256,7 +256,7 @@ pub struct Broker {
     item: Item,
     psk_names: Vec<String>,
     own_fp: String,
-    audit: AuditFile,
+    audit: Arc<AuditFile>,
     push: Arc<dyn Notifier>,
     relay_up: AtomicBool,
     inner: Mutex<Inner>,
@@ -396,7 +396,7 @@ impl Broker {
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
         };
         Ok(Arc::new(Self {
-            audit: AuditFile::open(state_dir)?,
+            audit: Arc::new(AuditFile::open(state_dir)?),
             settings,
             item,
             psk_names,
@@ -471,6 +471,10 @@ impl Broker {
 
     pub fn page_url(&self, id: &str) -> String {
         format!("{}/r/{id}", self.settings.origin)
+    }
+
+    pub fn start_audit_sinks(&self, sinks: crate::audit::Sinks) -> Result<(), String> {
+        sinks.start(&self.audit)
     }
 
     pub fn audit(&self, event: &str, fields: serde_json::Value) -> Result<(), String> {
