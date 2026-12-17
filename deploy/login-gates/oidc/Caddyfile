@@ -1,0 +1,63 @@
+{
+	admin off
+	# Even error logs can contain callback URLs.
+	log default {
+		output discard
+	}
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$AAC_BROKER_HOST} {
+	tls internal
+
+	route {
+		request_header -X-Approver-Email
+		request_header -Authorization
+		request_header -X-Auth-Request-*
+		request_header -X-Forwarded-*
+		request_header -Remote-*
+		request_header -Tailscale-*
+		reverse_proxy /healthz unix//run/aac-broker/web.sock {
+			header_up -*
+		}
+
+		@login path /oauth2/start /oauth2/callback /oauth2/sign_out
+		reverse_proxy @login 127.0.0.1:4180 {
+			@failure status 4xx 5xx
+			handle_response @failure {
+				respond "Login refused." 403
+			}
+		}
+
+		# Expanded forward_auth: require a 202 and an email. The check
+		# cannot renew the session or pass cookies to the broker.
+		reverse_proxy 127.0.0.1:4180 {
+			method GET
+			rewrite /oauth2/auth?
+			@ok {
+				status 202
+				header X-Auth-Request-Email *
+			}
+			handle_response @ok {
+				request_header X-Approver-Email {rp.header.X-Auth-Request-Email}
+			}
+			@anonymous status 401
+			handle_response @anonymous {
+				redir * /oauth2/start?rd={http.request.uri.path_escaped} 303
+			}
+			handle_response {
+				respond "Login refused." 403
+			}
+		}
+
+		reverse_proxy unix//run/aac-broker/web.sock {
+			header_up -*
+			header_up X-Approver-Email {http.request.header.X-Approver-Email}
+			header_up Content-Type {http.request.header.Content-Type}
+			header_up Origin {http.request.header.Origin}
+			header_up Sec-Fetch-Site {http.request.header.Sec-Fetch-Site}
+		}
+	}
+}

@@ -1,0 +1,53 @@
+# Layer over the repository's compose.yaml. Only Caddy publishes a port.
+services:
+  caddy:
+    env_file: !reset []
+    volumes:
+      - ./deploy/login-gates/oidc/Caddyfile:/etc/caddy/Caddyfile:ro
+
+  login:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    restart: unless-stopped
+    # Loopback inside Caddy's network namespace, not the host's.
+    network_mode: service:caddy
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./gate-secrets/approvers:/run/login/approvers:ro
+      - ./gate-secrets/client_secret:/run/login/client_secret:ro
+      - ./gate-secrets/cookie_secret:/run/login/cookie_secret:ro
+    command:
+      - --http-address=127.0.0.1:4180
+      - --provider=oidc
+      - --oidc-issuer-url=${AAC_LOGIN_ISSUER:?set the OIDC issuer}
+      - --client-id=${AAC_LOGIN_CLIENT_ID:?set the OIDC client ID}
+      - --redirect-url=https://${AAC_BROKER_HOST:?set the broker host}/oauth2/callback
+      - --client-secret-file=/run/login/client_secret
+      - --authenticated-emails-file=/run/login/approvers
+      - --code-challenge-method=S256
+      - --insecure-oidc-skip-nonce=false
+      - --insecure-oidc-allow-unverified-email=false
+      - --cookie-secret-file=/run/login/cookie_secret
+      - --cookie-name=__Host-approvals
+      - --cookie-secure=true
+      - --cookie-httponly=true
+      - --cookie-samesite=lax
+      # A fixed server-side lifetime, not a sliding session.
+      - --cookie-expire=1h
+      - --cookie-refresh=0
+      - --upstream=static://202
+      - --set-xauthrequest=true
+      - --reverse-proxy=false
+      - --pass-user-headers=false
+      - --pass-basic-auth=false
+      - --pass-access-token=false
+      - --pass-authorization-header=false
+      - --set-authorization-header=false
+      - --skip-jwt-bearer-tokens=false
+      # Request URIs can include codes; provider errors can include tokens.
+      - --request-logging=false
+      - --auth-logging=false
+      - --standard-logging=false
+      - --errors-to-info-log=true

@@ -1,0 +1,35 @@
+# Layer over the repository's compose.yaml. No host ports or host networking.
+services:
+  caddy:
+    env_file: !reset []
+    ports: !reset []
+    environment:
+      AAC_APPROVER_LOGINS: ${AAC_APPROVER_LOGINS:?set exact space-separated logins}
+    volumes:
+      - ./deploy/login-gates/tailscale/Caddyfile:/etc/caddy/Caddyfile:ro
+      - gate-sock:/run/boopie-gate
+
+  login:
+    image: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+    restart: unless-stopped
+    depends_on: [caddy]
+    # Do not retain enrollment diagnostics or upload daemon logs.
+    logging:
+      driver: none
+    environment:
+      TS_NO_LOGS_NO_SUPPORT: "true"
+      TS_HOSTNAME: ${AAC_LOGIN_NODE:?set the short node name}
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_AUTHKEY: file:/run/secrets/auth_key
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /etc/serve/serve.json
+    volumes:
+      - ./gate-secrets/auth_key:/run/secrets/auth_key:ro
+      - ./deploy/login-gates/tailscale/serve:/etc/serve:ro
+      - gate-state:/var/lib/tailscale
+      - gate-sock:/run/boopie-gate:ro
+
+volumes:
+  gate-state:
+  gate-sock:

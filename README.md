@@ -58,6 +58,7 @@ This repository holds:
 | `scripts/release-assets` | Checks the release directory against the signed checksum list and prints each upload path once. |
 | `install.sh`, `release/public-key.pem`, `scripts/release-keygen` | The installer for release binaries, the release public key, and the script that makes that key. See *Download a release* and [docs/releasing.md](docs/releasing.md). |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
+| `deploy/login-gates/` | Optional [login gates](docs/self-hosting.md#login-gate): OIDC forward-auth or Tailscale Serve instead of basic auth. |
 
 The broker is packaged as a container image (`Dockerfile`). The crate root is
 still a plain Cargo package, so it can also be built from source. Hostnames,
@@ -79,7 +80,11 @@ What the broker is built to prevent:
     and the reverse proxy when the socket's group is the proxy's group. Another
     local user, or another container that does not have the socket mounted,
     cannot reach the page around the login gate.
-  - The proxy injects `X-Approver-Email` from the session.
+  - The proxy injects `X-Approver-Email` from the session. The optional
+    [OIDC gate](docs/self-hosting.md#oidc-forward-auth) checks the allowlist
+    on each request. Its signed cookie expires one hour after login, with
+    no refresh. The next request goes back through the issuer. This may be
+    just a redirect, but a full login must finish before the request expires.
   - Every state change is a POST with an exact `Origin` match,
     `Sec-Fetch-Site: same-origin` and a single-use CSRF token bound to the
     request and the approver.
@@ -107,6 +112,16 @@ What the broker is built to prevent:
     approval windows close.
 - **Your existing `aac listen` keeps working.** `aac-broker-run` gives `aac` its
   own `HOME`, so plain `aac run` still reaches your usual listener.
+
+The OIDC gate does not contact the issuer on every request:
+
+| Event | Effect on existing OIDC sessions |
+|---|---|
+| Address removed from `approvers` and `login` recreated | Denied on the next request. |
+| Account disabled and new logins refused by the issuer | Access can continue until expiry, at most one hour. |
+| Issuer outage | No new logins; access ends within one hour. |
+| Cookie stolen | Server rejects replay after the original hour, regardless of browser expiry. |
+| `cookie_secret` rotated and `login` recreated | All existing sessions invalidated immediately. |
 
 Out of scope:
 
@@ -347,6 +362,35 @@ Do not publish the socket as a TCP port. `/healthz` may stay open for
 monitoring. The image runs `aac-broker healthcheck` on `AAC_BROKER_SOCKET`.
 It requires HTTP 200 and `audit writable: yes` (exit 0); `audit writable: no`
 or a failed probe gives exit 1. Relay downtime alone is not unhealthy.
+
+### Alternative login gates
+
+Choose one `Caddyfile` and `compose.yaml` pair under `deploy/login-gates/`.
+Prepare the files and approver list in the [login gate walkthrough](docs/self-hosting.md#login-gate)
+first. Use `docker compose -f compose.yaml -f deploy/login-gates/oidc/compose.yaml up -d --build`
+(or substitute `tailscale` for `oidc`). Both replace the default `caddy.env`
+setup. Keep gate keys in `gate-secrets/`, never in `.env` or broker credentials.
+
+- `oidc/`: set `AAC_LOGIN_ISSUER` and `AAC_LOGIN_CLIENT_ID`. The `login`
+  service reads `gate-secrets/approvers`, `client_secret` and `cookie_secret`.
+  `/oauth2/start`, `/oauth2/callback` and `/oauth2/sign_out` are gate routes;
+  `/oauth2/auth` is the internal session check, not a broker endpoint.
+- `tailscale/`: set `AAC_LOGIN_NODE`, `AAC_APPROVER_LOGINS` and the full
+  MagicDNS name as `AAC_BROKER_HOST`. The override maps the node name to
+  `TS_HOSTNAME`, points `TS_AUTHKEY` at `gate-secrets/auth_key` by file
+  reference and `TS_SERVE_CONFIG` at `serve/serve.json` (`TS_CERT_DOMAIN`
+  is filled by Serve). `TS_USERSPACE`, `TS_AUTH_ONCE` and `TS_NO_LOGS_NO_SUPPORT`
+  are enabled. `TS_STATE_DIR` is on `gate-state` and holds node keys;
+  `gate-sock` shares only `gate.sock` with Caddy. No host ports.
+
+Run `tests/login-gates/run` on Linux with Docker Compose, Python 3 and OpenSSL.
+Its `config.py` checks the shipped settings and generates a test override
+that shortens OIDC expiry to 12 seconds. The test `compose.yaml` and `check.py`
+use a disposable project, a local issuer and a recording broker socket. They
+simulate Serve at the socket and separately check failed enrollment logs with
+networking disabled, a synthetic key and a short `TS_EXTRA_ARGS` timeout.
+
+### Broker identity
 
 A new identity. The key is stdout and the fingerprint is stderr. Do not pass
 `-t`: stdout must not be a terminal, or the broker refuses to print the key.
@@ -920,6 +964,7 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 | `POST /deny-list/remove-psk` | `csrf`, `psk`. Takes a PSK name alone off the deny-list. |
 
 - Every route but `/healthz` needs exactly one non-empty `X-Approver-Email`.
+  Both the phone page and admin console refuse repeated or comma-joined values.
 - Only GET, HEAD and POST. Every POST needs `Origin:` equal to `AAC_BROKER_ORIGIN`
   exactly and `Sec-Fetch-Site: same-origin`, and a CSRF token issued with the page,
   bound to the request, fingerprint or PSK name it acts on and to the approver's
