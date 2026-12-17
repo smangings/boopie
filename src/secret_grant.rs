@@ -29,13 +29,13 @@ use crate::util::{random_hex, unix_now};
 const EXPIRY_SECS: u64 = 100;
 const PENDING_CAP: usize = 4;
 const MAX_GRANT: u64 = 16 * 1024;
-const NONCE_WINDOW: u64 = 24 * 60 * 60;
+pub(crate) const NONCE_WINDOW: u64 = 24 * 60 * 60;
 /// Newest nonces kept for one identity. Older ones are dropped before the file is written.
-const NONCE_PER_IDENTITY: usize = 16;
+pub(crate) const NONCE_PER_IDENTITY: usize = 16;
 /// A larger or unreadable nonce file is replaced with the pruned set. Startup still succeeds.
-const MAX_NONCE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_NONCE_BYTES: u64 = 1024 * 1024;
 const FETCH_SLOTS: usize = 2;
-const NONCE_FILE: &str = "secret-nonces.json";
+pub(crate) const NONCE_FILE: &str = "secret-nonces.json";
 
 /// Runs `release` unless identity `name` is deny-listed, with no deny-list
 /// change in between. Returns false, and runs nothing, when it is.
@@ -765,20 +765,8 @@ fn load_nonces(path: &Path) -> Result<HashMap<String, NonceRec>, String> {
             Ok(file) => {
                 let mut out = HashMap::new();
                 for entry in file.entries {
-                    if entry.id.len() != 64 || entry.n.len() != 32 {
-                        continue;
-                    }
-                    if !entry
-                        .n
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    {
-                        continue;
-                    }
-                    if !entry
-                        .id
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    if !secret_protocol::is_hex(&entry.n, 32)
+                        || !secret_protocol::is_hex(&entry.id, 64)
                     {
                         continue;
                     }

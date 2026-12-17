@@ -31,6 +31,8 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
                   [--shell SH] -- <command> [args]
+       boopie state export [--to FILE]
+       boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
        boopie admin [--socket PATH] [-o FORMAT] <command>   (see boopie admin --help)
        boopie update [--check] [--version VERSION] [--key FILE] [--from URL]
@@ -113,6 +115,18 @@ fn main() -> ExitCode {
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Some("state") => {
+            let words: Vec<_> = args.collect();
+            let Some(args) = words
+                .iter()
+                .map(|word| word.to_str())
+                .collect::<Option<Vec<_>>>()
+            else {
+                eprintln!("boopie: arguments must be UTF-8");
+                return ExitCode::from(2);
+            };
+            aac_broker::state_backup::Role::Console.command(&args)
         }
         Some(name) if aac_broker::sealed::is_command(name) => {
             let name = name.to_owned();

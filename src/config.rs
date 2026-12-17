@@ -123,6 +123,8 @@ pub struct Settings {
     pub max_window_minutes: u32,
 }
 
+pub(crate) const REPLAY_WINDOW_SECS: u64 = 24 * 3600;
+
 impl Settings {
     /// The fixed timings, for the page at `origin`.
     pub fn new(origin: impl Into<String>) -> Self {
@@ -132,7 +134,7 @@ impl Settings {
             reminder: Duration::from_secs(45),
             max_waiting: 16,
             keep_finished: Duration::from_secs(3600),
-            replay_window_secs: 24 * 3600,
+            replay_window_secs: REPLAY_WINDOW_SECS,
             csrf_ttl: Duration::from_secs(30 * 60),
             max_window_minutes: 120,
         }

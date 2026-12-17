@@ -19,7 +19,7 @@ pub mod policy_cases;
 mod proxy;
 mod reload;
 mod scrub;
-mod sessions;
+pub(crate) mod sessions;
 mod url_privacy;
 mod windows;
 
@@ -59,6 +59,7 @@ use sessions::{Grant, Session, SessionStore};
 use url_privacy::redact_url_text;
 use windows::{Closed, Window, Windows};
 
+pub(crate) const LOCK_FILE: &str = "console.lock";
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_SESSION: usize = 4;
 
