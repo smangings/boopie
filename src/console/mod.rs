@@ -17,6 +17,7 @@ mod policy;
 mod proxy;
 mod reload;
 mod sessions;
+mod url_privacy;
 mod windows;
 
 #[cfg(test)]
@@ -52,6 +53,7 @@ use crate::util::{ct_eq, random_hex, unix_now};
 use config::{Action, Credential, Permission, Source};
 use policy::{Injection, RateDeny, Verdict};
 use sessions::{Grant, Session, SessionStore};
+use url_privacy::redact_url_text;
 use windows::{Closed, Window, Windows};
 
 const MAX_PENDING: usize = 16;
@@ -226,6 +228,8 @@ pub struct ServiceView {
 pub struct VaultView {
     pub name: String,
     pub services: Vec<ServiceView>,
+    /// The vault's own rules, as labels: name and action.
+    pub rules: Vec<String>,
 }
 
 /// How a person approved a held call.
@@ -434,6 +438,11 @@ impl Console {
     /// The trust config in force now. A reload swaps it whole.
     pub(crate) fn config(&self) -> Arc<TrustConfig> {
         Arc::clone(&lock(&self.inner).config)
+    }
+
+    /// The trust file's top-level rules, as labels: name and action.
+    pub fn global_rules(&self) -> Vec<String> {
+        self.config().rules.iter().map(rule_label).collect()
     }
 
     pub fn sessions(&self) -> (Vec<SessionView>, Vec<SessionView>) {
@@ -1010,14 +1019,15 @@ impl Console {
         method: &str,
         host: &str,
         path: &str,
-        query: &str,
+        client_query: &str,
         body: &[u8],
     ) -> Start {
         let now = unix_now();
         let mut inner = lock(&self.inner);
         let Some(session) = inner.sessions.find_token(token).cloned() else {
             drop(inner);
-            self.audit_deny(
+            self.audit_throttled(
+                "proxy_deny",
                 "anon\tsession refused",
                 json!({"method": method, "host": host, "path": path, "message": "session refused"}),
             );
@@ -1029,17 +1039,30 @@ impl Console {
             });
         };
         let config = Arc::clone(&inner.config);
-        let (verdict, _, held) = decide_now(&inner, &session, method, host, path, now);
+        let query = policy::Query {
+            method,
+            host,
+            path,
+            now,
+            approved: false,
+            standing: false,
+        };
+        let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         let window_until = match (&verdict, &held) {
             (Verdict::Forward(_), Some(held)) => held.window_until,
             _ => None,
         };
         match verdict {
             Verdict::Forward(injection) => {
-                if let Some(limit) =
-                    commit_rate(&config, &mut inner, &session, method, host, path, now)
-                {
-                    return Start::Stop(rate_stop(limit));
+                if let Some(limit) = policy::commit(&config, &session, query, &mut inner.rates) {
+                    drop(inner);
+                    let why = why.rate_limited(&limit);
+                    return Start::Stop(self.refusal(
+                        &session.id,
+                        query,
+                        Some(&why),
+                        rate_stop(limit),
+                    ));
                 }
                 let generation = inner.generation;
                 let session_id = session.id.clone();
@@ -1091,13 +1114,8 @@ impl Console {
                 let id = random_hex(16);
                 let body_len = body.len();
                 let body_sha256 = body_sha256(body);
-                let query = placement::client_query(&injection.credential.placement, query);
+                let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
-                let shown = if query.is_empty() {
-                    format!("{method} {host}{path}")
-                } else {
-                    format!("{method} {host}{path}?{query}")
-                };
                 let pending = Pending {
                     id: id.clone(),
                     session_id: session.id.clone(),
@@ -1114,20 +1132,25 @@ impl Console {
                     deadline: Instant::now() + self.approval_wait,
                     tx,
                 };
-                let push = Push {
-                    title: "boopie: approval needed".into(),
-                    body: format!(
-                        "{} wants {shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
-                        pending.session_label, pending.service
-                    ),
-                    priority: Priority::High,
-                    click: Some(format!("{}/approvals/{id}", self.origin)),
-                };
                 let session_id = session.id.clone();
                 inner.pending.insert(id.clone(), pending);
                 drop(inner);
                 if let Some(notifier) = &self.notifier {
-                    notifier.send(push);
+                    // Keep the full target on the gated approval page, not in the push.
+                    let mut shown = redact_url_text(path);
+                    if !query.is_empty() {
+                        shown.push('?');
+                        shown.push_str(&redact_url_text(query));
+                    }
+                    notifier.send(Push {
+                        title: "boopie: approval needed".into(),
+                        body: format!(
+                            "{} wants {method} {host}{shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
+                            session.label, injection.service
+                        ),
+                        priority: Priority::High,
+                        click: Some(format!("{}/approvals/{id}", self.origin)),
+                    });
                 }
                 self.audit(
                     "approval_request",
@@ -1147,26 +1170,18 @@ impl Console {
                 })
             }
             Verdict::Deny { status, message } => {
-                let session_id = session.id.clone();
                 drop(inner);
-                self.audit_deny(
-                    &format!("{session_id}\t{message}"),
-                    json!({
-                        "session": session_id,
-                        "method": method,
-                        "host": host,
-                        "path": path,
-                        "message": message,
-                    }),
-                );
-                Start::Stop(Stop {
-                    status,
-                    message,
-                    retry_after: None,
-                    decision: Decision::Denied,
-                })
+                Start::Stop(self.refusal(
+                    &session.id,
+                    query,
+                    Some(&why),
+                    deny_stop(status, message),
+                ))
             }
-            Verdict::RateLimited(limit) => Start::Stop(rate_stop(limit)),
+            Verdict::RateLimited(limit) => {
+                drop(inner);
+                Start::Stop(self.refusal(&session.id, query, Some(&why), rate_stop(limit)))
+            }
         }
     }
 
@@ -1179,40 +1194,31 @@ impl Console {
         host: &str,
         path: &str,
     ) -> Result<ForwardNow, Stop> {
-        let now = unix_now();
+        let query = policy::Query {
+            method,
+            host,
+            path,
+            now: unix_now(),
+            approved: true,
+            standing: false,
+        };
         let mut inner = lock(&self.inner);
         let Some(session) = inner.sessions.get(session_id).cloned() else {
-            return Err(Stop {
-                status: 403,
-                message: "session ended".into(),
-                retry_after: None,
-                decision: Decision::Denied,
-            });
+            drop(inner);
+            return Err(self.refusal(
+                session_id,
+                query,
+                None,
+                deny_stop(403, "session ended".into()),
+            ));
         };
         let config = Arc::clone(&inner.config);
-        let verdict = policy::evaluate(
-            &config,
-            &session,
-            policy::Query {
-                method,
-                host,
-                path,
-                now,
-                approved: true,
-                standing: false,
-            },
-            &inner.rates,
-        );
+        let (verdict, why) = policy::decide_and_count(&config, &session, query, &mut inner.rates);
+        let generation = inner.generation;
+        drop(inner);
         match verdict {
-            Verdict::Forward(injection) | Verdict::Hold(injection) => {
-                if let Some(limit) =
-                    commit_rate(&config, &mut inner, &session, method, host, path, now)
-                {
-                    return Err(rate_stop(limit));
-                }
-                let generation = inner.generation;
+            Verdict::Forward(injection) => {
                 let service = injection.service.clone();
-                drop(inner);
                 self.audit(
                     "proxy_forward",
                     json!({
@@ -1232,13 +1238,19 @@ impl Console {
                     via_window: false,
                 })
             }
-            Verdict::Deny { status, message } => Err(Stop {
-                status,
-                message,
-                retry_after: None,
-                decision: Decision::Denied,
-            }),
-            Verdict::RateLimited(limit) => Err(rate_stop(limit)),
+            Verdict::Deny { status, message } => {
+                Err(self.refusal(session_id, query, Some(&why), deny_stop(status, message)))
+            }
+            Verdict::RateLimited(limit) => {
+                Err(self.refusal(session_id, query, Some(&why), rate_stop(limit)))
+            }
+            // An approved call should never be held again. Do not forward if it is.
+            Verdict::Hold(_) => Err(self.refusal(
+                session_id,
+                query,
+                Some(&why),
+                deny_stop(403, "approval required".into()),
+            )),
         }
     }
 
@@ -1271,7 +1283,8 @@ impl Console {
                 })
         };
         if !allowed {
-            self.audit_deny(
+            self.audit_throttled(
+                "proxy_deny",
                 &format!("{}\tchanged_before_send", forward.session_id),
                 json!({
                     "session": forward.session_id, "service": forward.injection.service,
@@ -1333,9 +1346,9 @@ impl Console {
                 .reveals
                 .retain(|_, reveal| reveal.issued.elapsed() < Duration::from_secs(5 * 60));
             inner.rates.prune(now);
-            if inner.deny_log.len() > 256 {
-                inner.deny_log.clear();
-            }
+            inner
+                .deny_log
+                .retain(|_, last| now.saturating_sub(*last) < 60);
             let _ = inner.sessions.purge(now);
             let at = Instant::now();
             let sessions = &inner.sessions;
@@ -1362,18 +1375,67 @@ impl Console {
         self.retry_oauth_save();
     }
 
-    fn audit(&self, event: &str, fields: Value) {
+    fn audit(&self, event: &str, mut fields: Value) {
+        // All console events pass this boundary, including anonymous refusals.
+        if let Some(path) = fields.get("path").and_then(Value::as_str) {
+            let safe = redact_url_text(path);
+            if safe != path {
+                fields["path"] = Value::String(safe);
+                fields["path_redacted"] = Value::Bool(true);
+            }
+        }
         if let Err(e) = self.audit.write(event, fields) {
             eprintln!("boopie audit: {e}");
         }
     }
 
-    fn audit_deny(&self, key: &str, fields: Value) {
-        self.audit_throttled(key, "proxy_deny", fields);
+    fn refusal(
+        &self,
+        session: &str,
+        query: policy::Query<'_>,
+        why: Option<&policy::Why>,
+        stop: Stop,
+    ) -> Stop {
+        let event = if stop.decision == Decision::RateLimited {
+            "proxy_rate_limited"
+        } else {
+            "proxy_deny"
+        };
+        let mut fields = json!({
+            "session": session,
+            "method": query.method,
+            "host": query.host,
+            "path": query.path,
+            "message": stop.message,
+        });
+        // A session belongs to one vault. Only service rules need the service
+        // in the key; a global or vault rule spans all services in the session.
+        let key = if let Some(why) = why
+            && let (Some(scope), Some(rule)) = (why.scope, &why.rule)
+        {
+            fields["rule_scope"] = json!(scope.as_str());
+            fields["rule"] = json!(rule);
+            let service = if scope == config::RuleScope::Service {
+                why.service.as_deref().unwrap_or_default()
+            } else {
+                ""
+            };
+            format!("{session}\t{}\t{service}\t{rule}", scope.as_str())
+        } else {
+            format!("{session}\t{}", stop.message)
+        };
+        if query.approved {
+            // Never hide the outcome of a human approval behind a recent denial.
+            fields["approved"] = Value::Bool(true);
+            self.audit(event, fields);
+        } else {
+            self.audit_throttled(event, &key, fields);
+        }
+        stop
     }
 
     /// At most one line a minute per key.
-    pub(crate) fn audit_throttled(&self, key: &str, event: &str, fields: Value) {
+    pub(crate) fn audit_throttled(&self, event: &str, key: &str, fields: Value) {
         let now = unix_now();
         let emit = {
             let mut inner = lock(&self.inner);
@@ -1392,17 +1454,13 @@ impl Console {
     }
 }
 
-fn commit_rate(
-    config: &TrustConfig,
-    inner: &mut Inner,
-    session: &Session,
-    method: &str,
-    host: &str,
-    path: &str,
-    now: u64,
-) -> Option<RateDeny> {
-    let rules = policy::rate_rules(config, session, method, host, path);
-    inner.rates.commit(&session.vault, &rules, now)
+fn deny_stop(status: u16, message: String) -> Stop {
+    Stop {
+        status,
+        message,
+        retry_after: None,
+        decision: Decision::Denied,
+    }
 }
 
 fn body_sha256(body: &[u8]) -> String {
@@ -1415,7 +1473,7 @@ fn rate_stop(limit: RateDeny) -> Stop {
         status: 429,
         message: format!(
             "rate limit reached for {} ({} per {})",
-            limit.rule,
+            limit.scope.label(&limit.rule),
             limit.max_requests,
             policy::window_name(limit.window_secs)
         ),
@@ -1693,6 +1751,7 @@ fn vault_view(vault: &config::Vault) -> VaultView {
     VaultView {
         name: vault.name.clone(),
         services: vault.services.iter().map(service_view).collect(),
+        rules: vault.rules.iter().map(rule_label).collect(),
     }
 }
 

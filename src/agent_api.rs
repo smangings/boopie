@@ -186,6 +186,9 @@ pub struct CheckReport {
     pub service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Set with `rule`: `global`, `vault`, or `service`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

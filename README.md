@@ -1023,19 +1023,83 @@ tools and none match, the configured permission is never, unless an allow
 rule matches. A whole-service grant cannot open an unmatched path, even
 with **Approve once**. A grant of `approval` still requires approval for
 an unmatched path that an allow rule opens.
-Rules on a service are checked in this order:
+
+Rules apply to forward-proxy calls, reverse-proxy calls (`/r/`), and the
+policy preview in `boopie check`. They do **not** govern secret releases
+through `boopie run --secret`. Identity grants control those releases.
+
+Rules can be written in three places. Each `rules` list can have at most
+256 entries; a longer list stops startup. Each takes the same rule fields:
+`name`, `methods` (omitted or `["*"]` for any), `path`, `action`, and, for a
+rate limit, `max_requests` and `window_secs`.
+
+| Where | The rule covers |
+|---|---|
+| `rules` at the top of the file | Every service in every vault |
+| `rules` on a vault | Every service in that vault |
+| `rules` on a service | That service |
+
+`action` is `block`, `approval`, `rate_limit`, or `allow`. Only a service's
+rules may use `allow`. A global or vault `allow` stops startup, so a rule
+above a service can only make a call stricter. A name is used once among the
+rules in one place. The same name in another place is a different rule, with
+its own counter. Keep names non-sensitive: any agent a rule covers can
+see its name in `check` or a refusal message (403 or 429).
+
+Paths are case-sensitive. For example, `/admin/*` misses `/admin` and
+`/Admin/users`. To block the whole lowercase subtree, use separate rules
+for `/admin` and `/admin/*`, or use `/admin*` if blocking `/administrator`
+is also intended. A `GET` rule does not cover `HEAD`. List both methods
+explicitly or omit `methods` to cover every method.
+
+```json
+{
+  "rules": [
+    {"name": "deletes-need-approval", "methods": ["DELETE"], "path": "*", "action": "approval"}
+  ],
+  "vaults": [
+    {
+      "name": "agents",
+      "rules": [
+        {"name": "calls-per-hour", "path": "*", "action": "rate_limit", "max_requests": 1000, "window_secs": 3600}
+      ],
+      "services": []
+    }
+  ]
+}
+```
+
+A call is checked in this order. The first step that decides wins:
 
 1. The session is open, the vault has the host, and the session lists the service.
 2. A block rule denies. A grant cannot override it.
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
-   The counter is the vault's, one per rule, shared by every session. A window
-   is 60, 3600, or 86400 seconds.
+   A window is 60, 3600, or 86400 seconds.
 5. A session grant of approval holds the request.
 6. An approval rule holds it, even when a grant says always.
-7. An allow rule forwards, even when the service permission is approval.
+7. A service's allow rule forwards, even when the service permission is approval.
 8. Otherwise the effective permission decides: never denies, approval holds,
    always forwards.
+
+Steps 2, 4, and 6 check the global rules first, then the vault's, then the
+service's, and name the first rule that matches. A message names a global
+rule as `global rule NAME` and a vault rule as `vault rule NAME`, for example
+`blocked by global rule no-exports` or `rate limit reached for vault rule
+calls-per-hour (1000 per hour)`. A service rule keeps its bare name.
+
+A forwarded call counts against every rate limit that matches it, in every
+place. Each rate rule has one counter, shared by every session it covers. A
+global rule's counter spans every vault, so one vault can spend the entire
+budget. Use a rule on each vault for separate budgets.
+
+**Upgrade note:** Same-named rate rules on different services in one vault
+used to share a counter. They now count separately, which can increase the
+combined number of calls allowed. To preserve a shared cap, move the rule
+to the vault and check that it should cover all services there.
+
+The admin page lists the global rules, and each vault's rules above its
+services.
 
 Approval waits up to 3 minutes, then the request is not sent. A person
 approving does not ask again for that same call. Block, never, and the rate
@@ -1122,11 +1186,11 @@ only `A-Z a-z 0-9 / - . _ ~` around it, does not end with `/`, and has no
 percent-encodes every other byte, so it cannot add a path segment or a query
 parameter. A value that would still make a `.` or `..` segment is not sent.
 
-Tools and rules match the path the client sent, not the templated one. The
-approval page, the push and the audit log show that same path. The page and
-the push show the client's query, with any client copy of a `query`
-parameter already dropped. The template and the injected value are added only
-to the upstream request.
+Tools and rules match the client's normalized path, not the templated one.
+The approval page and push use that path and the client's query, with any
+client copy of the credential parameter already dropped. The push and audit
+log redact opaque values as described under *Proxy*. The template and the
+injected value are added only to the upstream request.
 
 A value from the secret store is held to the credential file rules: one
 trailing newline is dropped, and the rest must be 1 to 4096 bytes of visible
@@ -1389,10 +1453,37 @@ count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
 when it contains `%2f` or `%5c`. The request is not sent unless the path the
 URL parser will request is the path the policy saw (with a `path_template`,
-the template and the value in front of it). Query strings are forwarded. The
-approval page and the push show the query, the body length, and the SHA-256
-of the body. They never show an injected parameter or path value. The audit
-log does not record the query.
+the template and the value in front of it). Query strings are forwarded.
+
+**Keep secrets out of URLs.** Both proxy forms and `boopie check` refuse a
+URL containing the presented session token before policy evaluation. The
+comparison ignores case and also checks the URL after one pass of decoding
+percent-encoded unreserved characters. A refusal echoes no URL, sends no
+push and makes no upstream request.
+
+- The audit log omits the query. It replaces secret-shaped runs in the path
+  with `[redacted]` and sets `path_redacted: true` if it changed the path.
+- Pushes redact both the path and the query. A run of 32 or more characters
+  from `A-Z a-z 0-9 - _ . ~ + = %` is hidden in full if it mixes letters
+  and digits or contains at least 32 consecutive hex characters. This can
+  also hide UUIDs, commit hashes and entire query parameters.
+- The login-protected approval page shows the full normalized path and
+  remaining client query verbatim: a hidden segment could change what the
+  approver is authorizing. The page and push include the body length and
+  SHA-256 digest, never the injected credential.
+
+These safeguards catch copies of the presented token and reduce accidental
+exposure of other opaque values. They cannot recognize every secret or stop
+an agent deliberately disguising its token or sending it in the body.
+
+A block writes `proxy_deny` and a spent rate limit writes
+`proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
+(`global`, `vault`, or `service`) along with the session ID, method, host,
+path and message. Repeated refusals on arrival for the same session and rule
+write at most one line in 60 seconds, across both proxy forms. A refusal on
+rechecking policy after human approval always gets a separate line with
+`approved: true`. Denials without a matching rule omit the rule fields. A
+policy preview spends no budget and writes no refusal for the simulated call.
 
 Every refusal or error the proxy writes itself has an `X-Boopie-Decision`
 header that says why. An upstream's copy of that header is dropped, so an
@@ -1402,7 +1493,7 @@ have no decision header.
 
 | Response | `X-Boopie-Decision` | When |
 |---|---|---|
-| 400 | `bad_request` | The request was not accepted as sent: a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
+| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
 | 404 | `not_found` | An unknown path under `/.boopie/` |
 | 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
 | 407 | `unauthenticated` | No token, or a token that does not match a session |
@@ -1487,7 +1578,7 @@ token.
 | Route | Answer |
 |---|---|
 | `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, and its `services`. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). A session that is not open lists no services |
-| `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `tools`, `permission`, `retry_after`, and a `message` |
+| `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `rule_scope` (`global`, `vault`, or `service`: where that rule is written), `tools`, `permission`, `retry_after`, and a `message` |
 
 A listed `permission` is the session's: a current grant replaces the
 configured value, and a current whole-service grant covers each tool without
@@ -1539,7 +1630,7 @@ boopie check <METHOD> <URL>
   `boopie services NAME` lists one, and exits 3 when the session does not
   have it. `*` in the methods column means any method.
 - `boopie check GET http://api.example.com/v1/items` prints the outcome and
-  the step, reason, and rule that decided it. It sends nothing to the service
+  the step, reason, rule, and rule scope that decided it. It sends nothing to the service
   and creates no approval. The method may be lower case. The URL is the one
   the agent would send to the proxy, so it is `http://` even for a service
   whose scheme is `https`.
@@ -1606,8 +1697,8 @@ session, service, and tool.
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high
 priority with a link to its page. The text names the session, method, host,
-path, query, service, body length, and the SHA-256 of the body. It does not
-include the credential.
+redacted path and query, service, body length, and the SHA-256 of the body.
+It does not include the injected credential.
 
 ### Admin CLI
 

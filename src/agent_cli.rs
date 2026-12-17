@@ -822,6 +822,7 @@ fn check_rows(report: &CheckReport) -> Vec<(&'static str, String)> {
         ("step", report.step.to_string()),
         ("reason", report.reason.clone()),
         ("rule", opt(&report.rule)),
+        ("rule_scope", opt(&report.rule_scope)),
         (
             "tools",
             if report.tools.is_empty() {

@@ -1,13 +1,16 @@
 //! Trust-model configuration: vaults, services, tools, and rules.
 //!
 //! A vault is a box of services. A service is one upstream host and one
-//! credential. Permissions are `always`, `approval`, or `never`. Rules on a
-//! service are the stricter overlay: block, approval, allow, and a per-vault
-//! rate limit. Nothing here is a credential value: each service names a file
-//! in the credentials directory, a secret in the secret store, or an OAuth
-//! app whose refresh token boopie holds, and says where on the request the
-//! value goes. A service may name a built-in template (see `templates`) for
-//! the host, placement, and tools it leaves out.
+//! credential. Permissions are `always`, `approval`, or `never`. Rules are
+//! the stricter overlay: block, approval, allow, and a rate limit. They sit
+//! at three scopes: the top of the file (every vault), a vault (every service
+//! in it), and a service. Only a service rule may allow, so a rule above a
+//! service can only make it stricter. Nothing here is a credential value:
+//! each service names a file in the credentials directory, a secret in the
+//! secret store, or an OAuth app whose refresh token boopie holds, and says
+//! where on the request the value goes. A service may name a built-in
+//! template (see `templates`) for the host, placement, and tools it leaves
+//! out.
 
 mod templates;
 
@@ -46,6 +49,39 @@ pub struct Rule {
     pub methods: Vec<String>,
     pub path: String,
     pub action: Action,
+}
+
+/// Where a rule is written, which is also what it covers. The policy checks
+/// global rules, then vault rules, then service rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleScope {
+    /// The trust file's top-level `rules`: every service in every vault.
+    Global,
+    /// A vault's `rules`: every service in that vault.
+    Vault,
+    /// A service's `rules`: that service.
+    Service,
+}
+
+impl RuleScope {
+    /// `global`, `vault`, or `service`, as the check route reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Vault => "vault",
+            Self::Service => "service",
+        }
+    }
+
+    /// How a message names the rule. A service rule keeps its bare name, as
+    /// before global and vault rules existed.
+    pub fn label(self, name: &str) -> String {
+        match self {
+            Self::Global => format!("global rule {name}"),
+            Self::Vault => format!("vault rule {name}"),
+            Self::Service => name.to_string(),
+        }
+    }
 }
 
 /// Where a credential value comes from. It is read on each request, after
@@ -117,6 +153,9 @@ pub struct Service {
 pub struct Vault {
     pub name: String,
     pub services: Vec<Service>,
+    /// Checked for every service in this vault, after the global rules and
+    /// before the service's own. Never an allow.
+    pub rules: Vec<Rule>,
 }
 
 /// How boopie proves to the token endpoint that it is the OAuth client.
@@ -152,6 +191,9 @@ pub struct OAuthApp {
 pub struct TrustConfig {
     pub vaults: Vec<Vault>,
     pub oauth_apps: Vec<OAuthApp>,
+    /// Checked for every service in every vault, before any other rule.
+    /// Never an allow.
+    pub rules: Vec<Rule>,
 }
 
 impl TrustConfig {
@@ -308,6 +350,8 @@ pub fn method_ok(methods: &[String], method: &str) -> bool {
 struct RawConfig {
     vaults: Vec<RawVault>,
     #[serde(default)]
+    rules: Vec<RawRule>,
+    #[serde(default)]
     oauth_apps: Vec<RawOAuthApp>,
 }
 
@@ -346,6 +390,8 @@ struct RawVault {
     name: String,
     #[serde(default)]
     services: Vec<RawService>,
+    #[serde(default)]
+    rules: Vec<RawRule>,
 }
 
 #[derive(Deserialize)]
@@ -464,7 +510,12 @@ impl RawConfig {
             }
             vaults.push(vault);
         }
-        Ok(TrustConfig { vaults, oauth_apps })
+        let rules = parse_rules(self.rules, "rules", RuleScope::Global)?;
+        Ok(TrustConfig {
+            vaults,
+            rules,
+            oauth_apps,
+        })
     }
 }
 
@@ -646,6 +697,37 @@ fn secret_source(value_file: Option<String>, secret: Option<String>) -> Result<S
     }
 }
 
+/// One scope's rules. Names are unique within the scope; the same name may
+/// be used in another scope, and is a different rule there.
+fn parse_rules(raw: Vec<RawRule>, label: &str, scope: RuleScope) -> Result<Vec<Rule>, String> {
+    // A request can scan three lists while holding the session lock.
+    const MAX_RULES: usize = 256;
+    if raw.len() > MAX_RULES {
+        return Err(format!(
+            "{label}: at most {MAX_RULES} {} rules are allowed",
+            scope.as_str()
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut rules = Vec::with_capacity(raw.len());
+    for (i, rule) in raw.into_iter().enumerate() {
+        let rlabel = format!("{label}[{i}]");
+        if !names.insert(rule.name.clone()) {
+            return Err(format!("{rlabel}: rule name {} is used twice", rule.name));
+        }
+        let rule = rule.into_rule(&rlabel)?;
+        if scope != RuleScope::Service && rule.action == Action::Allow {
+            return Err(format!(
+                "{rlabel}.action: allow is only for a service's rules; a {} rule can block, \
+ask for approval, or rate limit",
+                scope.as_str()
+            ));
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
 impl RawVault {
     fn into_vault(self, label: &str) -> Result<Vault, String> {
         if !valid_name(&self.name) {
@@ -673,9 +755,11 @@ impl RawVault {
             }
             services.push(service);
         }
+        let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Vault)?;
         Ok(Vault {
             name: self.name,
             services,
+            rules,
         })
     }
 }
@@ -717,15 +801,7 @@ impl RawService {
             }
             tools.push(tool.into_tool(&tlabel)?);
         }
-        let mut rule_names = HashSet::new();
-        let mut rules = Vec::with_capacity(self.rules.len());
-        for (i, rule) in self.rules.into_iter().enumerate() {
-            let rlabel = format!("{label}.rules[{i}]");
-            if !rule_names.insert(rule.name.clone()) {
-                return Err(format!("{rlabel}: rule name {} is used twice", rule.name));
-            }
-            rules.push(rule.into_rule(&rlabel)?);
-        }
+        let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
         let mut service = Service {
             basis: String::new(),
             name: self.name,
@@ -1118,6 +1194,138 @@ mod tests {
                 }
             )
         );
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].name, "deletes-need-approval");
+        assert_eq!(cfg.rules[0].action, Action::Approval);
+        assert_eq!(cfg.rules[0].methods, vec!["DELETE".to_string()]);
+        assert_eq!(vault.rules.len(), 1);
+        assert_eq!(
+            vault.rules[0].action,
+            Action::RateLimit {
+                max_requests: 1000,
+                window_secs: 3600
+            }
+        );
+    }
+
+    fn with_rules(global: &str, vault: &str) -> Result<TrustConfig, String> {
+        let json = format!(
+            r#"{{"rules":{global},"vaults":[{{"name":"a","rules":{vault},"services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{{"header":"authorization","value_file":"tok"}},"permission":"always","rules":[{{"name":"same","path":"*","action":"allow"}}]}}]}}]}}"#
+        );
+        TrustConfig::parse(json.as_bytes())
+    }
+
+    #[test]
+    fn rules_are_optional_at_the_top_and_on_a_vault() {
+        let cfg = TrustConfig::parse(br#"{"vaults":[{"name":"a"}]}"#).expect("config");
+        assert!(cfg.rules.is_empty());
+        assert!(cfg.vaults[0].rules.is_empty());
+    }
+
+    #[test]
+    fn a_name_is_unique_in_its_scope_and_free_in_the_others() {
+        let cfg = with_rules(
+            r#"[{"name":"same","path":"*","action":"block"}]"#,
+            r#"[{"name":"same","methods":["post"],"path":"/v1/*","action":"rate_limit","max_requests":5,"window_secs":60}]"#,
+        )
+        .expect("one name in three scopes");
+        assert_eq!(cfg.rules[0].name, "same");
+        assert_eq!(cfg.vaults[0].rules[0].methods, vec!["POST".to_string()]);
+        assert_eq!(cfg.vaults[0].services[0].rules[0].name, "same");
+
+        let twice = r#"[{"name":"x","path":"*","action":"block"},{"name":"x","path":"/a","action":"block"}]"#;
+        let err = with_rules(twice, "[]").expect_err("twice at the top");
+        assert!(
+            err.starts_with("rules[1]: rule name x is used twice"),
+            "{err}"
+        );
+        let err = with_rules("[]", twice).expect_err("twice in a vault");
+        assert!(
+            err.starts_with("vaults[0].rules[1]: rule name x is used twice"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn each_rule_list_has_its_own_limit() {
+        use serde_json::json;
+
+        let rule = |n| json!({"name": format!("rule-{n}"), "path": "*", "action": "block"});
+        let rules: Vec<_> = (0..256).map(rule).collect();
+        let config = json!({"rules": rules, "vaults": [{
+            "name": "a", "rules": rules, "services": [{
+                "name": "s", "template": "github", "permission": "always",
+                "credential": {"value_file": "tok"}, "rules": rules
+            }]
+        }]});
+        TrustConfig::parse(config.to_string().as_bytes()).expect("256 per list");
+        for (scope, path) in [
+            ("global", "/rules"),
+            ("vault", "/vaults/0/rules"),
+            ("service", "/vaults/0/services/0/rules"),
+        ] {
+            let mut too_many = config.clone();
+            too_many
+                .pointer_mut(path)
+                .and_then(serde_json::Value::as_array_mut)
+                .expect("rules array")
+                .push(rule(256));
+            let err = TrustConfig::parse(too_many.to_string().as_bytes()).expect_err(scope);
+            assert!(err.contains(&format!("at most 256 {scope} rules")), "{err}");
+        }
+    }
+
+    #[test]
+    fn allow_is_only_for_a_service_rule() {
+        let allow = r#"[{"name":"open","path":"*","action":"allow"}]"#;
+        let err = with_rules(allow, "[]").expect_err("global allow");
+        assert!(err.starts_with("rules[0].action: allow is only"), "{err}");
+        assert!(err.contains("a global rule can block"), "{err}");
+        let err = with_rules("[]", allow).expect_err("vault allow");
+        assert!(
+            err.starts_with("vaults[0].rules[0].action: allow is only"),
+            "{err}"
+        );
+        assert!(err.contains("a vault rule can block"), "{err}");
+    }
+
+    #[test]
+    fn global_and_vault_rules_get_the_service_rule_checks() {
+        let cases = [
+            (
+                r#"[{"name":"r","path":"*","action":"rate_limit","max_requests":5,"window_secs":5}]"#,
+                ".window_secs: must be 60, 3600, or 86400",
+            ),
+            (
+                r#"[{"name":"r","path":"*","action":"rate_limit","window_secs":60}]"#,
+                ".max_requests: required",
+            ),
+            (
+                r#"[{"name":"r","path":"*","action":"block","max_requests":5}]"#,
+                "only for rate_limit",
+            ),
+            (r#"[{"name":"r","path":"v1","action":"block"}]"#, ".path:"),
+            (
+                r#"[{"name":"r","methods":["TRACE"],"path":"*","action":"block"}]"#,
+                ".methods:",
+            ),
+            (r#"[{"name":"../r","path":"*","action":"block"}]"#, ".name:"),
+            (r#"[{"name":"r","path":"*","action":"skip"}]"#, ".action:"),
+        ];
+        for (rules, want) in cases {
+            let err = with_rules(rules, "[]").expect_err(rules);
+            assert!(err.starts_with("rules[0]"), "{rules}: {err}");
+            assert!(err.contains(want), "{rules}: {err}");
+            let err = with_rules("[]", rules).expect_err(rules);
+            assert!(err.starts_with("vaults[0].rules[0]"), "{rules}: {err}");
+            assert!(err.contains(want), "{rules}: {err}");
+        }
+        let err = with_rules(
+            r#"[{"name":"r","path":"*","action":"block","vaults":["a"]}]"#,
+            "[]",
+        )
+        .expect_err("unknown field");
+        assert!(err.contains("vaults"), "{err}");
     }
 
     fn one_credential(credential: &str) -> Result<Credential, String> {

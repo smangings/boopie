@@ -87,7 +87,8 @@ impl Console {
                 .map(|session| read(&inner, session))
         };
         found.ok_or_else(|| {
-            self.audit_deny(
+            self.audit_throttled(
+                "proxy_deny",
                 "anon\tsession refused",
                 json!({"route": route, "message": "session refused"}),
             );
@@ -149,6 +150,7 @@ fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str
         reason: why.reason.to_string(),
         message,
         service: why.service,
+        rule_scope: why.scope.map(|scope| scope.as_str().to_string()),
         rule: why.rule,
         tools: why.tools,
         permission: why.permission,
@@ -157,9 +159,13 @@ fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str
 }
 
 fn describe(why: &Why, what: &str) -> String {
+    let scope = why.scope.unwrap_or(config::RuleScope::Service);
     match (why.reason, &why.rule) {
         ("allow_rule", Some(rule)) => format!("allowed by {rule}"),
-        ("approval_rule", Some(rule)) => format!("rule {rule} needs approval"),
+        ("approval_rule", Some(rule)) if scope == config::RuleScope::Service => {
+            format!("rule {rule} needs approval")
+        }
+        ("approval_rule", Some(rule)) => format!("{} needs approval", scope.label(rule)),
         ("grant_approval", _) => "a session grant needs approval".to_string(),
         ("grant", _) => format!("{what} by a session grant"),
         ("tool_permission", _) => format!("{what} by tool {}", why.tools.join(", ")),

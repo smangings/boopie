@@ -11,12 +11,19 @@
 //! 8. Otherwise the effective permission decides: never denies, approval holds,
 //!    always forwards.
 //!
-//! The rate counter is the vault's, one per rule, shared by every session.
+//! Steps 2, 4 and 6 look at global rules, then the vault's, then the
+//! service's, and name the first that matches. Only a service rule can
+//! allow, so step 7 has one scope.
+//!
+//! Each rate rule has one counter, shared by every session it covers: a
+//! global rule's spans every vault, a vault rule's is that vault's, and a
+//! service rule's is that service's.
 
 use std::collections::HashMap;
 
 use super::config::{
-    Action, Credential, Permission, Service, Tool, TrustConfig, method_ok, path_matches,
+    Action, Credential, Permission, Rule, RuleScope, Service, Tool, TrustConfig, Vault, method_ok,
+    path_matches,
 };
 use super::sessions::{Grant, Session};
 
@@ -39,6 +46,7 @@ pub struct Injection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RateDeny {
     pub rule: String,
+    pub scope: RuleScope,
     pub retry_after: u64,
     pub max_requests: u64,
     pub window_secs: u64,
@@ -63,22 +71,19 @@ struct Hit {
     count: u64,
 }
 
-pub(crate) struct MatchedRate<'a> {
+struct MatchedRate<'a> {
     name: &'a str,
+    scope: RuleScope,
+    /// Which counter: the rule's scope and where it is written.
+    key: String,
     max_requests: u64,
     window_secs: u64,
 }
 
 impl Rates {
-    pub(crate) fn over_limit(
-        &self,
-        vault: &str,
-        rules: &[MatchedRate<'_>],
-        now: u64,
-    ) -> Option<RateDeny> {
+    fn over_limit(&self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
         for rule in rules {
-            let key = rate_key(vault, rule.name, rule.window_secs);
-            if let Some(hit) = self.hits.get(&key) {
+            if let Some(hit) = self.hits.get(&rule.key) {
                 let window = now / rule.window_secs.max(1);
                 if hit.window_id == window && hit.count >= rule.max_requests {
                     return Some(rate_deny(rule, now));
@@ -90,17 +95,11 @@ impl Rates {
 
     /// Count this forward against every matching rate rule. `Some` means the
     /// request that crossed the limit is itself refused.
-    pub(crate) fn commit(
-        &mut self,
-        vault: &str,
-        rules: &[MatchedRate<'_>],
-        now: u64,
-    ) -> Option<RateDeny> {
+    fn commit(&mut self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
         let mut blocked = None;
         for rule in rules {
-            let key = rate_key(vault, rule.name, rule.window_secs);
             let window = now / rule.window_secs.max(1);
-            let hit = self.hits.entry(key).or_insert(Hit {
+            let hit = self.hits.entry(rule.key.clone()).or_insert(Hit {
                 window_id: window,
                 window_secs: rule.window_secs,
                 count: 0,
@@ -126,8 +125,14 @@ impl Rates {
     }
 }
 
-fn rate_key(vault: &str, rule: &str, window_secs: u64) -> String {
-    format!("{vault}\t{rule}\t{window_secs}")
+/// Names are tab-free, so the scope tag keeps a global, a vault and a
+/// service rule of the same name on separate counters.
+fn rate_key(scope: RuleScope, vault: &str, service: &str, rule: &str, window_secs: u64) -> String {
+    match scope {
+        RuleScope::Global => format!("global\t{rule}\t{window_secs}"),
+        RuleScope::Vault => format!("vault\t{vault}\t{rule}\t{window_secs}"),
+        RuleScope::Service => format!("service\t{vault}\t{service}\t{rule}\t{window_secs}"),
+    }
 }
 
 fn rate_deny(rule: &MatchedRate<'_>, now: u64) -> RateDeny {
@@ -135,6 +140,7 @@ fn rate_deny(rule: &MatchedRate<'_>, now: u64) -> RateDeny {
     let window_end = window.saturating_add(1).saturating_mul(rule.window_secs);
     RateDeny {
         rule: rule.name.to_string(),
+        scope: rule.scope,
         retry_after: window_end.saturating_sub(now).max(1),
         max_requests: rule.max_requests,
         window_secs: rule.window_secs,
@@ -166,6 +172,41 @@ pub(crate) struct Query<'a> {
     pub standing: bool,
 }
 
+/// The proxy calls this under the session lock, both on arrival and after
+/// approval. A hold never spends a rate budget. `check` calls `decide` alone.
+pub(crate) fn decide_and_count(
+    config: &TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: &mut Rates,
+) -> (Verdict, Why) {
+    let mut rules = Vec::new();
+    let (verdict, why) = decide_inner(config, session, query, Some(rates), &mut rules);
+    if matches!(verdict, Verdict::Forward(_))
+        && let Some(limit) = rates.commit(&rules, query.now)
+    {
+        let why = why.at(4, "rate_limit").rule(limit.scope, &limit.rule);
+        return (Verdict::RateLimited(limit), why);
+    }
+    (verdict, why)
+}
+
+/// Charge a call that is about to be forwarded against every rate rule it
+/// matches. Used when an approval window turned a hold into a forward, so
+/// the decision itself was read-only. `Some` means this call is refused.
+pub(crate) fn commit(
+    config: &TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: &mut Rates,
+) -> Option<RateDeny> {
+    let mut rules = Vec::new();
+    decide_inner(config, session, query, None, &mut rules);
+    rates.commit(&rules, query.now)
+}
+
+/// The verdict alone, with rates read but not counted.
+#[cfg(test)]
 pub(crate) fn evaluate(
     config: &TrustConfig,
     session: &Session,
@@ -183,19 +224,27 @@ pub(crate) struct Why {
     pub reason: &'static str,
     pub service: Option<String>,
     pub rule: Option<String>,
+    /// Set with `rule`: where that rule is written.
+    pub scope: Option<RuleScope>,
     pub tools: Vec<String>,
     pub permission: Option<Permission>,
 }
 
 impl Why {
+    /// This decision, as refused by `limit` when the call was counted.
+    pub(crate) fn rate_limited(self, limit: &RateDeny) -> Self {
+        self.at(4, "rate_limit").rule(limit.scope, &limit.rule)
+    }
+
     fn at(mut self, step: u8, reason: &'static str) -> Self {
         self.step = step;
         self.reason = reason;
         self
     }
 
-    fn rule(mut self, name: &str) -> Self {
+    fn rule(mut self, scope: RuleScope, name: &str) -> Self {
         self.rule = Some(name.to_string());
+        self.scope = Some(scope);
         self
     }
 
@@ -205,15 +254,27 @@ impl Why {
     }
 }
 
-/// [`evaluate`], plus the step that decided. `boopie check` reads the
-/// second half; the proxy uses only the verdict. One body, so the two
-/// cannot disagree. Only the pre-send check omits rates: the call already
-/// consumed its slot, which may have been the last one.
+/// One read-only decision for the proxy and `boopie check`. Both the
+/// check report and the audit log name the rule from this decision. Only
+/// the pre-send check omits rates: the call already consumed its slot,
+/// which may have been the last one.
 pub(crate) fn decide(
     config: &TrustConfig,
     session: &Session,
     query: Query<'_>,
     rates: Option<&Rates>,
+) -> (Verdict, Why) {
+    decide_inner(config, session, query, rates, &mut Vec::new())
+}
+
+/// Keep the matches from step 4 so a forward can charge exactly those rules
+/// without a second pass over all three sets of path globs under the lock.
+fn decide_inner<'a>(
+    config: &'a TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: Option<&Rates>,
+    rate_rules: &mut Vec<MatchedRate<'a>>,
 ) -> (Verdict, Why) {
     let Query {
         method,
@@ -228,6 +289,7 @@ pub(crate) fn decide(
         reason: "session_ended",
         service: None,
         rule: None,
+        scope: None,
         tools: Vec::new(),
         permission: None,
     };
@@ -258,18 +320,17 @@ pub(crate) fn decide(
         );
     }
 
-    let matched: Vec<&super::config::Rule> = service
-        .rules
+    let matched = matched_rules(config, vault, service, method, path);
+    if let Some(hit) = matched
         .iter()
-        .filter(|rule| method_ok(&rule.methods, method) && path_matches(&rule.path, path))
-        .collect();
-    if let Some(rule) = matched
-        .iter()
-        .find(|rule| matches!(rule.action, Action::Block))
+        .find(|hit| matches!(hit.rule.action, Action::Block))
     {
         return (
-            deny(403, format!("blocked by {}", rule.name)),
-            why.at(2, "block_rule").rule(&rule.name),
+            deny(
+                403,
+                format!("blocked by {}", hit.scope.label(&hit.rule.name)),
+            ),
+            why.at(2, "block_rule").rule(hit.scope, &hit.rule.name),
         );
     }
 
@@ -285,10 +346,11 @@ pub(crate) fn decide(
         );
     }
 
+    *rate_rules = matched_rates(&vault.name, &service.name, &matched);
     if let Some(rates) = rates
-        && let Some(limit) = rates.over_limit(&vault.name, &matched_rates(&matched), now)
+        && let Some(limit) = rates.over_limit(rate_rules, now)
     {
-        let why = why.at(4, "rate_limit").rule(&limit.rule);
+        let why = why.at(4, "rate_limit").rule(limit.scope, &limit.rule);
         return (Verdict::RateLimited(limit), why);
     }
 
@@ -298,9 +360,11 @@ pub(crate) fn decide(
     let unmatched = tools.is_empty() && !service.tools.is_empty();
     let replacement = granted.filter(|_| !unmatched);
     let perm = replacement.unwrap_or(configured);
+    // The parser keeps allow out of global and vault rules; the scope check
+    // here means a hand-built config cannot loosen every service either.
     let allow = matched
         .iter()
-        .find(|rule| matches!(rule.action, Action::Allow));
+        .find(|hit| hit.scope == RuleScope::Service && matches!(hit.rule.action, Action::Allow));
     let injection = injection_for(service);
     if !approved
         && !standing
@@ -313,19 +377,19 @@ pub(crate) fn decide(
         );
     }
     if !approved
-        && let Some(rule) = matched
+        && let Some(hit) = matched
             .iter()
-            .find(|rule| matches!(rule.action, Action::Approval))
+            .find(|hit| matches!(hit.rule.action, Action::Approval))
     {
         return (
             Verdict::Hold(injection),
-            why.at(6, "approval_rule").rule(&rule.name),
+            why.at(6, "approval_rule").rule(hit.scope, &hit.rule.name),
         );
     }
-    if let Some(rule) = allow {
+    if let Some(hit) = allow {
         return (
             Verdict::Forward(injection),
-            why.at(7, "allow_rule").rule(&rule.name),
+            why.at(7, "allow_rule").rule(hit.scope, &hit.rule.name),
         );
     }
     let source = if replacement.is_some() {
@@ -406,40 +470,44 @@ pub(crate) fn hold_target(config: &TrustConfig, session: &Session, why: &Why) ->
     })
 }
 
-/// Rate rules that matched this request, for [`Rates::commit`] after a forward.
-pub(crate) fn rate_rules<'a>(
-    config: &'a TrustConfig,
-    session: &Session,
-    method: &str,
-    host: &str,
-    path: &str,
-) -> Vec<MatchedRate<'a>> {
-    let Some(vault) = config.vault(&session.vault) else {
-        return Vec::new();
-    };
-    let Ok(host) = super::config::canonical_host(host) else {
-        return Vec::new();
-    };
-    let Some(service) = vault.services.iter().find(|s| s.host == host) else {
-        return Vec::new();
-    };
-    let matched: Vec<_> = service
-        .rules
-        .iter()
-        .filter(|rule| method_ok(&rule.methods, method) && path_matches(&rule.path, path))
-        .collect();
-    matched_rates(&matched)
+/// A rule that matched one call, and the scope it was written in.
+struct Matched<'a> {
+    scope: RuleScope,
+    rule: &'a Rule,
 }
 
-fn matched_rates<'a>(matched: &[&'a super::config::Rule]) -> Vec<MatchedRate<'a>> {
+/// Every rule that matches the call, global first, then the vault's, then
+/// the service's, each in file order. The steps take the first of a kind.
+fn matched_rules<'a>(
+    config: &'a TrustConfig,
+    vault: &'a Vault,
+    service: &'a Service,
+    method: &str,
+    path: &str,
+) -> Vec<Matched<'a>> {
+    let scopes = [
+        (RuleScope::Global, &config.rules),
+        (RuleScope::Vault, &vault.rules),
+        (RuleScope::Service, &service.rules),
+    ];
+    scopes
+        .into_iter()
+        .flat_map(|(scope, rules)| rules.iter().map(move |rule| Matched { scope, rule }))
+        .filter(|hit| method_ok(&hit.rule.methods, method) && path_matches(&hit.rule.path, path))
+        .collect()
+}
+
+fn matched_rates<'a>(vault: &str, service: &str, matched: &[Matched<'a>]) -> Vec<MatchedRate<'a>> {
     matched
         .iter()
-        .filter_map(|rule| match rule.action {
+        .filter_map(|hit| match hit.rule.action {
             Action::RateLimit {
                 max_requests,
                 window_secs,
             } => Some(MatchedRate {
-                name: &rule.name,
+                name: &hit.rule.name,
+                scope: hit.scope,
+                key: rate_key(hit.scope, vault, service, &hit.rule.name, window_secs),
                 max_requests,
                 window_secs,
             }),
@@ -602,6 +670,18 @@ mod tests {
         }
     }
 
+    fn rate_rules<'a>(
+        config: &'a TrustConfig,
+        session: &Session,
+        method: &str,
+        host: &str,
+        path: &str,
+    ) -> Vec<MatchedRate<'a>> {
+        let mut rules = Vec::new();
+        decide_inner(config, session, to(host, method, path), None, &mut rules);
+        rules
+    }
+
     fn eval(session: &Session, method: &str, path: &str, rates: &Rates, approved: bool) -> Verdict {
         evaluate(
             &example(),
@@ -717,14 +797,14 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_is_per_vault_and_blocks_before_approval() {
+    fn rate_limit_is_shared_by_sessions_and_blocks_before_approval() {
         let cfg = example();
         let session = open_session(&["example-api"], vec![]);
         let mut rates = Rates::default();
         let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
         let now = 1_500_000;
         for _ in 0..30 {
-            assert!(rates.commit("agents", &rules, now).is_none());
+            assert!(rates.commit(&rules, now).is_none());
         }
         assert!(matches!(
             evaluate(&cfg, &session, at("POST", "/v1/items", now), &rates),
@@ -866,7 +946,7 @@ mod tests {
         let mut spent = Rates::default();
         let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
         for _ in 0..30 {
-            assert!(spent.commit("agents", &rules, 1_500_000).is_none());
+            assert!(spent.commit(&rules, 1_500_000).is_none());
         }
         let w = why(&cfg, &session, "POST", "/v1/items", &spent);
         assert_eq!((w.step, w.reason), (4, "rate_limit"));
@@ -893,6 +973,352 @@ mod tests {
         ended.stopped = true;
         let w = why(&cfg, &ended, "GET", "/v1/items", &rates);
         assert_eq!((w.step, w.reason), (1, "session_ended"));
+    }
+
+    /// Two vaults, global and vault rules, and in `agents` two services whose
+    /// rate rules share a name.
+    fn layered() -> TrustConfig {
+        let service = |name: &str, host: &str, rules: &str| {
+            format!(
+                r#"{{"name":"{name}","host":"{host}","scheme":"https","credential":{{"header":"authorization","value_file":"tok"}},"permission":"always","rules":{rules}}}"#
+            )
+        };
+        let open_api = service(
+            "example-api",
+            "api.example.com",
+            r#"[{"name":"open","path":"*","action":"allow"},
+                {"name":"no-billing","path":"/billing/*","action":"block"},
+                {"name":"calls","path":"/v1/*","action":"rate_limit","max_requests":5,"window_secs":60}]"#,
+        );
+        let other = service(
+            "example-other",
+            "other.example.com",
+            r#"[{"name":"calls","path":"/v1/*","action":"rate_limit","max_requests":5,"window_secs":60}]"#,
+        );
+        let builds = service("example-api", "api.example.com", "[]");
+        let json = format!(
+            r#"{{"rules":[
+                {{"name":"no-exports","path":"/v1/export*","action":"block"}},
+                {{"name":"hold-deletes","methods":["DELETE"],"path":"*","action":"approval"}},
+                {{"name":"calls","path":"/v1/shared*","action":"rate_limit","max_requests":2,"window_secs":60}}
+              ],
+              "vaults":[
+                {{"name":"agents","rules":[
+                    {{"name":"no-billing","path":"/billing/*","action":"block"}},
+                    {{"name":"hold-puts","methods":["PUT"],"path":"*","action":"approval"}},
+                    {{"name":"calls","path":"/v1/vault*","action":"rate_limit","max_requests":1,"window_secs":60}}
+                  ],"services":[{open_api},{other}]}},
+                {{"name":"builds","services":[{builds}]}}
+              ]}}"#
+        );
+        TrustConfig::parse(json.as_bytes()).expect("layered config")
+    }
+
+    /// A session in a vault of [`layered`], its grants bound to that vault.
+    fn in_vault(vault: &str, services: &[&str], grants: Vec<Grant>) -> Session {
+        let mut session = open_session(services, grants);
+        session.vault = vault.into();
+        let cfg = layered();
+        for grant in &mut session.grants {
+            grant.basis = cfg
+                .service(vault, &grant.service)
+                .map(|service| service.basis.clone());
+        }
+        session
+    }
+
+    fn to<'a>(host: &'a str, method: &'a str, path: &'a str) -> Query<'a> {
+        Query {
+            method,
+            host,
+            path,
+            now: 1_500_000,
+            approved: false,
+            standing: false,
+        }
+    }
+
+    const API: &str = "api.example.com";
+    const OTHER: &str = "other.example.com";
+
+    #[test]
+    fn a_global_block_beats_a_service_allow_and_a_grant_in_every_vault() {
+        let cfg = layered();
+        let rates = Rates::default();
+        let always = vec![Grant {
+            service: "example-api".into(),
+            tool: None,
+            permission: Permission::Always,
+            basis: None,
+        }];
+        for vault in ["agents", "builds"] {
+            let session = in_vault(vault, &["example-api"], always.clone());
+            let (verdict, why) = decide(
+                &cfg,
+                &session,
+                to(API, "GET", "/v1/export/all"),
+                Some(&rates),
+            );
+            assert!(
+                matches!(verdict, Verdict::Deny { status: 403, ref message } if message == "blocked by global rule no-exports"),
+                "{vault}: {verdict:?}"
+            );
+            assert_eq!((why.step, why.reason), (2, "block_rule"));
+            assert_eq!(why.rule.as_deref(), Some("no-exports"));
+            assert_eq!(why.scope, Some(RuleScope::Global));
+        }
+    }
+
+    #[test]
+    fn a_vault_block_covers_its_own_vault_and_is_named_before_the_service_rule() {
+        let cfg = layered();
+        let rates = Rates::default();
+        let agents = in_vault("agents", &["example-api", "example-other"], vec![]);
+        let (verdict, why) = decide(&cfg, &agents, to(API, "GET", "/billing/x"), Some(&rates));
+        assert!(
+            matches!(verdict, Verdict::Deny { ref message, .. } if message == "blocked by vault rule no-billing"),
+            "{verdict:?}"
+        );
+        assert_eq!(why.scope, Some(RuleScope::Vault));
+        let (verdict, why) = decide(&cfg, &agents, to(OTHER, "GET", "/billing/x"), Some(&rates));
+        assert!(matches!(verdict, Verdict::Deny { .. }), "{verdict:?}");
+        assert_eq!((why.step, why.scope), (2, Some(RuleScope::Vault)));
+
+        let builds = in_vault("builds", &["example-api"], vec![]);
+        let (verdict, why) = decide(&cfg, &builds, to(API, "GET", "/billing/x"), Some(&rates));
+        assert!(matches!(verdict, Verdict::Forward(_)), "{verdict:?}");
+        assert_eq!((why.step, why.reason), (8, "service_permission"));
+        assert_eq!(why.scope, None);
+    }
+
+    #[test]
+    fn approval_does_not_bypass_blocks_or_a_never_grant() {
+        let mut cfg = layered();
+        let mut session = in_vault("agents", &["example-api"], vec![]);
+        let mut rates = Rates::default();
+        let approved = |path| Query {
+            approved: true,
+            ..to(API, "GET", path)
+        };
+        for (path, scope) in [
+            ("/v1/export", RuleScope::Global),
+            ("/billing/x", RuleScope::Vault),
+            ("/billing/x", RuleScope::Service),
+        ] {
+            if scope == RuleScope::Service {
+                cfg.vaults[0].rules.clear();
+            }
+            let (verdict, why) = decide_and_count(&cfg, &session, approved(path), &mut rates);
+            assert!(matches!(verdict, Verdict::Deny { .. }));
+            assert_eq!((why.step, why.scope), (2, Some(scope)));
+        }
+        session.grants.push(Grant {
+            service: "example-api".into(),
+            tool: None,
+            permission: Permission::Never,
+            basis: Some(
+                cfg.service(&session.vault, "example-api")
+                    .expect("service")
+                    .basis
+                    .clone(),
+            ),
+        });
+        let (verdict, why) = decide_and_count(&cfg, &session, approved("/v1/items"), &mut rates);
+        assert!(matches!(verdict, Verdict::Deny { .. }));
+        assert_eq!(why.reason, "grant_never");
+    }
+
+    #[test]
+    fn global_and_vault_approval_rules_hold_before_a_service_allow() {
+        let cfg = layered();
+        let rates = Rates::default();
+        let always = vec![Grant {
+            service: "example-api".into(),
+            tool: None,
+            permission: Permission::Always,
+            basis: None,
+        }];
+        let agents = in_vault("agents", &["example-api"], always.clone());
+        let builds = in_vault("builds", &["example-api"], always);
+
+        for session in [&agents, &builds] {
+            let (verdict, why) = decide(
+                &cfg,
+                session,
+                to(API, "DELETE", "/v1/items/1"),
+                Some(&rates),
+            );
+            assert!(matches!(verdict, Verdict::Hold(_)), "{verdict:?}");
+            assert_eq!((why.step, why.reason), (6, "approval_rule"));
+            assert_eq!(why.rule.as_deref(), Some("hold-deletes"));
+            assert_eq!(why.scope, Some(RuleScope::Global));
+            let mut approved = to(API, "DELETE", "/v1/items/1");
+            approved.approved = true;
+            assert!(matches!(
+                evaluate(&cfg, session, approved, &rates),
+                Verdict::Forward(_)
+            ));
+        }
+
+        let (verdict, why) = decide(&cfg, &agents, to(API, "PUT", "/v1/items/1"), Some(&rates));
+        assert!(matches!(verdict, Verdict::Hold(_)), "{verdict:?}");
+        assert_eq!(
+            (why.rule.as_deref(), why.scope),
+            (Some("hold-puts"), Some(RuleScope::Vault))
+        );
+        let (verdict, why) = decide(&cfg, &builds, to(API, "PUT", "/v1/items/1"), Some(&rates));
+        assert!(matches!(verdict, Verdict::Forward(_)), "{verdict:?}");
+        assert_eq!((why.step, why.reason), (8, "grant"));
+
+        // Without the vault and global rules in the way, the service allow rule decides.
+        let (verdict, why) = decide(&cfg, &agents, to(API, "GET", "/v1/items"), Some(&rates));
+        assert!(matches!(verdict, Verdict::Forward(_)), "{verdict:?}");
+        assert_eq!((why.step, why.reason), (7, "allow_rule"));
+        assert_eq!(why.scope, Some(RuleScope::Service));
+    }
+
+    fn forward(cfg: &TrustConfig, rates: &mut Rates, session: &Session, host: &str, path: &str) {
+        assert!(
+            matches!(
+                decide_and_count(cfg, session, to(host, "GET", path), rates).0,
+                Verdict::Forward(_)
+            ),
+            "{host}{path}"
+        );
+    }
+
+    fn limited_by(
+        cfg: &TrustConfig,
+        rates: &Rates,
+        session: &Session,
+        host: &str,
+        path: &str,
+    ) -> Option<(RuleScope, String)> {
+        let query = to(host, "GET", path);
+        let (verdict, why) = decide(cfg, session, query, Some(rates));
+        let approved = Query {
+            approved: true,
+            ..query
+        };
+        assert_eq!(
+            evaluate(cfg, session, approved, rates),
+            verdict,
+            "approval does not change a rate decision"
+        );
+        match verdict {
+            Verdict::RateLimited(limit) => {
+                assert_eq!((why.step, why.reason), (4, "rate_limit"));
+                assert_eq!(why.scope, Some(limit.scope));
+                assert_eq!(why.rule.as_deref(), Some(limit.rule.as_str()));
+                Some((limit.scope, limit.rule))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_global_rate_limit_has_one_counter_for_every_vault() {
+        let cfg = layered();
+        let mut rates = Rates::default();
+        let agents = in_vault("agents", &["example-api"], vec![]);
+        let builds = in_vault("builds", &["example-api"], vec![]);
+        forward(&cfg, &mut rates, &agents, API, "/v1/shared/a");
+        forward(&cfg, &mut rates, &builds, API, "/v1/shared/b");
+        for session in [&agents, &builds] {
+            assert_eq!(
+                limited_by(&cfg, &rates, session, API, "/v1/shared/c"),
+                Some((RuleScope::Global, "calls".to_string()))
+            );
+        }
+        let rules = rate_rules(&cfg, &agents, "GET", API, "/v1/shared/c");
+        let limit = rates.commit(&rules, 1_500_000).expect("over the limit");
+        assert_eq!((limit.scope, limit.max_requests), (RuleScope::Global, 2));
+        // The service's own counter for the same name is apart, and not spent.
+        assert_eq!(limited_by(&cfg, &rates, &agents, API, "/v1/items"), None);
+    }
+
+    #[test]
+    fn rules_of_one_name_in_other_scopes_or_services_count_apart() {
+        let cfg = layered();
+        let mut rates = Rates::default();
+        let agents = in_vault("agents", &["example-api", "example-other"], vec![]);
+        let builds = in_vault("builds", &["example-api"], vec![]);
+
+        // The vault rule is one counter for both services in `agents`.
+        forward(&cfg, &mut rates, &agents, API, "/v1/vault/a");
+        assert_eq!(
+            limited_by(&cfg, &rates, &agents, OTHER, "/v1/vault/b"),
+            Some((RuleScope::Vault, "calls".to_string()))
+        );
+        assert_eq!(limited_by(&cfg, &rates, &builds, API, "/v1/vault/b"), None);
+
+        // Each service's own `calls` rule is its own counter: four more calls
+        // to the first service spend it, and the second is still open.
+        for i in 0..4 {
+            forward(&cfg, &mut rates, &agents, API, &format!("/v1/items/{i}"));
+        }
+        assert_eq!(
+            limited_by(&cfg, &rates, &agents, API, "/v1/items/x"),
+            Some((RuleScope::Service, "calls".to_string()))
+        );
+        assert_eq!(
+            limited_by(&cfg, &rates, &agents, OTHER, "/v1/items/x"),
+            None
+        );
+        assert_eq!(limited_by(&cfg, &rates, &builds, API, "/v1/items/x"), None);
+    }
+
+    #[test]
+    fn a_rule_above_a_service_never_allows_even_when_built_by_hand() {
+        let mut cfg = example();
+        cfg.rules.push(super::super::config::Rule {
+            name: "open".into(),
+            methods: Vec::new(),
+            path: "*".into(),
+            action: Action::Allow,
+        });
+        cfg.vaults[0].rules.push(super::super::config::Rule {
+            name: "open".into(),
+            methods: Vec::new(),
+            path: "*".into(),
+            action: Action::Allow,
+        });
+        let session = open_session(&["example-api"], vec![]);
+        let rates = Rates::default();
+        let (verdict, why) = decide(&cfg, &session, at("GET", "/other", 1_500_000), Some(&rates));
+        assert!(
+            matches!(verdict, Verdict::Deny { ref message, .. } if message == "permission is never"),
+            "{verdict:?}"
+        );
+        assert_eq!((why.step, why.reason), (8, "no_matching_tool"));
+    }
+
+    #[test]
+    fn the_example_global_and_vault_rules_apply() {
+        let cfg = example();
+        let session = open_session(&["example-search"], vec![]);
+        let rates = Rates::default();
+        let search = |method| Query {
+            method,
+            host: "search.example.com",
+            path: "/v1/items",
+            now: 1_500_000,
+            approved: false,
+            standing: false,
+        };
+        let (verdict, why) = decide(&cfg, &session, search("DELETE"), Some(&rates));
+        assert!(matches!(verdict, Verdict::Hold(_)), "{verdict:?}");
+        assert_eq!(why.rule.as_deref(), Some("deletes-need-approval"));
+        assert!(matches!(
+            evaluate(&cfg, &session, search("GET"), &rates),
+            Verdict::Forward(_)
+        ));
+        let rules = rate_rules(&cfg, &session, "GET", "search.example.com", "/v1/items");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            (rules[0].name, rules[0].scope, rules[0].max_requests),
+            ("calls-per-hour", RuleScope::Vault, 1000)
+        );
     }
 
     #[test]

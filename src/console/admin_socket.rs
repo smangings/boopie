@@ -117,8 +117,8 @@ async fn handle(console: Arc<Console>, stream: UnixStream, me: u32) {
         }
     } else {
         console.audit_throttled(
-            &format!("admin\t{uid}"),
             "admin_refused",
+            &format!("admin\t{uid}"),
             json!({"uid": uid}),
         );
         Reply::error(
