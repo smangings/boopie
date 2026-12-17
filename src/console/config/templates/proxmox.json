@@ -1,0 +1,22 @@
+{
+  "scheme": "https",
+  "credential": {
+    "placement": "header",
+    "header": "authorization",
+    "prefix": "PVEAPIToken="
+  },
+  "tools": [
+    {
+      "name": "read",
+      "methods": ["GET"],
+      "path": "/api2/json/*",
+      "permission": "always"
+    },
+    {
+      "name": "write",
+      "methods": ["POST", "PUT", "DELETE"],
+      "path": "/api2/json/*",
+      "permission": "approval"
+    }
+  ]
+}

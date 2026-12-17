@@ -1,0 +1,28 @@
+{
+  "host": "gitlab.com",
+  "scheme": "https",
+  "credential": {
+    "placement": "header",
+    "header": "private-token"
+  },
+  "tools": [
+    {
+      "name": "read",
+      "methods": ["GET", "HEAD"],
+      "path": "/api/v4/*",
+      "permission": "always"
+    },
+    {
+      "name": "write",
+      "methods": ["POST", "PUT", "PATCH", "DELETE"],
+      "path": "/api/v4/*",
+      "permission": "approval"
+    },
+    {
+      "name": "graphql",
+      "methods": ["POST"],
+      "path": "/api/graphql",
+      "permission": "approval"
+    }
+  ]
+}

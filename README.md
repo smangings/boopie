@@ -41,6 +41,7 @@ This repository holds:
 | `crates/aac-broker-server/`, `crates/boopie-console-server/` | Committed `smithy-rs` generated server SDK crates (`Apache-2.0`) |
 | `scripts/regen-server` | Regenerates both crates with Smithy CLI 1.74.1 and refreshes `Cargo.lock` |
 | `examples/trust.json` | A documented trust-model example for `boopie`. The host and token name are fake. |
+| `src/console/config/templates/` | Built-in service templates for common APIs (see *Service templates*). No deployment details. |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
@@ -705,7 +706,9 @@ taken from that project. Three differences matter:
 `examples/trust.json` is a complete example with a fake host.
 
 A vault is a box of services. A service is one host, a scheme (`http` or
-`https`), one credential (see *Credentials*), and a permission. Tools narrow
+`https`), one credential (see *Credentials*), and a permission. A service can
+take its host, scheme, credential placement, and tools from a built-in
+template (see *Service templates*). Tools narrow
 that by method and a path glob (`*` matches across slashes). If a service has
 tools and none match, the configured permission is never, unless an allow
 rule matches.
@@ -784,6 +787,54 @@ Nothing is fetched at startup, so a secret that is missing from the store
 shows up on its first request: the proxy answers 502 `credential unavailable`,
 makes no upstream call, and writes a `credential_unavailable` audit line that
 names the session, the service, and the source, not the value.
+
+### Service templates
+
+A service can name a built-in `template` for a common API instead of writing
+out its host, scheme, credential placement, and tools. The trust file still
+names the credential source (`value_file` or `secret`) and the `permission`.
+A template never supplies either.
+
+```json
+{"name": "code", "template": "github", "credential": {"secret": "EXAMPLE_CODE_TOKEN"}, "permission": "approval"}
+{"name": "example-git", "template": "gitlab", "host": "git.example.com", "credential": {"secret": "EXAMPLE_GIT_TOKEN"}, "permission": "approval"}
+```
+
+A field the service sets wins over the template:
+
+| The service sets | Result |
+|---|---|
+| `host`, `scheme` | Used instead of the template's |
+| Any placement field in `credential`: `placement`, `header`, `prefix`, `param`, `template`, or `user` | The whole placement is the service's, and none of it comes from the template. A `prefix` alone is missing its `header` and stops startup |
+| `tools` | Replaces the template's list. `[]` means no tools, so the service `permission` decides every call |
+| `rules` | Applied as usual. Templates have no rules |
+
+The tools decide each call, as any tools do: the service `permission`
+applies only when the list is empty, and a path that no tool matches is never
+(unless an allow rule matches). Each template lets reads and the calls an
+agent makes all the time through (`always`), holds writes for approval, and
+leaves the rest at never. Every template's scheme is `https`.
+
+| `template` | Host | The upstream request gets | Tools |
+|---|---|---|---|
+| `anthropic` | `api.anthropic.com` | `x-api-key: value` | always: `models` (GET, HEAD `/v1/models*`), `messages` (POST `/v1/messages`), `count-tokens` (POST `/v1/messages/count_tokens`). approval: `batches` (GET, POST, DELETE `/v1/messages/batches*`) |
+| `github` | `api.github.com` | `authorization: Bearer value` | always: `read` (GET, HEAD `*`). approval: `write` (POST, PUT, PATCH, DELETE `*`), which includes GraphQL queries |
+| `gitlab` | `gitlab.com` | `private-token: value` | always: `read` (GET, HEAD `/api/v4/*`). approval: `write` (POST, PUT, PATCH, DELETE `/api/v4/*`), `graphql` (POST `/api/graphql`) |
+| `home-assistant` | None: set `host` | `authorization: Bearer value`, a long-lived access token | always: `read` (GET `/api/*`). approval: `write` (POST, DELETE `/api/*`) |
+| `openai` | `api.openai.com` | `authorization: Bearer value` | always: `models` (GET, HEAD `/v1/models*`), `responses` (POST `/v1/responses`), `chat` (POST `/v1/chat/completions`), `embeddings` (POST `/v1/embeddings`) |
+| `proxmox` | None: set `host` | `authorization: PVEAPIToken=value`, where the value is `<user>@<realm>!<token id>=<secret>` | always: `read` (GET `/api2/json/*`). approval: `write` (POST, PUT, DELETE `/api2/json/*`) |
+| `telegram` | `api.telegram.org` | `path_template` `/bot{value}` | always: `read` (GET, POST `/get*`). approval: `send` (POST `/send*`) |
+
+A self-hosted API often listens on its own port: put the port in `host`
+(`app.example.com:8443`). Set `"scheme": "http"` only for a service that is
+reached over plain HTTP.
+
+A `template` that is not one of these names stops startup. The error lists
+the known names and does not repeat the value. The templates are JSON files
+in `src/console/config/templates/`, built into the binary. Each one is shaped
+like a service in the trust file, without `name`, `permission`, `rules`, or a
+credential source. The agent routes and `boopie services` do not say whether
+a service came from a template.
 
 ### Proxy
 

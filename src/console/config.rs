@@ -5,7 +5,10 @@
 //! service are the stricter overlay: block, approval, allow, and a per-vault
 //! rate limit. Nothing here is a credential value: each service names a file
 //! in the credentials directory or a secret in the secret store, and says
-//! where on the request the value goes.
+//! where on the request the value goes. A service may name a built-in
+//! template (see `templates`) for the host, placement, and tools it leaves out.
+
+mod templates;
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -265,12 +268,17 @@ struct RawVault {
 #[serde(deny_unknown_fields)]
 struct RawService {
     name: String,
-    host: String,
-    scheme: String,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    scheme: Option<String>,
     credential: RawCredential,
     permission: Permission,
+    /// `None` takes the template's tools; `[]` means no tools.
     #[serde(default)]
-    tools: Vec<RawTool>,
+    tools: Option<Vec<RawTool>>,
     #[serde(default)]
     rules: Vec<RawRule>,
 }
@@ -370,23 +378,36 @@ impl RawVault {
 }
 
 impl RawService {
-    fn into_service(self, label: &str) -> Result<Service, String> {
+    fn into_service(mut self, label: &str) -> Result<Service, String> {
         if !valid_name(&self.name) {
             return Err(format!(
                 "{label}.name: must be 1-64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
             ));
         }
-        let scheme = self.scheme.to_ascii_lowercase();
+        templates::apply(&mut self, label)?;
+        let from_template = if self.template.is_some() {
+            "; the template has no default host"
+        } else {
+            ""
+        };
+        let raw_host = self
+            .host
+            .ok_or_else(|| format!("{label}.host: required{from_template}"))?;
+        let scheme = self
+            .scheme
+            .ok_or_else(|| format!("{label}.scheme: required"))?
+            .to_ascii_lowercase();
         if scheme != "http" && scheme != "https" {
             return Err(format!("{label}.scheme: must be http or https"));
         }
-        let host = canonical_host(&self.host).map_err(|e| format!("{label}.host: {e}"))?;
+        let host = canonical_host(&raw_host).map_err(|e| format!("{label}.host: {e}"))?;
         let credential = self
             .credential
             .into_credential(&format!("{label}.credential"))?;
+        let raw_tools = self.tools.unwrap_or_default();
         let mut tool_names = HashSet::new();
-        let mut tools = Vec::with_capacity(self.tools.len());
-        for (i, tool) in self.tools.into_iter().enumerate() {
+        let mut tools = Vec::with_capacity(raw_tools.len());
+        for (i, tool) in raw_tools.into_iter().enumerate() {
             let tlabel = format!("{label}.tools[{i}]");
             if !tool_names.insert(tool.name.clone()) {
                 return Err(format!("{tlabel}: tool name {} is used twice", tool.name));
@@ -415,6 +436,16 @@ impl RawService {
 }
 
 impl RawCredential {
+    /// True when any field that says where the value goes is set.
+    fn has_placement(&self) -> bool {
+        self.placement.is_some()
+            || self.header.is_some()
+            || self.prefix.is_some()
+            || self.param.is_some()
+            || self.template.is_some()
+            || self.user.is_some()
+    }
+
     fn into_credential(self, label: &str) -> Result<Credential, String> {
         let source = match (self.value_file, self.secret) {
             (Some(file), None) => {
@@ -744,6 +775,25 @@ mod tests {
                 }
             )
         );
+        let git = vault
+            .services
+            .iter()
+            .find(|s| s.name == "example-git")
+            .expect("templated service");
+        assert_eq!(git.host, "git.example.com", "the service's host wins");
+        assert_eq!(git.scheme, "https");
+        assert_eq!(
+            git.credential,
+            Credential {
+                source: Source::SecretStore("EXAMPLE_GIT_TOKEN".into()),
+                placement: Placement::Header {
+                    name: "private-token".into(),
+                    prefix: String::new(),
+                },
+            }
+        );
+        let tools: Vec<_> = git.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tools, ["read", "write", "graphql"]);
         assert!(cfg.uses_secret_store());
     }
 

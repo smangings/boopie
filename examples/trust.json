@@ -89,6 +89,15 @@
             "value_file": "example-reports.password"
           },
           "permission": "approval"
+        },
+        {
+          "name": "example-git",
+          "template": "gitlab",
+          "host": "git.example.com",
+          "credential": {
+            "secret": "EXAMPLE_GIT_TOKEN"
+          },
+          "permission": "approval"
         }
       ]
     }

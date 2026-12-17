@@ -1,0 +1,22 @@
+{
+  "host": "api.telegram.org",
+  "scheme": "https",
+  "credential": {
+    "placement": "path_template",
+    "template": "/bot{value}"
+  },
+  "tools": [
+    {
+      "name": "read",
+      "methods": ["GET", "POST"],
+      "path": "/get*",
+      "permission": "always"
+    },
+    {
+      "name": "send",
+      "methods": ["POST"],
+      "path": "/send*",
+      "permission": "approval"
+    }
+  ]
+}
