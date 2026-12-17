@@ -1,0 +1,20 @@
+[advisories]
+# Vulnerabilities are errors by default. Every exception needs a reason and
+# a tracking issue; review it before changing the dependency or toolchain.
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3 requires nightly for the affected AVX-512 backend; builds use stable Rust. Remove on upgrade: https://github.com/smangings/boopie/issues/28" },
+]
+
+[bans]
+multiple-versions = "warn"
+# The advisory ignore is global. Do not extend it to other affected versions.
+deny = [
+    { crate = "curve25519-dalek <4.1.3" },
+    { crate = "curve25519-dalek >4.1.3, <5.1.0" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
