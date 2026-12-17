@@ -45,6 +45,8 @@ use crate::agent_api::{
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 40;
+// Limit concurrent decoded views independently of the listener's socket cap.
+static SCRUB_SLOTS: Semaphore = Semaphore::const_new(8);
 const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 /// Origin-form `/r/<service-host>/<path>`: a service call from a client
@@ -525,18 +527,7 @@ async fn forward(
         path,
         status: status.as_u16(),
     };
-    if encoded(response.headers()) {
-        console.note_response_refused(note, "content_encoding");
-        return write_text_ref(
-            sock,
-            502,
-            "upstream response is compressed, so boopie cannot check it",
-            None,
-            Decision::UpstreamError,
-        )
-        .await;
-    }
-    let mut out_headers = Vec::new();
+    let mut out_headers = zeroize::Zeroizing::new(Vec::new());
     for (name, value) in response.headers() {
         let name = name.as_str();
         if !forward_response_header(name) {
@@ -568,7 +559,7 @@ async fn forward(
             .await;
         }
     }
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
@@ -591,25 +582,60 @@ async fn forward(
             }
         }
     }
-    let mut found = scrub::Redactions::default();
-    let mut scrubbed_headers = Vec::new();
-    for (name, value) in &mut out_headers {
-        if let Some(clean) = scrubber.scrub(value.as_bytes(), &mut found) {
-            let mut old = std::mem::replace(value, String::from_utf8_lossy(&clean).into_owned());
-            old.zeroize();
-            scrubbed_headers.push(name.clone());
+    // HEAD and 304 can describe an encoded representation without sending it.
+    if !bytes.is_empty() && encoded(response.headers()) {
+        console.note_response_refused(note, "content_encoding");
+        return write_text_ref(
+            sock,
+            502,
+            "upstream response is compressed, so boopie cannot check it",
+            None,
+            Decision::UpstreamError,
+        )
+        .await;
+    }
+    drop(response);
+    let permit = SCRUB_SLOTS
+        .acquire()
+        .await
+        .expect("scrub slots never close");
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut found = scrub::Redactions::default();
+        let mut scrubbed_headers = Vec::new();
+        let mut dropped_headers = 0;
+        out_headers.retain_mut(|(name, value)| {
+            // Never forward or record a name containing a match. Dropping
+            // the field also removes its value, so count the drop once.
+            if scrubber.drop_header(name, &mut found) {
+                name.zeroize();
+                value.zeroize();
+                dropped_headers += 1;
+                return false;
+            }
+            if let Some(clean) = scrubber.scrub(value.as_bytes(), &mut found) {
+                value.zeroize();
+                *value = String::from_utf8(clean).expect("ASCII response header");
+                scrubbed_headers.push(name.clone());
+            }
+            true
+        });
+        if let Some(clean) = scrubber.scrub(&bytes, &mut found) {
+            bytes.zeroize();
+            *bytes = clean;
+            // A digest of the upstream body does not match the copy sent on.
+            out_headers.retain(|(name, _)| !body_digest(name));
         }
-    }
-    if let Some(clean) = scrubber.scrub(&bytes, &mut found) {
-        std::mem::replace(&mut bytes, clean).zeroize();
-        // A digest of the upstream body does not match the copy sent on.
-        out_headers.retain(|(name, _)| !body_digest(name));
-    }
+        (out_headers, bytes, found, scrubbed_headers, dropped_headers)
+    })
+    .await;
+    let Ok((mut out_headers, bytes, found, scrubbed_headers, dropped_headers)) = result else {
+        return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError).await;
+    };
     if found.total() > 0 {
-        console.note_scrubbed(note, &found, &scrubbed_headers);
+        console.note_scrubbed(note, &found, &scrubbed_headers, dropped_headers);
         out_headers.push((REDACTED_HEADER.to_string(), found.total().to_string()));
     }
-    drop(scrubber);
     let reason = status.canonical_reason().unwrap_or("OK");
     write_response(sock, status.as_u16(), reason, &out_headers, &bytes).await
 }
@@ -1482,7 +1508,37 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         );
         seen.lock().expect("seen").push(body.clone());
         if target.contains("/gzip") {
-            let resp = "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 4\r\nconnection: close\r\n\r\nzzzz";
+            let (status, length, data) = match target {
+                "/gzip-empty" => ("200 OK", 0, ""),
+                "/gzip-204" => ("204 No Content", 0, ""),
+                "/gzip-304" => ("304 Not Modified", 4, ""),
+                _ if request_line.starts_with("HEAD ") => ("200 OK", 4, ""),
+                _ => ("200 OK", 4, "zzzz"),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-encoding: gzip\r\nx-echo-key: {key}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{data}"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target.starts_with("/field-") {
+            let (name, value) = match target {
+                "/field-both" => (key.to_uppercase(), key.clone()),
+                "/field-encoded" => (key.replacen('s', "%73", 1), "ok".into()),
+                "/field-token" => (synthetic_github_token(), key.clone()),
+                _ => (key.clone(), "ok".into()),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nx-{name}: {value}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target == "/partial" {
+            let path = key.replacen('s', "%73", 1);
+            let body = key.replacen('s', r"\u0073", 1).replacen('o', "&#111;", 1);
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nlocation: /{path}/end\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
             return sock.write_all(resp.as_bytes()).await;
         }
         if target.contains("/leak") {
@@ -2217,6 +2273,19 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         raw(run.proxy, &request_to(run, service, method, target, extra)).await
     }
 
+    fn reverse_request(
+        run: &Placements,
+        service: &str,
+        method: &str,
+        target: &str,
+        extra: &str,
+    ) -> String {
+        format!(
+            "{method} /r/127.0.0.1:{}{target} HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+            run.ports[service], run.token
+        )
+    }
+
     async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
         for _ in 0..100 {
             if let Some(approval) = console
@@ -2379,6 +2448,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let run = placements().await;
         for (service, target) in [
             ("hdr", "/v1/items"),
+            ("hdr", "/field-token"),
+            ("hdr", "/partial"),
             ("basic", "/v1/report"),
             ("gone", "/v1/items"),
         ] {
@@ -2461,6 +2532,15 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         }
         shown.push(admin_page(&run.console, "/").await);
         shown.push(audit_text(&run));
+        for text in &shown {
+            assert!(
+                !text
+                    .to_ascii_lowercase()
+                    .contains(&synthetic_github_token().to_ascii_lowercase())
+            );
+            assert!(!text.contains("header-value"));
+            assert!(!text.contains(&run.token));
+        }
         for form in value_forms() {
             for text in &shown {
                 assert!(!text.contains(&form), "{form} was shown: {text}");
@@ -2557,6 +2637,89 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             "{audit}"
         );
         assert!(!audit.contains("[redacted]"), "{audit}");
+    }
+
+    #[tokio::test]
+    async fn secret_header_names_never_reach_the_agent_or_the_audit_log() {
+        let run = placements().await;
+        for route in [request_to, reverse_request] {
+            for path in [
+                "/field-name",
+                "/field-both",
+                "/field-encoded",
+                "/field-token",
+            ] {
+                let resp = raw(run.proxy, &route(&run, "hdr", "GET", path, "")).await;
+                assert!(resp.starts_with("HTTP/1.1 200 "));
+                assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("1"));
+                let audit = audit_text(&run);
+                for shown in [resp, audit.to_lowercase()] {
+                    assert!(!shown.contains("header-value"));
+                    assert!(!shown.contains(&synthetic_github_token().to_lowercase()));
+                    assert!(!shown.contains(&run.token));
+                }
+                let row: serde_json::Value = audit
+                    .lines()
+                    .rev()
+                    .map(|line| serde_json::from_str(line).expect("audit JSON"))
+                    .find(|row: &serde_json::Value| row["event"] == "response_scrubbed")
+                    .expect("header drop audited");
+                assert_eq!(row["path"], path);
+                assert_eq!(row["dropped_headers"], 1);
+                assert_eq!(row["headers"], serde_json::json!([]));
+                let kind = if path == "/field-token" {
+                    "github_token"
+                } else {
+                    "value"
+                };
+                assert_eq!(row["redacted"][kind], 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_escapes_are_scrubbed_on_both_routes() {
+        let run = placements().await;
+        for (request, prefix) in [
+            (
+                request_to(&run, "hdr", "GET", "/partial", ""),
+                String::new(),
+            ),
+            (
+                reverse_request(&run, "hdr", "GET", "/partial", ""),
+                format!("/r/127.0.0.1:{}", run.ports["hdr"]),
+            ),
+        ] {
+            let resp = raw(run.proxy, &request).await;
+            assert!(resp.starts_with("HTTP/1.1 400 "));
+            assert_eq!(
+                header_of(&resp, "location"),
+                Some(format!("{prefix}/[redacted]/end"))
+            );
+            assert!(resp.ends_with("\r\n\r\n[redacted]"));
+            assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("2"));
+            assert!(!audit_text(&run).contains("header-value"));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_encoded_responses_keep_the_status_and_scrub_the_headers() {
+        let run = placements().await;
+        for (method, path, status) in [
+            ("HEAD", "/gzip", 200),
+            ("GET", "/gzip-empty", 200),
+            ("GET", "/gzip-204", 204),
+            ("GET", "/gzip-304", 304),
+        ] {
+            let resp = call_to(&run, "hdr", method, path, "").await;
+            assert!(resp.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert_eq!(
+                header_of(&resp, "x-echo-key").as_deref(),
+                Some("[redacted]")
+            );
+            assert!(resp.ends_with("\r\n\r\n"));
+        }
+        assert!(!audit_text(&run).contains("response_refused"));
     }
 
     #[tokio::test]
@@ -3149,11 +3312,21 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     async fn the_reverse_route_shows_no_token_or_value_anywhere() {
         let run = placements().await;
         let send = |service: &str, method: &str, target: &str, extra: &str| {
-            format!(
-                "{method} /r/127.0.0.1:{}{target} HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
-                run.ports[service], run.token
-            )
+            reverse_request(&run, service, method, target, extra)
         };
+        for (service, suffix) in [
+            ("qry", "/leak?api_key=[redacted]"),
+            ("bot", "/bot[redacted]/leak"),
+        ] {
+            let resp = raw(run.proxy, &send(service, "GET", "/leak", "")).await;
+            assert_eq!(
+                header_of(&resp, "location"),
+                Some(format!("/r/127.0.0.1:{}{suffix}", run.ports[service]))
+            );
+            for form in value_forms() {
+                assert!(!resp.contains(&form));
+            }
+        }
 
         let qry = raw(
             run.proxy,

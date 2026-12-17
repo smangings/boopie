@@ -882,14 +882,14 @@ impl Console {
     }
 
     /// The service's response held the injected value or a known token
-    /// format, and the agent got a copy with each match replaced. The line
-    /// counts the matches and names the headers they were in. It holds none
-    /// of the matched text.
+    /// format. Record counts and checked field names only. Fields dropped
+    /// for a match in the name are counted but never named.
     pub(crate) fn note_scrubbed(
         &self,
         response: ResponseNote<'_>,
         found: &scrub::Redactions,
         headers: &[String],
+        dropped_headers: usize,
     ) {
         self.audit(
             "response_scrubbed",
@@ -902,6 +902,7 @@ impl Console {
                 "status": response.status,
                 "redacted": found.counts(),
                 "headers": headers,
+                "dropped_headers": dropped_headers,
             }),
         );
     }

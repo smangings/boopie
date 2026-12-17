@@ -5,20 +5,22 @@
 //! it back (a debug route that returns the request headers, a redirect that
 //! keeps the query, an error page that quotes the URL) must not undo that.
 //! The proxy reads the whole response, at most 1 MiB, before it writes a
-//! byte, so every search here is one linear pass over a bounded buffer: one
-//! `memmem` pass for each encoded form of the value, and one regex pass for
-//! each token format. The `regex` crate runs in time linear in the input.
+//! byte. Search the original and up to three successively decoded views.
+//! Map hits back to the original bytes; never re-encode unrelated text.
 //!
 //! This guards against an echo. A value the upstream changes in any other
 //! way (hashes, splits, reverses, compresses, or returns in pieces) is not
 //! found.
 
+mod decode;
+
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use regex::bytes::Regex;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use regex::bytes::{Regex, RegexBuilder};
 use zeroize::Zeroizing;
 
 use super::config::Placement;
@@ -64,12 +66,24 @@ const PATTERNS: &[(&str, &str)] = &[
     ("pypi_token", r"(?-u)\bpypi-AgE[A-Za-z0-9_-]{50,}"),
 ];
 
-static COMPILED: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    PATTERNS
+// Each alternative has one capture. Its index identifies the audit kind
+// without running the patterns a second time on every hit. HTTP libraries
+// fold header names, so case-sensitive prefixes cannot be used there.
+fn compile(header_name: bool) -> Regex {
+    let pattern = PATTERNS
         .iter()
-        .map(|(name, pattern)| (*name, Regex::new(pattern).expect("built-in pattern")))
-        .collect()
-});
+        .map(|(_, p)| format!("({p})"))
+        .collect::<Vec<_>>()
+        .join("|");
+    RegexBuilder::new(&pattern)
+        .unicode(false)
+        .case_insensitive(header_name)
+        .build()
+        .expect("built-in patterns")
+}
+
+static TOKENS: LazyLock<Regex> = LazyLock::new(|| compile(false));
+static NAME_TOKENS: LazyLock<Regex> = LazyLock::new(|| compile(true));
 
 /// The names of the token formats, for the docs and the tests.
 #[cfg(test)]
@@ -82,6 +96,15 @@ pub(crate) fn pattern_names() -> Vec<&'static str> {
 pub(crate) struct Redactions(BTreeMap<&'static str, usize>);
 
 impl Redactions {
+    fn count(&mut self, kind: u8) {
+        let label = if kind == 0 {
+            VALUE
+        } else {
+            PATTERNS[kind as usize - 1].0
+        };
+        *self.0.entry(label).or_default() += 1;
+    }
+
     pub fn total(&self) -> usize {
         self.0.values().sum()
     }
@@ -91,197 +114,243 @@ impl Redactions {
     }
 }
 
-/// The searches for one upstream response.
-pub(crate) struct Scrubber {
-    forms: Vec<Zeroizing<String>>,
-    patterns: bool,
+/// One mark per original byte, allocated only on a hit. Even a dense body
+/// matching in every layer doesn't need a list of all hits or a sort.
+/// Kind zero is the value; other kinds are capture indices in TOKENS.
+#[derive(Clone, Copy, Default)]
+enum Mark {
+    #[default]
+    Clear,
+    Start(u8),
+    Inside(u8),
 }
 
-impl Scrubber {
-    /// `value` is the credential just placed on the request. `patterns`
-    /// adds the token formats; the value is always looked for.
-    pub fn new(placement: &Placement, value: &str, patterns: bool) -> Self {
-        Self {
-            forms: value_forms(placement, value),
-            patterns,
+#[derive(Default)]
+struct Hits {
+    offsets: Vec<decode::Offsets>,
+    marks: Vec<Mark>,
+    len: usize,
+}
+
+impl Hits {
+    fn record(&mut self, mut range: Range<usize>, kind: u8) {
+        for offsets in self.offsets.iter().rev() {
+            range = offsets.source(range.start)..offsets.source(range.end);
+        }
+        if self.marks.is_empty() {
+            self.marks.resize(self.len, Mark::Clear);
+        }
+        // A byte continues a match if *any* match spans the boundary
+        // before it. Adjacent but non-overlapping matches stay separate.
+        for (i, mark) in self.marks[range].iter_mut().enumerate() {
+            let k = match *mark {
+                Mark::Clear => kind,
+                Mark::Start(old) | Mark::Inside(old) => old.min(kind),
+            };
+            *mark = if i == 0 && !matches!(mark, Mark::Inside(_)) {
+                Mark::Start(k)
+            } else {
+                Mark::Inside(k)
+            };
         }
     }
 
-    /// `text` with every match replaced by [`REDACTED`], or `None` when
-    /// nothing matched. Overlapping matches become one replacement, counted
-    /// as the value when any part of it was the value.
-    pub fn scrub(&self, text: &[u8], found: &mut Redactions) -> Option<Vec<u8>> {
-        let mut hits: Vec<(usize, usize, &'static str)> = Vec::new();
-        for form in &self.forms {
-            let needle = form.as_bytes();
-            for start in memchr::memmem::find_iter(text, needle) {
-                hits.push((start, start + needle.len(), VALUE));
-            }
-        }
-        if self.patterns {
-            for (name, regex) in COMPILED.iter() {
-                for m in regex.find_iter(text) {
-                    hits.push((m.start(), m.end(), name));
-                }
-            }
-        }
-        if hits.is_empty() {
+    fn replace(self, text: &[u8], found: &mut Redactions) -> Option<Vec<u8>> {
+        if self.marks.is_empty() {
             return None;
         }
-        hits.sort_unstable_by_key(|&(start, end, kind)| {
-            (start, std::cmp::Reverse(end), kind != VALUE)
-        });
         let mut out = Vec::with_capacity(text.len());
         let mut at = 0;
-        let mut emit = |out: &mut Vec<u8>, (start, end, kind): (usize, usize, &'static str)| {
-            out.extend_from_slice(&text[at..start]);
-            out.extend_from_slice(REDACTED.as_bytes());
-            at = end;
-            *found.0.entry(kind).or_default() += 1;
-        };
-        let mut current = hits[0];
-        for &(start, end, kind) in &hits[1..] {
-            if start < current.1 {
-                current.1 = current.1.max(end);
-                if kind == VALUE {
-                    current.2 = VALUE;
+        while at < text.len() {
+            if let Mark::Start(mut kind) = self.marks[at] {
+                at += 1;
+                while let Some(&Mark::Inside(k)) = self.marks.get(at) {
+                    kind = kind.min(k);
+                    at += 1;
                 }
+                found.count(kind);
+                out.extend_from_slice(REDACTED.as_bytes());
             } else {
-                emit(&mut out, current);
-                current = (start, end, kind);
+                out.push(text[at]);
+                at += 1;
             }
         }
-        emit(&mut out, current);
-        out.extend_from_slice(&text[at..]);
         Some(out)
     }
 }
 
-/// Every way an upstream is likely to write the value back: as sent, URL
-/// encoded, JSON or HTML escaped, and for basic auth, the encoded header.
-fn value_forms(placement: &Placement, value: &str) -> Vec<Zeroizing<String>> {
-    let mut forms: Vec<Zeroizing<String>> = Vec::new();
-    let mut add = |form: Zeroizing<String>| {
-        if form.len() >= MIN_VALUE_LEN && !forms.iter().any(|f| f.as_str() == form.as_str()) {
-            forms.push(form);
-        }
-    };
-    if value.len() >= MIN_VALUE_LEN {
-        add(Zeroizing::new(value.to_owned()));
-        for upper in [true, false] {
-            for keep_colon in [true, false] {
-                add(percent(value, upper, keep_colon, false));
+/// The searches for one upstream response.
+pub(crate) struct Scrubber {
+    folded: Option<Zeroizing<Vec<u8>>>,
+    form_spaces: bool,
+    utf16: Vec<Zeroizing<Vec<u8>>>,
+    base64: Vec<Zeroizing<Vec<u8>>>,
+    patterns: bool,
+}
+
+impl Scrubber {
+    pub fn new(placement: &Placement, value: &str, patterns: bool) -> Self {
+        let mut this = Self {
+            folded: None,
+            form_spaces: value.contains(' '),
+            utf16: vec![],
+            base64: vec![],
+            patterns,
+        };
+        if value.len() >= MIN_VALUE_LEN {
+            let lower = this.fold(value.as_bytes());
+            // Credential values are visible ASCII, one UTF-16 unit per byte.
+            for zero_first in [false, true] {
+                let mut wide = Zeroizing::new(Vec::with_capacity(2 * lower.len()));
+                for &b in lower.iter() {
+                    wide.extend(if zero_first { [0, b] } else { [b, 0] });
+                }
+                this.utf16.push(wide);
             }
-            add(percent(value, upper, true, true));
+            this.folded = Some(lower);
+            for prefix in 0..3 {
+                // Only complete six-bit groups are independent of the bytes
+                // surrounding the value in an arbitrary base64 blob.
+                let mut bytes = Zeroizing::new(Vec::with_capacity(prefix + value.len()));
+                bytes.resize(prefix, 0);
+                bytes.extend_from_slice(value.as_bytes());
+                this.add_base64(&bytes, (prefix * 8).div_ceil(6)..bytes.len() * 8 / 6);
+            }
         }
-        for style in ESCAPES {
-            add(escape(value, *style));
+        if let Placement::Basic { user } = placement {
+            let pair = Zeroizing::new(format!("{user}:{value}"));
+            this.add_base64(pair.as_bytes(), 0..(pair.len() * 8).div_ceil(6));
         }
+        this
     }
-    if let Placement::Basic { user } = placement {
-        let pair = Zeroizing::new(format!("{user}:{value}"));
-        for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-            add(Zeroizing::new(engine.encode(pair.as_bytes())));
-        }
-    }
-    forms
-}
 
-/// `%XX` for every byte but the unreserved ones (and `:` when kept), with
-/// upper or lower case hex. `plus` writes a space as `+`, as a form does.
-fn percent(value: &str, upper: bool, keep_colon: bool, plus: bool) -> Zeroizing<String> {
-    let hex: &[u8; 16] = if upper {
-        b"0123456789ABCDEF"
-    } else {
-        b"0123456789abcdef"
-    };
-    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'.' | b'_' | b'~')
-            || (keep_colon && b == b':')
-        {
-            out.push(char::from(b));
-        } else if plus && b == b' ' {
-            out.push('+');
+    // A form can mix `+` and `%20` in the same value. Fold spaces to
+    // `+` on both sides of the value search, never in the decoded view
+    // used for case-sensitive tokens and base64.
+    fn fold(&self, bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+        let mut lower = Zeroizing::new(bytes.to_ascii_lowercase());
+        if self.form_spaces {
+            for byte in lower.iter_mut() {
+                if *byte == b' ' {
+                    *byte = b'+';
+                }
+            }
+        }
+        lower
+    }
+
+    fn add_base64(&mut self, bytes: &[u8], range: Range<usize>) {
+        for engine in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
+            let encoded = Zeroizing::new(engine.encode(bytes));
+            let needle = &encoded.as_bytes()[range.clone()];
+            if !self.base64.iter().any(|n| n.as_slice() == needle) {
+                self.base64.push(Zeroizing::new(needle.to_vec()));
+            }
+        }
+    }
+
+    pub fn drop_header(&self, name: &str, found: &mut Redactions) -> bool {
+        let hits = self.search(name.as_bytes(), true);
+        // Count a dropped field once, preferring the injected value.
+        let kind = hits
+            .marks
+            .iter()
+            .filter_map(|mark| match mark {
+                Mark::Clear => None,
+                Mark::Start(k) | Mark::Inside(k) => Some(*k),
+            })
+            .min();
+        if let Some(k) = kind {
+            found.count(k);
+        }
+        kind.is_some()
+    }
+
+    pub fn scrub(&self, text: &[u8], found: &mut Redactions) -> Option<Vec<u8>> {
+        self.search(text, false).replace(text, found)
+    }
+
+    fn search(&self, text: &[u8], name: bool) -> Hits {
+        let mut hits = Hits {
+            len: text.len(),
+            ..Hits::default()
+        };
+        self.scan(text, name, &mut hits);
+        let mut view = text;
+        let mut decoded;
+        for _ in 0..3 {
+            let Some((next, offsets)) = decode::layer(view) else {
+                break;
+            };
+            hits.offsets.push(offsets);
+            decoded = next;
+            view = &decoded;
+            self.scan(view, name, &mut hits);
+        }
+        hits.offsets.clear();
+        hits
+    }
+
+    fn scan(&self, text: &[u8], name: bool, hits: &mut Hits) {
+        let lower = self.fold(text);
+        let wide = if hits.offsets.is_empty() {
+            self.utf16.as_slice()
         } else {
-            out.push('%');
-            out.push(char::from(hex[usize::from(b >> 4)]));
-            out.push(char::from(hex[usize::from(b & 0x0f)]));
+            &[]
+        };
+        for needle in self.folded.iter().chain(wide) {
+            for at in memchr::memmem::find_iter(&lower, needle.as_slice()) {
+                hits.record(at..at + needle.len(), 0);
+            }
+        }
+        for needle in &self.base64 {
+            if name {
+                base64_runs(&lower, &Zeroizing::new(needle.to_ascii_lowercase()), hits);
+            } else {
+                base64_runs(text, needle, hits);
+            }
+        }
+        // The token opt-out permits a service to issue tokens, not to
+        // write them into the audit log through a header name.
+        if name || self.patterns {
+            let regex = if name { &NAME_TOKENS } else { &TOKENS };
+            for captures in regex.captures_iter(text) {
+                let (kind, m) = captures
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(i, m)| m.map(|m| (i, m)))
+                    .expect("one format per alternative");
+                hits.record(m.range(), kind as u8);
+            }
         }
     }
-    out
 }
 
-type Escape = fn(u8) -> Option<&'static str>;
-
-/// JSON as common encoders write it, then HTML as common templates do.
-const ESCAPES: &[Escape] = &[
-    |b| match b {
-        b'"' => Some("\\\""),
-        b'\\' => Some("\\\\"),
-        _ => None,
-    },
-    |b| match b {
-        b'"' => Some("\\\""),
-        b'\\' => Some("\\\\"),
-        b'/' => Some("\\/"),
-        _ => None,
-    },
-    |b| match b {
-        b'"' => Some("\\\""),
-        b'\\' => Some("\\\\"),
-        b'<' => Some("\\u003c"),
-        b'>' => Some("\\u003e"),
-        b'&' => Some("\\u0026"),
-        _ => None,
-    },
-    |b| match b {
-        b'"' => Some("\\u0022"),
-        b'\\' => Some("\\\\"),
-        b'<' => Some("\\u003C"),
-        b'>' => Some("\\u003E"),
-        b'&' => Some("\\u0026"),
-        b'\'' => Some("\\u0027"),
-        b'+' => Some("\\u002B"),
-        b'`' => Some("\\u0060"),
-        _ => None,
-    },
-    |b| match b {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
-        b'"' => Some("&quot;"),
-        b'\'' => Some("&#39;"),
-        _ => None,
-    },
-    |b| match b {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
-        b'"' => Some("&#34;"),
-        b'\'' => Some("&#39;"),
-        _ => None,
-    },
-    |b| match b {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
-        b'"' => Some("&quot;"),
-        b'\'' => Some("&#x27;"),
-        _ => None,
-    },
-];
-
-fn escape(value: &str, style: Escape) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(value.len() * 6));
-    for b in value.bytes() {
-        match style(b) {
-            Some(text) => out.push_str(text),
-            None => out.push(char::from(b)),
+/// Hide the edge characters that contain only a few bits of the value.
+/// Skip the whole run after a hit: rescanning it for every occurrence in
+/// a repetitive blob would make the expansion quadratic.
+fn base64_runs(text: &[u8], needle: &[u8], hits: &mut Hits) {
+    let digit = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_');
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut cursor = 0;
+    while let Some(relative) = finder.find(&text[cursor..]) {
+        let mut start = cursor + relative;
+        let mut end = start + needle.len();
+        while start > cursor && digit(text[start - 1]) {
+            start -= 1;
         }
+        while end < text.len() && digit(text[end]) {
+            end += 1;
+        }
+        for _ in 0..2 {
+            if text.get(end) == Some(&b'=') {
+                end += 1;
+            }
+        }
+        hits.record(start..end, 0);
+        cursor = end;
     }
-    out
 }
 
 #[cfg(test)]
@@ -360,8 +429,11 @@ mod tests {
             assert_eq!(found.counts().get(VALUE), Some(&1), "{form}");
         }
         let spaced = Scrubber::new(&header(), "two words here", false);
-        let (out, _) = scrub(&spaced, "q=two+words+here&x=two%20words%20here");
-        assert_eq!(out, "q=[redacted]&x=[redacted]");
+        let (out, _) = scrub(
+            &spaced,
+            "q=two+words+here&x=two%20words%20here&y=two+words%20here",
+        );
+        assert_eq!(out, "q=[redacted]&x=[redacted]&y=[redacted]");
     }
 
     #[test]
@@ -446,10 +518,74 @@ mod tests {
         assert_eq!(found.total(), 0);
     }
 
-    /// Bodies built to make a naive search slow finish fast: the work is
-    /// linear in the 1 MiB the proxy reads.
     #[test]
-    fn a_hostile_body_of_the_largest_size_is_linear() {
+    fn escaped_values_map_to_exact_original_ranges() {
+        let s = Scrubber::new(&header(), "abcdefgh1234", false);
+        for echo in [
+            "%61bcdefgh1234",
+            r"\u0061bcdefgh1234",
+            r"%61b\u0063d&#101;f\x67h123&#x34;",
+            "%2561bcdefgh1234",
+            "%252561bcdefgh1234",
+            "ABCDEFGH1234",
+        ] {
+            let (out, found) = scrub(&s, &format!("%41{echo}&quot;{echo}%42"));
+            assert_eq!(out, "%41[redacted]&quot;[redacted]%42");
+            assert_eq!(found.total(), 2);
+        }
+        let mixed = Scrubber::new(&header(), "a/b:c+d&e", false);
+        assert_eq!(scrub(&mixed, r"a%2fb%3Ac\x2bd&amp;e").0, REDACTED);
+        let unchanged = r"%25252561bcdefgh1234 &#x110; %QQ \u12 &amp; \/ %20";
+        assert_eq!(scrub(&s, unchanged).0, unchanged);
+    }
+
+    #[test]
+    fn wide_values_and_entire_base64_runs_are_removed() {
+        let value = "a>?Bcdefgh1234";
+        let s = Scrubber::new(&header(), value, false);
+        for bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+            let wide = value.encode_utf16().flat_map(bytes).collect::<Vec<_>>();
+            let mut found = Redactions::default();
+            assert_eq!(
+                s.scrub(&wide, &mut found).expect("UTF-16 match"),
+                REDACTED.as_bytes()
+            );
+        }
+        for n in 0..3 {
+            for engine in [
+                base64::engine::general_purpose::STANDARD,
+                base64::engine::general_purpose::URL_SAFE,
+            ] {
+                let blob = engine.encode(format!("{}{value}suffix", "x".repeat(n)));
+                assert_eq!(
+                    scrub(&s, &format!("before:{blob},after")).0,
+                    "before:[redacted],after"
+                );
+                assert!(s.drop_header(
+                    &blob.trim_end_matches('=').to_ascii_lowercase(),
+                    &mut Redactions::default()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_tokens_and_case_folded_names_are_checked() {
+        let s = Scrubber::new(&header(), "unrelated-value", true);
+        let token = format!("ghp%5F{}", "Ab3x".repeat(9));
+        let (out, counts) = scrub(&s, &format!("<{token}>"));
+        assert_eq!(out, "<[redacted]>");
+        assert_eq!(counts.counts()["github_token"], 1);
+        let key = format!("x-aiza{}", "a".repeat(35));
+        assert!(s.drop_header(&key, &mut Redactions::default()));
+        assert_eq!(scrub(&s, &key).0, key);
+        let off = Scrubber::new(&header(), "unrelated-value", false);
+        assert!(off.drop_header(&key, &mut Redactions::default()));
+        assert_eq!(scrub(&off, &token).0, token);
+    }
+
+    #[test]
+    fn bounded_work_on_hostile_bodies_of_the_largest_size() {
         const MIB: usize = 1024 * 1024;
         let value = format!("{}b", "a".repeat(4095));
         let scrubber = Scrubber::new(&Placement::Basic { user: "a".into() }, &value, true);
@@ -459,12 +595,25 @@ mod tests {
             b"-----BEGIN PRIVATE KEY-----".repeat(MIB / 27),
             b"eyJaaaaaaaaa.".repeat(MIB / 13),
             b"%41".repeat(MIB / 3),
+            br"\u0041".repeat(MIB / 6),
+            b"&#65;".repeat(MIB / 5),
+            b"%2541".repeat(MIB / 5),
         ];
         let start = Instant::now();
         for body in &bodies {
             let mut found = Redactions::default();
             let _ = scrubber.scrub(body, &mut found);
         }
+        let dense = Scrubber::new(&header(), "aaaaaaaaa", true);
+        let mut found = Redactions::default();
+        let many = b"%61aaaaaaaa".repeat(MIB / 11);
+        let _ = dense.scrub(&many, &mut found);
+        assert_eq!(found.total(), MIB / 11);
+        let blob = b"YWFh".repeat(MIB / 4);
+        assert_eq!(
+            dense.scrub(&blob, &mut found).expect("base64 match"),
+            REDACTED.as_bytes()
+        );
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "took {:?}",
@@ -474,6 +623,7 @@ mod tests {
 
     #[test]
     fn every_pattern_compiles() {
-        assert_eq!(COMPILED.len(), PATTERNS.len());
+        assert_eq!(TOKENS.captures_len(), PATTERNS.len() + 1);
+        assert_eq!(NAME_TOKENS.captures_len(), PATTERNS.len() + 1);
     }
 }
