@@ -55,15 +55,17 @@ fn verify_directory_and_collector_export() {
                 .expect("stdin");
             let mut input = child.stdin.take().expect("pipe");
             input.write_all(&raw).expect("export");
+            input.write_all(b"private-marker\n").expect("unvouched");
             if broken {
-                input.write_all(b"private-marker\n").expect("corrupt");
+                input.write_all(&raw).expect("corrupt");
             }
             drop(input);
             let result = child.wait_with_output().expect("finish");
             assert_eq!(result.status.code(), Some(i32::from(broken)));
             assert!(!String::from_utf8_lossy(&result.stderr).contains("private-marker"));
             if !broken {
-                assert!(summary.ends_with(&String::from_utf8(result.stdout).expect("head")));
+                assert!(String::from_utf8_lossy(&result.stderr).contains("unvouched tail"));
+                assert!(String::from_utf8_lossy(&result.stdout).contains("unvouched_tail 1"));
             }
         }
     }

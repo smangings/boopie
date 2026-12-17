@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 
-use super::chain::{self, Entry, Head, Record};
+use super::chain::{Head, Link, Raw, Record, Step};
 use super::{AuditFile, KEEP, MAX_LINE, digest, log_name, regular};
 use crate::safe_file::{self, ReadFile};
 
@@ -145,11 +145,19 @@ struct Batch {
     lines: Vec<Line>,
     last: Option<Position>,
     gap: Option<(u64, u64)>,
+    broken: Option<Break>,
+}
+
+#[derive(PartialEq)]
+struct Break {
+    after: u64,
+    why: &'static str,
+    skipped: Vec<String>,
 }
 
 enum ReadResult {
     Batch(Batch),
-    Reset,
+    Reset(&'static str),
 }
 
 fn read_batch(
@@ -188,10 +196,14 @@ fn read_batch(
     {
         return Ok(ReadResult::Batch(Batch::default()));
     }
-    let mut pending = cursor;
     let mut batch = Batch::default();
     let mut bytes = 0;
-    let mut buf = Vec::new();
+    let mut raw = Raw::default();
+    let mut link = Link::anchored(cursor.cloned());
+    let mut pending = cursor.filter(|h| h.seq != 0);
+    let mut first = None;
+    let mut mismatch = false;
+    let mut checking_hint = hint.is_some();
     for (id, file) in files {
         let mut file = file?;
         let mut offset = hint.filter(|p| p.generation == id).map_or(0, |p| p.offset);
@@ -203,7 +215,7 @@ fn read_batch(
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::new(file.take(end.saturating_sub(offset)));
         loop {
-            let n = chain::next(&mut reader, &mut buf)?;
+            let n = raw.read(&mut reader)?;
             if n == 0 {
                 break;
             }
@@ -211,44 +223,98 @@ fn read_batch(
                 generation: id,
                 offset,
             };
-            offset += n as u64;
-            let Entry::Chained(record) = chain::parse(&buf) else {
-                continue;
-            };
+            offset += n;
             if let Some(h) = pending {
-                if record.seq < h.seq {
-                    continue;
+                let found = raw.head();
+                if checking_hint
+                    && (hint.is_none_or(|p| p.generation != id) || found.as_ref() != Some(h))
+                {
+                    return read_batch(log, cursor, None, limit);
                 }
-                if record.seq == h.seq {
-                    if digest(&buf) != h.hash {
-                        return Ok(ReadResult::Reset);
+                checking_hint = false;
+                if let Some(found) = found {
+                    if found == *h {
+                        pending = None;
+                        continue;
                     }
-                    pending = None;
-                    continue;
+                    mismatch |= found.seq == h.seq;
+                    first.get_or_insert((pos, found.seq));
                 }
-                // Cursor itself may just have rotated out.
-                if record.seq > h.seq + 1 {
-                    batch.gap = Some((h.seq + 1, record.seq - 1));
-                } else if record.prev != h.hash {
-                    return Ok(ReadResult::Reset);
-                }
-                pending = None;
+                continue;
             }
-            bytes += buf.len();
+            // The initial cursor (sequence zero) is synthetic, so there
+            // is no cursor record to find if the very first send was down.
+            if id == generation - i64::from(KEEP)
+                && pos.offset == 0
+                && cursor.is_some_and(|h| h.seq == 0)
+                && let Some(found) = raw.head()
+                && found.seq > 1
+            {
+                batch.gap = Some((1, found.seq - 1));
+                link = Link::default();
+            }
+            let record = match link.feed(&raw) {
+                Step::Record(record) => record,
+                Step::Prefix => continue,
+                Step::Hold if batch.lines.is_empty() => continue,
+                Step::Hold => return Ok(ReadResult::Batch(batch)),
+                Step::Break(why, record) => {
+                    if !batch.lines.is_empty() {
+                        return Ok(ReadResult::Batch(batch));
+                    }
+                    batch.broken.get_or_insert_with(|| Break {
+                        after: link.head.as_ref().map_or(0, |h| h.seq),
+                        why,
+                        skipped: link.held.clone(),
+                    });
+                    let Some(record) = record else { continue };
+                    record
+                }
+            };
+            bytes += raw.bytes.len();
             if bytes > MAX_LINE {
                 return Ok(ReadResult::Batch(batch));
             }
-            let raw = String::from_utf8(std::mem::take(&mut buf))
+            let raw = String::from_utf8(std::mem::take(&mut raw.bytes))
                 .map_err(|_| io::ErrorKind::InvalidData)?;
             batch.lines.push(Line { raw, record });
             batch.last = Some(pos);
-            if batch.lines.len() == limit {
+            if batch.lines.len() == limit || batch.broken.is_some() {
                 return Ok(ReadResult::Batch(batch));
             }
         }
     }
-    if pending.is_some_and(|h| h.seq != 0) {
-        return Ok(ReadResult::Reset);
+    if let Some(h) = pending {
+        if hint.is_some() {
+            return read_batch(log, cursor, None, limit);
+        }
+        if mismatch {
+            return Ok(ReadResult::Reset("hash mismatch"));
+        }
+        // Only the retention boundary can explain a missing cursor. Never
+        // classify a jump *after* finding the cursor as rotation loss.
+        if let Some((pos, seq)) = first
+            && pos.generation == generation - i64::from(KEEP)
+            && seq > h.seq
+        {
+            let ReadResult::Batch(mut replay) = read_batch(log, None, None, limit)? else {
+                unreachable!()
+            };
+            if let Some(line) = replay.lines.first() {
+                let next = &line.record;
+                if next.seq > h.seq.saturating_add(1) {
+                    replay.gap = Some((h.seq + 1, next.seq - 1));
+                } else if next.prev != h.hash {
+                    replay.broken = Some(Break {
+                        after: h.seq,
+                        why: "prev mismatch",
+                        skipped: vec![],
+                    });
+                }
+            }
+            return Ok(ReadResult::Batch(replay));
+        }
+        return Ok(ReadResult::Reset("missing"));
     }
     Ok(ReadResult::Batch(batch))
 }
@@ -260,6 +326,7 @@ struct Worker {
     checkpoint: Arc<Checkpoint>,
     cursor: Option<Head>,
     hint: Option<Position>,
+    reported: Option<Break>,
     limit: usize,
 }
 
@@ -287,7 +354,10 @@ impl Worker {
             ReadFile::Skip(_) => return Err("audit: unsafe cursor file".into()),
         };
         if cursor.is_none() {
-            log.write("sink_cursor_reset", json!({"sink":sink.kind()}))?;
+            log.write(
+                "sink_cursor_reset",
+                json!({"sink":sink.kind(), "cursor_seq":null, "why":"missing"}),
+            )?;
         }
         Ok(Self {
             sink,
@@ -296,17 +366,18 @@ impl Worker {
             checkpoint,
             cursor,
             hint: None,
+            reported: None,
             limit: BATCH,
         })
     }
 
-    fn event(&self, event: &str, mut fields: serde_json::Value) {
+    fn event(&self, event: &str, mut fields: serde_json::Value) -> Result<(), SinkError> {
         fields["sink"] = self.sink.kind().into();
-        if let Some(log) = self.log.upgrade()
-            && log.write(event, fields).is_err()
-        {
-            eprintln!("audit: cannot record {event}");
-        }
+        self.log
+            .upgrade()
+            .ok_or(SinkError::Queue)?
+            .write(event, fields)
+            .map_err(|_| SinkError::Queue)
     }
 
     async fn step(&mut self) -> Result<Option<u64>, SinkError> {
@@ -318,22 +389,36 @@ impl Worker {
             .map_err(|_| SinkError::Queue)?;
         let batch = match result {
             ReadResult::Batch(batch) => batch,
-            ReadResult::Reset => {
+            ReadResult::Reset(why) => {
+                self.event(
+                    "sink_cursor_reset",
+                    json!({"why":why,"cursor_seq":self.cursor.as_ref().map(|h| h.seq)}),
+                )?;
                 self.cursor = None;
                 self.hint = None;
-                self.event("sink_cursor_reset", json!({}));
                 return Ok(None);
             }
         };
         if let Some((from, to)) = batch.gap {
             // Keep the batch: writing the gap event itself can rotate away
             // the oldest retained file. Do not persist until send succeeds.
+            self.event("sink_gap", json!({"from":from,"to":to}))?;
             self.cursor = Some(Head {
                 seq: to,
                 hash: batch.lines[0].record.prev.clone(),
             });
             self.hint = None;
-            self.event("sink_gap", json!({"from":from,"to":to}));
+        }
+        // A break is a barrier, not a permanent stop. Persist the evidence
+        // before sending the breaking record on its own as the next anchor.
+        if let Some(b) = batch.broken
+            && self.reported.as_ref() != Some(&b)
+        {
+            self.event(
+                "sink_break",
+                json!({"after":b.after,"why":b.why,"skipped":b.skipped}),
+            )?;
+            self.reported = Some(b);
         }
         let Some(last) = batch.lines.last() else {
             return Ok(None);
@@ -358,6 +443,7 @@ impl Worker {
         .await
         .map_err(|_| SinkError::Queue)??;
         let behind = self.changed.borrow().saturating_sub(head.seq);
+        self.reported = None;
         self.hint = batch.last;
         self.cursor = Some(head);
         Ok(Some(behind))
@@ -370,7 +456,7 @@ impl Worker {
             match self.step().await {
                 Ok(Some(behind)) => {
                     if delay != 0 {
-                        self.event("sink_up", json!({"behind":behind}));
+                        let _ = self.event("sink_up", json!({"behind":behind}));
                     }
                     delay = 0;
                 }
@@ -380,7 +466,7 @@ impl Worker {
                 }
                 Err(error) => {
                     if delay == 0 {
-                        self.event("sink_down", json!({"why":error.to_string()}));
+                        let _ = self.event("sink_down", json!({"why":error.to_string()}));
                     }
                     delay = (delay * 2).clamp(1, 60);
                     tokio::time::sleep(Duration::from_secs(delay)).await;

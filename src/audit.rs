@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use tokio::sync::watch;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::{Duration, Instant};
 
 use crate::util::{rfc3339, unix_now};
@@ -97,8 +97,9 @@ impl AuditFile {
             initial,
             changed: watch::channel(0).0,
         };
-        if let Some(why) = start {
-            audit.write("chain_start", json!({"why": why}))?;
+        if let Some(repair) = start {
+            let (event, fields) = repair.fields(0);
+            audit.write(event, fields)?;
         }
         Ok(audit)
     }

@@ -62,6 +62,21 @@ fn changes_fail_at_the_next_broken_link_without_echoing_content() {
     fails(text.replace("\"seq\":2", "\"seq\":7"), "log:2:");
     fails(text.replace(lines[1], "marker"), "log:2:");
     fails(text.replace(lines[1], "{\"marker\":"), "log:2:");
+    for extra in ["{\"", "marker", r#"{"event":"request","unix":0}"#] {
+        fails(
+            text.replace(lines[1], &format!("{extra}\n{}", lines[1])),
+            "log:2:",
+        );
+    }
+    let mut forged: Value = serde_json::from_str(lines[1]).expect("record");
+    forged["event"] = json!("chain_resume");
+    forged["why"] = json!("torn_tail");
+    forged["failed"] = json!(0);
+    forged["torn"] = json!([digest(b"{\"")]);
+    fails(
+        text.replace(lines[1], &format!("{{\"\n{forged}")),
+        "log:4: seq 3: prev mismatch",
+    );
 }
 
 #[test]
@@ -76,13 +91,36 @@ fn upgrade_torn_tail_and_unlinked() {
     let text = fs::read_to_string(&path).expect("read");
     assert!(text.contains(&digest(legacy)));
     write_private(&path, &text.as_bytes()[..text.len() - 7]);
-    assert!(verify(&dir).is_err());
+    assert!(verify(&dir).expect("warning").contains("unvouched_tail 1"));
     let log = AuditFile::open(&dir).expect("resume");
     log.write("stop", json!({})).expect("write");
     assert!(verify(&dir).expect("intact").contains("legacy 1 torn 1"));
     drop(log);
     write_private(&path, b"garbage");
     let _log = AuditFile::open(&dir).expect("unlinked");
+    assert!(
+        fs::read_to_string(&path)
+            .expect("read")
+            .contains("unlinked")
+    );
+    assert!(verify(&dir).is_err());
+}
+
+#[test]
+fn recovery_commits_to_every_fragment_even_across_rotation() {
+    let dir = temp_dir("torn-rotation");
+    let path = dir.join(AUDIT_FILE);
+    drop(AuditFile::open(&dir).expect("open"));
+    fs::rename(&path, dir.join("audit.log.1")).expect("rotate");
+    fs::write(&path, b"{\"first\nsecond").expect("crash");
+    drop(AuditFile::open(&dir).expect("reopen"));
+    let text = fs::read_to_string(&path).expect("read");
+    assert!(text.contains("torn_tail") && text.contains(&digest(b"second")));
+    assert!(verify(&dir).expect("recovered").contains("torn 2"));
+    fs::write(&path, text.replace("second", "different")).expect("tamper");
+    assert!(verify(&dir).is_err());
+    fs::write(&path, b"fragment\n".repeat(9)).expect("over limit");
+    drop(AuditFile::open(&dir).expect("open unlinked"));
     assert!(
         fs::read_to_string(&path)
             .expect("read")

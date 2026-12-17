@@ -1,5 +1,5 @@
 use super::*;
-use crate::audit::AUDIT_FILE;
+use crate::audit::{AUDIT_FILE, chain};
 use crate::testutil::temp_dir;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -103,6 +103,102 @@ async fn split_oversized_batches_without_advancing_on_rejection() {
 }
 
 #[tokio::test]
+async fn breaks_are_a_barrier_before_delivery_and_checkpoint() {
+    for kind in ["corrupt", "delete", "edit", "insert", "oversized"] {
+        let dir = temp_dir("broken");
+        let path = dir.join(AUDIT_FILE);
+        let log = Arc::new(AuditFile::open(&dir).expect("open"));
+        let fake = Arc::new(Fake::default());
+        let mut w = worker(&log, &fake);
+        w.step().await.expect("anchor");
+        for n in 2..=5 {
+            log.write("request", json!({"n":n})).expect("write");
+        }
+        let raw = fs::read_to_string(&path).expect("read");
+        let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+        match kind {
+            "delete" => {
+                lines.remove(2);
+            }
+            "edit" => lines[2] = lines[2].replace("request", "altered"),
+            "insert" => lines.insert(2, "{\"".into()),
+            "oversized" => lines[2] = "x".repeat(MAX_LINE + 8),
+            _ => lines[2] = "bad-marker".into(),
+        }
+        drop(w);
+        drop(log);
+        fs::write(&path, format!("{}\n", lines.join("\n"))).expect("tamper");
+        let log = Arc::new(AuditFile::open(&dir).expect("reopen"));
+        let mut w = worker(&log, &fake);
+        let checkpoint = || {
+            serde_json::from_slice::<Head>(
+                &fs::read(dir.join("audit-ship-fake.json")).expect("read"),
+            )
+            .expect("cursor")
+            .seq
+        };
+        let after = if kind == "edit" { 3 } else { 2 };
+        w.step().await.expect("accepted prefix");
+        assert_eq!(checkpoint(), after);
+        assert!(
+            !fs::read_to_string(&path)
+                .expect("read")
+                .contains("sink_break")
+        );
+        fake.fail.store(true, Ordering::SeqCst);
+        assert_eq!(w.step().await, Err(SinkError::Status(503)));
+        let local = fs::read_to_string(&path).expect("read");
+        assert!(local.contains("sink_break") && local.contains(&format!("\"after\":{after}")));
+        assert!(!local.contains("sink_gap"));
+        assert_eq!(checkpoint(), after);
+        fake.fail.store(false, Ordering::SeqCst);
+        for _ in 0..5 {
+            if w.step().await.expect("continue").is_none() {
+                break;
+            }
+        }
+        let received = fake.received.lock().expect("lock").join("\n");
+        assert!(received.contains("\"n\":4") && received.contains("\"n\":5"));
+        assert_eq!(received.matches("sink_break").count(), 1);
+        assert!(!received.contains("bad-marker"));
+        if kind == "corrupt" {
+            assert!(received.contains(&digest(b"bad-marker")));
+        }
+        if kind == "edit" {
+            assert!(received.contains("altered"));
+        }
+        assert_eq!(checkpoint(), 6);
+    }
+}
+
+#[tokio::test]
+async fn lost_hint_is_not_a_lost_cursor_and_recovered_fragments_stay_local() {
+    let dir = temp_dir("torn-ship");
+    let path = dir.join(AUDIT_FILE);
+    let log = Arc::new(AuditFile::open(&dir).expect("open"));
+    let fake = Arc::new(Fake::default());
+    let mut w = worker(&log, &fake);
+    w.step().await.expect("anchor");
+    w.hint.as_mut().expect("hint").offset += 1;
+    log.write("request", json!({})).expect("write");
+    w.step().await.expect("retry scan");
+    drop(log);
+    let mut bytes = fs::read(&path).expect("read");
+    bytes.extend_from_slice(b"bad-marker\xff");
+    fs::write(&path, bytes).expect("crash");
+    let log = Arc::new(AuditFile::open(&dir).expect("recover"));
+    log.write("start", json!({})).expect("start");
+    let mut w = worker(&log, &fake);
+    assert!(w.step().await.expect("send").is_some());
+    let received = fake.received.lock().expect("lock").join("\n");
+    assert!(!received.contains("bad-marker") && !received.contains("sink_"));
+    assert!(received.contains("torn_tail"));
+    let mut check = chain::Check::default();
+    check.read("export", received.as_bytes()).expect("links");
+    assert!(check.finish().expect("summary").contains("torn 1"));
+}
+
+#[tokio::test]
 async fn rotation_gap_and_restore_reset_are_reported() {
     let dir = temp_dir("gap");
     let log = Arc::new(AuditFile::open_with_limit(&dir, 200).expect("open"));
@@ -122,10 +218,16 @@ async fn rotation_gap_and_restore_reset_are_reported() {
     w.checkpoint.save(&bad).expect("save");
     let mut w = worker(&log, &fake);
     w.step().await.expect("reset");
+    let reset = fs::read_to_string(dir.join(AUDIT_FILE)).expect("read");
+    assert!(reset.contains("sink_cursor_reset") && reset.contains("hash mismatch"));
+    assert!(reset.contains(&format!("\"cursor_seq\":{}", bad.seq)));
     assert!(
-        fs::read_to_string(dir.join(AUDIT_FILE))
-            .expect("read")
-            .contains("sink_cursor_reset")
+        !fake
+            .received
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|line| line.contains("sink_break"))
     );
     assert!(w.step().await.expect("resend").is_some());
 }
