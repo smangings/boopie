@@ -1,6 +1,6 @@
 # Login gate in front of the broker's unix socket.
 #
-# The broker has no TCP port. This proxy is the only listener, and it is what
+# The page has no TCP port. This proxy is its only public listener, and it is what
 # turns a logged-in user into X-Approver-Email. Do not add a fixed header of
 # your own: that would approve as that person with no login.
 {

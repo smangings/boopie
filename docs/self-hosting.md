@@ -347,8 +347,11 @@ not generated unless you delete `secrets/identity` and run
 
 The same binary runs under systemd without this image. It can inherit one
 unix socket (`LISTEN_FDS=1`) instead of binding `AAC_BROKER_SOCKET`. The unit
-shape is in the README. Use one packaging on a host. Both still refuse to
-open a TCP port.
+shape is in the README. Use one packaging on a host. Only optional
+[metrics](../README.md#metrics) open a TCP port. For the image, set
+`AAC_BROKER_METRICS_BIND` in Compose and add a private `secrets/metrics_token`
+(or its sealed form). Scrape loopback from the same network namespace;
+do not publish that port.
 
 `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=`
 unit will not start. The state directory has to be a real directory.

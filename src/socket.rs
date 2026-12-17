@@ -1,7 +1,7 @@
 //! The unix socket the approval page is served on.
 //!
 //! A supervisor may pass one already listening (`LISTEN_FDS`). Otherwise the
-//! process binds [`SOCKET_VAR`] itself. It never opens a TCP port: the page
+//! process binds [`SOCKET_VAR`] itself. This listener never uses TCP: the page
 //! stays reachable only by whoever can open this socket.
 
 use std::io::{Read, Write};
