@@ -166,7 +166,7 @@ fn open_listener(inherited: Option<UnixListener>) -> Result<UnixListener, String
     }
     let path = std::env::var(aac_broker::socket::SOCKET_VAR).map_err(|_| {
         format!(
-            "{} is not set and no socket was inherited; the broker never opens a TCP port",
+            "{} is not set and no socket was inherited; the approval page requires a unix socket",
             aac_broker::socket::SOCKET_VAR
         )
     })?;
@@ -229,13 +229,15 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         None => None,
     };
 
+    let metrics =
+        aac_broker::metrics::Endpoint::from_env("AAC_BROKER_METRICS_BIND", &creds).await?;
     let own_fp = identity.identity().fingerprint();
     let psk_names: Vec<String> = psks.iter().map(|p| p.name.clone()).collect();
     let item_label = item.label.clone();
     let start = json!({
         "fingerprint": fp_grouped(&own_fp), "item_id": item.id, "item_label": item.label,
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
-        "origin": origin,
+        "origin": origin, "metrics": metrics.address(),
     });
     let broker = Broker::new(
         Settings::new(origin.clone()),
@@ -260,10 +262,11 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let listener = open_listener(inherited)?;
     broker.audit("start", start)?;
     eprintln!(
-        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}",
+        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}, metrics {:?}",
         env!("CARGO_PKG_VERSION"),
         fp_short(&own_fp),
-        psk_names.join(", ")
+        psk_names.join(", "),
+        metrics.address()
     );
 
     let listener = tokio::net::UnixListener::from_std(listener)
@@ -293,7 +296,9 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("cannot watch SIGTERM ({})", e.kind()))?;
+    let metrics_broker = broker.clone();
     let result = tokio::select! {
+        _ = metrics.serve(move |refused| metrics_broker.render_metrics(refused)) => Err("metrics stopped".to_string()),
         r = &mut web_task => match r {
             Ok(Ok(())) => Err("web server stopped".to_string()),
             Ok(Err(e)) => Err(format!("web server failed ({})", e.kind())),

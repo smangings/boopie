@@ -137,6 +137,95 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn broker_metrics_bind_is_audited_but_bearers_never_reach_logs() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+
+    let state = temp_dir("metrics-state");
+    let creds = temp_dir("metrics-creds");
+    let token = util::random_hex(32);
+    let wrong = util::random_hex(32);
+    let secret = util::random_hex(32);
+    for (name, value) in [
+        ("metrics_token", token.clone()),
+        ("ntfy_token", util::random_hex(32)),
+        (
+            "identity",
+            secrets::encode_identity(&IdentityKeyPair::generate()).to_string(),
+        ),
+        (
+            "psks.json",
+            format!(r#"{{"test":"{}"}}"#, Psk::generate().to_hex()),
+        ),
+        (
+            "items.json",
+            format!(r#"{{"{ITEM}":{{"label":"test item","fields":{{"password":"{secret}"}}}}}}"#),
+        ),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(creds.join(name))
+            .expect("credential")
+            .write_all(value.as_bytes())
+            .expect("write");
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aac-broker"))
+        .env_clear()
+        .env("CREDENTIALS_DIRECTORY", &creds)
+        .env("STATE_DIRECTORY", &state)
+        .env("AAC_BROKER_SOCKET", state.join("web.sock"))
+        .env("AAC_BROKER_ORIGIN", ORIGIN)
+        .env("AAC_BROKER_RELAY_URL", "wss://127.0.0.1:0")
+        .env("AAC_BROKER_NTFY_URL", ORIGIN)
+        .env("AAC_BROKER_NTFY_TOPIC", "approvals")
+        .env("AAC_BROKER_METRICS_BIND", "127.0.0.1:0")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start broker");
+    // Discover the ephemeral port from the start record. Reap the child
+    // before making assertions, including on startup or socket failure.
+    let log = state.join(aac_broker::audit::AUDIT_FILE);
+    let address = (0..500).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        let text = std::fs::read_to_string(&log).ok()?;
+        let start: serde_json::Value = serde_json::from_str(text.lines().next()?).ok()?;
+        start["metrics"].as_str()?.parse::<SocketAddr>().ok()
+    });
+    let scrape = |bearer: &str| -> std::io::Result<String> {
+        let addr = address.ok_or_else(|| std::io::Error::other("no metrics address"))?;
+        let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(
+            sock,
+            "GET /metrics HTTP/1.1\r\nAuthorization: Bearer {bearer}\r\n\r\n"
+        )?;
+        let mut out = String::new();
+        sock.read_to_string(&mut out)?;
+        Ok(out)
+    };
+    let denied = scrape(&wrong);
+    let ok = scrape(&token);
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("reap broker");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let audit = std::fs::read_to_string(log).expect("audit");
+    let denied = denied.expect("denied scrape");
+    let ok = ok.expect("scrape");
+    assert!(denied.starts_with("HTTP/1.1 401 "));
+    assert!(ok.starts_with("HTTP/1.1 200 ") && ok.contains("aac_broker_relay_up 0\n"));
+    assert!(stderr.contains(&address.expect("address").to_string()));
+    for surface in [&*stderr, &audit, &denied, &ok] {
+        for value in [&token, &wrong, &secret] {
+            assert!(!surface.contains(value));
+        }
+    }
+}
+
 struct Setup {
     broker: Arc<Broker>,
     hub: Hub,

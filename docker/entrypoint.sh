@@ -159,6 +159,19 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 				copy_in "$cred/$name" "$name"
 			fi
 		done
+		# A private tmpfs copy must not mask a public metrics token on the mount.
+		if [ -n "${AAC_BROKER_METRICS_BIND:-}" ]; then
+			for name in metrics_token metrics_token.sealed; do
+				if [ -e "$cred/$name" ] || [ -L "$cred/$name" ]; then
+					mode=$(stat -c %a -- "$cred/$name")
+					if [ -L "$cred/$name" ] || [ ! -f "$cred/$name" ] || [ "$((0$mode & 077))" -ne 0 ]; then
+						printf 'aac-broker: %s must be a private regular file\n' "$name" >&2
+						exit 1
+					fi
+					copy_in "$cred/$name" "$name"
+				fi
+			done
+		fi
 		# Optional. Present only when central boopie releases named secrets.
 		for name in identity_psks.json identity_psks.json.sealed bws_token bws_token.sealed; do
 			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then

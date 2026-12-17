@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::broker::Decision;
 use crate::bws::SecretSource;
 use crate::identities::{self, Identity};
+use crate::metrics::Counter;
 use crate::permission::Permission;
 use crate::push::{Notifier, Priority, Push};
 use crate::safe_file::{self, ReadFile};
@@ -92,7 +93,18 @@ struct State {
     now: Option<u64>,
 }
 
+#[derive(Default)]
+pub(crate) struct SecretMetrics {
+    pub held: Counter,
+    pub approved: Counter,
+    pub denied: Counter,
+    pub expired: Counter,
+    pub released: Counter,
+    pub refused: Counter,
+}
+
 pub struct SecretService {
+    pub(crate) metrics: Arc<SecretMetrics>,
     grants: OwnedFd,
     nonce_path: PathBuf,
     identities: Vec<Identity>,
@@ -126,6 +138,7 @@ impl SecretService {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| "secret grants need a running async runtime".to_string())?;
         Ok(Arc::new(Self {
+            metrics: Arc::default(),
             grants,
             nonce_path,
             identities,
@@ -163,6 +176,10 @@ impl SecretService {
         !gate(name, &mut || {})
     }
 
+    pub(crate) fn waiting_count(&self) -> usize {
+        lock(&self.state).waiters.len()
+    }
+
     pub fn handle(
         &self,
         psk_name: &str,
@@ -172,6 +189,7 @@ impl SecretService {
         let parsed = match secret_protocol::decode_query(query) {
             Ok(parsed) => parsed,
             Err(_) => {
+                self.metrics.refused.inc();
                 let _ = reply.send(denied());
                 return Submit::Replied;
             }
@@ -299,10 +317,14 @@ impl SecretService {
     fn finish(&self, outcome: Outcome) -> Submit {
         match outcome {
             Outcome::Deny(reply) => {
+                self.metrics.refused.inc();
                 let _ = reply.send(denied());
                 Submit::Replied
             }
-            Outcome::Parked(id) => Submit::Pending(id),
+            Outcome::Parked(id) => {
+                self.metrics.held.inc();
+                Submit::Pending(id)
+            }
             Outcome::Release {
                 names,
                 identity,
@@ -341,6 +363,7 @@ impl SecretService {
                 && waiter.cmd == grant.command_sha256
                 && waiter.nonce == grant.nonce;
             if !bound {
+                self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = "binding".into();
                 let _ = self.write_grant(&grant);
@@ -348,6 +371,7 @@ impl SecretService {
                 return Decision::Failed;
             }
             if !allow || self.release_denied(&grant.identity) {
+                self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
                 if self.write_grant(&grant).is_err() {
@@ -362,9 +386,11 @@ impl SecretService {
             let names = grant.names.clone();
             let identity = grant.identity.clone();
             if self.write_grant(&grant).is_err() {
+                self.metrics.refused.inc();
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
+            self.metrics.approved.inc();
             Job {
                 names,
                 identity,
@@ -385,14 +411,17 @@ impl SecretService {
     ) {
         let source = Arc::clone(&self.source);
         let slots = Arc::clone(&self.slots);
+        let metrics = self.metrics.clone();
         let gate = Arc::clone(&lock(&self.gate));
         self.runtime.spawn(async move {
             let Ok(_permit) = slots.acquire().await else {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
                 return;
             };
             // Nothing is fetched for an identity that is already deny-listed.
             if !gate(&identity, &mut || {}) {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
                 return;
             }
@@ -401,6 +430,7 @@ impl SecretService {
                 Err(_) => None,
             };
             let Some(credential) = credential else {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
                 return;
             };
@@ -409,14 +439,22 @@ impl SecretService {
             let mut out = Some((reply, credential));
             gate(&identity, &mut || {
                 if let Some((reply, credential)) = out.take() {
-                    let _ = reply.send(CredentialRequestReply {
-                        approved: true,
-                        credential: Some(credential),
-                        credential_id: Some("boopie-secret".into()),
-                    });
+                    if reply
+                        .send(CredentialRequestReply {
+                            approved: true,
+                            credential: Some(credential),
+                            credential_id: Some("boopie-secret".into()),
+                        })
+                        .is_ok()
+                    {
+                        metrics.released.inc();
+                    } else {
+                        metrics.refused.inc();
+                    }
                 }
             });
             if let Some((reply, _)) = out.take() {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
             }
         });
@@ -442,6 +480,7 @@ impl SecretService {
                 if self.write_grant(&grant).is_ok()
                     && let Some(waiter) = st.waiters.remove(&id)
                 {
+                    self.metrics.expired.inc();
                     let _ = waiter.reply.send(denied());
                 }
             } else if matches!(grant.status.as_str(), "used" | "denied" | "expired") {
@@ -1276,6 +1315,54 @@ mod tests {
         let view = w.svc.view(&id).expect("view");
         assert_eq!(view.command_line, "my-tool");
         assert_eq!(view.command_sha256, CMD_A);
+    }
+
+    #[test]
+    fn secret_grant_metrics_only_report_counts() {
+        let w = world();
+        let f = crate::broker::tests::fixture();
+        f.broker.set_secret_service(w.svc.clone());
+        let (submit, rx) = ask(
+            &w,
+            "identity-a",
+            &w.hash_a,
+            &["BAR"],
+            CMD_A,
+            &"32".repeat(16),
+        );
+        let Submit::Pending(id) = submit else {
+            panic!("expected a hold")
+        };
+        assert!(
+            f.broker
+                .render_metrics(0)
+                .contains("aac_broker_secret_grants_pending 1\n")
+        );
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
+        assert!(rx.blocking_recv().expect("reply").approved);
+        // Wait for the release task to return its slot after sending.
+        let _slots =
+            w.rt.block_on(w.svc.slots.acquire_many(FETCH_SLOTS as u32))
+                .expect("slots");
+        let text = f.broker.render_metrics(0);
+        assert!(text.contains("aac_broker_secret_grants_pending 0\n"));
+        for outcome in ["held", "approved", "released"] {
+            assert!(text.contains(&format!(
+                "aac_broker_secret_requests_total{{outcome=\"{outcome}\"}} 1\n"
+            )));
+        }
+        for value in [
+            &id[..],
+            "identity-a",
+            &w.hash_a,
+            "BAR",
+            "value-bar",
+            "my-tool",
+            CMD_A,
+            "approver@example.com",
+        ] {
+            assert!(!text.contains(value));
+        }
     }
 
     #[test]

@@ -25,6 +25,8 @@
 //! and PSK names, so a deny-listed requester can't come back under a new
 //! fingerprint without a new PSK.
 
+mod metrics;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
@@ -252,6 +254,7 @@ impl Inner {
 }
 
 pub struct Broker {
+    metrics: metrics::Metrics,
     settings: Settings,
     item: Item,
     psk_names: Vec<String>,
@@ -396,6 +399,7 @@ impl Broker {
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
         };
         Ok(Arc::new(Self {
+            metrics: metrics::Metrics::new(),
             audit: AuditFile::open(state_dir)?,
             settings,
             item,
@@ -487,6 +491,11 @@ impl Broker {
 
     pub fn set_relay_up(&self, up: bool) {
         if self.relay_up.swap(up, Ordering::SeqCst) != up {
+            if up {
+                self.metrics.up.inc();
+            } else {
+                self.metrics.down.inc();
+            }
             eprintln!("relay {}", if up { "connected" } else { "disconnected" });
             let _ = self.audit(if up { "relay_up" } else { "relay_down" }, json!({}));
         }
@@ -539,8 +548,10 @@ impl Broker {
         let fields =
             json!({"request_id": clean_text(request_id, 128), "fingerprint": fp_grouped(fp)});
         if approved {
+            self.metrics.sent.inc();
             let _ = self.audit("release", fields);
         } else {
+            self.metrics.deny_sent.inc();
             self.audit_refusal(Some(fp), "deny_sent", "deny_sent", fields);
         }
     }
@@ -604,6 +615,7 @@ impl Broker {
             }
         };
         let Some(seen) = seen else {
+            self.metrics.refused("request ID correlation failed");
             let _ = reply.send(deny_reply());
             eprintln!(
                 "request from {} denied: no matching request ID",
@@ -714,6 +726,7 @@ impl Broker {
                             }),
                         );
                         if logged.is_err() {
+                            self.metrics.refused("audit failed");
                             // Not logged, so not served. Dropping the request drops its sender: a deny.
                             return;
                         }
@@ -813,6 +826,7 @@ impl Broker {
     }
 
     fn refuse(&self, seen: &Seen, requester: &str, r: Refusal, reply: Reply, push: bool) {
+        self.metrics.refused(r.why);
         let _ = reply.send(deny_reply());
         eprintln!(
             "request from {requester} ({}) denied: {}",
@@ -883,10 +897,12 @@ impl Broker {
             }),
         );
         if logged.is_err() {
+            self.metrics.refused("audit failed");
             let _ = reply.send(deny_reply());
             return false;
         }
         self.race_point("window:before-send");
+        self.metrics.auto.inc();
         let _ = reply.send(CredentialRequestReply {
             approved: true,
             credential: Some(self.item.credential()),
@@ -983,6 +999,8 @@ impl Broker {
     }
 
     fn after_expiry(&self, req: &Request, via: &str) {
+        self.metrics.expired.inc();
+        self.metrics.wait.observe(req.received_at.elapsed());
         eprintln!("request {} from {} expired", req.id, req.requester);
         let _ = self.audit(
             "expire",
@@ -1052,6 +1070,8 @@ impl Broker {
             return Decision::Failed;
         }
         self.race_point("approve:before-send");
+        self.metrics.approved.inc();
+        self.metrics.wait.observe(req.received_at.elapsed());
         let previous = std::mem::replace(
             &mut *st,
             State::Approved {
@@ -1135,6 +1155,8 @@ impl Broker {
             let _ = reply.send(deny_reply());
         }
         drop(st);
+        self.metrics.denied.inc();
+        self.metrics.wait.observe(req.received_at.elapsed());
         eprintln!("request {} denied on the page", req.id);
         let _ = self.audit(
             "deny",
@@ -1216,6 +1238,8 @@ impl Broker {
                     let _ = reply.send(deny_reply());
                 }
                 drop(st);
+                self.metrics.denied.inc();
+                self.metrics.wait.observe(req.received_at.elapsed());
                 let _ = self.audit(
                     "deny",
                     json!({"id": req.id, "request_id": req.request_id, "requester": req.requester,
@@ -1506,6 +1530,7 @@ impl Broker {
 
     fn on_secret(&self, seen: &Seen, query: CredentialQuery, reply: Reply) {
         if !matches!(seen.replay, ReplayCheck::Fresh) {
+            self.metrics.secret_refused.inc();
             let _ = reply.send(deny_reply());
             return;
         }
@@ -1518,6 +1543,7 @@ impl Broker {
                     inner.close_windows(|k| k.0 == seen.fp)
                 };
                 self.audit_closed(&closed, "broker");
+                self.metrics.secret_refused.inc();
                 let _ = reply.send(deny_reply());
                 return;
             }
@@ -1526,10 +1552,12 @@ impl Broker {
             .denied(&seen.fp, seen.name.as_deref())
             .is_some()
         {
+            self.metrics.secret_refused.inc();
             let _ = reply.send(deny_reply());
             return;
         }
         let Some(svc) = self.secret_service() else {
+            self.metrics.secret_refused.inc();
             let _ = reply.send(deny_reply());
             return;
         };
