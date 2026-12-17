@@ -567,15 +567,23 @@ impl SecretService {
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
+            let destination = match (waiter.original.read.as_ref(), waiter.audit) {
+                (Some(name), Some(audit)) => Destination::Stdout {
+                    name: name.clone(),
+                    nonce: waiter.original.nonce,
+                    grant_id: waiter.original.id,
+                    audit,
+                },
+                (None, None) => Destination::Environment(waiter.original.secrets()),
+                _ => {
+                    self.metrics.refused.inc();
+                    let _ = waiter.reply.send(denied());
+                    return Decision::Failed;
+                }
+            };
             self.metrics.approved.inc();
             Job {
-                destination: match waiter.original.read {
-                    Some(name) => Destination::Stdout {
-                        name,
-                        nonce: waiter.original.nonce,
-                    },
-                    None => Destination::Environment(waiter.original.secrets()),
-                },
+                destination,
                 identity,
                 reply: waiter.reply,
             }
@@ -608,13 +616,14 @@ impl SecretService {
                 let _ = reply.send(denied());
                 return;
             }
-            let credential = match destination {
-                Destination::Stdout { name, nonce } => {
-                    source.fetch(&name).await.ok().and_then(|value| {
-                        secret_protocol::credential_from_read(name, nonce, value).ok()
+            let credential = match &destination {
+                Destination::Stdout { name, nonce, .. } => {
+                    source.fetch(name).await.ok().and_then(|value| {
+                        secret_protocol::credential_from_read(name.clone(), nonce.clone(), value)
+                            .ok()
                     })
                 }
-                Destination::Environment(secrets) => fetch_all(source.as_ref(), &secrets)
+                Destination::Environment(secrets) => fetch_all(source.as_ref(), secrets)
                     .await
                     .ok()
                     .and_then(|values| secret_protocol::credential_from_values(&values).ok()),
@@ -628,7 +637,12 @@ impl SecretService {
             // a deny-list added while the store answered still stops this.
             let mut out = Some((reply, credential));
             gate(&identity, &mut || {
-                if let Some((reply, credential)) = out.take() {
+                // The gate holds the broker lock. Use the original audit handle
+                // directly. Leave the reply for the denial path on any error.
+                if out.is_some()
+                    && destination.authorize_release()
+                    && let Some((reply, credential)) = out.take()
+                {
                     if reply
                         .send(CredentialRequestReply {
                             approved: true,
@@ -775,7 +789,33 @@ enum Outcome {
 
 enum Destination {
     Environment(Vec<Mapping>),
-    Stdout { name: String, nonce: String },
+    Stdout {
+        name: String,
+        nonce: String,
+        grant_id: String,
+        audit: ReadAudit,
+    },
+}
+
+impl Destination {
+    fn authorize_release(&self) -> bool {
+        match self {
+            Self::Environment(_) => true,
+            Self::Stdout {
+                grant_id, audit, ..
+            } => audit
+                .log
+                .write_durable(
+                    "secret_read_release_authorized",
+                    serde_json::json!({
+                        "request_id": audit.request_id,
+                        "grant_id": grant_id,
+                        "destination": "stdout",
+                    }),
+                )
+                .is_ok(),
+        }
+    }
 }
 
 struct Job {
@@ -2043,11 +2083,23 @@ mod tests {
     /// a revoke that lands while the store answers must still stop the release.
     #[test]
     fn a_revoke_while_the_store_answers_blocks_the_release() {
-        revoke_during_fetch(false);
-        revoke_during_fetch(true);
+        interrupt_fetch(false, Interruption::Revoke);
+        interrupt_fetch(true, Interruption::Revoke);
     }
 
-    fn revoke_during_fetch(stdout: bool) {
+    #[test]
+    fn a_read_is_refused_if_release_authorization_cannot_be_appended_or_synced() {
+        interrupt_fetch(true, Interruption::AppendFailure);
+        interrupt_fetch(true, Interruption::SyncFailure);
+    }
+
+    enum Interruption {
+        Revoke,
+        AppendFailure,
+        SyncFailure,
+    }
+
+    fn interrupt_fetch(stdout: bool, interruption: Interruption) {
         let w = world();
         let _enter = w.rt.enter();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2075,9 +2127,9 @@ mod tests {
             query(&w.hash_a, &["FOO"], CMD_A, &"51".repeat(16))
         };
         let mut rx = crate::broker::tests::ask_query(&f.broker, fp, "identity-a", q, "req-slow");
-        if stdout {
-            let id = svc.list_pending().remove(0).id;
-            assert_eq!(svc.approve(&id, "approver"), Decision::Done);
+        let grant = stdout.then(|| svc.list_pending().remove(0).id);
+        if let Some(id) = &grant {
+            assert_eq!(svc.approve(id, "approver"), Decision::Done);
         }
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -2090,14 +2142,30 @@ mod tests {
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert!(
-            f.broker
-                .deny_list_add(&fp, "approver@example.com")
-                .expect("deny")
-        );
+        match interruption {
+            Interruption::Revoke => assert!(f.broker.deny_list_add(&fp, "approver").expect("deny")),
+            Interruption::AppendFailure => f.broker.fail_next_audit(),
+            Interruption::SyncFailure => f.broker.fail_next_audit_sync(),
+        }
         go.store(true, std::sync::atomic::Ordering::SeqCst);
         let reply = rx.blocking_recv().expect("a reply");
-        assert!(!reply.approved, "released after the revoke");
-        assert!(reply.credential.is_none());
+        assert!(!reply.approved);
+        assert!(reply.credential.is_none() && reply.credential_id.is_none());
+        assert_eq!(svc.metrics.released.get(), 0);
+        assert_eq!(svc.metrics.refused.get(), 1);
+        if let Some(id) = grant {
+            assert_ne!(svc.approve(&id, "approver"), Decision::Done);
+        }
+        let log = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit");
+        assert!(!log.contains("value-foo"));
+        // A failed sync may still leave a complete line, unlike a revoke
+        // (which must not attempt authorization) or our partial append.
+        assert_eq!(
+            log.contains("secret_read_release_authorized"),
+            matches!(interruption, Interruption::SyncFailure)
+        );
+        if !matches!(interruption, Interruption::Revoke) {
+            assert_eq!(f.broker.audit_health(), "audit writable: no\n");
+        }
     }
 }

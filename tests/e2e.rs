@@ -567,6 +567,7 @@ mod secret_release {
     struct Store {
         values: HashMap<&'static str, &'static str>,
         calls: Mutex<Vec<String>>,
+        audit_path: std::path::PathBuf,
     }
 
     impl SecretSource for Store {
@@ -577,6 +578,12 @@ mod secret_release {
             Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
         > {
             self.calls.lock().expect("calls").push(name.to_owned());
+            if name == "AUDIT_FAILURE" {
+                // After approval but before returning a valid value: the real
+                // audit writer must refuse a file with multiple links.
+                std::fs::hard_link(&self.audit_path, self.audit_path.with_extension("blocked"))
+                    .expect("block audit appends");
+            }
             let got = self
                 .values
                 .get(name)
@@ -684,6 +691,7 @@ mod secret_release {
                 grant("DEPLOY_KEY", Permission::Approval),
                 grant("OLD_KEY", Permission::Never),
                 grant("UNAVAILABLE", Permission::Approval),
+                grant("AUDIT_FAILURE", Permission::Approval),
             ],
             bundles: vec![Bundle {
                 name: "deploy".into(),
@@ -702,8 +710,10 @@ mod secret_release {
                 ("NPM_TOKEN", NPM_VALUE),
                 ("DEPLOY_KEY", DEPLOY_VALUE),
                 ("OLD_KEY", "e2e-never-released"),
+                ("AUDIT_FAILURE", DEPLOY_VALUE),
             ]),
             calls: Mutex::new(Vec::new()),
+            audit_path: dir.join("audit.log"),
         });
         let svc = SecretService::open(
             &dir,
@@ -752,7 +762,8 @@ mod secret_release {
             [
                 ("NPM_TOKEN", Permission::Always),
                 ("DEPLOY_KEY", Permission::Approval),
-                ("UNAVAILABLE", Permission::Approval)
+                ("UNAVAILABLE", Permission::Approval),
+                ("AUDIT_FAILURE", Permission::Approval)
             ]
         );
         assert_eq!(listing.bundles.len(), 1);
@@ -803,12 +814,14 @@ mod secret_release {
                 assert!(!text.contains(marker), "secret outside stdout");
             }
         };
-        for (name, action) in [
-            ("NPM_TOKEN", "approve"),
-            ("NPM_TOKEN", "deny"),
-            ("NPM_TOKEN", "approve"),
-            ("UNAVAILABLE", "approve"),
-        ] {
+        let reads = [
+            ("NPM_TOKEN", "approve", true),
+            ("NPM_TOKEN", "deny", false),
+            ("NPM_TOKEN", "approve", true),
+            ("UNAVAILABLE", "approve", false),
+            ("AUDIT_FAILURE", "approve", false),
+        ];
+        for (name, action, released) in reads {
             let before = store.calls.lock().expect("calls").len();
             let mut output = Vec::new();
             let read = run::read_secret(Box::new(hub.client()), &pairing, name, &mut output);
@@ -857,7 +870,11 @@ mod secret_release {
                 store.calls.lock().expect("calls").len(),
                 before + usize::from(action == "approve")
             );
-            if action == "approve" && name != "UNAVAILABLE" {
+            if name == "AUDIT_FAILURE" {
+                std::fs::remove_file(store.audit_path.with_extension("blocked"))
+                    .expect("restore audit");
+            }
+            if released {
                 result.expect("approved read");
                 assert_eq!(output, NPM_VALUE.as_bytes());
             } else {
@@ -944,29 +961,40 @@ mod secret_release {
             .iter()
             .filter(|r| r["event"] == "secret_read" && r["outcome"] != "pending")
             .collect();
-        assert_eq!(decisions.len(), 4);
-        for (row, (name, outcome)) in decisions.iter().zip([
-            ("NPM_TOKEN", "approved"),
-            ("NPM_TOKEN", "denied"),
-            ("NPM_TOKEN", "approved"),
-            ("UNAVAILABLE", "approved"),
-        ]) {
-            assert_eq!(row["outcome"], outcome);
+        assert_eq!(decisions.len(), reads.len());
+        for (row, (name, action, released)) in decisions.iter().zip(reads) {
+            assert_eq!(
+                row["outcome"],
+                if action == "approve" {
+                    "approved"
+                } else {
+                    "denied"
+                }
+            );
             assert_eq!(row["by"], EMAIL);
             assert_eq!(row["identity"], "ci");
             assert_eq!(row["secret"], name);
-            let sent = rows.iter().any(|r| {
-                r["event"] == "release"
-                    && r["operation"] == "secret_read"
-                    && r["destination"] == "stdout"
-                    && r["request_id"] == row["request_id"]
-            });
-            assert_eq!(sent, outcome == "approved" && name != "UNAVAILABLE");
+            let events: Vec<_> = rows
+                .iter()
+                .filter(|r| r["request_id"] == row["request_id"] && r["event"] != "deny_sent")
+                .collect();
+            assert_eq!(events.len(), if released { 4 } else { 2 });
+            assert_eq!(events[0]["outcome"], "pending");
+            assert_eq!(events[1], *row);
+            if released {
+                assert_eq!(events[2]["event"], "secret_read_release_authorized");
+                assert_eq!(events[2]["grant_id"], row["grant_id"]);
+                assert_eq!(events[2]["destination"], "stdout");
+                assert_eq!(events[3]["event"], "release");
+                assert_eq!(events[3]["operation"], "secret_read");
+                assert_eq!(events[3]["destination"], "stdout");
+            }
         }
         // Two stdout reads and two environment releases; the listing is neither.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
         assert_eq!(count("secret_list"), 1, "{events:?}");
+        assert_eq!(count("secret_read_release_authorized"), 2, "{events:?}");
         assert_eq!(count("release"), 4, "{events:?}");
     }
 }

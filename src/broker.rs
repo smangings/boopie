@@ -450,6 +450,11 @@ impl Broker {
         self.audit.fail_next_append(5);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_audit_sync(&self) {
+        self.audit.fail_next_sync();
+    }
+
     pub fn relay_up(&self) -> bool {
         self.relay_up.load(Ordering::SeqCst)
     }

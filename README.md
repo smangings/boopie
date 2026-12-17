@@ -685,7 +685,9 @@ Only a grant with `"readable": true` lets the identity request that value
 on stdout with `boopie secret read NAME`. The default is `false`. Both
 `always` and `approval` require fresh approval for each read; `never` still
 denies it. This flag does not change `run`, bundles or the permissions
-shown by `boopie secrets`.
+shown by `boopie secrets`. **Before downgrading**, remove `readable` from
+all grants, even where it is `false`. Older brokers reject the field and
+will not start.
 
 An identity may also have `bundles`: named sets of its granted secrets that
 `boopie run --bundle NAME` asks for under one approval. A member is a secret
@@ -1084,9 +1086,16 @@ the sent credential ID identify a listing; all other approvals log a `release`.
 For stdout reads, `secret_read` records the pending grant and its outcome
 (approved, denied, expired or binding failed), with the identity, secret name
 and decision maker. If the broker cannot audit the request or approval, it
-does not fetch the value. Match `request_id` to the separate `release` or
-`deny_sent` event with `operation: secret_read` and `destination: stdout`.
-Approval alone does not mean the SDK sent a value.
+does not fetch the value. After fetching, the broker rechecks revocation
+and writes `secret_read_release_authorized` with the same `request_id`,
+`grant_id` and `destination: stdout`. It must sync this record to local
+storage before handing the value to the SDK. A write or sync failure denies
+the read and consumes the approval.
+
+Neither approval nor authorization proves delivery: a line can remain even
+if the sync or send failed. Match `request_id` to the separate SDK `release`
+or `deny_sent` event with `operation: secret_read` and `destination: stdout`.
+A `release` confirms an SDK send, not a successful write to client stdout.
 
 Listings (`secret_list`) and refusals (`deny` lines the broker writes without
 anyone deciding, and `deny_sent`) are rate-limited per fingerprint and reason:
