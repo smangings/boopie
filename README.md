@@ -1019,15 +1019,17 @@ Some services take an OAuth access token that lasts an hour or so. For
 those, boopie keeps the refresh token itself and mints an access token when
 a forward needs one, so no key is copied to the agent or by hand. The
 operator brings their own OAuth app: register a client with the provider,
-with `<BOOPIE_ORIGIN>/oauth/callback` as its redirect URI, and list it under
-`oauth_apps` in the trust file. A service then names the app as its
-credential source, with any placement:
+with `<BOOPIE_ORIGIN>/oauth/{name}/callback` as its exact redirect URI
+(one per app). List the app under `oauth_apps` in the trust file and supply
+`seal_key` in `CREDENTIALS_DIRECTORY` (see *Sealed credential files*).
+A service then names the app as its credential source, with any placement:
 
 ```json
 {
   "oauth_apps": [
     {
       "name": "example-mail",
+      "api_hosts": ["mail.example.com"],
       "authorize_url": "https://auth.example.com/oauth2/authorize",
       "token_url": "https://auth.example.com/oauth2/token",
       "client_id": "boopie-example",
@@ -1047,15 +1049,20 @@ credential source, with any placement:
 | Field | |
 |---|---|
 | `name` | 1-64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. Services name the app by it |
-| `authorize_url`, `token_url` | `https://`, or `http://` only to a loopback address. No user, query, or fragment |
+| `api_hosts` | Required list of allowed service hosts, with optional ports, using the same rules as `host`. No wildcards. Use HTTPS for the service and choose only APIs you trust not to echo credentials |
+| `authorize_url`, `token_url` | HTTPS, no user, query or fragment. Only `token_url` allows HTTP to loopback |
+| `issuer` | Optional HTTPS issuer identifier. When set, the callback must include an exactly matching `iss` (RFC 9207), including any trailing slash |
+| `revocation_url` | Optional HTTPS endpoint for revoking refresh tokens (RFC 7009). No user, query or fragment. This endpoint receives the refresh token and the same client authentication as `token_url` |
 | `client_id` | 1-256 visible ASCII characters, no spaces |
 | `client_secret` | Optional. `{"value_file": "<file>"}` in `CREDENTIALS_DIRECTORY`, or `{"secret": "<name>"}` in the secret store, read again for each token request. Without one, the app is a public client and sends `client_id` in the form body |
 | `client_auth` | `basic` (the default): `Authorization: Basic` of the form-encoded id and secret. `post`: both in the form body. Only with a `client_secret` |
 | `scopes` | Optional, up to 32, sent space-separated |
 | `authorize_params` | Optional, up to 16 extra parameters for the consent link, for example to ask for offline access. boopie sets `response_type`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`, and `code_challenge_method` itself, so they are refused here |
 
-A credential naming an app that is not in `oauth_apps` stops startup, as
-does a missing `client_secret` file.
+Startup fails for an unknown app, a service host outside its `api_hosts`,
+a missing `client_secret` file, or any configured app without `seal_key`,
+even a public client. Never put credentials in `authorize_params`: these
+parameters go in the browser link.
 
 **Consent.** The admin page's **OAuth apps** lists each app, the redirect
 URI to register, the services that use the app, and whether it is
@@ -1064,37 +1071,49 @@ for the approver who pressed it. It carries a random `state` bound to that
 approver and app, and a PKCE (`S256`) challenge whose verifier never leaves
 boopie. The page links to the provider instead of redirecting, because the
 page's `form-action 'self'` would block a redirect to another origin. The
-provider sends the browser back to `/oauth/callback`, which is behind the
-same login gate. The gate's session must survive a top-level navigation from
-the provider: a `SameSite=Lax` cookie or basic auth does. The callback
-redeems the state for that approver only and exchanges the code at the
-token endpoint. A provider that sends no refresh token is refused and
-nothing is stored. Some providers issue one only when asked for offline
+provider sends the browser back to `/oauth/{name}/callback`, behind the
+same login gate. Keep callback query strings out of access logs at the gate.
+The gate's session must survive a top-level navigation from the provider:
+a `SameSite=Lax` cookie or basic auth does. The callback checks the app,
+approver and any required issuer before exchanging the code. A provider
+that sends no refresh token is refused and nothing is stored.
+Some providers issue one only when asked for offline
 access, which `authorize_params` is for. **Connect again** replaces the
-stored token. **Disconnect** forgets it. Revoke it at the provider as well.
+stored token. If the provider grants additional scopes, the page warns
+without displaying the unexpected names. Check the grant at the provider.
+
+**Disconnect** forgets both tokens locally first. If `revocation_url` is
+set, boopie also asks the provider to revoke the refresh token. Failure
+does not restore the local connection. Verify revocation at the provider,
+especially if the endpoint was not set or the request failed.
 
 | Route | |
 |---|---|
 | `GET /oauth` | The apps, their state, and their forms |
 | `POST /oauth/{name}/connect` | `csrf`. A page with the consent link |
-| `GET /oauth/callback` | `state`, and `code` or `error`, from the provider. Other parameters are ignored. A `303` to `/oauth` |
+| `GET /oauth/{name}/callback` | `state`, `code` or `error`, and `iss` if supported. Success redirects with `303` to `/oauth`. `HEAD` returns 405 without spending the state |
 | `POST /oauth/{name}/disconnect` | `csrf`. A `303` to `/oauth` |
 
-**Storage.** The refresh token is kept in `oauth.json` in
-`STATE_DIRECTORY`, mode 0600, with the granted scopes, who connected the
-app, and when. It is the one secret the console's state directory holds, so
-treat that directory and its backups like the credentials directory. boopie
-never shows the token and writes it nowhere else. A refresh token the
-provider rotates replaces the stored one. The file also holds a SHA-256 of
-the token URL and client id each token was issued to. When either changes in
-the trust file, that token is dropped at startup rather than sent to a
-client it was not issued to, and so is the token of an app that is no longer
-in the trust file. A damaged file, or one readable by group or others, stops
-startup.
+**Storage.** The console holds an exclusive lock on `console.lock` in
+`STATE_DIRECTORY` for its lifetime. A second console cannot use that state
+directory. Do not remove the lock file while the console runs.
 
-**Access tokens.** An access token is minted on the first forward that
-needs one, after the policy (and any approval) says to send the request, and
-is kept in memory only. It is used until a minute before it expires (or
+`oauth.json` (mode 0600) holds all refresh tokens and connection metadata
+in one authenticated ciphertext. HKDF-SHA256 derives a dedicated key from
+`seal_key`; ChaCha20-Poly1305 uses a fresh random nonce per write and
+authenticates the file name and version. A damaged file, a wrong key, a
+symlink or loose permissions stop startup. Protect backups separately
+from the key: encryption does not prevent restoring an older valid file.
+
+A rotated refresh token replaces the stored one. At startup the console
+drops grants for removed apps and for any changed `issuer`, `token_url` or
+`client_id`. Keep the old key available for this check even if you remove
+all apps. The last disconnect removes the file. Before replacing `seal_key`,
+disconnect the apps, then reconnect with the new key in place.
+
+**Access tokens.** The access token returned at consent is kept in memory
+only. Subsequent tokens are minted on demand, after the policy (and any
+approval) allows a forward. Each is used until a minute before expiry (or
 until half its lifetime, when that is sooner); the next forward refreshes it
 first. A token whose lifetime the provider does not give is kept 5 minutes,
 and none is kept longer than 24 hours. Forwards for one app wait for a
@@ -1114,8 +1133,13 @@ nothing upstream, as for any other credential:
   the OAuth apps page says so, and a high-priority push links to that page.
   Connect again.
 
-An access token the provider revokes early is still sent until it expires.
-Disconnect and connect again to replace it sooner.
+An upstream 401 evicts only the access token used for that call. boopie
+returns the 401 without replaying the request. The next allowed call
+refreshes. A late 401 cannot evict a newer token.
+
+**Notifications.** With a notifier configured, connecting, disconnecting
+and dropping a grant at startup send a high-priority push naming the app
+and approver. Startup drops name the original approver.
 
 **Audit.** Every use of a refresh token is audited: the code exchange that
 issues one, and each refresh. No token, code, verifier, or client secret is
@@ -1124,15 +1148,16 @@ written to the audit log, a push, a page, or an error.
 | Event | When | Fields |
 |---|---|---|
 | `oauth_consent_start` | An approver made a consent link | `app`, `by` |
-| `oauth_connect` | The provider sent the approver back | `app`, `by`, `outcome` (`connected`, `refused`, or `failed`), then `scope` and `replaced` when connected, or `error` |
-| `oauth_refresh` | A refresh token was used | `app`, `outcome` (`ok`, `refused`, or `failed`), then `rotated`, `expires_in`, and `saved` when ok, or `error` |
+| `oauth_connect` | The provider sent the approver back | `app`, `by`, `outcome` (`connected`, `refused`, or `failed`), then `scope` (known names only), `extra_scopes`, `iss_sha256` (fingerprint of the supplied issuer, even if not pinned), and `replaced` when connected, or `error` |
+| `oauth_refresh` | A refresh was attempted | `app`, `session` (ID only), `outcome` (`ok`, `refused`, or `failed`), then `rotated`, `expires_in`, `extra_scopes` (null if no scope returned), and `saved` when ok, or `error` |
 | `oauth_disconnect` | A stored token was dropped | `app`, `by` (empty when boopie dropped it), `reason`, `had_token` |
+| `oauth_revoke` | A remote revocation was attempted | `app`, `by`, `outcome` (`ok` or `failed`) |
 
-`error` is the provider's OAuth error code (`invalid_grant`,
-`access_denied`, and so on), `unknown` for text that does not look like one,
+`error` is a recognized OAuth error code (`invalid_grant`,
+`access_denied`, and so on), `unknown` for any other provider text,
 or one of boopie's own: `no_answer`, `server_error`, `refused`, `not_json`,
 `too_large`, `no_access_token`, `bad_token`, `not_bearer`, `no_code`,
-`no_refresh_token`, `no_client_secret`, `client_secret_unavailable`, or
+`no_refresh_token`, `no_client_secret`, `issuer_mismatch`, `client_secret_unavailable`, or
 `cannot_save`.
 
 ### Proxy
@@ -1401,7 +1426,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
 | `BOOPIE_CONFIG` | Path to the trust JSON |
-| `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json`, `audit.log`, and `oauth.json` (OAuth refresh tokens, see *OAuth apps*) |
+| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700, no symlinks. Holds `console.lock`, `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*) |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
