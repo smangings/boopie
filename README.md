@@ -848,9 +848,11 @@ An origin-form request under `/.boopie/` is answered by the proxy itself. An
 absolute `http://host/...` target is always a service call, so the two do not
 collide. Both routes need the session token in the same header as a proxied
 call. They answer only about the session that token matches. Neither one
-connects to a service, reads a credential file, counts against a rate limit,
-or creates an approval. Neither returns the token, the approver, or a
-service's credential header, prefix, or file name. They write no audit line,
+connects to a service, reads a credential file, fetches from the secret
+store, counts against a rate limit, or creates an approval. Neither returns
+the token, the approver, or anything about a service's credential: its
+source (file or secret name) or its placement (header, prefix, query
+parameter, path template, or basic-auth user). They write no audit line,
 except a refused token, which is a `proxy_deny` line like any other refused
 token.
 

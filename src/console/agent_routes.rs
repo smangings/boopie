@@ -3,7 +3,7 @@
 //! one call (`POST /.boopie/v1/check`).
 //!
 //! Both need the session token and answer only for the session it matches.
-//! Neither dials an upstream, reads a credential file, counts against a rate
+//! Neither dials an upstream, reads a credential, counts against a rate
 //! limit, or creates an approval. A service's credential header, prefix and
 //! file name are not included.
 
@@ -205,18 +205,30 @@ mod tests {
     fn the_service_listing_has_no_credential_fields() {
         let cfg = config::TrustConfig::parse(include_bytes!("../../examples/trust.json"))
             .expect("example");
+        for service in &cfg.vaults[0].services {
+            let info = service_info(&session(false, 2_000), service);
+            let text = serde_json::to_string(&info).expect("encode");
+            for needle in [
+                "example-api.token",
+                "example-reports.password",
+                "EXAMPLE_SEARCH_KEY",
+                "EXAMPLE_BOT_TOKEN",
+                "value_file",
+                "secret",
+                "placement",
+                "param",
+                "api_key",
+                "template",
+                "{value}",
+                "prefix",
+                "header",
+                "authorization",
+            ] {
+                assert!(!text.contains(needle), "{needle} in {text}");
+            }
+        }
         let service = &cfg.vaults[0].services[0];
         let info = service_info(&session(false, 2_000), service);
-        let text = serde_json::to_string(&info).expect("encode");
-        for needle in [
-            "example-api.token",
-            "value_file",
-            "prefix",
-            "header",
-            "authorization",
-        ] {
-            assert!(!text.contains(needle), "{needle} in {text}");
-        }
         assert_eq!(info.tools.len(), 2);
         assert_eq!(
             info.tools[1].methods,
