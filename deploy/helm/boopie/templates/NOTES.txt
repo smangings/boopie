@@ -1,0 +1,17 @@
+{{- $full := include "boopie.fullname" . -}}
+{{- if .Values.broker.enabled }}
+Approval page: {{ .Values.broker.origin }}
+  {{- if not .Values.ingress.enabled }}
+  No ingress. Route that origin, with TLS, to service {{ $full }}-broker port 80.
+  {{- end }}
+  Push links start with that origin, so the approver's phone must reach it.
+{{- end }}
+{{- if .Values.console.enabled }}
+Admin page: {{ .Values.console.origin }}
+  {{- if not .Values.ingress.enabled }}
+  No ingress. Route that origin, with TLS, to service {{ $full }}-console port 80.
+  {{- end }}
+Proxy for agents: http://{{ $full }}-proxy.{{ .Release.Namespace }}.svc:{{ .Values.console.proxy.port }}
+  It is plain TCP. Keep it inside the cluster{{ if not .Values.networkPolicy.enabled }} and set networkPolicy.proxyFrom{{ end }}.
+{{- end }}
+Credentials stay in the Secrets you named. This chart renders none.

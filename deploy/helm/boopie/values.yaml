@@ -1,0 +1,115 @@
+# Values for the boopie chart. Nothing secret goes in this file: every
+# credential is a Secret you create, named here. See README.md beside it.
+
+image:
+  # The release image. Release tags are the version without a leading v.
+  repository: ghcr.io/smangings/boopie
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # sha256:... When set, the image is pulled by digest and tag is ignored.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# The approval broker (aac-broker): one pod, one replica, behind the login gate.
+broker:
+  enabled: true
+  # Required. The page's public origin, exactly as a browser sends it:
+  # https:// plus a lowercase host and optional :port. Push links start with
+  # it, and the ingress host is taken from it.
+  origin: ""
+  ntfy:
+    # Required. https:// only, no trailing slash.
+    url: ""
+    # Required. 1-64 of A-Z a-z 0-9 _ -
+    topic: ""
+  # Optional, wss:// only. Unset uses the default relay.
+  relayUrl: ""
+  # Required. A Secret whose keys are the broker's credential files:
+  # items.json, ntfy_token, identity, psks.json, and optionally
+  # identity_psks.json and bws_token.
+  credentialsSecret: ""
+  # More environment, for example BOOPIE_IDENTITIES_FILE or
+  # BOOPIE_BWS_PROJECT. Never a credential: those are files.
+  extraEnv: []
+  persistence:
+    # Holds the state directory and the audit log. Kept on uninstall.
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  resources: {}
+
+# The management console and injecting proxy (boopie): one pod, one replica.
+console:
+  enabled: false
+  # Required when enabled. The admin page's origin, as for the broker.
+  origin: ""
+  # The trust model (vaults and services) as YAML; it is stored as
+  # trust.json in a ConfigMap. Credentials are file names, not values.
+  trust: {}
+  # Or the name of an existing ConfigMap with a trust.json key.
+  existingTrustConfigMap: ""
+  # A Secret whose keys are the credential files the trust model names
+  # (value_file), plus ntfy_token and bws_token when those are used.
+  # Optional when the trust model names none.
+  credentialsSecret: ""
+  ntfy:
+    # Both, or neither. The token is ntfy_token in credentialsSecret.
+    url: ""
+    topic: ""
+  extraEnv: []
+  proxy:
+    port: 10255
+    # ip:port. Defaults to the pod IP and proxy.port; set it for an IPv6
+    # pod network, for example "[$(POD_IP)]:10255".
+    bind: ""
+  persistence:
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  resources: {}
+
+# The login gate role: it authenticates the approver and sets
+# X-Approver-Email, replacing any copy a client sends. It runs beside each
+# component and is the only thing that reaches its unix socket. The default
+# is Caddy with basic auth, the same as deploy/Caddyfile, behind your
+# ingress's TLS. Replace image, args and config for another implementation.
+loginGate:
+  # caddy:2.11.9
+  image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+  args: ["caddy", "run", "--config", "/etc/login-gate/config", "--adapter", "caddyfile"]
+  port: 8080
+  # Required. A Secret exposed to the gate as environment. The default
+  # config reads AAC_APPROVER_EMAIL and AAC_APPROVER_HASH (a bcrypt hash).
+  envSecret: ""
+  # The gate's configuration file. LOGIN_GATE_SOCKET is the unix socket of
+  # the component it fronts. Empty uses the default below.
+  config: ""
+  resources: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Secret names of TLS certificates for each host. Empty serves no TLS
+  # from the ingress, which a browser approving over the LAN should not use.
+  brokerTlsSecret: ""
+  consoleTlsSecret: ""
+
+# When enabled, only these peers reach the login gate and the proxy. An
+# empty list lets nothing in on that port. Egress is not restricted.
+networkPolicy:
+  enabled: false
+  # For example the ingress controller's namespace.
+  gateFrom: []
+  # For example the pods of the agents that call services through boopie.
+  proxyFrom: []
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+nameOverride: ""
+fullnameOverride: ""

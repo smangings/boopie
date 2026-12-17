@@ -89,6 +89,24 @@ jobs:
       - name: cargo build
         run: cargo build --release --locked
 
+  packaging:
+    # The cargo test job also runs install.sh and the Helm chart: the
+    # runner image has curl, OpenSSL 3, and helm.
+    name: packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: shellcheck install.sh scripts/release-keygen
+
+      - name: helm lint
+        run: helm lint --strict deploy/helm/boopie -f deploy/helm/boopie/ci/test-values.yaml
+
   # Codegen regeneration (HOME-143) belongs here as its own job.
 
   container:

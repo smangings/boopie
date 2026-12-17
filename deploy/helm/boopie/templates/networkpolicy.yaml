@@ -1,0 +1,40 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- range $component := list "broker" "console" }}
+{{- if (index $.Values $component).enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-%s" (include "boopie.fullname" $) $component }}
+  labels:
+    {{- include "boopie.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "boopie.selector" (dict "root" $ "component" $component) | nindent 6 }}
+  policyTypes: ["Ingress"]
+  {{- $proxy := and (eq $component "console") $.Values.networkPolicy.proxyFrom }}
+  {{- if not (or $.Values.networkPolicy.gateFrom $proxy) }}
+  # No peers listed: nothing may connect.
+  ingress: []
+  {{- else }}
+  ingress:
+    {{- with $.Values.networkPolicy.gateFrom }}
+    - ports:
+        - port: http
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- if eq $component "console" }}
+    {{- with $.Values.networkPolicy.proxyFrom }}
+    - ports:
+        - port: proxy
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

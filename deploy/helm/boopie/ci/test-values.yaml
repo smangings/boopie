@@ -1,0 +1,49 @@
+# Every component on, with example values. Used by tests/helm_chart.rs.
+image:
+  digest: sha256:5f0c7a2e3b1d4e8a9c6f0d2b4a8e1c375f0c7a2e3b1d4e8a9c6f0d2b4a8e1c37
+broker:
+  origin: https://aac.example.com
+  ntfy:
+    url: https://ntfy.example.com
+    topic: approvals
+  relayUrl: wss://relay.example.com
+  credentialsSecret: boopie-broker-credentials
+  extraEnv:
+    - name: BOOPIE_BWS_PROJECT
+      value: 5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37
+console:
+  enabled: true
+  origin: https://boopie.example.com
+  credentialsSecret: boopie-console-credentials
+  ntfy:
+    url: https://ntfy.example.com
+    topic: approvals
+  trust:
+    vaults:
+      - name: lab
+        services:
+          - name: example-api
+            host: api.example.com
+            scheme: https
+            permission: approval
+            credential:
+              value_file: example-api.token
+              header: Authorization
+              prefix: "Bearer "
+loginGate:
+  envSecret: boopie-approver
+ingress:
+  enabled: true
+  className: nginx
+  brokerTlsSecret: aac-example-com-tls
+  consoleTlsSecret: boopie-example-com-tls
+networkPolicy:
+  enabled: true
+  gateFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress
+  proxyFrom:
+    - podSelector:
+        matchLabels:
+          boopie.example.com/agent: "true"
