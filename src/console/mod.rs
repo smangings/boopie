@@ -13,6 +13,7 @@ mod placement;
 mod policy;
 mod proxy;
 mod sessions;
+mod url_privacy;
 
 pub use admin::router;
 pub use config::TrustConfig;
@@ -38,6 +39,7 @@ use crate::util::{ct_eq, random_hex, unix_now};
 use config::{Action, Credential, Permission, Source};
 use policy::{Injection, RateDeny, Verdict};
 use sessions::{Grant, Session, SessionStore};
+use url_privacy::redact_url_text;
 
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_SESSION: usize = 4;
@@ -693,11 +695,6 @@ impl Console {
                 let body_sha256 = body_sha256(body);
                 let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
-                let shown = if query.is_empty() {
-                    format!("{method} {host}{path}")
-                } else {
-                    format!("{method} {host}{path}?{query}")
-                };
                 let pending = Pending {
                     id: id.clone(),
                     session_id: session.id.clone(),
@@ -712,20 +709,25 @@ impl Console {
                     deadline: Instant::now() + self.approval_wait,
                     tx,
                 };
-                let push = Push {
-                    title: "boopie: approval needed".into(),
-                    body: format!(
-                        "{} wants {shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
-                        pending.session_label, pending.service
-                    ),
-                    priority: Priority::High,
-                    click: Some(format!("{}/approvals/{id}", self.origin)),
-                };
                 let session_id = session.id.clone();
                 inner.pending.insert(id.clone(), pending);
                 drop(inner);
                 if let Some(notifier) = &self.notifier {
-                    notifier.send(push);
+                    // Keep the full target on the gated approval page, not in the push.
+                    let mut shown = redact_url_text(path);
+                    if !query.is_empty() {
+                        shown.push('?');
+                        shown.push_str(&redact_url_text(query));
+                    }
+                    notifier.send(Push {
+                        title: "boopie: approval needed".into(),
+                        body: format!(
+                            "{} wants {method} {host}{shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
+                            session.label, injection.service
+                        ),
+                        priority: Priority::High,
+                        click: Some(format!("{}/approvals/{id}", self.origin)),
+                    });
                 }
                 self.audit(
                     "approval_request",
@@ -746,11 +748,16 @@ impl Console {
             }
             Verdict::Deny { status, message } => {
                 drop(inner);
-                Start::Stop(self.refusal(&session.id, query, why, deny_stop(status, message)))
+                Start::Stop(self.refusal(
+                    &session.id,
+                    query,
+                    Some(&why),
+                    deny_stop(status, message),
+                ))
             }
             Verdict::RateLimited(limit) => {
                 drop(inner);
-                Start::Stop(self.refusal(&session.id, query, why, rate_stop(limit)))
+                Start::Stop(self.refusal(&session.id, query, Some(&why), rate_stop(limit)))
             }
         }
     }
@@ -764,22 +771,22 @@ impl Console {
         host: &str,
         path: &str,
     ) -> Result<Injection, Stop> {
-        let now = unix_now();
-        let mut inner = lock(&self.inner);
-        let Some(session) = inner.sessions.get(session_id).cloned() else {
-            return Err(Stop {
-                status: 403,
-                message: "session ended".into(),
-                retry_after: None,
-                decision: Decision::Denied,
-            });
-        };
         let query = policy::Query {
             method,
             host,
             path,
-            now,
+            now: unix_now(),
             approved: true,
+        };
+        let mut inner = lock(&self.inner);
+        let Some(session) = inner.sessions.get(session_id).cloned() else {
+            drop(inner);
+            return Err(self.refusal(
+                session_id,
+                query,
+                None,
+                deny_stop(403, "session ended".into()),
+            ));
         };
         let (verdict, why) =
             policy::decide_and_count(&self.config, &session, query, &mut inner.rates);
@@ -801,16 +808,16 @@ impl Console {
                 Ok(injection)
             }
             Verdict::Deny { status, message } => {
-                Err(self.refusal(session_id, query, why, deny_stop(status, message)))
+                Err(self.refusal(session_id, query, Some(&why), deny_stop(status, message)))
             }
             Verdict::RateLimited(limit) => {
-                Err(self.refusal(session_id, query, why, rate_stop(limit)))
+                Err(self.refusal(session_id, query, Some(&why), rate_stop(limit)))
             }
             // An approved call should never be held again. Do not forward if it is.
             Verdict::Hold(_) => Err(self.refusal(
                 session_id,
                 query,
-                why,
+                Some(&why),
                 deny_stop(403, "approval required".into()),
             )),
         }
@@ -867,7 +874,15 @@ impl Console {
         let _ = inner.sessions.purge(now);
     }
 
-    fn audit(&self, event: &str, fields: Value) {
+    fn audit(&self, event: &str, mut fields: Value) {
+        // All console events pass this boundary, including anonymous refusals.
+        if let Some(path) = fields.get("path").and_then(Value::as_str) {
+            let safe = redact_url_text(path);
+            if safe != path {
+                fields["path"] = Value::String(safe);
+                fields["path_redacted"] = Value::Bool(true);
+            }
+        }
         if let Err(e) = self.audit.write(event, fields) {
             eprintln!("boopie audit: {e}");
         }
@@ -877,7 +892,7 @@ impl Console {
         &self,
         session: &str,
         query: policy::Query<'_>,
-        why: policy::Why,
+        why: Option<&policy::Why>,
         stop: Stop,
     ) -> Stop {
         let event = if stop.decision == Decision::RateLimited {
@@ -894,7 +909,9 @@ impl Console {
         });
         // A session belongs to one vault. Only service rules need the service
         // in the key; a global or vault rule spans all services in the session.
-        let key = if let (Some(scope), Some(rule)) = (why.scope, why.rule) {
+        let key = if let Some(why) = why
+            && let (Some(scope), Some(rule)) = (why.scope, &why.rule)
+        {
             fields["rule_scope"] = json!(scope.as_str());
             fields["rule"] = json!(rule);
             let service = if scope == config::RuleScope::Service {
@@ -906,7 +923,13 @@ impl Console {
         } else {
             format!("{session}\t{}", stop.message)
         };
-        self.audit_throttled(event, &key, fields);
+        if query.approved {
+            // Never hide the outcome of a human approval behind a recent denial.
+            fields["approved"] = Value::Bool(true);
+            self.audit(event, fields);
+        } else {
+            self.audit_throttled(event, &key, fields);
+        }
         stop
     }
 

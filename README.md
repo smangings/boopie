@@ -1011,11 +1011,11 @@ only `A-Z a-z 0-9 / - . _ ~` around it, does not end with `/`, and has no
 percent-encodes every other byte, so it cannot add a path segment or a query
 parameter. A value that would still make a `.` or `..` segment is not sent.
 
-Tools and rules match the path the client sent, not the templated one. The
-approval page, the push and the audit log show that same path. The page and
-the push show the client's query, with any client copy of a `query`
-parameter already dropped. The template and the injected value are added only
-to the upstream request.
+Tools and rules match the client's normalized path, not the templated one.
+The approval page and push use that path and the client's query, with any
+client copy of the credential parameter already dropped. The push and audit
+log redact opaque values as described under *Proxy*. The template and the
+injected value are added only to the upstream request.
 
 A value from the secret store is held to the credential file rules: one
 trailing newline is dropped, and the rest must be 1 to 4096 bytes of visible
@@ -1113,18 +1113,37 @@ count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
 when it contains `%2f` or `%5c`. The request is not sent unless the path the
 URL parser will request is the path the policy saw (with a `path_template`,
-the template and the value in front of it). Query strings are forwarded. The
-approval page and the push show the query, the body length, and the SHA-256
-of the body. They never show an injected parameter or path value. The audit
-log does not record the query.
+the template and the value in front of it). Query strings are forwarded.
+
+**Keep secrets out of URLs.** Both proxy forms and `boopie check` refuse a
+URL containing the presented session token before policy evaluation. The
+comparison ignores case and also checks the URL after one pass of decoding
+percent-encoded unreserved characters. A refusal echoes no URL, sends no
+push and makes no upstream request.
+
+- The audit log omits the query. It replaces secret-shaped runs in the path
+  with `[redacted]` and sets `path_redacted: true` if it changed the path.
+- Pushes redact both the path and the query. A run of 32 or more characters
+  from `A-Z a-z 0-9 - _ . ~ + = %` is hidden in full if it mixes letters
+  and digits or contains at least 32 consecutive hex characters. This can
+  also hide UUIDs, commit hashes and entire query parameters.
+- The login-protected approval page shows the full normalized path and
+  remaining client query verbatim: a hidden segment could change what the
+  approver is authorizing. The page and push include the body length and
+  SHA-256 digest, never the injected credential.
+
+These safeguards catch copies of the presented token and reduce accidental
+exposure of other opaque values. They cannot recognize every secret or stop
+an agent deliberately disguising its token or sending it in the body.
 
 A block writes `proxy_deny` and a spent rate limit writes
 `proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
 (`global`, `vault`, or `service`) along with the session ID, method, host,
-path and message. Repeated refusals for the same session and rule write at
-most one line in 60 seconds, across both proxy forms. Denials without a
-matching rule omit the rule fields. A policy preview spends no budget and
-writes no refusal for the simulated call.
+path and message. Repeated refusals on arrival for the same session and rule
+write at most one line in 60 seconds, across both proxy forms. A refusal on
+rechecking policy after human approval always gets a separate line with
+`approved: true`. Denials without a matching rule omit the rule fields. A
+policy preview spends no budget and writes no refusal for the simulated call.
 
 Every refusal or error the proxy writes itself has an `X-Boopie-Decision`
 header that says why. An upstream's copy of that header is dropped, so an
@@ -1134,7 +1153,7 @@ have no decision header.
 
 | Response | `X-Boopie-Decision` | When |
 |---|---|---|
-| 400 | `bad_request` | The request was not accepted as sent: a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
+| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
 | 404 | `not_found` | An unknown path under `/.boopie/` |
 | 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
 | 407 | `unauthenticated` | No token, or a token that does not match a session |
@@ -1319,8 +1338,8 @@ the one-time token, and an approval. `GET /healthz` needs no approver. It says
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high
 priority with a link to its page. The text names the session, method, host,
-path, query, service, body length, and the SHA-256 of the body. It does not
-include the credential.
+redacted path and query, service, body length, and the SHA-256 of the body.
+It does not include the injected credential.
 
 ### Files and environment
 
