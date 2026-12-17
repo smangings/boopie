@@ -7,6 +7,12 @@
 //! and `https://` targets are refused: this is not a TLS intercepting proxy,
 //! and it will not open a tunnel that hides the bytes it cannot see.
 //!
+//! A tool that cannot be pointed at a proxy calls the proxy as if it were
+//! the service instead: origin-form `/r/<service-host>/<path>` with
+//! `Authorization: Bearer <session>`. That is the same call to the policy,
+//! the approval, the push, and the audit log. The token header is not
+//! forwarded, and a redirect is kept on this route or dropped.
+//!
 //! An origin-form request under `/.boopie/` is answered by the proxy
 //! itself (see `agent_routes`). Every refusal or error the proxy writes
 //! itself carries `X-Boopie-Decision`; an upstream copy of that header is
@@ -35,6 +41,9 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 40;
 const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
+/// Origin-form `/r/<service-host>/<path>`: a service call from a client
+/// that is not using a proxy.
+pub(crate) const REVERSE_PREFIX: &str = "/r/";
 
 pub async fn serve(console: Arc<Console>, listener: TcpListener) {
     console.set_proxy_up(true);
@@ -54,7 +63,7 @@ pub async fn serve(console: Arc<Console>, listener: TcpListener) {
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(err) = handle(console, sock).await {
-                        eprintln!("boopie proxy: {}", crate::util::scrub_hex_runs(&err));
+                        eprintln!("{}", log_line(&err));
                     }
                 });
             }
@@ -65,6 +74,12 @@ pub async fn serve(console: Arc<Console>, listener: TcpListener) {
             }
         }
     }
+}
+
+/// What the proxy prints about a failed connection. A run of hex as long
+/// as a session token is cut short, whatever the error says.
+fn log_line(err: &str) -> String {
+    format!("boopie proxy: {}", crate::util::scrub_hex_runs(err))
 }
 
 async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String> {
@@ -92,11 +107,12 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
     let mut buf = head_buf;
     let rest = buf.split_off(head_end);
     let head = std::str::from_utf8(&buf).map_err(|_| "headers are not utf-8".to_string())?;
+    let via = Via::of(head);
     let parsed = match parse_head(head) {
         Ok(parsed) => parsed,
         Err(message) => {
             let (status, decision) = if message == "session token required" {
-                (407, Decision::Unauthenticated)
+                (via.unauthenticated(), Decision::Unauthenticated)
             } else {
                 (400, Decision::BadRequest)
             };
@@ -127,6 +143,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
         }
     };
     let request = Request {
+        via: parsed.via,
         method: parsed.method,
         host,
         path,
@@ -151,7 +168,7 @@ async fn agent_route(
     match (method, path) {
         ("GET", SESSION_ROUTE) => match console.session_report(token, path) {
             Ok(report) => write_json(sock, &report).await,
-            Err(stop) => write_stop(sock, &stop).await,
+            Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
         },
         ("POST", CHECK_ROUTE) => {
             let call = match check_target(body) {
@@ -162,7 +179,7 @@ async fn agent_route(
             };
             match console.check_call(token, path, &call.0, &call.1, &call.2) {
                 Ok(report) => write_json(sock, &report).await,
-                Err(stop) => write_stop(sock, &stop).await,
+                Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
             }
         }
         (_, SESSION_ROUTE | CHECK_ROUTE) => {
@@ -204,8 +221,62 @@ fn proxy_method(method: &str) -> bool {
     )
 }
 
+/// How the client reached the proxy, which decides where it puts the
+/// session token and how a refusal of that token reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// Absolute-form `http://<service-host>/<path>`, or a `/.boopie/`
+    /// route: the client knows it is talking to a proxy, and sends
+    /// `Proxy-Authorization`.
+    Proxy,
+    /// Origin-form `/r/<service-host>/<path>`: the client thinks it is
+    /// talking to the service, and sends `Authorization`.
+    Reverse,
+}
+
+impl Via {
+    /// Read from the request line alone, so a request refused while its
+    /// headers are parsed is still answered the way its client expects.
+    fn of(head: &str) -> Self {
+        let target = head
+            .split("\r\n")
+            .next()
+            .and_then(|line| line.split(' ').nth(1));
+        if target.is_some_and(|target| target.starts_with(REVERSE_PREFIX)) {
+            Self::Reverse
+        } else {
+            Self::Proxy
+        }
+    }
+
+    /// The header that carries `Bearer <session>`.
+    fn bearer_header(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy-authorization",
+            Self::Reverse => "authorization",
+        }
+    }
+
+    /// A client that is not using a proxy gets 401, not 407.
+    fn unauthenticated(self) -> u16 {
+        match self {
+            Self::Proxy => 407,
+            Self::Reverse => 401,
+        }
+    }
+
+    fn status(self, status: u16) -> u16 {
+        if status == 407 {
+            self.unauthenticated()
+        } else {
+            status
+        }
+    }
+}
+
 enum Target {
-    /// `http://<service-host>/<path>`: a call to forward.
+    /// `http://<service-host>/<path>` or `/r/<service-host>/<path>`: a call
+    /// to forward.
     Service {
         host: String,
         path: String,
@@ -216,6 +287,7 @@ enum Target {
 }
 
 struct Head {
+    via: Via,
     method: String,
     target: Target,
     token: String,
@@ -224,6 +296,7 @@ struct Head {
 }
 
 struct Request {
+    via: Via,
     method: String,
     host: String,
     path: String,
@@ -247,6 +320,7 @@ async fn dispatch(
         &request.body,
     );
     let Request {
+        via,
         method,
         host,
         path,
@@ -256,12 +330,13 @@ async fn dispatch(
         token: _,
     } = request;
     match start {
-        Start::Stop(stop) => write_stop(sock, &stop).await,
+        Start::Stop(stop) => write_stop(sock, &stop, via).await,
         Start::Forward(forward_now) => {
             forward(
                 &console,
                 &mut sock,
                 Upstream {
+                    via,
                     session_id: &forward_now.session_id,
                     method: &method,
                     path: &path,
@@ -303,6 +378,7 @@ async fn dispatch(
                         &console,
                         &mut sock,
                         Upstream {
+                            via,
                             session_id: &session_id,
                             method: &method,
                             path: &path,
@@ -314,13 +390,14 @@ async fn dispatch(
                     )
                     .await
                 }
-                Err(stop) => write_stop(sock, &stop).await,
+                Err(stop) => write_stop(sock, &stop, via).await,
             }
         }
     }
 }
 
 struct Upstream<'a> {
+    via: Via,
     session_id: &'a str,
     method: &'a str,
     path: &'a str,
@@ -336,6 +413,7 @@ async fn forward(
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
     let Upstream {
+        via,
         session_id,
         method,
         path,
@@ -440,7 +518,15 @@ async fn forward(
         if !safe_token(value) {
             continue;
         }
-        out_headers.push((name.to_string(), value.to_string()));
+        let value = if via == Via::Reverse && name == "location" {
+            let Some(value) = reverse_location(value, &injection.scheme, &injection.host) else {
+                continue;
+            };
+            value
+        } else {
+            value.to_string()
+        };
+        out_headers.push((name.to_string(), value));
         if out_headers.len() > MAX_HEADERS {
             return write_text_ref(
                 sock,
@@ -477,6 +563,38 @@ async fn forward(
     }
     let reason = status.canonical_reason().unwrap_or("OK");
     write_response(sock, status.as_u16(), reason, &out_headers, &bytes).await
+}
+
+/// Where a redirect from the service sends a `/r/` client: back through
+/// this route. A client that followed an absolute URL would leave the
+/// proxy, and some send their `Authorization` header (the session token)
+/// along. The service's own origin and an absolute path are rewritten
+/// under `/r/<host>`. A relative reference stays on the proxy as it is.
+/// Any other absolute URL is dropped.
+fn reverse_location(value: &str, scheme: &str, host: &str) -> Option<String> {
+    if value.contains('\\') || value.starts_with("//") {
+        return None;
+    }
+    if value.starts_with('/') {
+        return Some(format!("{REVERSE_PREFIX}{host}{value}"));
+    }
+    let origin = format!("{scheme}://{host}");
+    if let Some(head) = value.get(..origin.len())
+        && head.eq_ignore_ascii_case(&origin)
+    {
+        let rest = &value[origin.len()..];
+        return match rest.bytes().next() {
+            None => Some(format!("{REVERSE_PREFIX}{host}/")),
+            Some(b'/') => Some(format!("{REVERSE_PREFIX}{host}{rest}")),
+            Some(b'?' | b'#') => Some(format!("{REVERSE_PREFIX}{host}/{rest}")),
+            Some(_) => None,
+        };
+    }
+    let scheme_end = value.find([':', '/', '?', '#']);
+    if scheme_end.is_some_and(|i| value.as_bytes()[i] == b':') {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 fn parsed_url_has_path(url: &str, path: &str) -> bool {
@@ -571,16 +689,22 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         }
         return Err("method is not accepted");
     }
-    let target = if target.starts_with(ROUTE_PREFIX) {
+    let (target, via) = if target.starts_with(ROUTE_PREFIX) {
         if target.len() > 64 || !target.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("no such proxy route");
         }
-        Target::Proxy {
+        let target = Target::Proxy {
             path: target.to_string(),
-        }
+        };
+        (target, Via::Proxy)
+    } else if let Some(rest) = target.strip_prefix(REVERSE_PREFIX) {
+        let (host, path, query) = parse_reverse(rest)?;
+        (Target::Service { host, path, query }, Via::Reverse)
+    } else if target.starts_with('/') {
+        return Err("send an absolute http:// URL, or /r/<service-host>/<path>");
     } else {
         let (host, path, query) = parse_target(target)?;
-        Target::Service { host, path, query }
+        (Target::Service { host, path, query }, Via::Proxy)
     };
     let mut headers = Vec::new();
     let mut content_length = None;
@@ -625,8 +749,12 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         }
         headers.push((name, value.to_string()));
     }
-    let token = session_token(&headers)?;
+    let token = session_token(&headers, via)?;
+    if via == Via::Reverse {
+        headers.retain(|(name, _)| name != "authorization");
+    }
     Ok(Head {
+        via,
         method: method.to_string(),
         target,
         token,
@@ -635,13 +763,16 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
     })
 }
 
-fn session_token(headers: &[(String, String)]) -> Result<String, &'static str> {
+/// The token from exactly one of the bearer header for `via` and
+/// `X-Boopie-Session`. On `/r/`, `Authorization` is boopie's: a second
+/// header for the service is refused rather than guessed at.
+fn session_token(headers: &[(String, String)], via: Via) -> Result<String, &'static str> {
     let mut bearer = None;
     let mut alt = None;
     for (name, value) in headers {
-        if name == "proxy-authorization" {
+        if name == via.bearer_header() {
             if bearer.is_some() {
-                return Err("one proxy authorization");
+                return Err("one authorization header");
             }
             bearer = Some(value.as_str());
         } else if name == "x-boopie-session" {
@@ -658,7 +789,10 @@ fn session_token(headers: &[(String, String)]) -> Result<String, &'static str> {
                 .strip_prefix("Bearer ")
                 .or_else(|| value.strip_prefix("bearer "))
             else {
-                return Err("proxy authorization must be Bearer");
+                return Err(match via {
+                    Via::Proxy => "proxy authorization must be Bearer",
+                    Via::Reverse => "authorization must be Bearer <session token>",
+                });
             };
             token
         }
@@ -673,6 +807,18 @@ fn session_token(headers: &[(String, String)]) -> Result<String, &'static str> {
         return Err("session token required");
     }
     Ok(token.to_string())
+}
+
+/// `<host>/<path>?<query>`, what follows `/r/`. The host is the first
+/// segment and is checked as an absolute-form authority is. The rest is
+/// checked as an absolute-form path is, so a `.` or `..` segment (encoded
+/// or not), `//`, `%2f`, `%5c`, or a backslash cannot climb out of
+/// `/r/<host>/` to another host.
+fn parse_reverse(rest: &str) -> Result<(String, String, String), &'static str> {
+    if rest.starts_with("http:") || rest.starts_with("https:") {
+        return Err("send /r/<service-host>/<path>, with no scheme");
+    }
+    parse_target(&format!("http://{rest}"))
 }
 
 fn parse_target(target: &str) -> Result<(String, String, String), &'static str> {
@@ -840,10 +986,10 @@ async fn read_body(
     Ok(got)
 }
 
-async fn write_stop(sock: TcpStream, stop: &Stop) -> Result<(), String> {
+async fn write_stop(sock: TcpStream, stop: &Stop, via: Via) -> Result<(), String> {
     write_text(
         sock,
-        stop.status,
+        via.status(stop.status),
         &stop.message,
         stop.retry_after,
         stop.decision,
@@ -891,6 +1037,9 @@ async fn write_text_ref(
     if status == 407 {
         headers.push(("proxy-authenticate".to_string(), "Bearer".to_string()));
     }
+    if status == 401 {
+        headers.push(("www-authenticate".to_string(), "Bearer".to_string()));
+    }
     write_response(sock, status, reason(status), &headers, message.as_bytes()).await
 }
 
@@ -925,6 +1074,7 @@ async fn write_response(
 fn reason(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -1056,8 +1206,25 @@ mod tests {
             || header("x-original-url").is_some()
             || header("x-rewrite-url").is_some();
         let target = request_line.split(' ').nth(1).unwrap_or("");
+        let host = header("host").unwrap_or_default();
+        let location = match target {
+            "/moved" => Some(format!("http://{host}/v1/items?page=2")),
+            "/rel" => Some("/v1/next".to_string()),
+            "/away" => Some("http://evil.example/x".to_string()),
+            _ => None,
+        };
+        if let Some(location) = location {
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        // A session token is 64 hex characters; no credential here is.
+        let hex = text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|run| run.len() >= 64);
         let body = format!(
-            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\ntarget={target}\n"
+            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\n"
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nset-cookie: session=nope\r\nx-boopie-decision: denied\r\nconnection: close\r\n\r\n{body}",
@@ -1758,10 +1925,14 @@ X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /ad
     }
 
     fn decision(resp: &str) -> Option<String> {
+        header_of(resp, DECISION_HEADER)
+    }
+
+    fn header_of(resp: &str, name: &str) -> Option<String> {
         let head = resp.split("\r\n\r\n").next().unwrap_or("");
         head.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case(DECISION_HEADER)
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
                 .then(|| value.trim().to_string())
         })
     }
@@ -2027,5 +2198,360 @@ X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /ad
             "a check reached the upstream"
         );
         assert!(run.console.approvals().is_empty());
+    }
+
+    #[test]
+    fn reverse_targets_stay_inside_their_prefix() {
+        let (host, path, query) = parse_reverse("api.example.com/v1/items?q=1").expect("target");
+        assert_eq!(
+            (host.as_str(), path.as_str(), query.as_str()),
+            ("api.example.com", "/v1/items", "q=1")
+        );
+        let (host, path, _) = parse_reverse("api.example.com:8443").expect("bare host");
+        assert_eq!(
+            (host.as_str(), path.as_str()),
+            ("api.example.com:8443", "/")
+        );
+        let (_, path, _) = parse_reverse("api.example.com/v1/file%2etxt").expect("decoded dot");
+        assert_eq!(path, "/v1/file.txt");
+        for bad in [
+            "",
+            "/api.example.com/v1",
+            "../evil.example/x",
+            "./api.example.com/x",
+            "%2e%2e/evil.example/x",
+            "api.example.com/../evil.example/x",
+            "api.example.com/v1/.%2e/.%2e/evil.example/x",
+            "api.example.com/%2e%2e/evil.example/x",
+            "api.example.com%2fevil.example/x",
+            "api.example.com/%2f/evil.example/x",
+            "api.example.com/%5c/evil.example/x",
+            "api.example.com\\evil.example/x",
+            "api.example.com//evil.example/x",
+            "user@api.example.com/x",
+            "api.example.com@evil.example/x",
+            "API.example.com/x",
+            "http://evil.example/x",
+            "https://evil.example/x",
+            "http:/evil.example/x",
+        ] {
+            assert!(parse_reverse(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn reverse_redirects_stay_on_the_route_or_are_dropped() {
+        for (location, want) in [
+            (
+                "/v2/items?page=2",
+                Some("/r/api.example.com/v2/items?page=2"),
+            ),
+            (
+                "https://api.example.com/v2/items",
+                Some("/r/api.example.com/v2/items"),
+            ),
+            ("HTTPS://API.EXAMPLE.COM/v2", Some("/r/api.example.com/v2")),
+            ("https://api.example.com", Some("/r/api.example.com/")),
+            (
+                "https://api.example.com?page=2",
+                Some("/r/api.example.com/?page=2"),
+            ),
+            ("next?page=2", Some("next?page=2")),
+            ("?page=2", Some("?page=2")),
+            ("http://api.example.com/v2", None),
+            ("https://api.example.com.evil.example/x", None),
+            ("https://api.example.com@evil.example/x", None),
+            ("https://api.example.com:8443/x", None),
+            ("https://evil.example/x", None),
+            ("//evil.example/x", None),
+            ("/\\evil.example/x", None),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(
+                reverse_location(location, "https", "api.example.com").as_deref(),
+                want,
+                "{location}"
+            );
+        }
+    }
+
+    async fn reverse(run: &Running, method: &str, target: &str, extra: &str) -> String {
+        let request = format!(
+            "{method} /r/127.0.0.1:{}{target} HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+            run.port, run.token
+        );
+        raw(run.proxy, &request).await
+    }
+
+    #[tokio::test]
+    async fn the_reverse_route_runs_the_same_policy_as_the_proxy() {
+        let run = running(Duration::from_secs(3)).await;
+        let ok = reverse(&run, "GET", "/v1/items?q=1", "X-From-Agent: keep-me\r\n").await;
+        assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
+        assert!(ok.contains("auth=Bearer file-token\n"), "{ok}");
+        assert!(ok.contains("from=keep-me\n"), "{ok}");
+        assert!(ok.contains("hex=false\n"), "{ok}");
+        assert!(ok.contains("target=/v1/items?q=1\n"), "{ok}");
+        assert_eq!(decision(&ok), None, "{ok}");
+
+        let alt = raw(
+            run.proxy,
+            &format!(
+                "GET /r/127.0.0.1:{}/v1/items HTTP/1.1\r\nHost: proxy.example\r\nX-Boopie-Session: {}\r\nConnection: close\r\n\r\n",
+                run.port, run.token
+            ),
+        )
+        .await;
+        assert!(alt.starts_with("HTTP/1.1 200 "), "{alt}");
+        assert!(alt.contains("hex=false\n"), "{alt}");
+
+        let blocked = reverse(&run, "GET", "/admin/root", "").await;
+        assert!(blocked.starts_with("HTTP/1.1 403 "), "{blocked}");
+        assert!(blocked.contains("blocked by no-admin"), "{blocked}");
+        assert_eq!(decision(&blocked).as_deref(), Some("denied"));
+
+        let first = reverse(&run, "GET", "/slow/a", "").await;
+        assert!(first.starts_with("HTTP/1.1 200 "), "{first}");
+        let limited = reverse(&run, "GET", "/slow/b", "").await;
+        assert!(limited.starts_with("HTTP/1.1 429 "), "{limited}");
+        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+        let shared = call(&run, "GET", "/slow/c", "").await;
+        assert!(
+            shared.starts_with("HTTP/1.1 429 "),
+            "both routes count against one limit: {shared}"
+        );
+
+        let elsewhere = raw(
+            run.proxy,
+            &format!(
+                "GET /r/evil.example/x HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                run.token
+            ),
+        )
+        .await;
+        assert!(elsewhere.starts_with("HTTP/1.1 403 "), "{elsewhere}");
+        assert!(
+            elsewhere.contains("no service for this host"),
+            "{elsewhere}"
+        );
+
+        for climb in [
+            "/../evil.example/x",
+            "/v1/.%2e/.%2e/admin/root",
+            "/%2f/evil.example/x",
+            "//evil.example/x",
+        ] {
+            let resp = reverse(&run, "GET", climb, "").await;
+            assert!(resp.starts_with("HTTP/1.1 400 "), "{climb}: {resp}");
+            assert_eq!(decision(&resp).as_deref(), Some("bad_request"), "{climb}");
+        }
+
+        let proxy = run.proxy;
+        let request = format!(
+            "POST /r/127.0.0.1:{}/v1/items HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            run.port, run.token
+        );
+        let held = tokio::spawn(async move { raw(proxy, &request).await });
+        let approval = waiting_approval(&run.console).await;
+        assert_eq!(approval.service, "up");
+        assert_eq!(approval.host, format!("127.0.0.1:{}", run.port));
+        assert_eq!(approval.path, "/v1/items");
+        run.console
+            .decide_approval(&approval.id, "a@example.com", true)
+            .expect("approve");
+        let resp = held.await.expect("task");
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        assert!(resp.contains("auth=Bearer file-token\n"), "{resp}");
+        assert_eq!(run.hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn the_reverse_route_refuses_a_token_as_a_service_would() {
+        let run = running(Duration::from_secs(3)).await;
+        let send = |auth: String| {
+            format!(
+                "GET /r/127.0.0.1:{}/v1/items HTTP/1.1\r\nHost: proxy.example\r\n{auth}Connection: close\r\n\r\n",
+                run.port
+            )
+        };
+        let none = raw(run.proxy, &send(String::new())).await;
+        assert!(none.starts_with("HTTP/1.1 401 "), "{none}");
+        assert_eq!(decision(&none).as_deref(), Some("unauthenticated"));
+        assert_eq!(
+            header_of(&none, "www-authenticate").as_deref(),
+            Some("Bearer")
+        );
+        assert_eq!(header_of(&none, "proxy-authenticate"), None);
+
+        let wrong = raw(
+            run.proxy,
+            &send(format!("Authorization: Bearer {}\r\n", "0".repeat(64))),
+        )
+        .await;
+        assert!(wrong.starts_with("HTTP/1.1 401 "), "{wrong}");
+        assert!(wrong.ends_with("session refused"), "{wrong}");
+        assert_eq!(decision(&wrong).as_deref(), Some("unauthenticated"));
+
+        let proxy_header = raw(
+            run.proxy,
+            &send(format!("Proxy-Authorization: Bearer {}\r\n", run.token)),
+        )
+        .await;
+        assert!(proxy_header.starts_with("HTTP/1.1 401 "), "{proxy_header}");
+
+        let basic = raw(
+            run.proxy,
+            &send("Authorization: Basic dXNlcjpwYXNz\r\n".into()),
+        )
+        .await;
+        assert!(basic.starts_with("HTTP/1.1 400 "), "{basic}");
+        assert!(!basic.contains("dXNlcjpwYXNz"), "{basic}");
+
+        let both = raw(
+            run.proxy,
+            &send(format!(
+                "Authorization: Bearer {0}\r\nX-Boopie-Session: {0}\r\n",
+                run.token
+            )),
+        )
+        .await;
+        assert!(both.starts_with("HTTP/1.1 400 "), "{both}");
+        assert!(both.contains("one header"), "{both}");
+
+        let origin_form = route(&run, "GET", "/v1/items", Some(&run.token), "").await;
+        assert!(origin_form.starts_with("HTTP/1.1 400 "), "{origin_form}");
+        assert!(
+            origin_form.contains("/r/<service-host>/<path>"),
+            "{origin_form}"
+        );
+
+        for resp in [&none, &wrong, &proxy_header, &basic, &both, &origin_form] {
+            assert!(!resp.contains(&run.token), "{resp}");
+        }
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_on_the_reverse_route_points_back_at_it() {
+        let run = running(Duration::from_secs(3)).await;
+        let here = format!("127.0.0.1:{}", run.port);
+
+        let moved = reverse(&run, "GET", "/moved", "").await;
+        assert!(moved.starts_with("HTTP/1.1 302 "), "{moved}");
+        assert_eq!(
+            header_of(&moved, "location"),
+            Some(format!("/r/{here}/v1/items?page=2"))
+        );
+        let rel = reverse(&run, "GET", "/rel", "").await;
+        assert_eq!(
+            header_of(&rel, "location"),
+            Some(format!("/r/{here}/v1/next"))
+        );
+        let away = reverse(&run, "GET", "/away", "").await;
+        assert!(away.starts_with("HTTP/1.1 302 "), "{away}");
+        assert_eq!(header_of(&away, "location"), None, "{away}");
+
+        let forward = call(&run, "GET", "/moved", "").await;
+        assert_eq!(
+            header_of(&forward, "location"),
+            Some(format!("http://{here}/v1/items?page=2")),
+            "the proxy route is unchanged"
+        );
+        assert_eq!(run.hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn the_reverse_route_shows_no_token_or_value_anywhere() {
+        let run = placements().await;
+        let send = |service: &str, method: &str, target: &str, extra: &str| {
+            format!(
+                "{method} /r/127.0.0.1:{}{target} HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+                run.ports[service], run.token
+            )
+        };
+
+        let qry = raw(
+            run.proxy,
+            &send("qry", "GET", "/v1/search?q=1&api_key=client-copy", ""),
+        )
+        .await;
+        assert!(qry.starts_with("HTTP/1.1 200 "), "{qry}");
+        assert!(
+            qry.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            "{qry}"
+        );
+        assert!(
+            qry.contains("auth=\n"),
+            "the token header went upstream: {qry}"
+        );
+        assert!(qry.contains("hex=false\n"), "{qry}");
+
+        let hdr = raw(run.proxy, &send("hdr", "GET", "/v1/items", "")).await;
+        assert!(hdr.contains(&format!("key={HEADER_VALUE}\n")), "{hdr}");
+        assert!(hdr.contains("auth=\n"), "{hdr}");
+        assert!(hdr.contains("hex=false\n"), "{hdr}");
+
+        let request = send("bot", "POST", "/sendMessage", "Content-Length: 0\r\n");
+        let proxy = run.proxy;
+        let held = tokio::spawn(async move { raw(proxy, &request).await });
+        let approval = waiting_approval(&run.console).await;
+        assert_eq!(approval.path, "/sendMessage");
+        let page = admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
+        let index = admin_page(&run.console, "/").await;
+        run.console
+            .decide_approval(&approval.id, "a@example.com", true)
+            .expect("approve");
+        let bot = held.await.expect("task");
+        assert!(
+            bot.contains(&format!("target=/bot{PATH_VALUE}/sendMessage\n")),
+            "{bot}"
+        );
+        assert!(
+            bot.contains("auth=\n") && bot.contains("hex=false\n"),
+            "{bot}"
+        );
+
+        let refused = [
+            raw(run.proxy, &send("gone", "GET", "/v1/items", "")).await,
+            raw(run.proxy, &send("hdr", "GET", "/../x", "")).await,
+            raw(
+                run.proxy,
+                &send("hdr", "GET", "/v1", &format!("X-Boopie-Session: {}\r\n", run.token)),
+            )
+            .await,
+            raw(
+                run.proxy,
+                &format!(
+                    "GET /r/evil.example/x HTTP/1.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                    run.token
+                ),
+            )
+            .await,
+        ];
+        assert!(
+            refused[0].ends_with("\r\n\r\ncredential unavailable"),
+            "{}",
+            refused[0]
+        );
+
+        let mut shown = vec![page, index, audit_text(&run)];
+        for push in run.push.take() {
+            shown.push(push.title);
+            shown.push(push.body);
+        }
+        shown.push(log_line(&format!("read failed: Bearer {}", run.token)));
+        shown.extend(refused);
+        for text in &shown {
+            assert!(
+                !text.contains(&run.token),
+                "the session token was shown: {text}"
+            );
+            for form in value_forms() {
+                assert!(!text.contains(&form), "{form} was shown: {text}");
+            }
+        }
+        for resp in [&qry, &hdr, &bot] {
+            assert!(!resp.contains(&run.token), "{resp}");
+        }
     }
 }

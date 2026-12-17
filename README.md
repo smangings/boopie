@@ -732,9 +732,10 @@ taken from that project. Three differences matter:
   never still denies. An allow rule can skip the service's own approval, but
   not a grant of approval or never, and not a block or a spent rate limit.
 - **No TLS interception and no tunnel.** The agent sends
-  `http://<service-host>/<path>` to the proxy. `CONNECT` and `https://`
-  targets are refused. boopie dials the scheme configured for that service,
-  which may be `https`.
+  `http://<service-host>/<path>` to the proxy, or calls
+  `http://<proxy>/r/<service-host>/<path>` when its tool ignores proxy
+  settings. `CONNECT` and `https://` targets are refused. boopie dials the
+  scheme configured for that service, which may be `https`.
 
 ### Trust model
 
@@ -885,6 +886,8 @@ The agent sends an absolute-form request and exactly one of:
 - `Proxy-Authorization: Bearer <64 hex characters>`
 - `X-Boopie-Session: <64 hex characters>`
 
+A tool that ignores proxy settings uses the *Reverse route* below instead.
+
 ```sh
 curl -x http://127.0.0.1:10255 \
   -H "Proxy-Authorization: Bearer $TOKEN" \
@@ -916,10 +919,11 @@ have no decision header.
 
 | Response | `X-Boopie-Decision` | When |
 |---|---|---|
-| 400 | `bad_request` | The request was not accepted as sent: a bad path, `CONNECT`, an `https://` target, or a malformed header |
+| 400 | `bad_request` | The request was not accepted as sent: a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
 | 404 | `not_found` | An unknown path under `/.boopie/` |
 | 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
 | 407 | `unauthenticated` | No token, or a token that does not match a session |
+| 401 | `unauthenticated` | The same, on a `/r/` request. It has `WWW-Authenticate: Bearer` instead of `Proxy-Authenticate` |
 | 403 | `denied` | The policy refused the request, or the session ended while it waited |
 | 403 | `approval_denied` | A person denied the approval |
 | 403 | `approval_timeout` | Nobody answered the approval in time |
@@ -929,12 +933,64 @@ have no decision header.
 | 502 | `upstream_error` | The upstream failed, or its body passed 1 MiB. The body does not include the upstream URL or the value |
 | 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
 
+### Reverse route
+
+Some tools ignore `HTTP_PROXY` but let you set a base URL. Point one at
+`http://<proxy>/r/<service-host>` and give it the session token as its
+bearer token:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:10255/r/api.example.com/v1/items
+```
+
+The request is origin-form, `GET /r/api.example.com/v1/items`, with exactly
+one of:
+
+- `Authorization: Bearer <64 hex characters>`
+- `X-Boopie-Session: <64 hex characters>`
+
+From there it is the same call as
+`GET http://api.example.com/v1/items` through the proxy. It runs the same
+policy and shares its rate limits. The approval page, the push, and the
+audit log show it the same way. The credential is placed as
+*Credentials* describes, and every rule in *Proxy* applies.
+
+- **Service hosts only.** `<service-host>` is the first segment after `/r/`.
+  It is checked as the host of an absolute URL, so a host that is not a
+  service in the session's vault is refused like any other.
+- **The path stays under its prefix.** Everything after the host is checked
+  as an absolute-form path is. A `.` or `..` segment (encoded or not), `//`,
+  `%2f`, `%5c`, a backslash, userinfo, or a scheme after `/r/` is refused
+  with 400 before the policy runs, so a path cannot climb out of
+  `/r/<service-host>/` to another host.
+- **`Authorization` is boopie's.** It carries the session token and is never
+  forwarded. A request that also sends `X-Boopie-Session` is refused rather
+  than guessed at. To send the service a credential of its own, put it in
+  the trust file.
+- **A refused token is 401**, with `WWW-Authenticate: Bearer`, since the
+  client is not using a proxy. The `X-Boopie-Decision` is still
+  `unauthenticated`.
+- **Redirects stay on the route.** A tool that followed a `Location` to the
+  service directly would leave the proxy, and some send their
+  `Authorization` header along. A `Location` that is an absolute path, or an
+  absolute URL on the service's own scheme and host, is rewritten to
+  `/r/<service-host>/<path>`. A relative reference is kept. Any other
+  absolute URL is dropped, and the 3xx goes out without a `Location`.
+  Absolute URLs elsewhere in a response, such as a `Link` header or a JSON
+  field, are not rewritten. A tool that follows one leaves the proxy.
+
+The listener is the same plain-TCP one, with the same binding advice. A
+client can use `https://<proxy>/r/...` only when a TLS terminator sits in
+front of it and passes the request through unchanged.
+
 ### Agent routes
 
 An origin-form request under `/.boopie/` is answered by the proxy itself. An
-absolute `http://host/...` target is always a service call, so the two do not
-collide. Both routes need the session token in the same header as a proxied
-call. They answer only about the session that token matches. Neither one
+absolute `http://host/...` target is always a service call, and so is an
+origin-form `/r/...` path, so none of them collide. Both agent routes need
+the session token in the same header as a call through the proxy
+(`Proxy-Authorization` or `X-Boopie-Session`, not `Authorization`). They answer only about the session that token matches. Neither one
 connects to a service, reads a credential file, fetches from the secret
 store, counts against a rate limit, or creates an approval. Neither returns
 the token, the approver, or anything about a service's credential: its
