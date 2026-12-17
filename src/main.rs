@@ -241,10 +241,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         let source = BwsSource::from_env(token)?;
         let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
         let svc = SecretService::open(&state, identities, source, notifier, &origin)?;
-        let weak = Arc::downgrade(&broker);
-        svc.set_deny_check(Arc::new(move |name| {
-            weak.upgrade().is_some_and(|b| b.psk_name_denied(name))
-        }));
+        svc.set_release_gate(broker.release_gate());
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,

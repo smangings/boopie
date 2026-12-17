@@ -840,3 +840,193 @@ async fn an_identity_psk_cannot_take_the_broker_item() {
     assert_eq!(outcome(&mut rx), None);
     assert_eq!(waiting(&f.broker).len(), 1);
 }
+
+// ---- revoke racing a release ----
+
+type Pause = Arc<std::sync::Barrier>;
+
+/// Stop the broker at `point`: the first barrier returns once it is there,
+/// the second lets it go on.
+fn pause_at(b: &Broker, point: &'static str) -> (Pause, Pause) {
+    let here = Arc::new(std::sync::Barrier::new(2));
+    let go = Arc::new(std::sync::Barrier::new(2));
+    let (h, g) = (Arc::clone(&here), Arc::clone(&go));
+    *lock(&b.race_hook) = Some(Arc::new(move |at| {
+        if at == point {
+            h.wait();
+            g.wait();
+        }
+    }));
+    (here, go)
+}
+
+fn no_pause(b: &Broker) {
+    *lock(&b.race_hook) = None;
+}
+
+/// True if `fp` reaches the deny-list file within `wait`. Read from disk,
+/// not through the broker, so a lock the broker holds cannot block it.
+fn deny_listed_on_disk(dir: &Path, fp: &IdentityFingerprint, wait: Duration) -> bool {
+    let hex = fp_hex(fp);
+    let end = std::time::Instant::now() + wait;
+    loop {
+        let text = std::fs::read_to_string(dir.join(crate::persist::DENY_FILE)).unwrap_or_default();
+        if text.contains(&hex) {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// An approval stopped between its deny-list check and the send. A revoke
+/// started meanwhile cannot land until the credential is out, so the release
+/// is wholly before the revoke, and the revoke then closes its window.
+#[tokio::test]
+async fn a_revoke_cannot_land_between_the_approval_check_and_the_send() {
+    let f = fixture();
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("deploy"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    let (here, go) = pause_at(&f.broker, "approve:before-send");
+    let b = Arc::clone(&f.broker);
+    let approver = std::thread::spawn(move || b.approve(&id, EMAIL, Some(5)));
+    here.wait();
+    let b = Arc::clone(&f.broker);
+    let revoker = std::thread::spawn(move || b.deny_list_add(&fp(1), EMAIL));
+    let landed = deny_listed_on_disk(&f.dir, &fp(1), Duration::from_millis(200));
+    go.wait();
+    assert_eq!(approver.join().expect("approver"), Decision::Done);
+    assert_eq!(revoker.join().expect("revoker"), Ok(true));
+    no_pause(&f.broker);
+    assert!(!landed, "the revoke landed between the check and the send");
+    assert_eq!(outcome(&mut rx), Some(true));
+
+    assert!(f.broker.overview().windows.is_empty());
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("again"));
+    assert_eq!(outcome(&mut rx), Some(false));
+    let ev = events(&f.dir);
+    let at = |e: &str| ev.iter().position(|x| x == e).expect(e);
+    assert!(at("approve") < at("deny_list_add"));
+}
+
+/// A tap already on its way when the revoke lands releases nothing.
+#[tokio::test]
+async fn a_revoke_during_an_approval_in_flight_blocks_the_release() {
+    let f = fixture();
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("deploy"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    let (here, go) = pause_at(&f.broker, "approve:before-check");
+    let b = Arc::clone(&f.broker);
+    let approver = std::thread::spawn(move || b.approve(&id, EMAIL, Some(5)));
+    here.wait();
+    assert_eq!(f.broker.deny_list_add(&fp(1), EMAIL), Ok(true));
+    go.wait();
+    assert_eq!(approver.join().expect("approver"), Decision::AlreadyDecided);
+    no_pause(&f.broker);
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert!(f.broker.overview().windows.is_empty());
+    assert!(!events(&f.dir).iter().any(|e| e == "approve"));
+}
+
+/// The same for a release under a window: stopped between the window check
+/// and the send, a revoke cannot land in between.
+#[tokio::test]
+async fn a_revoke_cannot_land_between_the_window_check_and_the_send() {
+    let f = fixture();
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("first"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(5)), Decision::Done);
+    assert_eq!(outcome(&mut rx), Some(true));
+
+    let (here, go) = pause_at(&f.broker, "window:before-send");
+    let b = Arc::clone(&f.broker);
+    let requester = std::thread::spawn(move || {
+        let mut rx = ask(&b, fp(1), "mac", &reason_id("second"));
+        outcome(&mut rx)
+    });
+    here.wait();
+    let b = Arc::clone(&f.broker);
+    let revoker = std::thread::spawn(move || b.deny_list_add(&fp(1), EMAIL));
+    let landed = deny_listed_on_disk(&f.dir, &fp(1), Duration::from_millis(200));
+    go.wait();
+    assert_eq!(requester.join().expect("requester"), Some(true));
+    assert_eq!(revoker.join().expect("revoker"), Ok(true));
+    no_pause(&f.broker);
+    assert!(
+        !landed,
+        "the revoke landed between the window check and the send"
+    );
+
+    assert!(f.broker.overview().windows.is_empty());
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("third"));
+    assert_eq!(outcome(&mut rx), Some(false));
+}
+
+/// The gate secret grants send through: a revoke started while a release
+/// runs under it cannot land until that release is done, and none runs after.
+#[test]
+fn a_revoke_cannot_land_inside_a_secret_release() {
+    let f = fixture();
+    f.broker.set_identity_names(["identity-a".into()]);
+    assert!(!f.broker.confirm_pairing(&fp(1), "identity-a"));
+    let here = Arc::new(std::sync::Barrier::new(2));
+    let go = Arc::new(std::sync::Barrier::new(2));
+    let (h, g) = (Arc::clone(&here), Arc::clone(&go));
+    let b = Arc::clone(&f.broker);
+    let sender = std::thread::spawn(move || {
+        b.release_unless_psk_denied("identity-a", &mut || {
+            h.wait();
+            g.wait();
+        })
+    });
+    here.wait();
+    let b = Arc::clone(&f.broker);
+    let revoker = std::thread::spawn(move || b.deny_list_add(&fp(1), EMAIL));
+    let landed = deny_listed_on_disk(&f.dir, &fp(1), Duration::from_millis(200));
+    go.wait();
+    assert!(sender.join().expect("sender"));
+    assert_eq!(revoker.join().expect("revoker"), Ok(true));
+    assert!(!landed, "the revoke landed inside the release");
+
+    let mut ran = false;
+    assert!(
+        !f.broker
+            .release_unless_psk_denied("identity-a", &mut || ran = true)
+    );
+    assert!(!ran);
+}
+
+/// A tap that waits on `inner` until past the deadline is late, even though
+/// the expiry timer has not run: it releases nothing and opens no window.
+#[tokio::test]
+async fn an_approval_that_waits_past_the_deadline_expires() {
+    let mut settings = Settings::new(ORIGIN);
+    settings.expiry = Duration::from_millis(300);
+    settings.reminder = Duration::from_millis(250);
+    let f = fixture_with(temp_dir("broker"), settings);
+    let mut rx = ask(&f.broker, fp(1), "mac", &reason_id("deploy"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    let (here, go) = pause_at(&f.broker, "approve:before-check");
+    let b = Arc::clone(&f.broker);
+    let approver = std::thread::spawn(move || b.approve(&id, EMAIL, Some(5)));
+    here.wait();
+    // Hold `inner` across the deadline. This test never yields to the
+    // runtime, so the expiry timer cannot run meanwhile.
+    let held = lock(&f.broker.inner);
+    go.wait();
+    std::thread::sleep(Duration::from_millis(400));
+    drop(held);
+    assert_eq!(approver.join().expect("approver"), Decision::Expired);
+    no_pause(&f.broker);
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert!(f.broker.overview().windows.is_empty());
+    let lines = audit_lines(&f.dir);
+    assert!(!lines.iter().any(|l| l["event"] == "approve"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["event"] == "expire" && l["via"] == "late tap")
+    );
+}
