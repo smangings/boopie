@@ -3434,6 +3434,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(decision(&anonymous).as_deref(), Some("unauthenticated"));
         let audit =
             std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        let refusals = audited_refusals(&audit);
+        let anonymous_record = refusals.last().expect("anonymous refusal");
+        assert_eq!(anonymous_record["message"], "session refused");
+        assert!(anonymous_record.get("service").is_none());
+        assert!(anonymous_record.get("session").is_none());
         let activity = admin_page(&run.console, "/activity").await;
         assert_eq!(activity.matches("<td>Allowed</td>").count(), 2);
         assert_eq!(activity.matches("<td>Held for approval</td>").count(), 3);
@@ -3488,6 +3493,63 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("audit line"))
             .filter(|line| line["event"] == "proxy_deny" || line["event"] == "proxy_rate_limited")
             .collect()
+    }
+
+    #[tokio::test]
+    async fn activity_filters_policy_refusals_by_the_service_matched_at_decision_time() {
+        let run = running(Duration::from_secs(3)).await;
+        let blocked = call(&run, "GET", "/admin/root?key=not-for-audit", "").await;
+        assert_eq!(decision(&blocked).as_deref(), Some("denied"));
+        assert!(
+            call(&run, "GET", "/slow/a", "")
+                .await
+                .starts_with("HTTP/1.1 200 ")
+        );
+        let limited = call(&run, "GET", "/slow/b?key=not-for-audit", "").await;
+        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit");
+        let refusals = audited_refusals(&audit);
+        assert_eq!(refusals.len(), 2);
+        assert_eq!(refusals[0]["event"], "proxy_deny");
+        assert_eq!(refusals[1]["event"], "proxy_rate_limited");
+        for record in &refusals {
+            assert_eq!(record["service"], "up");
+            assert_eq!(record["rule_scope"], "service");
+            assert_eq!(record["session"], run.id);
+        }
+        // Older refusals have no service, even for the same session and host.
+        let legacy = serde_json::json!({
+            "event": "proxy_deny", "unix": 1, "session": run.id, "host": refusals[0]["host"]
+        });
+        std::fs::write(run.state.join("audit.log.1"), format!("{legacy}\n")).expect("legacy");
+        let all = admin_page(&run.console, "/activity?outcome=blocked").await;
+        assert_eq!(all.matches("<td>Blocked</td>").count(), 2);
+        assert!(all.contains("not recorded"));
+        for (outcome, label) in [("blocked", "Blocked"), ("rate_limited", "Rate limited")] {
+            let matched = admin_page(
+                &run.console,
+                &format!("/activity?service=up&outcome={outcome}"),
+            )
+            .await;
+            assert_eq!(matched.matches("<tr><td>").count(), 1);
+            assert!(matched.contains(&format!("<td>{label}</td>")));
+            assert!(matched.contains("<code>up</code>") && matched.contains(&run.id));
+            let other = admin_page(
+                &run.console,
+                &format!("/activity?service=other&outcome={outcome}"),
+            )
+            .await;
+            assert!(other.contains("No matching decisions"));
+            for text in [&blocked, &limited, &audit, &all, &matched, &other] {
+                for secret in ["file-token", run.token.as_str(), "not-for-audit"] {
+                    assert!(!text.contains(secret));
+                }
+            }
+        }
+        assert!(run.push.take().is_empty());
     }
 
     #[tokio::test]
@@ -3629,6 +3691,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             ("proxy_rate_limited", "global", "daily"),
         ]) {
             assert_eq!(line["session"], run.id);
+            assert_eq!(line["service"], "up");
             assert_eq!(line["event"], event);
             assert_eq!(line["rule_scope"], scope);
             assert_eq!(line["rule"], rule);
@@ -3755,6 +3818,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(limits[1]["rule_scope"], "global");
         assert_eq!(limits[1]["method"], "PUT");
         assert_eq!(limits[1]["approved"], true);
+        assert_eq!(limits[1]["service"], "up");
         assert_eq!(limits[2]["rule_scope"], "service");
         assert_eq!(limits[3]["session"], second);
         assert!(limits.iter().all(|line| line["rule"] == "slow"));

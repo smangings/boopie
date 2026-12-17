@@ -49,6 +49,14 @@ impl AuditFile {
             };
             files.push((id, file));
         }
+        #[cfg(test)]
+        if self
+            .append_during_snapshot
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.write("event", serde_json::json!({}))
+                .expect("concurrent append");
+        }
         if self
             .inner
             .lock()
@@ -172,6 +180,27 @@ mod tests {
         let limited = log.recent(1, sequence).await.expect("read");
         assert!(limited.more);
         assert_eq!(limited.rows, [4]);
+    }
+
+    #[tokio::test]
+    async fn rotation_during_open_retries_and_a_missing_middle_file_flags_a_gap() {
+        let dir = temp_dir("history-retry");
+        let log = Arc::new(AuditFile::open_with_limit(&dir, 1).expect("open"));
+        // Every append rotates. Force the fourth record between opening the
+        // descriptors and checking their generation, without a timing race.
+        for _ in 0..2 {
+            log.write("event", json!({})).expect("append");
+        }
+        log.append_during_snapshot
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let fresh = log.recent(4, sequence).await.expect("retry");
+        assert_eq!(fresh.rows, [4, 3, 2, 1]);
+        assert!(!fresh.more && !fresh.incomplete);
+
+        fs::remove_file(dir.join(log_name(2))).expect("remove middle rotation");
+        let gapped = log.recent(4, sequence).await.expect("read across gap");
+        assert_eq!(gapped.rows, [4, 3, 1]);
+        assert!(gapped.incomplete);
     }
 
     #[tokio::test]

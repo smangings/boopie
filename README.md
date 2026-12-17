@@ -1898,7 +1898,8 @@ an agent deliberately disguising its token or sending it in the body.
 A block writes `proxy_deny` and a spent rate limit writes
 `proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
 (`global`, `vault`, or `service`) along with the session ID, method, host,
-path and message. Repeated refusals on arrival for the same session and rule
+path and message. Refusals record `service` whenever policy matched a service,
+regardless of rule scope. Repeated refusals on arrival for the same session and rule
 write at most one line in 60 seconds, across both proxy forms. A refusal on
 rechecking policy after human approval always gets a separate line with
 `approved: true`. Denials without a matching rule omit the rule fields. A
@@ -2377,9 +2378,11 @@ all):
 
 A hold and its later decision are separate records. **Allowed** means the
 proxy decided to forward, not that a human approved or that the upstream
-succeeded. Repeated refusals are throttled. Some refusals lack a service or
-session. Missing or unsafe identifiers show as **not recorded** and never
-match that filter. The page omits request URLs, queries, values and identities.
+succeeded. Repeated refusals are throttled. Older refusals and those without
+a service match still appear without a service filter. They never match a
+service filter, even if the host matches a service today. Missing or unsafe
+identifiers show as **not recorded**. The page omits request URLs, queries,
+values and identities.
 Use only non-secret identifiers as filters: the browser puts them in the URL.
 
 The page flags additional matches and incomplete reads. It cannot show

@@ -36,6 +36,8 @@ pub struct AuditFile {
     initial: Head,
     changed: watch::Sender<u64>,
     readers: std::sync::Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    append_during_snapshot: std::sync::atomic::AtomicBool,
 }
 
 struct Inner {
@@ -107,6 +109,8 @@ impl AuditFile {
             initial,
             changed: watch::channel(0).0,
             readers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(test)]
+            append_during_snapshot: false.into(),
         };
         if let Some(repair) = start {
             let (event, fields) = repair.fields(0);
