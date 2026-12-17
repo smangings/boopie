@@ -727,14 +727,44 @@ In `CREDENTIALS_DIRECTORY`, one line, required only when identities are
 configured. It is the access token for the current secret store,
 Bitwarden Secrets Manager. The broker puts it in the environment of a
 `bws` child and nowhere else: not in a grant file,
-a push, a page, or the value returned to the client. `BOOPIE_BWS_PROJECT`
-(a project id) is required when identities are configured. The broker
-refuses to start without it, and a fetch lists only that project, so it
-does not decrypt every secret the token can read. `BWS_SERVER_URL` (`http`
+a push, a page, or the value returned to the client. `BWS_SERVER_URL` (`http`
 or `https`, no user info, no trailing slash) selects the server.
-`BOOPIE_BWS_BIN` overrides the `bws` binary. A secret is fetched only after
-a decision, and it is not cached. The `boopie` console reads the same file
-and variables when a service in its trust file names a `secret`.
+`BOOPIE_BWS_BIN` overrides the `bws` binary.
+
+#### Secret-store scopes
+
+Existing grants need no change: `BOOPIE_BWS_PROJECT` is the default project
+UUID for grants without a `scope`. To add projects, set `BOOPIE_BWS_PROJECTS`
+on the broker to a comma-separated list of `alias=UUID` pairs without spaces:
+
+```sh
+BOOPIE_BWS_PROJECTS=build=11111111-1111-4111-8111-111111111111,publish=22222222-2222-4222-8222-222222222222
+```
+
+Use the aliases in `BOOPIE_IDENTITIES_FILE`. For example, replace the two
+`grants` entries above with:
+
+```json
+[
+  {"secret": "NPM_TOKEN", "scope": "build", "permission": "always"},
+  {"secret": "DEPLOY_KEY", "scope": "publish", "permission": "approval"}
+]
+```
+
+- The broker accepts up to 64 distinct, case-sensitive aliases (1–32 of
+  `A-Z a-z 0-9 . _ -`, starting with a letter or digit). Invalid UUIDs,
+  duplicate aliases, unknown scopes and unscoped grants without a default
+  stop startup. Restart the broker after changes. If every grant names a
+  scope, the broker needs no default. Console services still use only
+  `BOOPIE_BWS_PROJECT` when configured with a `secret`.
+- Each identity can grant a secret name only once. Different identities can
+  bind that name to different scopes. Clients still request names, not scopes;
+  the broker uses the authenticated identity's grant, including for bundles.
+  The `deploy` bundle above still requires one approval for both members.
+- Give `bws_token` read access only to the required projects. After authorization,
+  each fetch lists just its selected project. There is no fallback to another
+  project and no cache across requests. A missing or ambiguous key or a store
+  error fails the whole release.
 
 ### Sealed credential files
 

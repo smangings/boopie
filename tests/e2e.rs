@@ -539,12 +539,11 @@ async fn a_relay_cannot_pose_as_a_paired_requester() {
 // ---- boopie run and boopie secrets: the real client, over the relay ----
 
 mod secret_release {
-    use std::collections::HashMap;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::{Arc, Mutex};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::Arc;
 
     use aac_broker::broker::Broker;
-    use aac_broker::bws::SecretSource;
+    use aac_broker::bws::BwsSource;
     use aac_broker::config::Settings;
     use aac_broker::identities::{Bundle, Identity, IdentityGrant, credential_hash};
     use aac_broker::permission::Permission;
@@ -564,30 +563,71 @@ mod secret_release {
 
     use super::{EMAIL, Hub, ITEM, ORIGIN, temp_dir, wait_for};
 
-    struct Store {
-        values: HashMap<&'static str, &'static str>,
-        calls: Mutex<Vec<String>>,
-    }
+    const BUILD: &str = "11111111-1111-4111-8111-111111111111";
+    const PUBLISH: &str = "22222222-2222-4222-8222-222222222222";
+    const TOKEN: &str = "e2e-store-token-canary";
+    const NPM_VALUE: &str = "e2e-npm-value-canary";
+    const DEPLOY_VALUE: &str = "e2e-deploy-value-canary";
+    const OTHER: &str = "e2e-wrong-scope-canary";
 
-    impl SecretSource for Store {
-        fn fetch<'a>(
-            &'a self,
-            name: &'a str,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
-        > {
-            self.calls.lock().expect("calls").push(name.to_owned());
-            let got = self
-                .values
-                .get(name)
-                .map(|v| Zeroizing::new((*v).to_owned()))
-                .ok_or_else(|| "missing".to_string());
-            Box::pin(async move { got })
+    fn assert_clean(text: &str) {
+        for private in [
+            TOKEN,
+            NPM_VALUE,
+            DEPLOY_VALUE,
+            OTHER,
+            BUILD,
+            PUBLISH,
+            "scope-build",
+            "scope-publish",
+        ] {
+            assert!(!text.contains(private), "private store data escaped");
         }
     }
 
-    const NPM_VALUE: &str = "e2e-npm-value-canary";
-    const DEPLOY_VALUE: &str = "e2e-deploy-value-canary";
+    // Run the relay test in isolation to configure the broker environment and
+    // inspect its real process logs. The CLI deliberately writes secrets to stderr.
+    fn run_with_store() {
+        let dir = temp_dir("scoped-store");
+        let bin = dir.join("store");
+        std::fs::write(&bin, format!(r#"#!/bin/sh
+set -eu
+test "$BWS_ACCESS_TOKEN" = '{TOKEN}'
+test -z "${{BOOPIE_BWS_PROJECTS+x}}"
+test "$#" = 5 && test "$1 $2 $4 $5" = 'secret list --output json' || exit 1
+printf '%s\n' "$3" >> "$0.calls"
+echo "$BWS_ACCESS_TOKEN {NPM_VALUE} {DEPLOY_VALUE}" >&2
+case "$3" in
+  {BUILD}) echo '[{{"key":"NPM_TOKEN","value":"{NPM_VALUE}"}},{{"key":"MISSING_KEY","value":"{OTHER}"}}]' ;;
+  {PUBLISH}) echo '[{{"key":"DEPLOY_KEY","value":"{DEPLOY_VALUE}"}},{{"key":"NPM_TOKEN","value":"{OTHER}"}}]' ;;
+  *) exit 2 ;;
+esac
+"#)).expect("store stub");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let result = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--no-capture",
+                "--exact",
+                "secret_release::listing_a_mapping_and_an_approved_bundle_over_the_relay",
+            ])
+            .env("BOOPIE_TEST_STORE_DIR", &dir)
+            .env("BOOPIE_BWS_BIN", &bin)
+            .env_remove("BOOPIE_BWS_PROJECT")
+            .env_remove("BWS_SERVER_URL")
+            .env(
+                "BOOPIE_BWS_PROJECTS",
+                format!("scope-build={BUILD},scope-publish={PUBLISH}"),
+            )
+            .output()
+            .expect("relay test");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert_clean(&stdout);
+        assert_clean(&String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "scoped relay test failed"
+        );
+    }
 
     /// The approval page, as the approver's browser sees it. A body makes
     /// it a same-origin form post.
@@ -616,6 +656,13 @@ mod secret_release {
 
     #[tokio::test]
     async fn listing_a_mapping_and_an_approved_bundle_over_the_relay() {
+        let Some(store_dir) = std::env::var_os("BOOPIE_TEST_STORE_DIR") else {
+            return run_with_store();
+        };
+        let calls = || {
+            std::fs::read_to_string(std::path::Path::new(&store_dir).join("store.calls"))
+                .unwrap_or_default()
+        };
         let dir = temp_dir("e2e-secrets");
         let item = secrets::parse_items(
             format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
@@ -641,17 +688,19 @@ mod secret_release {
         )
         .expect("broker");
         broker.set_identity_names(["ci".into()]);
-        let grant = |secret: &str, permission| IdentityGrant {
+        let grant = |secret: &str, scope: &str, permission| IdentityGrant {
             secret: secret.into(),
+            scope: Some(scope.into()),
             permission,
         };
         let identity = Identity {
             name: "ci".into(),
             hash: credential_hash(&ci.to_hex()),
             grants: vec![
-                grant("NPM_TOKEN", Permission::Always),
-                grant("DEPLOY_KEY", Permission::Approval),
-                grant("OLD_KEY", Permission::Never),
+                grant("NPM_TOKEN", "scope-build", Permission::Always),
+                grant("DEPLOY_KEY", "scope-publish", Permission::Approval),
+                grant("OLD_KEY", "scope-publish", Permission::Never),
+                grant("MISSING_KEY", "scope-publish", Permission::Always),
             ],
             bundles: vec![Bundle {
                 name: "deploy".into(),
@@ -665,18 +714,11 @@ mod secret_release {
                 permission: None,
             }],
         };
-        let store = Arc::new(Store {
-            values: HashMap::from([
-                ("NPM_TOKEN", NPM_VALUE),
-                ("DEPLOY_KEY", DEPLOY_VALUE),
-                ("OLD_KEY", "e2e-never-released"),
-            ]),
-            calls: Mutex::new(Vec::new()),
-        });
-        let svc = SecretService::open(
+        let sources = BwsSource::scoped_from_env(Zeroizing::new(TOKEN.into())).expect("sources");
+        let svc = SecretService::open_scoped(
             &dir,
             vec![identity],
-            Arc::clone(&store) as Arc<dyn SecretSource>,
+            sources,
             Arc::clone(&push) as Arc<dyn Notifier>,
             ORIGIN,
         )
@@ -718,13 +760,15 @@ mod secret_release {
             names,
             [
                 ("NPM_TOKEN", Permission::Always),
-                ("DEPLOY_KEY", Permission::Approval)
+                ("DEPLOY_KEY", Permission::Approval),
+                ("MISSING_KEY", Permission::Always)
             ]
         );
         assert_eq!(listing.bundles.len(), 1);
         assert_eq!(listing.bundles[0].name, "deploy");
         assert_eq!(listing.bundles[0].permission, Permission::Approval);
-        assert!(store.calls.lock().expect("calls").is_empty());
+        assert_clean(&serde_json::to_string(&listing).expect("listing JSON"));
+        assert!(calls().is_empty());
 
         // --secret VAR=NAME: always, so released at once, as VAR.
         let tool = ["tool".into()];
@@ -741,12 +785,28 @@ mod secret_release {
         assert_eq!(values[0].1.as_str(), NPM_VALUE);
 
         // A never grant is refused as a denial, and nothing is fetched.
-        let calls = store.calls.lock().expect("calls").len();
+        assert_eq!(calls(), format!("{BUILD}\n"));
         let never = Release::Secrets(vec![Mapping::same("OLD_KEY")]);
         let refused =
             run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
         assert_eq!(refused.err(), Some(RelayError::Denied));
-        assert_eq!(store.calls.lock().expect("calls").len(), calls);
+        assert_eq!(calls(), format!("{BUILD}\n"));
+
+        // A key available only in the wrong scope must not be returned, even
+        // when the first member of this release was already fetched.
+        let missing = Release::Secrets(vec![
+            Mapping::same("NPM_TOKEN"),
+            Mapping::same("MISSING_KEY"),
+        ]);
+        let Err(err) =
+            run::fetch_secrets(Box::new(hub.client()), &pairing, &missing, &cmd, &tool).await
+        else {
+            panic!("partial release");
+        };
+        assert_clean(&format!("{err:?}"));
+        assert_eq!(err, RelayError::Denied);
+        let before = format!("{BUILD}\n{BUILD}\n{PUBLISH}\n");
+        assert_eq!(calls(), before);
 
         // --bundle deploy: one member needs approval, so the whole bundle
         // waits for one approval on the page, which shows the mapping.
@@ -773,6 +833,11 @@ mod secret_release {
         let s = Arc::clone(&svc);
         wait_for("a pending grant", move || !s.list_pending().is_empty()).await;
         let id = svc.list_pending().remove(0).id;
+        assert_eq!(calls(), before);
+        assert_clean(
+            &std::fs::read_to_string(dir.join("secret-grants").join(format!("{id}.json")))
+                .expect("grant"),
+        );
         let (status, html) = page(&broker, &format!("/g/{id}"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("<strong>deploy</strong>"), "{html}");
@@ -780,21 +845,23 @@ mod secret_release {
         assert!(html.contains("/bin/sh -c deploy.sh --prod"));
         assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
         assert!(!html.contains(&script));
-        assert!(!html.contains(NPM_VALUE) && !html.contains(DEPLOY_VALUE));
+        assert_clean(&html);
         let at = html
             .find(&format!("action=\"/g/{id}/approve\""))
             .expect("approve form");
         let rest = &html[at..];
         let v = rest.find("name=\"csrf\" value=\"").expect("token") + 19;
         let csrf = &rest[v..v + rest[v..].find('"').expect("quote")];
-        let (status, _) = page(
+        let (status, response) = page(
             &broker,
             &format!("/g/{id}/approve"),
             Some(format!("csrf={csrf}")),
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_clean(&response);
         let mut values = waiting.await.expect("join").expect("bundle released");
+        assert_eq!(calls(), format!("{before}{BUILD}\n{PUBLISH}\n"));
         values.sort_by(|a, b| a.0.cmp(&b.0));
         let got: Vec<_> = values
             .iter()
@@ -807,16 +874,10 @@ mod secret_release {
                 ("NPM_CONFIG_TOKEN", NPM_VALUE)
             ]
         );
-        assert!(
-            push.take()
-                .iter()
-                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
-        );
-
-        let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
-        for value in [NPM_VALUE, DEPLOY_VALUE] {
-            assert!(!audit.contains(value), "the audit log holds a value");
-        }
+        let pushes = push.take();
+        assert!(!pushes.is_empty());
+        assert_clean(&format!("{pushes:?}"));
+        assert_clean(&std::fs::read_to_string(dir.join("audit.log")).expect("audit log"));
         // The listing is not audited as a release; the two releases are.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();

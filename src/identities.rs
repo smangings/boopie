@@ -35,6 +35,8 @@ const VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityGrant {
     pub secret: String,
+    /// Broker-local store alias. Only an omitted scope uses the default.
+    pub scope: Option<String>,
     pub permission: Permission,
 }
 
@@ -57,11 +59,12 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub fn grant(&self, secret: &str) -> Option<&IdentityGrant> {
+        self.grants.iter().find(|grant| grant.secret == secret)
+    }
+
     pub fn permission(&self, secret: &str) -> Option<Permission> {
-        self.grants
-            .iter()
-            .find(|grant| grant.secret == secret)
-            .map(|grant| grant.permission)
+        self.grant(secret).map(|grant| grant.permission)
     }
 
     pub fn bundle(&self, name: &str) -> Option<&Bundle> {
@@ -184,9 +187,24 @@ enum RawMember {
 #[serde(deny_unknown_fields)]
 struct RawGrant {
     secret: String,
+    // Reject explicit null rather than silently choosing the default store.
+    #[serde(default, deserialize_with = "parse_scope")]
+    scope: Option<String>,
     /// Omitted grants are `approval`, not `always`.
     #[serde(default)]
     permission: Option<Permission>,
+}
+
+pub(crate) fn valid_scope(alias: &str) -> bool {
+    alias.len() <= 32 && secrets::valid_name(alias)
+}
+
+fn parse_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let alias = String::deserialize(de)?;
+    if !valid_scope(&alias) {
+        return Err(serde::de::Error::custom("invalid secret scope"));
+    }
+    Ok(Some(alias))
 }
 
 fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
@@ -245,6 +263,7 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
             }
             grants.push(IdentityGrant {
                 secret: grant.secret,
+                scope: grant.scope,
                 permission: grant.permission.unwrap_or(Permission::Approval),
             });
         }
@@ -500,6 +519,36 @@ mod tests {
     const GRANTS: &str = r#"[{"secret":"NPM_TOKEN","permission":"always"},
         {"secret":"DEPLOY_KEY","permission":"approval"},
         {"secret":"OLD_KEY","permission":"never"}]"#;
+
+    #[test]
+    fn scopes_are_grant_only_and_cannot_make_a_name_ambiguous() {
+        let grants = r#"[{"secret":"KEY","scope":"build"},{"secret":"OTHER"}]"#;
+        let id = parse_one(grants, "[]").expect("mixed grants");
+        assert_eq!(id.grants[0].scope.as_deref(), Some("build"));
+        assert_eq!(id.grants[1].scope, None);
+        assert!(
+            !serde_json::to_string(&id.listing())
+                .expect("listing")
+                .contains("build")
+        );
+        for bad in [
+            r#"[{"secret":"KEY","scope":"build"},{"secret":"KEY","scope":"publish"}]"#,
+            r#"[{"secret":"KEY","scope":null}]"#,
+            r#"[{"secret":"KEY","scope":""}]"#,
+            r#"[{"secret":"KEY","scope":"canary invalid"}]"#,
+            r#"[{"secret":"KEY","scope":"01234567-89ab-cdef-0123-456789abcdef"}]"#,
+        ] {
+            let err = parse_one(bad, "[]").expect_err("bad scope");
+            assert!(!err.contains("canary") && !err.contains("01234567"));
+        }
+        assert!(
+            parse_one(
+                grants,
+                r#"[{"name":"test","secrets":[{"env":"A","secret":"KEY","scope":"publish"}]}]"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn a_bundle_is_as_strict_as_its_strictest_member() {

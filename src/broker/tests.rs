@@ -905,6 +905,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         hash: hash.clone(),
         grants: vec![IdentityGrant {
             secret: "TOKEN".into(),
+            scope: None,
             permission: Permission::Always,
         }],
         bundles: vec![],
