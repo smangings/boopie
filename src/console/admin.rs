@@ -956,6 +956,13 @@ fn render_token(console: &Console, id: &str, token: Option<&str>) -> String {
                 esc(console.proxy_label()),
                 esc(token)
             );
+            body.push_str("<p>A tool that ignores proxy settings can call the proxy as if it were the service instead, with the token as <code>Authorization: Bearer</code>.</p>");
+            let _ = write!(
+                body,
+                "<pre>curl -H \"Authorization: Bearer {}\" http://{}/r/SERVICE/path</pre>",
+                esc(token),
+                esc(console.proxy_label())
+            );
         }
         None => {
             body.push_str("<p>This token was already shown, or it expired. End the session and create another.</p>");
