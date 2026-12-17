@@ -5,7 +5,8 @@
 //! 2. A block rule denies. A grant cannot override it.
 //! 3. A session grant of never denies.
 //! 4. A matching rate limit that is already spent denies, before anyone is asked.
-//! 5. A session grant of approval holds the request.
+//! 5. Two-person services hold every otherwise allowed call. A session
+//!    grant of approval also holds the request.
 //! 6. An approval rule holds it, even when a grant says always.
 //! 7. An allow rule forwards, even when the service permission is approval.
 //! 8. Otherwise the effective permission decides: never denies, approval holds,
@@ -29,9 +30,15 @@ use super::sessions::{Grant, Session};
 
 /// Hash the resolved definition, not the input JSON or the credential value.
 /// Struct fields have fixed order; tool, method and rule lists retain their order.
-pub(super) fn basis(service: &Service) -> String {
+pub(super) fn basis(service: &Service, approvers: &std::collections::BTreeSet<String>) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(service).expect("service has only JSON-compatible fields");
+    // A change of eligible voters also retires windows and permissive grants.
+    let bytes = if approvers.is_empty() {
+        serde_json::to_vec(service)
+    } else {
+        serde_json::to_vec(&(service, approvers))
+    }
+    .expect("service has only JSON-compatible fields");
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -367,10 +374,19 @@ fn decide_inner<'a>(
         .iter()
         .find(|hit| hit.scope == RuleScope::Service && matches!(hit.rule.action, Action::Allow));
     let injection = injection_for(service);
+    // Only hold calls that could be sent. Never turn a denial into access,
+    // and never let a standing approval or allow rule substitute for quorum.
+    let releasable = perm != Permission::Never || allow.is_some();
+    if service.two_person && !approved && releasable {
+        return (
+            Verdict::Hold(injection),
+            why.at(5, "two_person").permission(Permission::Approval),
+        );
+    }
     if !approved
         && !standing
         && (granted == Some(Permission::Approval) || floor == Some(Permission::Approval))
-        && (perm != Permission::Never || allow.is_some())
+        && releasable
     {
         return (
             Verdict::Hold(injection),
@@ -378,6 +394,7 @@ fn decide_inner<'a>(
         );
     }
     if !approved
+        && !service.two_person
         && let Some(hit) = matched
             .iter()
             .find(|hit| matches!(hit.rule.action, Action::Approval))
@@ -625,6 +642,7 @@ pub(crate) fn listed_permission(
             || tool.map_or(service.permission, |t| t.permission),
             |g| g.permission,
         );
+    let permission = service.effective_permission(permission);
     stale_floor(session, service).map_or(permission, |floor| floor.stricter(permission))
 }
 

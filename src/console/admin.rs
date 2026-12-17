@@ -452,7 +452,12 @@ async fn approval_page(
     Extension(approver): Extension<Approver>,
 ) -> Result<output::GetApprovalOutput, error::GetApprovalError> {
     let Some(view) = valid_id(&input.id)
-        .then(|| console.approval(&input.id))
+        .then(|| {
+            console
+                .approvals_for(&approver.email)
+                .into_iter()
+                .find(|a| a.id == input.id)
+        })
         .flatten()
     else {
         return Err(err_not_found("Unknown approval.").into());
@@ -850,7 +855,7 @@ fn render_index(console: &Console, email: &str) -> String {
     }
     body.push_str("<h2>Waiting approvals</h2>");
     let waiting: Vec<_> = console
-        .approvals()
+        .approvals_for(email)
         .into_iter()
         .filter(|approval| approval.state == ApprovalState::Waiting)
         .collect();
@@ -963,6 +968,9 @@ fn render_vault(body: &mut String, vault: &VaultView) {
 
 fn render_service_row(body: &mut String, service: &ServiceView) {
     let mut extra = String::new();
+    if service.two_person {
+        extra.push_str("<strong>Two different approvers required</strong>");
+    }
     for tool in &service.tools {
         let _ = write!(
             extra,
@@ -1373,6 +1381,12 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                 "<p>About {}s left. If nobody answers, the request is not sent.</p>",
                 view.secs_left
             );
+            if let Some(votes) = view.quorum_votes {
+                let _ = write!(
+                    body,
+                    "<p>{votes} of 2 approvals. Two different approvers are required.</p>"
+                );
+            }
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
             let action = format!("/approvals/{}/approve", esc(&view.id));
             let _ = write!(
@@ -1387,7 +1401,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     esc(&via),
                     esc(&via)
                 );
-            } else {
+            } else if view.quorum_votes.is_none() {
                 body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
             }
             let _ = write!(

@@ -116,6 +116,22 @@ impl Console {
             });
         }
         inner.generation += 1;
+        if *inner.config != config {
+            inner.trust_revision += 1;
+            // Invalidate protected prompts, including partial votes. A
+            // revoked voter must not retain access to old request details.
+            inner.history.retain(|item| {
+                inner.config.vault(&item.vault).map(|v| &v.approvers)
+                    == config.vault(&item.vault).map(|v| &v.approvers)
+            });
+            for (_, pending) in inner
+                .pending
+                .extract_if(|_, p| !p.can_carry(&inner.config, &config))
+            {
+                self.count_outcome(&pending, "denied");
+                let _ = pending.tx.send(None);
+            }
+        }
         let config = Arc::new(config);
         inner.config = Arc::clone(&config);
         let sessions = &inner.sessions;

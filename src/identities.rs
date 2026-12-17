@@ -35,6 +35,7 @@ const VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityGrant {
     pub secret: String,
+    pub two_person: bool,
     pub permission: Permission,
 }
 
@@ -56,12 +57,28 @@ pub struct Identity {
     pub bundles: Vec<Bundle>,
 }
 
+impl IdentityGrant {
+    fn effective(&self) -> Permission {
+        if self.two_person {
+            self.permission.stricter(Permission::Approval)
+        } else {
+            self.permission
+        }
+    }
+}
+
 impl Identity {
+    pub fn requires_two(&self, secrets: &[Mapping]) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.two_person && secrets.iter().any(|m| m.secret == g.secret))
+    }
+
     pub fn permission(&self, secret: &str) -> Option<Permission> {
         self.grants
             .iter()
             .find(|grant| grant.secret == secret)
-            .map(|grant| grant.permission)
+            .map(IdentityGrant::effective)
     }
 
     pub fn bundle(&self, name: &str) -> Option<&Bundle> {
@@ -88,7 +105,7 @@ impl Identity {
             .filter(|grant| grant.permission != Permission::Never)
             .map(|grant| ListedSecret {
                 name: grant.secret.clone(),
-                permission: grant.permission,
+                permission: grant.effective(),
             })
             .collect();
         let bundles = self
@@ -149,6 +166,8 @@ fn read_required(path: &Path) -> Result<Vec<u8>, String> {
 #[serde(deny_unknown_fields)]
 struct RawFile {
     version: u32,
+    #[serde(default)]
+    two_person: Vec<String>,
     identities: Vec<RawIdentity>,
 }
 
@@ -206,6 +225,14 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
     if raw.identities.len() > MAX_IDENTITIES {
         return Err(format!("{FILE_VAR}: too many identities"));
     }
+    let mut protected = std::collections::HashSet::new();
+    for name in raw.two_person {
+        if !valid_env_name(&name) || !protected.insert(name) {
+            return Err(format!(
+                "{FILE_VAR}: invalid or duplicate two_person secret"
+            ));
+        }
+    }
     let mut out = Vec::new();
     for raw in raw.identities {
         if !secrets::valid_name(&raw.name) {
@@ -244,6 +271,7 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
                 return Err(format!("{FILE_VAR}: secret {:?} given twice", grant.secret));
             }
             grants.push(IdentityGrant {
+                two_person: protected.contains(&grant.secret),
                 secret: grant.secret,
                 permission: grant.permission.unwrap_or(Permission::Approval),
             });
@@ -255,6 +283,12 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
             grants,
             bundles,
         });
+    }
+    if protected
+        .iter()
+        .any(|name| !out.iter().any(|id| id.permission(name).is_some()))
+    {
+        return Err(format!("{FILE_VAR}: two_person secret has no grant"));
     }
     Ok(out)
 }
@@ -432,6 +466,32 @@ mod tests {
             .open(path)
             .expect("create");
         file.write_all(bytes).expect("write");
+    }
+
+    #[test]
+    fn two_person_names_apply_to_every_identity_without_granting_access() {
+        use serde_json::json;
+        let mut file = json!({"version":1, "two_person":["KEY"], "identities":[
+            {"name":"one","credential_hash":"a".repeat(64),"grants":[{"secret":"KEY","permission":"always"}]},
+            {"name":"two","credential_hash":"b".repeat(64),"grants":[{"secret":"KEY","permission":"never"}]}
+        ]});
+        let ids = parse_identities(file.to_string().as_bytes()).expect("identities");
+        assert!(
+            ids.iter()
+                .all(|id| id.requires_two(&[Mapping::same("KEY")]))
+        );
+        assert_eq!(ids[0].listing().secrets[0].permission, Permission::Approval);
+        assert!(ids[1].listing().secrets.is_empty());
+        assert_eq!(ids[1].permission("KEY"), Some(Permission::Never));
+        for invalid in [
+            json!(["KEY", "KEY"]),
+            json!(["missing"]),
+            json!(["bad name"]),
+            json!(null),
+        ] {
+            file["two_person"] = invalid;
+            assert!(parse_identities(file.to_string().as_bytes()).is_err());
+        }
     }
 
     #[test]

@@ -137,6 +137,9 @@ impl Credential {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    /// Keep existing service fingerprints when the option is absent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub two_person: bool,
     /// Fingerprint of the resolved definition, computed once at load.
     #[serde(skip)]
     pub(super) basis: String,
@@ -152,9 +155,21 @@ pub struct Service {
     pub scrub_patterns: bool,
 }
 
+impl Service {
+    /// The minimum for permissions shown before path-specific rules apply.
+    pub(super) fn effective_permission(&self, permission: Permission) -> Permission {
+        if self.two_person {
+            permission.stricter(Permission::Approval)
+        } else {
+            permission
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub name: String,
+    pub(super) approvers: Approvers,
     pub services: Vec<Service>,
     /// Checked for every service in this vault, after the global rules and
     /// before the service's own. Never an allow.
@@ -387,10 +402,49 @@ struct RawSecretSource {
     secret: Option<String>,
 }
 
+/// Omission preserves the login gate's audience. An explicit empty or
+/// null list must never accidentally select that default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub(super) struct Approvers(std::collections::BTreeSet<String>);
+
+impl TryFrom<Vec<String>> for Approvers {
+    type Error = &'static str;
+
+    fn try_from(values: Vec<String>) -> Result<Self, Self::Error> {
+        let mut list = Self::default();
+        for value in values {
+            let key = crate::gate::voter_key(&value).ok_or("invalid approver")?;
+            if !list.0.insert(key) {
+                return Err("duplicate approver");
+            }
+        }
+        if list.0.is_empty() {
+            return Err("approvers must not be empty");
+        }
+        Ok(list)
+    }
+}
+
+impl Approvers {
+    pub(super) fn restricted(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub(super) fn allows(&self, actor: &str, two_person: bool) -> bool {
+        if !self.restricted() && !two_person {
+            return true;
+        }
+        crate::gate::voter_key(actor).is_some_and(|key| !self.restricted() || self.0.contains(&key))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawVault {
     name: String,
+    #[serde(default)]
+    approvers: Approvers,
     #[serde(default)]
     services: Vec<RawService>,
     #[serde(default)]
@@ -401,6 +455,8 @@ struct RawVault {
 #[serde(deny_unknown_fields)]
 struct RawService {
     name: String,
+    #[serde(default)]
+    two_person: bool,
     #[serde(default)]
     template: Option<String>,
     #[serde(default)]
@@ -751,7 +807,11 @@ impl RawVault {
                     service.name
                 ));
             }
-            let service = service.into_service(&slabel)?;
+            let mut service = service.into_service(&slabel)?;
+            if service.two_person && self.approvers.0.len() == 1 {
+                return Err(format!("{slabel}: two_person needs at least two approvers"));
+            }
+            service.basis = super::policy::basis(&service, &self.approvers.0);
             if !hosts.insert(service.host.clone()) {
                 return Err(format!(
                     "{slabel}: host {} is used twice in this vault",
@@ -763,6 +823,7 @@ impl RawVault {
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Vault)?;
         Ok(Vault {
             name: self.name,
+            approvers: self.approvers,
             services,
             rules,
         })
@@ -807,7 +868,8 @@ impl RawService {
             tools.push(tool.into_tool(&tlabel)?);
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
-        let mut service = Service {
+        Ok(Service {
+            two_person: self.two_person,
             basis: String::new(),
             name: self.name,
             host,
@@ -817,9 +879,7 @@ impl RawService {
             tools,
             rules,
             scrub_patterns: self.scrub_patterns.unwrap_or(true),
-        };
-        service.basis = super::policy::basis(&service);
-        Ok(service)
+        })
     }
 }
 

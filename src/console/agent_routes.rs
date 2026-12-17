@@ -176,6 +176,7 @@ fn describe(why: &Why, what: &str) -> String {
         ("approval_rule", Some(rule)) => format!("{} needs approval", scope.label(rule)),
         ("grant_approval", _) => "a session grant needs approval".to_string(),
         ("grant", _) => format!("{what} by a session grant"),
+        ("two_person", _) => "two different approvers required".into(),
         ("tool_permission", _) => format!("{what} by tool {}", why.tools.join(", ")),
         _ => format!("{what} by the service permission"),
     }

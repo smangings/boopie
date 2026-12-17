@@ -356,7 +356,7 @@ async fn dispatch<'a>(
     let Request {
         via,
         method,
-        host,
+        host: _,
         path,
         query,
         headers,
@@ -367,15 +367,11 @@ async fn dispatch<'a>(
         Start::Stop(stop) => return write_stop(sock, &stop, via).await,
         Start::Forward(permit) => permit,
         Start::Hold(hold) => {
-            let HoldNow {
-                approval_id,
-                rx,
-                session_id,
-            } = hold;
+            let HoldNow { approval_id, rx } = hold;
             let decision = tokio::time::timeout(console.approval_wait(), rx).await;
-            match decision {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
+            let proof = match decision {
+                Ok(Ok(Some(proof))) => proof,
+                Ok(Ok(None)) => {
                     return write_text(sock, 403, "denied", None, Decision::ApprovalDenied).await;
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -389,8 +385,8 @@ async fn dispatch<'a>(
                     )
                     .await;
                 }
-            }
-            match console.release_request(&session_id, &method, &host, &path) {
+            };
+            match console.release_request(&approval_id, proof) {
                 Ok(permit) => permit,
                 Err(stop) => return write_stop(sock, &stop, via).await,
             }
@@ -2458,6 +2454,75 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn quorum_gates_the_fetch_and_a_changed_voter_list_stops_dispatch() {
+        use tokio::sync::oneshot;
+        for change in [false, true] {
+            let run = placements().await;
+            let c = &run.console;
+            let configure = |second: &str| {
+                let config = serde_json::json!({"vaults":[{"name":"lab", "approvers":["a@example.com", second],
+                    "services":[{"name":"hdr", "host":format!("{}:{}", std::net::Ipv4Addr::LOCALHOST, run.ports["hdr"]),
+                        "scheme":"http", "credential":{"header":"x-api-key","secret":"HDR_KEY"},
+                        "two_person":true, "permission":"always"}]}]});
+                std::fs::write(run.state.join("trust.json"), config.to_string()).expect("config");
+                c.reload("test").expect("reload");
+            };
+            configure("b@example.com");
+            let (started, fetching) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            *run.store.pause.lock().expect("pause") = Some(FetchPause {
+                started,
+                resume: paused,
+            });
+            let approve = async {
+                let approval = waiting_approval(c).await;
+                c.decide_approval(&approval.id, "a@example.com", true)
+                    .expect("first vote");
+                let page = admin_page(c, &format!("/approvals/{}", approval.id)).await;
+                assert!(page.contains("1 of 2"));
+                assert!(run.store.calls.lock().expect("calls").is_empty());
+                assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+                c.decide_approval(&approval.id, "b@example.com", true)
+                    .expect("second vote");
+                tokio::time::timeout(Duration::from_secs(5), fetching)
+                    .await
+                    .expect("fetch timeout")
+                    .expect("fetch started");
+                configure(if change {
+                    "c@example.com"
+                } else {
+                    "b@example.com"
+                });
+                resume.send(()).expect("resume");
+                page
+            };
+            let (reply, page) = tokio::join!(call_to(&run, "hdr", "GET", "/", ""), approve);
+            assert_eq!(
+                run.store.calls.lock().expect("calls").as_slice(),
+                ["HDR_KEY"]
+            );
+            assert_eq!(run.hits.load(Ordering::SeqCst), usize::from(!change));
+            assert!(reply.starts_with(if change {
+                "HTTP/1.1 403 "
+            } else {
+                "HTTP/1.1 200 "
+            }));
+            let pushes = run.push.take();
+            assert_eq!(pushes.len(), 1);
+            assert!(!pushes[0].body.contains("hdr") && !pushes[0].body.contains("agent"));
+            for output in [
+                reply,
+                page,
+                audit_text(&run),
+                format!("{pushes:?}"),
+                c.render_metrics(0),
+            ] {
+                assert!(!output.contains(HEADER_VALUE) && !output.contains(&run.token));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_slow_credential_fetch_cannot_outlive_access() {
         use crate::console::{ApproveMode, Target};
         use crate::permission::Permission;
@@ -2566,7 +2631,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
         for _ in 0..100 {
             if let Some(approval) = console
-                .approvals()
+                .approvals_for("a@example.com")
                 .into_iter()
                 .find(|a| a.state == crate::console::ApprovalState::Waiting)
             {

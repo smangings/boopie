@@ -647,7 +647,11 @@ denied from any fingerprint. Rotating the PSK is the real revoke.</p>\
         esc(&ov.psk_names.join(", "))
     );
     if let Some(svc) = broker.secret_service() {
-        let open = svc.list_pending();
+        let open: Vec<_> = svc
+            .list_pending()
+            .into_iter()
+            .filter(|grant| grant.quorum_votes.is_none() || gate::voter_key(email).is_some())
+            .collect();
         if !open.is_empty() {
             b.push_str(
                 "<h2>Secret grants</h2><table><tr><th>Identity</th><th>Names</th><th></th></tr>",
@@ -738,7 +742,9 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
                     page("Method", "<p>Method not allowed.</p>"),
                 );
             }
-            match svc.view(&id) {
+            match svc.view(&id).filter(|grant| {
+                grant.quorum_votes.is_none() || gate::voter_key(&approver.email).is_some()
+            }) {
                 Some(view) => html(
                     StatusCode::OK,
                     render_grant(&broker, &view, &approver.email),
@@ -762,7 +768,12 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
                     page("Bad request", "<p>Bad request.</p>"),
                 );
             }
-            let Ok(form) = serde_urlencoded::from_bytes::<CsrfForm>(&bytes) else {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GrantForm {
+                csrf: String,
+            }
+            let Ok(form) = serde_urlencoded::from_bytes::<GrantForm>(&bytes) else {
                 return html(
                     StatusCode::BAD_REQUEST,
                     page("Bad request", "<p>Bad request.</p>"),
@@ -856,12 +867,18 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
         esc(&view.status),
     );
     if view.status == "pending" {
+        if let Some(votes) = view.quorum_votes {
+            let _ = write!(
+                b,
+                "<p>{votes} of 2 approvals. Two different approvers are required.</p>"
+            );
+        }
         let binding = grant_binding(&view.id);
         let _ = write!(
             b,
             "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
 <p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
-<p class=\"muted\">{left} s left. One approval covers only these secrets, set as these variables, and this command.</p>",
+<p class=\"muted\">{left} s left. Approval covers only these secrets, set as these variables, and this command.</p>",
             id = esc(&view.id),
             csrf = csrf_input(broker, &binding, email),
             csrf2 = csrf_input(broker, &binding, email),

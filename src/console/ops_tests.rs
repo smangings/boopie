@@ -13,6 +13,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod grants;
+mod voters;
 
 use super::*;
 use crate::admin_api::{self, ErrorKind, Request};
@@ -103,6 +104,23 @@ fn held(start: Start) -> HoldNow {
     }
 }
 
+fn assert_denied_even_with_approval(f: &Fix, method: &str, host: &str, path: &str) {
+    let inner = lock(&f.console.inner);
+    let session = inner.sessions.get(&f.id).expect("session");
+    let query = policy::Query {
+        method,
+        host,
+        path,
+        now: unix_now(),
+        approved: true,
+        standing: false,
+    };
+    assert!(matches!(
+        policy::decide(&inner.config, session, query, None).0,
+        Verdict::Deny { .. }
+    ));
+}
+
 fn forwarded(start: Start) -> ForwardNow {
     match start {
         Start::Forward(forward) => forward,
@@ -146,7 +164,7 @@ fn a_window_sends_the_same_calls_until_it_is_revoked_or_runs_out() {
             ApproveMode::Window { minutes: 15 },
         )
         .expect("approve");
-    assert_eq!(first.rx.try_recv(), Ok(true));
+    assert!(matches!(first.rx.try_recv(), Ok(Some(_))));
 
     // Use: the same session, service and tool goes through without asking.
     let next = forwarded(start(&f, "GET", "/v1/b"));
@@ -350,7 +368,7 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Remember)
         .expect("remember");
-    assert_eq!(hold.rx.try_recv(), Ok(true));
+    assert!(matches!(hold.rx.try_recv(), Ok(Some(_))));
     let session = f.console.session(&f.id).expect("session");
     assert_eq!(
         session.grants,
@@ -503,11 +521,7 @@ fn a_stale_whole_service_grant_can_only_tighten_each_tool() {
                 start(f, "POST", "/admin/a"),
                 Start::Stop(Stop { status: 403, .. })
             ));
-            assert!(
-                f.console
-                    .release_request(&f.id, "POST", HOST, "/admin/a")
-                    .is_err()
-            );
+            assert_denied_even_with_approval(f, "POST", HOST, "/admin/a");
             assert_eq!(session_file(f), before);
         };
         if reload_first {
@@ -583,7 +597,7 @@ fn a_window_is_bound_to_the_definition_not_just_the_name() {
 #[test]
 fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
     let f = fixture(FULL);
-    let hold = held(start(&f, "GET", "/v1/a"));
+    let mut hold = held(start(&f, "GET", "/v1/a"));
     std::fs::write(&f.config_path, FULL.replace("/v1/*", "/v1/a*")).expect("change path");
     f.console.reload("test").expect("reload");
     assert!(
@@ -604,7 +618,8 @@ fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Once)
         .expect("once");
-    let Ok(permit) = f.console.release_request(&f.id, "GET", HOST, "/v1/a") else {
+    let proof = hold.rx.try_recv().expect("decision").expect("approved");
+    let Ok(permit) = f.console.release_request(&hold.approval_id, proof) else {
         panic!("release failed")
     };
     f.console.set_hours(&f.id, EMAIL, 1).expect("hours");

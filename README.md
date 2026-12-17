@@ -680,6 +680,16 @@ identity credential can take the named secret from any machine, with no phone
 prompt. The file stores hashes and grants only. A field carrying the pairing
 secret is rejected.
 
+To require **two different people** for selected secrets, add a top-level
+`"two_person": ["DEPLOY_KEY"]` beside `version` and `identities`. Use unique,
+case-sensitive secret names that appear in at least one grant. The default is
+an empty list. Restart the broker after editing the file. This applies across
+all identities, including `always` grants, renamed variables and bundles:
+one protected member requires two approvals for the whole request. `never`
+and missing grants still deny. `boopie secrets` lists protected access as
+`approval`. The broker uses the login gate's audience, not console vaults.
+Protect console services separately if they use the same credential.
+
 An identity may also have `bundles`: named sets of its granted secrets that
 `boopie run --bundle NAME` asks for under one approval. A member is a secret
 name, set as a variable of the same name, or `{"env": "VAR", "secret":
@@ -1493,7 +1503,8 @@ A call is checked in this order. The first step that decides wins:
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
    A window is 60, 3600, or 86400 seconds.
-5. A session grant of approval holds the request.
+5. A `two_person` service holds every otherwise permitted call for two
+   approvals. A session grant of approval also holds the request.
 6. An approval rule holds it, even when a grant says always.
 7. A service's allow rule forwards, even when the service permission is approval.
 8. Otherwise the effective permission decides: never denies, approval holds,
@@ -1518,9 +1529,46 @@ to the vault and check that it should cover all services there.
 The admin page lists the global rules, and each vault's rules above its
 services.
 
-Approval waits up to 3 minutes, then the request is not sent. A person
-approving does not ask again for that same call. Block, never, and the rate
-limit are checked again when it is released.
+#### Vault approvers and two-person approval
+
+In the trust config, set `approvers` on a vault to restrict who can see and
+decide its approvals and change session grants or their service list. This
+is not general admin isolation: the login gate still controls access to
+session creation, session metadata and other console operations. Omit the
+list to keep the existing audience. Set `two_person` on a service (default
+`false`) to require a fresh pair of votes for **every** otherwise allowed
+call, even with `always`, an allow rule, or a window. For example:
+
+```json
+{"vaults": [{
+  "name": "restricted",
+  "approvers": ["first@example.com", "second@example.com"],
+  "services": [{
+    "name": "publish", "host": "example.com", "scheme": "https",
+    "credential": {"header": "authorization", "value_file": "publish.token"},
+    "permission": "approval", "two_person": true
+  }]
+}]}
+```
+
+For both the console and the broker, configure the login gate to strip any
+client-supplied `X-Approver-Email` and supply **one stable identity per
+person**. Aliases or multiple accounts for one person defeat this rule. For
+protected approvals use 1–254 visible ASCII characters, no spaces or commas;
+`uid:` is reserved. Membership and distinctness ignore ASCII case. A vault
+list must be nonempty, without duplicates, with at least two entries if any
+service requires two. Without a list, any two distinct gate identities qualify.
+
+Each person opens the same link. Only **Approve once** and **Deny** apply
+to two-person requests. The first vote leaves the page at **1 of 2**; it
+fetches nothing and does not extend the original deadline (3 minutes on the
+console, 100 seconds for broker secrets). One eligible denial ends the request.
+Only the second distinct approval can release it. Block, never and rate limits
+are checked again at release. Partial votes do not survive a restart, a
+change to a session grant on that service, or removal of the service.
+Each vote must reach the local audit log first: `approval_vote` then `approve`
+on the console, `secret_vote` on the broker, with `id`, `by`, `count` and
+`required`. Broker denials use `secret_deny`.
 
 The last access check is just before the proxy hands the request to the
 HTTP client, after it fetches and places the credential. If access was
@@ -2098,7 +2146,7 @@ with tools, a path no tool matches is `never` unless an allow rule matches.
 | 2 | `block_rule` |
 | 3 | `grant_never` |
 | 4 | `rate_limit` |
-| 5 | `grant_approval`, `approval_window` |
+| 5 | `two_person`, `grant_approval`, `approval_window` |
 | 6 | `approval_rule` |
 | 7 | `allow_rule` |
 | 8 | `grant`, `tool_permission`, `service_permission`, `no_matching_tool`, `approval_window` |
@@ -2356,9 +2404,10 @@ ntfy, Slack, or both. With `BOOPIE_NOTIFIERS` unset, ntfy is on when
 named `ntfy_token`, and the console is quiet when neither is, as before. For
 Slack, set `BOOPIE_NOTIFIERS=slack` (or `ntfy,slack`) and provide a credential
 file named `slack_webhook_url`. A new approval is pushed at high priority with
-a link to its page. The text names the session, method, host, path, query,
-service, body length, and the SHA-256 of the body. It does not include the
-credential.
+a link to its page. For vaults with an approver list and for two-person calls,
+the push leaves request details on the gated page. Otherwise the text names
+the session, method, host, path, query, service, body length, and the SHA-256
+of the body. It does not include the credential.
 
 ### Admin CLI
 
@@ -2375,6 +2424,12 @@ read `STATE_DIRECTORY` and the credential files, so the socket gives no one
 anything they do not hold. It does not get around the login gate: the gate's
 user (the reverse proxy's group, which can open the admin page's socket) is
 neither of them, and the operator socket is not served by the reverse proxy.
+
+A socket UID is not a login-gate identity. `boopie admin approvals` omits
+and cannot decide approvals with a vault list or a two-person requirement.
+Use the gated console for those decisions and for changing grants or the
+service list on sessions in vaults with an approver list.
+
 On top of the peer check, the socket is mode 0600, in a directory that must
 belong to the console's user and be mode 0700, or the console does not start.
 With systemd, `RuntimeDirectory=boopie-admin` and `RuntimeDirectoryMode=0700`
@@ -2438,8 +2493,10 @@ and written its audit entry.
    if that write fails, nothing changes.
 3. Windows close if their service disappears or its definition changes
    (`window_revoke`, `why: reload`). A pending approval from the old
-   definition cannot open a window or set a grant. **Approve once** still
-   checks the call against the current policy.
+   definition cannot open a window or set a grant. Any change to the resolved
+   trust config cancels pending protected approvals and invalidates approved
+   calls not yet dispatched. Ordinary pending calls that still match the same
+   service and host can be approved once under the current policy.
 4. A `config_reload` line names who asked (`SIGHUP`, or `uid:<n>`), the
    vaults, the number of services, and the number of windows closed. For
    each affected session it lists `removed_services`, `removed_grants` and
@@ -2452,9 +2509,10 @@ and written its audit entry.
    can be connected at once.
 
 Grants and windows bind to a SHA-256 fingerprint of the resolved service:
-name, host, scheme, credential source and placement, permissions, tools and
-rules. Credential **values** are not included. Reformatting the JSON or
-rotating a value in place does not change the fingerprint.
+name, host, scheme, credential source and placement, permissions, tools,
+rules, `two_person` and the normalized vault approver list. Credential
+**values** are not included. Reformatting the JSON or rotating a value in
+place does not change the fingerprint.
 
 **Upgrade and policy changes.** Startup and reload treat a grant as stale
 if its stored `basis` differs from the current fingerprint or is missing
