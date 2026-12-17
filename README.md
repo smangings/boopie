@@ -23,6 +23,8 @@ of that role. The console is under *Management console*. `boopie run` is
 under *Run a command*. `boopie status`, `services`, `check`, and `exec`, which
 let an agent see its own access before it calls, are under *Agent commands*.
 Credential files can be kept encrypted on disk: *Sealed credential files*.
+TypeScript and Python clients for both pages, generated from the Smithy
+models, are under *Client SDKs*.
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
@@ -40,7 +42,9 @@ This repository holds:
 | `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page, and `boopie`, the management console and injecting proxy (MIT; Rust `>= 1.94.1`, on `ap-client` 0.11.0 and `smithy-rs`) |
 | `model/approval.smithy`, `model/console.smithy`, `smithy-build.json` | Smithy models and codegen config. The console is a second service so it can have its own `/` and `/healthz`. |
 | `crates/aac-broker-server/`, `crates/boopie-console-server/` | Committed `smithy-rs` generated server SDK crates (`Apache-2.0`) |
-| `scripts/regen-server` | Regenerates both crates with Smithy CLI 1.74.1 and refreshes `Cargo.lock` |
+| `scripts/regen-server` | Regenerates both crates and the client SDKs with Smithy CLI 1.74.1, and refreshes `Cargo.lock` |
+| `clients/typescript/`, `clients/python/` | TypeScript and Python clients for the phone page and the admin page (MIT; no runtime dependencies). See *Client SDKs*. |
+| `scripts/clientgen` | Writes the clients' service modules from the Smithy models. `smithy build` runs it. |
 | `examples/trust.json` | A documented trust-model example for `boopie`. The host and token name are fake. |
 | `src/console/config/templates/` | Built-in service templates for common APIs (see *Service templates*). No deployment details. |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
@@ -150,14 +154,18 @@ cargo build --release --locked      # target/release/aac-broker and target/relea
 ```
 
 The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
-check phase can run them directly. Smithy CLI 1.74.1 is needed only when
-regenerating `crates/aac-broker-server/` and `crates/boopie-console-server/`
-after changing `model/approval.smithy`, `model/console.smithy`, or
-`smithy-build.json`:
+check phase can run them directly. Smithy CLI 1.74.1 and `python3` are needed
+only when regenerating `crates/aac-broker-server/`,
+`crates/boopie-console-server/` and the client SDKs after changing
+`model/approval.smithy`, `model/console.smithy`, `smithy-build.json`, or
+`scripts/clientgen`:
 
 ```sh
 scripts/regen-server
 ```
+
+`cargo test` fails if the committed clients are older than those inputs. The
+client tests are separate; see *Client SDKs*.
 
 ## How to run it
 
@@ -1339,6 +1347,131 @@ gate that injects `X-Approver-Email` and strips any copy a client sends.
 Point agents at the proxy on loopback, WireGuard, or Tailscale. The proxy is
 plain TCP, so a bare LAN is not a place for it. Keep both off the public
 internet.
+
+## Client SDKs
+
+`clients/typescript/` (package `boopie-client`) and `clients/python/` (package
+`boopie-client`, module `boopie_client`) are clients for the two pages: the
+phone page (`ApprovalService`) and the admin page (`ConsoleService`). Each has
+one method per Smithy operation, typed inputs and outputs, and one error class
+per modeled error. Neither has a runtime dependency: TypeScript uses the
+platform's `fetch` (Node 22.18 or newer), Python uses `urllib` (3.9 or newer).
+Neither is published yet; both packages are marked private.
+
+They are for operator scripts: create or end an agent session, move its end
+time, grant a service, approve or deny a request. They talk to the pages the
+way a browser does, through your login gate. Whoever holds the gate credential
+you give a client can approve requests, so keep it away from agents: an agent
+that can approve its own requests defeats the approval.
+
+| Service | TypeScript | Python |
+|---|---|---|
+| Phone page | `boopie-client/approval`: `ApprovalServiceClient` | `boopie_client.approval`: `ApprovalServiceClient` |
+| Admin page | `boopie-client/console`: `ConsoleServiceClient` | `boopie_client.console`: `ConsoleServiceClient` |
+| Shared | `boopie-client`: `formFields`, `forms`, `Payload`, `ServiceError`, `TransportError` | `boopie_client`: `form_fields`, `forms`, `Payload`, `ServiceError`, `TransportError` |
+
+```ts
+import { ConsoleServiceClient } from "boopie-client/console";
+import { formFields } from "boopie-client";
+
+const admin = new ConsoleServiceClient({
+  endpoint: "https://boopie.example.com",
+  headers: () => ({ authorization: `Bearer ${process.env.GATE_TOKEN}` }),
+});
+const page = await admin.newSession();
+const { location } = await admin.createSession({
+  form: { ...formFields(page.body, "/sessions"), label: "ci", hours: "4", service: ["lab/api"] },
+});
+```
+
+```python
+import os
+from boopie_client import form_fields
+from boopie_client.approval import ApprovalServiceClient
+
+page = ApprovalServiceClient(
+    "https://approvals.example.com",
+    headers=lambda: {"Authorization": f"Bearer {os.environ['GATE_TOKEN']}"},
+)
+request_id = "<the id in the push link>"
+request = page.get_request(id=request_id)
+page.approve_request(
+    id=request_id,
+    form={**form_fields(request.body, f"/r/{request_id}/approve"), "mode": "once"},
+)
+```
+
+**How a call works**
+
+- `endpoint` is the page as the login gate serves it. A path prefix is kept. A
+  user name or password in the URL is refused; put the gate's credential in
+  `headers`, a map or a function called before each request.
+- Every POST sends `Origin` and `Sec-Fetch-Site: same-origin`, which the gate in
+  `src/gate.rs` requires. `Origin` is the endpoint's origin unless you set
+  `origin`; it must equal `AAC_BROKER_ORIGIN` or `BOOPIE_ORIGIN` exactly.
+- Each form needs the single-use `csrf` field from the page that showed it.
+  `formFields(page, action[, match])` / `form_fields(page, action, match)`
+  return the hidden fields of the first form posting to `action` whose hidden
+  fields include `match`; merge your own fields over them. Fetch the page again
+  for the next post. A repeated field, such as `service`, takes a list.
+- Redirects are never followed. A form POST resolves with the `303`'s
+  `location`. Any other status raises: a modeled error (`NotFound`,
+  `Forbidden`, `BadRequest`, `InternalError`, matched by status because the
+  gate replaces error bodies with a page), or a plain `ServiceError` for a
+  status the operation doesn't model, such as a gate's `401` or a sign-in
+  redirect. A failed connection, a timeout (30 s by default), a body over
+  1 MiB, or a missing `Location` raises `TransportError`.
+- Python ignores `HTTP_PROXY` and the like unless you pass your own `opener`.
+
+**What stays out of output**
+
+- The `headers` you pass are never in an error, and a client prints as its
+  endpoint.
+- A page body is a `Payload`. It prints as its content type and size; only
+  `text()` or `bytes()` return the content. Logging the token page's result
+  does not print the session token.
+- An error carries the operation, the status and the server's message, capped
+  at 200 characters. Not the request body (with its `csrf`), not the request
+  headers, not the page.
+
+**Generated from the models**
+
+`smithy-build.json` has a `clients` projection. Its two `run` plugins call
+`scripts/clientgen` with the projected model, and `scripts/regen-server` copies
+the output over the files that start with `Code generated by scripts/clientgen`:
+`clients/typescript/src/{approval,console}.ts` and
+`clients/python/boopie_client/{approval,console}.py`. The runtime that sends the
+requests (`runtime.ts`, `_runtime.py`) is hand-written. `--form-payload` names
+the blob payloads sent as `application/x-www-form-urlencoded`; the models leave
+`FormBody` without a `@mediaType` on purpose.
+
+`scripts/clientgen` supports the HTTP bindings these models use: string
+`@httpLabel` (greedy too), `@httpQuery` and `@httpHeader` members, and a blob
+or string `@httpPayload`. A JSON body, streaming, auth traits or a host prefix
+stop the build with an error, so a model change cannot produce a client that
+sends the wrong request. Each generated file records a SHA-256 of
+`smithy-build.json`, `scripts/clientgen` and the model sources, and
+`cargo test` (`tests/clients.rs`) checks it.
+
+The official Smithy generators were not used: smithy-python is not published to
+Maven Central and needs JDK 17 and pandoc to build, and the generated clients of
+both would read the gate's HTML error pages as unknown errors.
+
+**Tests**
+
+```sh
+(cd clients/typescript && npm ci --ignore-scripts && npm run check && npm test)
+(cd clients/python && python3 -m unittest discover -s tests)
+cargo test --locked --test clients -- --ignored   # needs node and python3
+```
+
+The last one serves the real phone page and admin page on loopback behind a
+stand-in login gate and runs `clients/typescript/test/e2e.ts` and
+`clients/python/tests/e2e.py` against them: create, grant, move and end a
+session, read its token page, approve or deny a waiting request, and hit the
+modeled errors. It then checks that nothing either client printed holds the
+gate credential, the session token or the released value, and that neither
+audit log holds the gate credential. CI runs all three.
 
 ## License
 
