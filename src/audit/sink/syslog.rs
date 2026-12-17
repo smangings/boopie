@@ -174,6 +174,80 @@ mod tests {
         assert_eq!(&buf[..n], msg.as_bytes());
     }
 
+    // Public test-only identity for localhost, unrelated to any service.
+    async fn tls_exchange(trusted: bool) {
+        use tokio::io::AsyncReadExt;
+        let identity = native_tls::Identity::from_pkcs8(
+            include_bytes!("../../../tests/fixtures/syslog-test-cert.pem"),
+            include_bytes!("../../../tests/fixtures/syslog-test-key.pem"),
+        )
+        .expect("test identity");
+        let acceptor = tokio_native_tls::TlsAcceptor::from(
+            native_tls::TlsAcceptor::new(identity).expect("TLS server"),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("local listener");
+        let address = format!(
+            "tls://localhost:{}",
+            listener.local_addr().expect("address").port()
+        );
+        let ca = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/syslog-test-cert.pem"
+        );
+        let sink = Syslog::new("boopie", &address, trusted.then_some(ca)).expect("configure");
+        let dir = temp_dir("tls-audit");
+        let log = AuditFile::open(&dir).expect("open");
+        log.write("request", json!({"reason":"π\n<5>"}))
+            .expect("write");
+        let ReadResult::Batch(batch) = read_batch(&log, None, None, 100).expect("read") else {
+            panic!("no batch")
+        };
+        let server = async {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let Ok(mut tls) = acceptor.accept(socket).await else {
+                assert!(!trusted, "trusted handshake failed");
+                return;
+            };
+            let mut wire = Vec::new();
+            tls.read_to_end(&mut wire).await.expect("clean shutdown");
+            assert!(trusted);
+            let mut rest = wire.as_slice();
+            for line in &batch.lines {
+                let split = rest.iter().position(|&b| b == b' ').expect("frame");
+                let size: usize = std::str::from_utf8(&rest[..split])
+                    .expect("ASCII")
+                    .parse()
+                    .expect("count");
+                let (msg, next) = rest[split + 1..].split_at(size);
+                assert_eq!(msg, sink.message(line).as_bytes());
+                rest = next;
+            }
+            assert!(rest.is_empty());
+        };
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sink.send(&batch.lines), server)
+        })
+        .await
+        .expect("TLS exchange");
+        if trusted {
+            sent.expect("send");
+        } else {
+            assert_eq!(sent, Err(SinkError::Tls));
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_preserves_order_and_octet_counts_through_shutdown() {
+        tls_exchange(true).await;
+    }
+
+    #[tokio::test]
+    async fn tls_refuses_an_untrusted_collector() {
+        tls_exchange(false).await;
+    }
+
     #[test]
     fn refuse_unsafe_or_malformed_targets() {
         for addr in [
