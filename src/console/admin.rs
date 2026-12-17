@@ -1,4 +1,4 @@
-//! Admin pages for vaults, agent sessions, and proxy approvals.
+//! Admin pages for vaults, agent sessions, proxy approvals, and OAuth apps.
 //!
 //! The HTTP service is generated from `model/console.smithy`. Requests pass
 //! through the same gate as the phone page: approver header, exact `Origin`,
@@ -25,8 +25,13 @@ use serde::Deserialize;
 use tower::Service;
 use tower::util::BoxCloneService;
 
+use super::policy::Target;
 use super::sessions::valid_id;
-use super::{ApprovalState, ApprovalView, Console, OpError, ServiceView, SessionView, VaultView};
+use super::windows::MAX_MINUTES;
+use super::{
+    ApprovalState, ApprovalView, ApproveMode, Console, OAuthAppView, OpError, ServiceView,
+    SessionView, VaultView, WindowView,
+};
 use crate::gate::{self, Approver, esc};
 use crate::permission::Permission;
 use crate::secrets::valid_name;
@@ -53,6 +58,11 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let approval = Arc::clone(&console);
     let allow = Arc::clone(&console);
     let deny_op = Arc::clone(&console);
+    let window_op = Arc::clone(&console);
+    let oauth_list = Arc::clone(&console);
+    let oauth_connect = Arc::clone(&console);
+    let oauth_finish = Arc::clone(&console);
+    let oauth_disconnect = Arc::clone(&console);
     let health = Arc::clone(&console);
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
@@ -70,6 +80,13 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
         .get_approval(move |input, ext| approval_page(Arc::clone(&approval), input, ext))
         .approve_proxy_request(move |input, ext| approve(Arc::clone(&allow), input, ext))
         .deny_proxy_request(move |input, ext| deny(Arc::clone(&deny_op), input, ext))
+        .revoke_approval_window(move |input, ext| revoke_window(Arc::clone(&window_op), input, ext))
+        .list_oauth_apps(move |input, ext| oauth_page(Arc::clone(&oauth_list), input, ext))
+        .connect_oauth_app(move |input, ext| connect_oauth(Arc::clone(&oauth_connect), input, ext))
+        .finish_oauth_consent(move |input, ext| finish_oauth(Arc::clone(&oauth_finish), input, ext))
+        .disconnect_oauth_app(move |input, ext| {
+            disconnect_oauth(Arc::clone(&oauth_disconnect), input, ext)
+        })
         .get_proxy_health(move |input| healthz(Arc::clone(&health), input))
         .build()
         .expect("all ConsoleService operations registered");
@@ -173,17 +190,17 @@ async fn healthz(
         "proxy: no\n"
     };
     output::GetProxyHealthOutput {
-        body: Blob::new(body),
+        body: Blob::new(format!("{body}{}", console.audit.health())),
     }
 }
 
 async fn overview_page(
     console: Arc<Console>,
     _input: input::GetOverviewInput,
-    Extension(_approver): Extension<Approver>,
+    Extension(approver): Extension<Approver>,
 ) -> output::GetOverviewOutput {
     output::GetOverviewOutput {
-        body: Blob::new(render_index(&console)),
+        body: Blob::new(render_index(&console, &approver.email)),
     }
 }
 
@@ -445,19 +462,42 @@ async fn approval_page(
     })
 }
 
+#[derive(Deserialize)]
+struct ApproveForm {
+    csrf: String,
+    /// `once` (the default), `window`, or `remember`.
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    minutes: String,
+}
+
 async fn approve(
     console: Arc<Console>,
     input: input::ApproveProxyRequestInput,
     Extension(approver): Extension<Approver>,
 ) -> Result<output::ApproveProxyRequestOutput, error::ApproveProxyRequestError> {
-    decide(
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown approval.").into());
+    }
+    let form: ApproveForm = parse_form(&approver, &input.form)?;
+    let mode = match form.mode.as_str() {
+        "" | "once" => ApproveMode::Once,
+        "remember" => ApproveMode::Remember,
+        "window" => match parse_minutes(&form.minutes) {
+            Ok(minutes) => ApproveMode::Window { minutes },
+            Err(msg) => return Err(err_bad_request(&msg).into()),
+        },
+        _ => return Err(err_bad_request("Unknown approval mode.").into()),
+    };
+    let (location, body) = decide_fields::<error::ApproveProxyRequestError>(
         &console,
         &approver.email,
         &input.id,
-        &input.form,
-        &approver,
-        true,
-    )
+        &form.csrf,
+        Some(mode),
+    )?;
+    Ok(output::ApproveProxyRequestOutput { location, body })
 }
 
 async fn deny(
@@ -465,38 +505,27 @@ async fn deny(
     input: input::DenyProxyRequestInput,
     Extension(approver): Extension<Approver>,
 ) -> Result<output::DenyProxyRequestOutput, error::DenyProxyRequestError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown approval.").into());
+    }
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
     let (location, body) = decide_fields::<error::DenyProxyRequestError>(
         &console,
         &approver.email,
         &input.id,
-        &input.form,
-        &approver,
-        false,
+        &form.csrf,
+        None,
     )?;
     Ok(output::DenyProxyRequestOutput { location, body })
 }
 
-fn decide(
-    console: &Console,
-    email: &str,
-    id: &str,
-    form: &Blob,
-    approver: &Approver,
-    allow: bool,
-) -> Result<output::ApproveProxyRequestOutput, error::ApproveProxyRequestError> {
-    let (location, body) = decide_fields::<error::ApproveProxyRequestError>(
-        console, email, id, form, approver, allow,
-    )?;
-    Ok(output::ApproveProxyRequestOutput { location, body })
-}
-
+/// `mode` None denies. The CSRF token is spent before anything is decided.
 fn decide_fields<E>(
     console: &Console,
     email: &str,
     id: &str,
-    form: &Blob,
-    approver: &Approver,
-    allow: bool,
+    csrf: &str,
+    mode: Option<ApproveMode>,
 ) -> Result<(String, Blob), E>
 where
     E: From<error::BadRequest>
@@ -504,19 +533,142 @@ where
         + From<error::NotFound>
         + From<error::InternalError>,
 {
-    if !valid_id(id) {
-        return Err(err_not_found("Unknown approval.").into());
-    }
-    let parsed: CsrfForm = parse_form(approver, form)?;
-    if !console.take_csrf(&parsed.csrf, &format!("approval:{id}"), email) {
+    if !console.take_csrf(csrf, &format!("approval:{id}"), email) {
         return Err(
             err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    match console.decide_approval(id, email, allow) {
+    let result = match mode {
+        Some(mode) => console.approve(id, email, mode),
+        None => console.deny(id, email),
+    };
+    match result {
         Ok(()) => Ok(redirect(&format!("/approvals/{id}"))),
         Err(err) => Err(fail(err)),
     }
+}
+
+#[derive(Deserialize)]
+struct WindowForm {
+    csrf: String,
+    service: String,
+    #[serde(default)]
+    tool: String,
+}
+
+async fn revoke_window(
+    console: Arc<Console>,
+    input: input::RevokeApprovalWindowInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::RevokeApprovalWindowOutput, error::RevokeApprovalWindowError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
+    }
+    let form: WindowForm = parse_form(&approver, &input.form)?;
+    let binding = window_binding(&input.id, &form.service, &form.tool);
+    if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
+        );
+    }
+    if !valid_name(&form.service) || (!form.tool.is_empty() && !valid_name(&form.tool)) {
+        return Err(err_bad_request("Unknown service.").into());
+    }
+    let target = Target {
+        service: form.service,
+        tool: (!form.tool.is_empty()).then_some(form.tool),
+    };
+    let (location, body) = after::<error::RevokeApprovalWindowError>(
+        &input.id,
+        console.revoke_window(&input.id, &target, &approver.email),
+    )?;
+    Ok(output::RevokeApprovalWindowOutput { location, body })
+}
+
+fn window_binding(session: &str, service: &str, tool: &str) -> String {
+    format!("session:{session}:window:{service}:{tool}")
+}
+
+async fn oauth_page(
+    console: Arc<Console>,
+    _input: input::ListOauthAppsInput,
+    Extension(approver): Extension<Approver>,
+) -> output::ListOauthAppsOutput {
+    output::ListOauthAppsOutput {
+        body: Blob::new(render_oauth(&console, &approver.email)),
+    }
+}
+
+async fn connect_oauth(
+    console: Arc<Console>,
+    input: input::ConnectOauthAppInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
+    if !valid_name(&input.id) {
+        return Err(err_not_found("Unknown OAuth app.").into());
+    }
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
+    if !console.take_csrf(
+        &form.csrf,
+        &format!("oauth:{}:connect", input.id),
+        &approver.email,
+    ) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
+        );
+    }
+    let link = console
+        .start_oauth_consent(&input.id, &approver.email)
+        .map_err(fail::<error::ConnectOauthAppError>)?;
+    Ok(output::ConnectOauthAppOutput {
+        body: Blob::new(render_consent_link(&console, &input.id, &link)),
+    })
+}
+
+async fn finish_oauth(
+    console: Arc<Console>,
+    input: input::FinishOauthConsentInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
+    console
+        .finish_oauth_consent(
+            &input.name,
+            &approver.email,
+            input.iss.as_deref(),
+            input.state.as_deref(),
+            input.code.as_deref(),
+            input.error.as_deref(),
+        )
+        .await
+        .map_err(fail::<error::FinishOauthConsentError>)?;
+    let (location, body) = redirect("/oauth");
+    Ok(output::FinishOauthConsentOutput { location, body })
+}
+
+async fn disconnect_oauth(
+    console: Arc<Console>,
+    input: input::DisconnectOauthAppInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::DisconnectOauthAppOutput, error::DisconnectOauthAppError> {
+    if !valid_name(&input.id) {
+        return Err(err_not_found("Unknown OAuth app.").into());
+    }
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
+    if !console.take_csrf(
+        &form.csrf,
+        &format!("oauth:{}:disconnect", input.id),
+        &approver.email,
+    ) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
+        );
+    }
+    console
+        .disconnect_oauth(&input.id, &approver.email)
+        .await
+        .map_err(fail::<error::DisconnectOauthAppError>)?;
+    let (location, body) = redirect("/oauth");
+    Ok(output::DisconnectOauthAppOutput { location, body })
 }
 
 fn after<E>(id: &str, result: Result<(), OpError>) -> Result<(String, Blob), E>
@@ -600,6 +752,15 @@ fn parse_hours(raw: &str) -> Result<u64, String> {
     Ok(hours)
 }
 
+fn parse_minutes(raw: &str) -> Result<u32, String> {
+    let message = format!("minutes must be 1 to {MAX_MINUTES}");
+    let minutes: u32 = raw.trim().parse().map_err(|_| message.clone())?;
+    if !(1..=MAX_MINUTES).contains(&minutes) {
+        return Err(message);
+    }
+    Ok(minutes)
+}
+
 fn parse_permission(raw: &str) -> Option<Permission> {
     match raw {
         "always" => Some(Permission::Always),
@@ -656,7 +817,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
-<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a></p>{body}</body></html>",
+<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/oauth\">OAuth apps</a></p>{body}</body></html>",
         esc(title)
     )
 }
@@ -668,12 +829,17 @@ fn csrf_input(console: &Console, binding: &str, email: &str) -> String {
     )
 }
 
-fn render_index(console: &Console) -> String {
+fn render_index(console: &Console, email: &str) -> String {
     let proxy = if console.proxy_up() { "yes" } else { "no" };
     let mut body = format!(
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
+    let global = console.global_rules();
+    if !global.is_empty() {
+        body.push_str("<h2>Rules for every vault</h2>");
+        rule_list(&mut body, &global);
+    }
     body.push_str("<h2>Vaults</h2>");
     let vaults = console.vaults();
     if vaults.is_empty() {
@@ -709,6 +875,8 @@ fn render_index(console: &Console) -> String {
         }
         body.push_str("</ul>");
     }
+    body.push_str("<h2>Approval windows</h2>");
+    render_windows(&mut body, console, &console.windows(), email, true);
     let _ = write!(
         body,
         "<p><a href=\"/session/new\">New agent session</a></p>"
@@ -716,8 +884,72 @@ fn render_index(console: &Console) -> String {
     page("boopie", &body)
 }
 
+/// Open windows, each with a form that closes it.
+fn render_windows(
+    body: &mut String,
+    console: &Console,
+    windows: &[WindowView],
+    email: &str,
+    with_session: bool,
+) {
+    if windows.is_empty() {
+        body.push_str("<p class=\"muted\">None open.</p>");
+        return;
+    }
+    body.push_str(if with_session {
+        "<table><tr><th>Session</th><th>Service</th><th>Tool</th><th>Until</th><th>By</th><th></th></tr>"
+    } else {
+        "<table><tr><th>Service</th><th>Tool</th><th>Until</th><th>By</th><th></th></tr>"
+    });
+    for window in windows {
+        let tool = window.tool.clone().unwrap_or_default();
+        body.push_str("<tr>");
+        if with_session {
+            let _ = write!(
+                body,
+                "<td><a href=\"/sessions/{}\">{}</a></td>",
+                esc(&window.session_id),
+                esc(&window.session_label)
+            );
+        }
+        let _ = write!(
+            body,
+            "<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/sessions/{}/windows/revoke\">{}<input type=\"hidden\" name=\"service\" value=\"{}\"><input type=\"hidden\" name=\"tool\" value=\"{}\"><button type=\"submit\">Revoke</button></form></td></tr>",
+            esc(&window.service),
+            esc(if tool.is_empty() {
+                "(whole service)"
+            } else {
+                &tool
+            }),
+            esc(&rfc3339(window.until_unix)),
+            esc(&window.by),
+            esc(&window.session_id),
+            csrf_input(
+                console,
+                &window_binding(&window.session_id, &window.service, &tool),
+                email
+            ),
+            esc(&window.service),
+            esc(&tool)
+        );
+    }
+    body.push_str("</table>");
+}
+
+fn rule_list(body: &mut String, rules: &[String]) {
+    body.push_str("<ul>");
+    for rule in rules {
+        let _ = write!(body, "<li>{}</li>", esc(rule));
+    }
+    body.push_str("</ul>");
+}
+
 fn render_vault(body: &mut String, vault: &VaultView) {
     let _ = write!(body, "<h3>{}</h3>", esc(&vault.name));
+    if !vault.rules.is_empty() {
+        body.push_str("<p>Rules for every service in this vault:</p>");
+        rule_list(body, &vault.rules);
+    }
     if vault.services.is_empty() {
         body.push_str("<p class=\"muted\">No services.</p>");
         return;
@@ -883,7 +1115,15 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
             ),
             esc(&grant.service),
             esc(&tool),
-            esc(&format!("{who}: {}", grant.permission.label()))
+            esc(&format!(
+                "{who}: {}{}",
+                grant.permission.label(),
+                if grant.stale {
+                    " (stale: limits every call to this service until revoked or set again)"
+                } else {
+                    ""
+                }
+            ))
         );
     }
     body.push_str("<form method=\"post\" action=\"");
@@ -913,6 +1153,14 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         }
     }
     body.push_str("</select></label><label>Permission <select name=\"permission\"><option value=\"always\">Always allow</option><option value=\"approval\">Needs approval</option><option value=\"never\">Never</option></select></label><button type=\"submit\">Grant</button></form>");
+
+    body.push_str("<h2>Approval windows</h2><p class=\"muted\">While a window is open, calls to that service and tool that need approval are sent without asking. Block, never, rate limits and approval rules still apply. Windows end at a restart.</p>");
+    let windows: Vec<WindowView> = console
+        .windows()
+        .into_iter()
+        .filter(|window| window.session_id == view.id)
+        .collect();
+    render_windows(&mut body, console, &windows, email, false);
 
     body.push_str("<h2>End time</h2><form method=\"post\" action=\"");
     let _ = write!(body, "/sessions/{}/expiry\">", esc(&view.id));
@@ -976,6 +1224,121 @@ fn render_token(console: &Console, id: &str, token: Option<&str>) -> String {
     page("Session token", &body)
 }
 
+fn render_oauth(console: &Console, email: &str) -> String {
+    let mut body = String::from("<h1>OAuth apps</h1>");
+    body.push_str("<p class=\"muted\">Consent once here. boopie keeps the refresh token, mints access tokens when a service call needs one, and never shows either.</p>");
+    let apps = console.oauth_apps();
+    if apps.is_empty() {
+        body.push_str("<p class=\"muted\">No OAuth apps in the trust config.</p>");
+    }
+    for app in &apps {
+        render_oauth_app(&mut body, console, app, email);
+    }
+    page("OAuth apps", &body)
+}
+
+fn render_oauth_app(body: &mut String, console: &Console, app: &OAuthAppView, email: &str) {
+    let used_by = if app.used_by.is_empty() {
+        "no service".to_string()
+    } else {
+        app.used_by.join(", ")
+    };
+    let scopes = if app.scopes.is_empty() {
+        "none".to_string()
+    } else {
+        app.scopes.join(" ")
+    };
+    let _ = write!(
+        body,
+        "<h2>{}</h2><p>Provider <code>{}</code> · scopes <code>{}</code> · used by {}</p>",
+        esc(&app.name),
+        esc(&app.provider),
+        esc(&scopes),
+        esc(&used_by)
+    );
+    let _ = write!(
+        body,
+        "<p>Register this redirect URI: <code>{}</code></p>",
+        esc(&console.oauth_redirect_uri(&app.name))
+    );
+    let connect_label = match &app.connection {
+        Some(connection) => {
+            let refreshed = connection
+                .refreshed_unix
+                .map_or_else(|| "not yet".to_string(), rfc3339);
+            let _ = write!(
+                body,
+                "<p class=\"ok\">Connected by {} on {}. Last refresh: {}. Granted scopes: <code>{}</code>.</p>",
+                esc(&connection.by),
+                esc(&rfc3339(connection.since_unix)),
+                esc(&refreshed),
+                esc(&connection.scope)
+            );
+            if connection.unsaved {
+                body.push_str("<p class=\"warn\">Refresh token not saved. Check state storage before restarting. boopie will retry automatically.</p>");
+            }
+            if connection.extra_scopes {
+                body.push_str("<p class=\"warn\">The provider granted additional scopes. Check permissions at the provider.</p>");
+            }
+            if let Some(expires) = connection.access_expires_unix {
+                let _ = write!(
+                    body,
+                    "<p class=\"muted\">The access token in memory expires {}.</p>",
+                    esc(&rfc3339(expires))
+                );
+            }
+            "Connect again"
+        }
+        None => {
+            if let Some(lost) = app.lost_unix {
+                let _ = write!(
+                    body,
+                    "<p class=\"warn\">The provider refused the refresh token on {}. Connect again.</p>",
+                    esc(&rfc3339(lost))
+                );
+            } else {
+                body.push_str("<p class=\"muted\">Not connected.</p>");
+            }
+            "Connect"
+        }
+    };
+    let _ = write!(
+        body,
+        "<form method=\"post\" action=\"/oauth/{}/connect\">{}<button type=\"submit\">{connect_label}</button></form>",
+        esc(&app.name),
+        csrf_input(console, &format!("oauth:{}:connect", app.name), email)
+    );
+    if app.connection.is_some() {
+        let _ = write!(
+            body,
+            "<form method=\"post\" action=\"/oauth/{}/disconnect\">{}<button type=\"submit\">Disconnect</button></form>\
+<p class=\"muted\">Disconnect forgets the refresh token here and requests revocation if configured. Verify revocation at the provider.</p>",
+            esc(&app.name),
+            csrf_input(console, &format!("oauth:{}:disconnect", app.name), email)
+        );
+    }
+}
+
+fn render_consent_link(console: &Console, name: &str, link: &str) -> String {
+    let provider = console
+        .oauth_apps()
+        .into_iter()
+        .find(|app| app.name == name)
+        .map(|app| app.provider)
+        .unwrap_or_default();
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<h1>Connect {}</h1><p>Give consent at <code>{}</code>. The provider then sends you back here. This link works once, for 10 minutes, and only for you.</p>\
+<p><a href=\"{}\">Continue to {}</a></p><p><a href=\"/oauth\">Back to OAuth apps</a></p>",
+        esc(name),
+        esc(&provider),
+        esc(link),
+        esc(&provider)
+    );
+    page("Connect", &body)
+}
+
 fn request_target(host: &str, path: &str, query: &str) -> String {
     if query.is_empty() {
         format!("{host}{path}")
@@ -986,6 +1349,10 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
+    let via = match &view.tool {
+        Some(tool) => format!("{} (tool {tool})", view.service),
+        None => view.service.clone(),
+    };
     let _ = write!(
         body,
         "<h1>Approval</h1><p>{} wants <code>{} {}</code> via {}.</p>\
@@ -994,7 +1361,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         esc(&view.session_label),
         esc(&view.method),
         esc(&request_target(&view.host, &view.path, &view.query)),
-        esc(&view.service),
+        esc(&via),
         view.body_len,
         esc(&view.body_sha256),
         esc(&view.session_id)
@@ -1007,16 +1374,42 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                 view.secs_left
             );
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
+            let action = format!("/approvals/{}/approve", esc(&view.id));
             let _ = write!(
                 body,
-                "<form method=\"post\" action=\"/approvals/{}/approve\">{csrf}<button type=\"submit\">Approve</button></form>\
-<form method=\"post\" action=\"/approvals/{}/deny\">{csrf}<button type=\"submit\">Deny</button></form>",
-                esc(&view.id),
+                "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
+            );
+            if view.standing {
+                let _ = write!(
+                    body,
+                    "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"window\"><label>Approve this and the same calls to {} for <input name=\"minutes\" value=\"15\" size=\"3\" inputmode=\"numeric\" required> minutes (1 to {MAX_MINUTES})</label><button type=\"submit\">Approve for N minutes</button></form>\
+<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"remember\"><button type=\"submit\">Approve and remember</button> <span class=\"muted\">Adds a session grant of always for {}.</span></form>",
+                    esc(&via),
+                    esc(&via)
+                );
+            } else {
+                body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
+            }
+            let _ = write!(
+                body,
+                "<form method=\"post\" action=\"/approvals/{}/deny\">{csrf}<button type=\"submit\">Deny</button></form>",
                 esc(&view.id)
             );
         }
         ApprovalState::Approved => {
-            let _ = write!(body, "<p class=\"ok\">Approved by {}.</p>", esc(&view.by));
+            let how = match view.mode {
+                Some(ApproveMode::Window { minutes }) => {
+                    format!(" for this call and {minutes} minutes")
+                }
+                Some(ApproveMode::Remember) => " and remembered as a session grant".to_string(),
+                _ => String::new(),
+            };
+            let _ = write!(
+                body,
+                "<p class=\"ok\">Approved by {}{}.</p>",
+                esc(&view.by),
+                esc(&how)
+            );
         }
         ApprovalState::Denied => {
             let _ = write!(body, "<p class=\"warn\">Denied by {}.</p>", esc(&view.by));
@@ -1138,9 +1531,23 @@ mod tests {
         let fix = sample();
         let health = send(&fix.console, get("/healthz", None)).await;
         assert_eq!(health.status(), StatusCode::OK);
-        assert!(text(health).await.contains("proxy:"));
-        let page = send(&fix.console, get("/", None)).await;
-        assert_eq!(page.status(), StatusCode::FORBIDDEN);
+        let body = text(health).await;
+        assert!(body.contains("proxy:") && body.contains("audit writable: yes"));
+        fix.console.audit.fail_next_append(0);
+        for expected in ["no", "yes"] {
+            fix.console.audit("request", serde_json::json!({}));
+            let health = send(&fix.console, get("/healthz", None)).await;
+            assert!(
+                text(health)
+                    .await
+                    .contains(&format!("audit writable: {expected}"))
+            );
+        }
+        for email in [None, Some("first@example.com,second@example.com")] {
+            let page = send(&fix.console, get("/", email)).await;
+            assert_eq!(page.status(), StatusCode::FORBIDDEN);
+            assert!(!text(page).await.contains("@example.com"));
+        }
         let headers = send(&fix.console, get("/", Some(EMAIL))).await;
         assert_eq!(
             headers

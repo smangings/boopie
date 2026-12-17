@@ -1,7 +1,8 @@
 //! One-time secret grants held by central boopie.
 //!
-//! A grant binds an identity hash, the exact secret names, the command digest,
-//! and an expiry. It is single use. Pending grants are capped per identity.
+//! A grant binds an identity hash, the exact secrets and the variables they
+//! are set as (or one bundle), the command digest, and an expiry. It is
+//! single use. Pending grants are capped per identity.
 //! Decided and expired grants are removed. One file that cannot be read does
 //! not stop the others. Secret values are fetched only after the decision, and
 //! only into the reply for that request.
@@ -18,22 +19,23 @@ use zeroize::Zeroizing;
 use crate::broker::Decision;
 use crate::bws::SecretSource;
 use crate::identities::{self, Identity};
+use crate::metrics::Counter;
 use crate::permission::Permission;
 use crate::push::{Notifier, Priority, Push};
 use crate::safe_file::{self, ReadFile};
-use crate::secret_protocol::{self, SecretQuery};
+use crate::secret_protocol::{self, Mapping, Release, Request, SecretQuery};
 use crate::util::{random_hex, unix_now};
 
 const EXPIRY_SECS: u64 = 100;
 const PENDING_CAP: usize = 4;
 const MAX_GRANT: u64 = 16 * 1024;
-const NONCE_WINDOW: u64 = 24 * 60 * 60;
+pub(crate) const NONCE_WINDOW: u64 = 24 * 60 * 60;
 /// Newest nonces kept for one identity. Older ones are dropped before the file is written.
-const NONCE_PER_IDENTITY: usize = 16;
+pub(crate) const NONCE_PER_IDENTITY: usize = 16;
 /// A larger or unreadable nonce file is replaced with the pruned set. Startup still succeeds.
-const MAX_NONCE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_NONCE_BYTES: u64 = 1024 * 1024;
 const FETCH_SLOTS: usize = 2;
-const NONCE_FILE: &str = "secret-nonces.json";
+pub(crate) const NONCE_FILE: &str = "secret-nonces.json";
 
 /// Runs `release` unless identity `name` is deny-listed, with no deny-list
 /// change in between. Returns false, and runs nothing, when it is.
@@ -43,12 +45,38 @@ pub type ReleaseGate = Arc<dyn Fn(&str, &mut dyn FnMut()) -> bool + Send + Sync>
 pub struct GrantView {
     pub id: String,
     pub identity: String,
-    pub names: Vec<String>,
+    /// The bundle asked for, if any. `secrets` is then its members.
+    pub bundle: Option<String>,
+    pub secrets: Vec<Mapping>,
     pub command_sha256: String,
     pub command_line: String,
+    pub command_line_len: Option<usize>,
     pub status: String,
     pub secs_left: u64,
     pub by: String,
+}
+
+impl GrantView {
+    /// One line for the request list: `VAR=SECRET` where they differ, and
+    /// the bundle name first when there is one.
+    pub fn summary(&self) -> String {
+        let members = self
+            .secrets
+            .iter()
+            .map(|m| {
+                if m.env == m.secret {
+                    m.secret.clone()
+                } else {
+                    format!("{}={}", m.env, m.secret)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        match &self.bundle {
+            Some(bundle) => format!("bundle {bundle}: {members}"),
+            None => members,
+        }
+    }
 }
 
 pub enum Submit {
@@ -56,15 +84,23 @@ pub enum Submit {
     Pending(String),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
     version: u32,
     id: String,
     identity: String,
     credential_hash: String,
+    /// Secret names. `env` is the variable each is set as; empty means the
+    /// same names.
     names: Vec<String>,
+    #[serde(default)]
+    env: Vec<String>,
+    #[serde(default)]
+    bundle: Option<String>,
     command_sha256: String,
     command_line: String,
+    #[serde(default)]
+    command_line_len: Option<usize>,
     nonce: String,
     created_unix: u64,
     expires_unix: u64,
@@ -73,12 +109,27 @@ struct Stored {
     by: String,
 }
 
+impl Stored {
+    fn secrets(&self) -> Vec<Mapping> {
+        if self.env.is_empty() {
+            return self.names.iter().map(|n| Mapping::same(n)).collect();
+        }
+        self.env
+            .iter()
+            .zip(&self.names)
+            .map(|(env, secret)| Mapping {
+                env: env.clone(),
+                secret: secret.clone(),
+            })
+            .collect()
+    }
+}
+
 struct Waiter {
     reply: oneshot::Sender<CredentialRequestReply>,
-    hash: String,
-    names: Vec<String>,
-    cmd: String,
-    nonce: String,
+    // Keep the entire original, including the identity used at the release
+    // gate, the expiry and the preview shown to the approver.
+    original: Stored,
 }
 
 struct NonceRec {
@@ -92,7 +143,18 @@ struct State {
     now: Option<u64>,
 }
 
+#[derive(Default)]
+pub(crate) struct SecretMetrics {
+    pub held: Counter,
+    pub approved: Counter,
+    pub denied: Counter,
+    pub expired: Counter,
+    pub released: Counter,
+    pub refused: Counter,
+}
+
 pub struct SecretService {
+    pub(crate) metrics: Arc<SecretMetrics>,
     grants: OwnedFd,
     nonce_path: PathBuf,
     identities: Vec<Identity>,
@@ -126,6 +188,7 @@ impl SecretService {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| "secret grants need a running async runtime".to_string())?;
         Ok(Arc::new(Self {
+            metrics: Arc::default(),
             grants,
             nonce_path,
             identities,
@@ -163,15 +226,24 @@ impl SecretService {
         !gate(name, &mut || {})
     }
 
+    pub(crate) fn waiting_count(&self) -> usize {
+        lock(&self.state).waiters.len()
+    }
+
     pub fn handle(
         &self,
         psk_name: &str,
         query: &CredentialQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) -> Submit {
-        let parsed = match secret_protocol::decode_query(query) {
-            Ok(parsed) => parsed,
+        let parsed = match secret_protocol::decode_request(query) {
+            Ok(Request::Release(parsed)) => parsed,
+            Ok(Request::List(list)) => {
+                let _ = reply.send(self.listing(psk_name, &list.id_hash));
+                return Submit::Replied;
+            }
             Err(_) => {
+                self.metrics.refused.inc();
                 let _ = reply.send(denied());
                 return Submit::Replied;
             }
@@ -191,6 +263,24 @@ impl SecretService {
             }
         };
         self.finish(outcome)
+    }
+
+    /// The names and permissions this identity may ask for. Nothing is
+    /// fetched, nothing is pushed, and no nonce is kept: the reply holds no
+    /// value, and the relay already refuses a replayed request ID.
+    fn listing(&self, psk_name: &str, id_hash: &str) -> CredentialRequestReply {
+        let identity = match identities::match_identity(&self.identities, psk_name, id_hash) {
+            Ok(identity) if !self.release_denied(&identity.name) => identity,
+            _ => return denied(),
+        };
+        match secret_protocol::credential_from_listing(&identity.listing()) {
+            Ok(credential) => CredentialRequestReply {
+                approved: true,
+                credential: Some(credential),
+                credential_id: Some(secret_protocol::LIST_CREDENTIAL_ID.into()),
+            },
+            Err(_) => denied(),
+        }
     }
 
     pub fn approve(&self, id: &str, by: &str) -> Decision {
@@ -240,20 +330,34 @@ impl SecretService {
         query: &SecretQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) -> Outcome {
-        let mut approval = false;
-        for name in &query.names {
-            match identity.permission(name) {
-                Some(Permission::Always) => {}
-                Some(Permission::Approval) => approval = true,
-                Some(Permission::Never) | None => return Outcome::Deny(reply),
+        // A name with no grant, or a bundle this identity does not have, is
+        // `never`. Otherwise the strictest permission among the secrets wins.
+        let (secrets, bundle, permission) = match &query.release {
+            Release::Bundle(name) => match identity.bundle(name) {
+                Some(bundle) => (
+                    bundle.secrets.clone(),
+                    Some(bundle.name.clone()),
+                    identity.bundle_permission(bundle),
+                ),
+                None => return Outcome::Deny(reply),
+            },
+            Release::Secrets(list) => {
+                let permission = list.iter().fold(Permission::Always, |acc, m| {
+                    acc.stricter(identity.permission(&m.secret).unwrap_or(Permission::Never))
+                });
+                (list.clone(), None, permission)
             }
-        }
-        if !approval {
-            return Outcome::Release {
-                names: query.names.clone(),
-                identity: identity.name.clone(),
-                reply,
-            };
+        };
+        match permission {
+            Permission::Never => return Outcome::Deny(reply),
+            Permission::Always => {
+                return Outcome::Release {
+                    secrets,
+                    identity: identity.name.clone(),
+                    reply,
+                };
+            }
+            Permission::Approval => {}
         }
         if self.pending_count(&identity.hash) >= PENDING_CAP {
             return Outcome::Deny(reply);
@@ -265,9 +369,16 @@ impl SecretService {
             id: id.clone(),
             identity: identity.name.clone(),
             credential_hash: identity.hash.clone(),
-            names: query.names.clone(),
+            names: secrets.iter().map(|m| m.secret.clone()).collect(),
+            env: if secrets.iter().all(|m| m.env == m.secret) {
+                Vec::new()
+            } else {
+                secrets.iter().map(|m| m.env.clone()).collect()
+            },
+            bundle,
             command_sha256: query.cmd.clone(),
             command_line: query.line.clone(),
+            command_line_len: query.line_len,
             nonce: query.nonce.clone(),
             created_unix: now,
             expires_unix: now.saturating_add(EXPIRY_SECS),
@@ -281,10 +392,7 @@ impl SecretService {
             id.clone(),
             Waiter {
                 reply,
-                hash: identity.hash.clone(),
-                names: query.names.clone(),
-                cmd: query.cmd.clone(),
-                nonce: query.nonce.clone(),
+                original: grant,
             },
         );
         self.notifier.send(Push {
@@ -299,16 +407,20 @@ impl SecretService {
     fn finish(&self, outcome: Outcome) -> Submit {
         match outcome {
             Outcome::Deny(reply) => {
+                self.metrics.refused.inc();
                 let _ = reply.send(denied());
                 Submit::Replied
             }
-            Outcome::Parked(id) => Submit::Pending(id),
+            Outcome::Parked(id) => {
+                self.metrics.held.inc();
+                Submit::Pending(id)
+            }
             Outcome::Release {
-                names,
+                secrets,
                 identity,
                 reply,
             } => {
-                self.release_later(names, identity, reply);
+                self.release_later(secrets, identity, reply);
                 Submit::Replied
             }
         }
@@ -336,11 +448,8 @@ impl SecretService {
                 let _ = self.write_grant(&grant);
                 return Decision::Failed;
             };
-            let bound = waiter.hash == grant.credential_hash
-                && waiter.names == grant.names
-                && waiter.cmd == grant.command_sha256
-                && waiter.nonce == grant.nonce;
-            if !bound {
+            if waiter.original != grant {
+                self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = "binding".into();
                 let _ = self.write_grant(&grant);
@@ -348,6 +457,7 @@ impl SecretService {
                 return Decision::Failed;
             }
             if !allow || self.release_denied(&grant.identity) {
+                self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
                 if self.write_grant(&grant).is_err() {
@@ -359,19 +469,20 @@ impl SecretService {
             }
             grant.status = "used".into();
             grant.by = by.to_owned();
-            let names = grant.names.clone();
             let identity = grant.identity.clone();
             if self.write_grant(&grant).is_err() {
+                self.metrics.refused.inc();
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
+            self.metrics.approved.inc();
             Job {
-                names,
+                secrets: waiter.original.secrets(),
                 identity,
                 reply: waiter.reply,
             }
         };
-        self.release_later(job.names, job.identity, job.reply);
+        self.release_later(job.secrets, job.identity, job.reply);
         Decision::Done
     }
 
@@ -379,28 +490,32 @@ impl SecretService {
     /// return before the secret store answers.
     fn release_later(
         &self,
-        names: Vec<String>,
+        secrets: Vec<Mapping>,
         identity: String,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) {
         let source = Arc::clone(&self.source);
         let slots = Arc::clone(&self.slots);
+        let metrics = self.metrics.clone();
         let gate = Arc::clone(&lock(&self.gate));
         self.runtime.spawn(async move {
             let Ok(_permit) = slots.acquire().await else {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
                 return;
             };
             // Nothing is fetched for an identity that is already deny-listed.
             if !gate(&identity, &mut || {}) {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
                 return;
             }
-            let credential = match fetch_all(source.as_ref(), &names).await {
+            let credential = match fetch_all(source.as_ref(), &secrets).await {
                 Ok(values) => secret_protocol::credential_from_values(&values).ok(),
                 Err(_) => None,
             };
             let Some(credential) = credential else {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
                 return;
             };
@@ -409,14 +524,22 @@ impl SecretService {
             let mut out = Some((reply, credential));
             gate(&identity, &mut || {
                 if let Some((reply, credential)) = out.take() {
-                    let _ = reply.send(CredentialRequestReply {
-                        approved: true,
-                        credential: Some(credential),
-                        credential_id: Some("boopie-secret".into()),
-                    });
+                    if reply
+                        .send(CredentialRequestReply {
+                            approved: true,
+                            credential: Some(credential),
+                            credential_id: Some("boopie-secret".into()),
+                        })
+                        .is_ok()
+                    {
+                        metrics.released.inc();
+                    } else {
+                        metrics.refused.inc();
+                    }
                 }
             });
             if let Some((reply, _)) = out.take() {
+                metrics.refused.inc();
                 let _ = reply.send(denied());
             }
         });
@@ -442,6 +565,7 @@ impl SecretService {
                 if self.write_grant(&grant).is_ok()
                     && let Some(waiter) = st.waiters.remove(&id)
                 {
+                    self.metrics.expired.inc();
                     let _ = waiter.reply.send(denied());
                 }
             } else if matches!(grant.status.as_str(), "used" | "denied" | "expired") {
@@ -536,7 +660,7 @@ impl SecretService {
 enum Outcome {
     Deny(oneshot::Sender<CredentialRequestReply>),
     Release {
-        names: Vec<String>,
+        secrets: Vec<Mapping>,
         identity: String,
         reply: oneshot::Sender<CredentialRequestReply>,
     },
@@ -544,23 +668,31 @@ enum Outcome {
 }
 
 struct Job {
-    names: Vec<String>,
+    secrets: Vec<Mapping>,
     identity: String,
     reply: oneshot::Sender<CredentialRequestReply>,
 }
 
+/// Each secret is fetched once, even when it is set as two variables. The
+/// result is keyed by variable.
 async fn fetch_all(
     source: &dyn SecretSource,
-    names: &[String],
+    secrets: &[Mapping],
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let mut fetched: Vec<(&str, Zeroizing<String>)> = Vec::new();
+    for mapping in secrets {
+        if fetched.iter().any(|(name, _)| *name == mapping.secret) {
+            continue;
+        }
+        fetched.push((
+            mapping.secret.as_str(),
+            source.fetch(&mapping.secret).await?,
+        ));
+    }
     let mut out = Vec::new();
-    for name in names {
-        match source.fetch(name).await {
-            Ok(value) => out.push((name.clone(), value)),
-            Err(err) => {
-                out.clear();
-                return Err(err);
-            }
+    for mapping in secrets {
+        if let Some((_, value)) = fetched.iter().find(|(name, _)| *name == mapping.secret) {
+            out.push((mapping.env.clone(), value.clone()));
         }
     }
     Ok(out)
@@ -579,9 +711,11 @@ fn to_view(grant: &Stored, now: u64) -> GrantView {
     GrantView {
         id: grant.id.clone(),
         identity: grant.identity.clone(),
-        names: grant.names.clone(),
+        bundle: grant.bundle.clone(),
+        secrets: grant.secrets(),
         command_sha256: grant.command_sha256.clone(),
         command_line: grant.command_line.clone(),
+        command_line_len: grant.command_line_len,
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
@@ -631,20 +765,8 @@ fn load_nonces(path: &Path) -> Result<HashMap<String, NonceRec>, String> {
             Ok(file) => {
                 let mut out = HashMap::new();
                 for entry in file.entries {
-                    if entry.id.len() != 64 || entry.n.len() != 32 {
-                        continue;
-                    }
-                    if !entry
-                        .n
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    {
-                        continue;
-                    }
-                    if !entry
-                        .id
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    if !secret_protocol::is_hex(&entry.n, 32)
+                        || !secret_protocol::is_hex(&entry.id, 64)
                     {
                         continue;
                     }
@@ -736,9 +858,10 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::identities::Bundle;
     use crate::permission::Permission;
     use crate::push::Recorder;
-    use crate::secret_protocol::{self, SecretQuery};
+    use crate::secret_protocol::{self, ListQuery, Listing, Mapping, Release, SecretQuery};
     use crate::testutil::temp_dir;
 
     struct MapSource {
@@ -788,6 +911,21 @@ mod tests {
                     permission: *permission,
                 })
                 .collect(),
+            bundles: Vec::new(),
+        }
+    }
+
+    fn bundle(name: &str, members: &[(&str, &str)]) -> Bundle {
+        Bundle {
+            name: name.into(),
+            secrets: members
+                .iter()
+                .map(|(env, secret)| Mapping {
+                    env: (*env).into(),
+                    secret: (*secret).into(),
+                })
+                .collect(),
+            permission: None,
         }
     }
 
@@ -810,18 +948,24 @@ mod tests {
             .build()
             .expect("runtime");
         let _enter = rt.enter();
+        let mut a = identity(
+            "identity-a",
+            &hash_a,
+            &[
+                ("FOO", Permission::Always),
+                ("BAR", Permission::Approval),
+                ("NOPE", Permission::Never),
+            ],
+        );
+        a.bundles = vec![
+            bundle("fast", &[("FOO", "FOO")]),
+            bundle("deploy", &[("FOO", "FOO"), ("KEY", "BAR")]),
+            bundle("blocked", &[("FOO", "FOO"), ("NOPE", "NOPE")]),
+        ];
         let svc = SecretService::open(
             &dir,
             vec![
-                identity(
-                    "identity-a",
-                    &hash_a,
-                    &[
-                        ("FOO", Permission::Always),
-                        ("BAR", Permission::Approval),
-                        ("NOPE", Permission::Never),
-                    ],
-                ),
+                a,
                 identity("identity-b", &hash_b, &[("OTHER", Permission::Approval)]),
             ],
             Arc::clone(&source) as Arc<dyn SecretSource>,
@@ -842,12 +986,18 @@ mod tests {
     }
 
     fn query(hash: &str, names: &[&str], cmd: &str, nonce: &str) -> CredentialQuery {
+        let secrets = names.iter().map(|s| Mapping::same(s)).collect();
+        release_query(hash, Release::Secrets(secrets), cmd, nonce)
+    }
+
+    fn release_query(hash: &str, release: Release, cmd: &str, nonce: &str) -> CredentialQuery {
         let q = SecretQuery {
-            names: names.iter().map(|s| (*s).to_owned()).collect(),
+            release,
             cmd: cmd.into(),
             nonce: nonce.into(),
             id_hash: hash.into(),
             line: "my-tool".into(),
+            line_len: None,
         };
         CredentialQuery::Id(secret_protocol::encode(&q).expect("encode"))
     }
@@ -901,6 +1051,274 @@ mod tests {
 
     const CMD_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const CMD_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn ask_release(
+        w: &World,
+        release: Release,
+        cmd: &str,
+        nonce: &str,
+    ) -> (Submit, oneshot::Receiver<CredentialRequestReply>) {
+        let (tx, rx) = oneshot::channel();
+        let q = release_query(&w.hash_a, release, cmd, nonce);
+        let submit = w.svc.handle("identity-a", &q, tx);
+        (submit, rx)
+    }
+
+    fn values(reply: &CredentialRequestReply) -> HashMap<String, String> {
+        let credential = reply.credential.as_ref().expect("credential");
+        secret_protocol::values_from_credential(credential, None)
+            .expect("values")
+            .into_iter()
+            .map(|(k, v)| (k, v.as_str().to_owned()))
+            .collect()
+    }
+
+    fn list(w: &World, psk_name: &str, hash: &str) -> CredentialRequestReply {
+        let encoded = secret_protocol::encode_list(&ListQuery {
+            id_hash: hash.into(),
+        })
+        .expect("encode");
+        let (tx, rx) = oneshot::channel();
+        let submit = w.svc.handle(psk_name, &CredentialQuery::Id(encoded), tx);
+        assert!(matches!(submit, Submit::Replied));
+        rx.blocking_recv().expect("reply")
+    }
+
+    #[test]
+    fn a_listing_shows_names_and_permissions_and_fetches_nothing() {
+        let w = world();
+        let reply = list(&w, "identity-a", &w.hash_a);
+        assert!(reply.approved);
+        let listing: Listing =
+            secret_protocol::listing_from_credential(reply.credential.as_ref().expect("data"))
+                .expect("listing");
+        let secrets: Vec<_> = listing
+            .secrets
+            .iter()
+            .map(|s| (s.name.as_str(), s.permission))
+            .collect();
+        assert_eq!(
+            secrets,
+            [("FOO", Permission::Always), ("BAR", Permission::Approval)]
+        );
+        let bundles: Vec<_> = listing
+            .bundles
+            .iter()
+            .map(|b| (b.name.as_str(), b.permission))
+            .collect();
+        assert_eq!(
+            bundles,
+            [
+                ("fast", Permission::Always),
+                ("deploy", Permission::Approval)
+            ]
+        );
+        let text = password(&reply);
+        for value in ["value-foo", "value-bar", "value-other"] {
+            assert!(!text.contains(value));
+        }
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        assert!(w.push.take().is_empty());
+        assert_eq!(w.svc.nonce_count(), 0);
+
+        // Another identity's hash, the wrong handshake name, and a
+        // deny-listed identity get nothing.
+        assert!(!list(&w, "identity-b", &w.hash_a).approved);
+        assert!(!list(&w, "identity-a", &"cc".repeat(32)).approved);
+        let other = list(&w, "identity-b", &w.hash_b);
+        let listing =
+            secret_protocol::listing_from_credential(other.credential.as_ref().expect("data"))
+                .expect("listing");
+        assert_eq!(listing.secrets.len(), 1);
+        assert_eq!(listing.secrets[0].name, "OTHER");
+        w.svc
+            .set_release_gate(Arc::new(|name: &str, release: &mut dyn FnMut()| {
+                if name == "identity-a" {
+                    return false;
+                }
+                release();
+                true
+            }));
+        assert!(!list(&w, "identity-a", &w.hash_a).approved);
+    }
+
+    #[test]
+    fn a_mapped_secret_is_released_as_its_variable_and_fetched_once() {
+        let w = world();
+        let mapped = Release::Secrets(vec![
+            Mapping {
+                env: "GH_TOKEN".into(),
+                secret: "FOO".into(),
+            },
+            Mapping {
+                env: "GITHUB_TOKEN".into(),
+                secret: "FOO".into(),
+            },
+        ]);
+        let (submit, rx) = ask_release(&w, mapped, CMD_A, &"61".repeat(16));
+        assert!(matches!(submit, Submit::Replied));
+        let reply = rx.blocking_recv().expect("released");
+        assert!(reply.approved);
+        let got = values(&reply);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["GH_TOKEN"], "value-foo");
+        assert_eq!(got["GITHUB_TOKEN"], "value-foo");
+        assert_eq!(w.source.calls.lock().expect("calls").as_slice(), ["FOO"]);
+
+        // The approval page shows which variable gets which secret.
+        let (submit, _rx) = ask_release(
+            &w,
+            Release::Secrets(vec![Mapping {
+                env: "TOKEN".into(),
+                secret: "BAR".into(),
+            }]),
+            CMD_A,
+            &"62".repeat(16),
+        );
+        let Submit::Pending(id) = submit else {
+            panic!("pending")
+        };
+        let view = w.svc.view(&id).expect("view");
+        assert_eq!(view.bundle, None);
+        assert_eq!(view.summary(), "TOKEN=BAR");
+    }
+
+    #[test]
+    fn a_bundle_takes_its_strictest_permission_and_one_approval_releases_it() {
+        let w = world();
+        // Every member is always: released at once, with no push.
+        let (submit, rx) = ask_release(&w, Release::Bundle("fast".into()), CMD_A, &"71".repeat(16));
+        assert!(matches!(submit, Submit::Replied));
+        let reply = rx.blocking_recv().expect("fast");
+        assert_eq!(values(&reply).keys().collect::<Vec<_>>(), ["FOO"]);
+        assert!(w.push.take().is_empty());
+
+        // One member needs approval, so the bundle does: one push, one
+        // approval, every member released under its variable.
+        let (submit, rx) = ask_release(
+            &w,
+            Release::Bundle("deploy".into()),
+            CMD_A,
+            &"72".repeat(16),
+        );
+        let Submit::Pending(id) = submit else {
+            panic!("a bundle with an approval member waits")
+        };
+        assert_eq!(w.push.take().len(), 1);
+        let view = w.svc.view(&id).expect("view");
+        assert_eq!(view.bundle.as_deref(), Some("deploy"));
+        assert_eq!(view.summary(), "bundle deploy: FOO, KEY=BAR");
+        let (other, mut rx_other) = ask_release(
+            &w,
+            Release::Bundle("deploy".into()),
+            CMD_B,
+            &"73".repeat(16),
+        );
+        assert!(matches!(other, Submit::Pending(_)));
+        w.source.calls.lock().expect("calls").clear();
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
+        let reply = rx.blocking_recv().expect("deploy");
+        let got = values(&reply);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["FOO"], "value-foo");
+        assert_eq!(got["KEY"], "value-bar");
+        assert_eq!(
+            w.source.calls.lock().expect("calls").as_slice(),
+            ["FOO", "BAR"]
+        );
+        // The same bundle for another command is its own grant, still waiting.
+        assert!(matches!(
+            rx_other.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // A never member makes the bundle never. An unknown bundle is refused.
+        w.source.calls.lock().expect("calls").clear();
+        for (name, nonce) in [("blocked", "74"), ("missing", "75")] {
+            let (submit, rx) =
+                ask_release(&w, Release::Bundle(name.into()), CMD_A, &nonce.repeat(16));
+            assert!(matches!(submit, Submit::Replied));
+            assert!(!rx.blocking_recv().expect(name).approved, "{name}");
+        }
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        // Another identity cannot ask for identity-a's bundle.
+        let (tx, rx) = oneshot::channel();
+        w.svc.handle(
+            "identity-b",
+            &release_query(
+                &w.hash_b,
+                Release::Bundle("fast".into()),
+                CMD_A,
+                &"76".repeat(16),
+            ),
+            tx,
+        );
+        assert!(!rx.blocking_recv().expect("other identity").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn changing_the_command_identity_or_expiry_invalidates_the_grant() {
+        let w = world();
+        for (field, nonce) in [
+            ("command_line", "21"),
+            ("identity", "22"),
+            ("command_sha256", "23"),
+            ("expires_unix", "24"),
+        ] {
+            let (submit, rx) = ask_release(
+                &w,
+                Release::Bundle("deploy".into()),
+                CMD_A,
+                &nonce.repeat(16),
+            );
+            let Submit::Pending(id) = submit else {
+                panic!("pending")
+            };
+            let mut grant = w.svc.read_grant(&id).expect("grant");
+            match field {
+                "command_line" => grant.command_line = "different".into(),
+                "identity" => grant.identity = "identity-b".into(),
+                "command_sha256" => grant.command_sha256 = CMD_B.into(),
+                "expires_unix" => grant.expires_unix += 1,
+                _ => unreachable!(),
+            }
+            w.svc.write_grant(&grant).expect("rewrite");
+            assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed);
+            assert!(!rx.blocking_recv().expect("refused").approved);
+        }
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn an_edited_mapping_in_a_grant_file_releases_nothing() {
+        let w = world();
+        let (submit, rx) = ask_release(
+            &w,
+            Release::Secrets(vec![Mapping {
+                env: "TOKEN".into(),
+                secret: "BAR".into(),
+            }]),
+            CMD_A,
+            &"81".repeat(16),
+        );
+        let Submit::Pending(id) = submit else {
+            panic!("pending")
+        };
+        let path = w.dir.join("secret-grants").join(format!("{id}.json"));
+        let text = std::fs::read_to_string(&path)
+            .expect("read")
+            .replace("\"TOKEN\"", "\"LD_PRELOAD\"");
+        safe_file::write_in_dir(
+            &safe_file::open_dir(&w.dir.join("secret-grants")).expect("dir"),
+            &format!("{id}.json"),
+            text.as_bytes(),
+        )
+        .expect("rewrite");
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Failed);
+        assert!(!rx.blocking_recv().expect("refused").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
 
     #[test]
     fn a_replayed_sdk_request_id_does_not_release() {
@@ -1222,6 +1640,32 @@ mod tests {
     }
 
     #[test]
+    fn mappings_and_bundles_check_the_gate_before_fetch_and_at_send() {
+        let mapped = Release::Secrets(vec![Mapping {
+            env: "TOKEN".into(),
+            secret: "FOO".into(),
+        }]);
+        for release in [mapped, Release::Bundle("fast".into())] {
+            for deny_before_fetch in [true, false] {
+                let w = world();
+                let store = Arc::clone(&w.source);
+                w.svc.set_release_gate(Arc::new(move |name, send| {
+                    assert_eq!(name, "identity-a");
+                    if deny_before_fetch || !store.calls.lock().expect("calls").is_empty() {
+                        return false;
+                    }
+                    send();
+                    true
+                }));
+                let (_, rx) = ask_release(&w, release.clone(), CMD_A, &"23".repeat(16));
+                let reply = rx.blocking_recv().expect("denied");
+                assert!(!reply.approved && reply.credential.is_none());
+                assert_eq!(w.source.calls.lock().expect("calls").is_empty(), deny_before_fetch);
+            }
+        }
+    }
+
+    #[test]
     fn an_always_fetch_does_not_finish_inside_handle() {
         let w = world();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1276,6 +1720,54 @@ mod tests {
         let view = w.svc.view(&id).expect("view");
         assert_eq!(view.command_line, "my-tool");
         assert_eq!(view.command_sha256, CMD_A);
+    }
+
+    #[test]
+    fn secret_grant_metrics_only_report_counts() {
+        let w = world();
+        let f = crate::broker::tests::fixture();
+        f.broker.set_secret_service(w.svc.clone());
+        let (submit, rx) = ask(
+            &w,
+            "identity-a",
+            &w.hash_a,
+            &["BAR"],
+            CMD_A,
+            &"32".repeat(16),
+        );
+        let Submit::Pending(id) = submit else {
+            panic!("expected a hold")
+        };
+        assert!(
+            f.broker
+                .render_metrics(0)
+                .contains("aac_broker_secret_grants_pending 1\n")
+        );
+        assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
+        assert!(rx.blocking_recv().expect("reply").approved);
+        // Wait for the release task to return its slot after sending.
+        let _slots =
+            w.rt.block_on(w.svc.slots.acquire_many(FETCH_SLOTS as u32))
+                .expect("slots");
+        let text = f.broker.render_metrics(0);
+        assert!(text.contains("aac_broker_secret_grants_pending 0\n"));
+        for outcome in ["held", "approved", "released"] {
+            assert!(text.contains(&format!(
+                "aac_broker_secret_requests_total{{outcome=\"{outcome}\"}} 1\n"
+            )));
+        }
+        for value in [
+            &id[..],
+            "identity-a",
+            &w.hash_a,
+            "BAR",
+            "value-bar",
+            "my-tool",
+            CMD_A,
+            "approver@example.com",
+        ] {
+            assert!(!text.contains(value));
+        }
     }
 
     #[test]

@@ -4,3 +4,5 @@ result*
 /.env
 /caddy.env
 /secrets/
+/dist
+/gate-secrets/

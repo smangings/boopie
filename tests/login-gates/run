@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp compose.yaml tests/login-gates/{check,config}.py "$work/"
+cp tests/login-gates/compose.yaml "$work/test.yaml"
+mkdir "$work/deploy"
+cp -r deploy/login-gates "$work/deploy/"
+cd "$work"
+export AAC_BROKER_HOST=example.com:8443 AAC_BROKER_PORT=8443
+export AAC_LOGIN_ISSUER=http://127.0.0.1:9481 AAC_LOGIN_CLIENT_ID=approvals
+export AAC_LOGIN_NODE=approvals AAC_APPROVER_LOGINS='approver@example.com backup@example.com'
+mkdir gate-secrets results
+printf '%s\n' approver@example.com backup@example.com > gate-secrets/approvers
+openssl rand -hex 24 | tr -d '\n' > gate-secrets/client_secret
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > gate-secrets/cookie_secret
+printf 'tskey-auth-%s-%s\n' "$(openssl rand -hex 9)" "$(openssl rand -hex 16)" > gate-secrets/auth_key
+# Synthetic files under the private temp directory, readable by the image UID.
+chmod 755 gate-secrets
+chmod 444 gate-secrets/*
+
+wait_for_file() {
+    for _ in {1..600}; do
+        [[ -f $1 ]] && return 0
+        [[ -f results/markers ]] && return 1  # Fixture already exited.
+        sleep .1
+    done
+    echo "Timed out waiting for $1" >&2
+    return 1
+}
+
+for RECIPE in oidc tailscale; do (
+    export RECIPE
+    compose=(docker compose -p "gate-$RECIPE-$$" -f compose.yaml -f "deploy/login-gates/$RECIPE/compose.yaml")
+    "${compose[@]}" config --format json | python3 config.py "$RECIPE" > override.json
+    compose+=(-f test.yaml -f override.json)
+    rm -f results/markers
+    : > logs
+    trap '"${compose[@]}" down -v' EXIT
+    "${compose[@]}" pull login
+    "${compose[@]}" up -d caddy checks
+    id=$("${compose[@]}" ps -aq checks)
+    if [[ $RECIPE == oidc ]]; then
+        # Discovery must be available before the OIDC client starts.
+        wait_for_file results/ready
+        "${compose[@]}" up -d login
+        if wait_for_file results/revoke; then
+            # Capture the first container's logs before replacing it.
+            "${compose[@]}" logs --no-color login >> logs
+            printf '%s\n' backup@example.com > new-list
+            chmod 444 new-list
+            mv -f new-list gate-secrets/approvers
+            "${compose[@]}" up -d --no-deps --force-recreate login
+            touch results/recreated
+        fi
+    else
+        "${compose[@]}" up -d login
+        enrollment=$(timeout 45 docker wait "$("${compose[@]}" ps -aq login)")
+        test "$enrollment" != 0
+    fi
+    status=$(docker wait "$id")
+    "${compose[@]}" logs --no-color >> logs
+    test -s results/markers
+    if grep -qFf results/markers logs; then
+        echo 'Gate credential in logs' >&2
+        exit 1
+    else
+        test "$?" = 1  # A read error isn't a clean scan.
+    fi
+    "${compose[@]}" logs checks
+    test "$status" = 0
+    if [[ $RECIPE == tailscale ]]; then
+        # A missing key, a startup crash or an empty log is not a passing test.
+        grep -qF "Running 'tailscale up'" logs
+        grep -qF 'tailscale up failed' logs
+        grep -qE 'timeout waiting for Tailscale service|network is unreachable|failed to fetch control key' logs
+    fi
+); done

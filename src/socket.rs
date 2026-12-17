@@ -1,7 +1,7 @@
 //! The unix socket the approval page is served on.
 //!
 //! A supervisor may pass one already listening (`LISTEN_FDS`). Otherwise the
-//! process binds [`SOCKET_VAR`] itself. It never opens a TCP port: the page
+//! process binds [`SOCKET_VAR`] itself. This listener never uses TCP: the page
 //! stays reachable only by whoever can open this socket.
 
 use std::io::{Read, Write};
@@ -19,41 +19,54 @@ pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
 
 /// `None` means the variable is unset. An empty value is an error, not the default.
 pub fn parse_mode(raw: Option<&str>) -> Result<u32, String> {
+    parse_mode_for(SOCKET_MODE_VAR, raw)
+}
+
+/// [`parse_mode`] for a mode read from `var`, which error messages name.
+pub fn parse_mode_for(var: &str, raw: Option<&str>) -> Result<u32, String> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_SOCKET_MODE);
     };
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err(format!("{SOCKET_MODE_VAR} is empty"));
+        return Err(format!("{var} is empty"));
     }
     let mode = u32::from_str_radix(raw, 8)
-        .map_err(|_| format!("{SOCKET_MODE_VAR} must be an octal mode such as 660"))?;
-    checked_mode(mode)
+        .map_err(|_| format!("{var} must be an octal mode such as 660"))?;
+    checked_mode(var, mode)
 }
 
 /// Bind `path`, replacing a leftover socket from a previous run. A symlink or
 /// any other existing file is left in place and startup fails.
 pub fn bind_socket(value: &str, mode: u32) -> Result<UnixListener, String> {
-    let mode = checked_mode(mode)?;
-    let path = check_absolute(SOCKET_VAR, value)?;
+    bind_socket_for(SOCKET_VAR, SOCKET_MODE_VAR, value, mode)
+}
+
+/// [`bind_socket`] for a path read from `var` and a mode read from
+/// `mode_var`. Error messages name those variables.
+pub fn bind_socket_for(
+    var: &str,
+    mode_var: &str,
+    value: &str,
+    mode: u32,
+) -> Result<UnixListener, String> {
+    let mode = checked_mode(mode_var, mode)?;
+    let path = check_absolute(var, value)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("{SOCKET_VAR}: has no directory"))?;
+        .ok_or_else(|| format!("{var}: has no directory"))?;
     match std::fs::symlink_metadata(parent) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!("{SOCKET_VAR}: directory must not be a symlink"));
+            return Err(format!("{var}: directory must not be a symlink"));
         }
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(format!("{SOCKET_VAR}: parent is not a directory")),
+        Ok(_) => return Err(format!("{var}: parent is not a directory")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{SOCKET_VAR}: directory does not exist"));
+            return Err(format!("{var}: directory does not exist"));
         }
         Err(e) => {
-            return Err(format!(
-                "{SOCKET_VAR}: cannot use the directory ({})",
-                e.kind()
-            ));
+            return Err(format!("{var}: cannot use the directory ({})", e.kind()));
         }
     }
     match std::fs::symlink_metadata(&path) {
@@ -62,44 +75,38 @@ pub fn bind_socket(value: &str, mode: u32) -> Result<UnixListener, String> {
             // would strand that listener and let this process take its name.
             Ok(_) => {
                 return Err(format!(
-                    "{SOCKET_VAR}: already in use; refusing to replace a live socket"
+                    "{var}: already in use; refusing to replace a live socket"
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 std::fs::remove_file(&path).map_err(|e| {
-                    format!(
-                        "{SOCKET_VAR}: cannot replace the previous socket ({})",
-                        e.kind()
-                    )
+                    format!("{var}: cannot replace the previous socket ({})", e.kind())
                 })?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!(
-                    "{SOCKET_VAR}: cannot check whether the socket is in use ({})",
+                    "{var}: cannot check whether the socket is in use ({})",
                     e.kind()
                 ));
             }
         },
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!("{SOCKET_VAR}: refusing to replace a symlink"));
+            return Err(format!("{var}: refusing to replace a symlink"));
         }
         Ok(_) => {
             return Err(format!(
-                "{SOCKET_VAR}: already exists and is not a socket; refusing to replace it"
+                "{var}: already exists and is not a socket; refusing to replace it"
             ));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{SOCKET_VAR}: cannot stat ({})", e.kind())),
+        Err(e) => return Err(format!("{var}: cannot stat ({})", e.kind())),
     }
-    let listener = UnixListener::bind(&path)
-        .map_err(|e| format!("{SOCKET_VAR}: cannot bind ({})", e.kind()))?;
+    let listener =
+        UnixListener::bind(&path).map_err(|e| format!("{var}: cannot bind ({})", e.kind()))?;
     if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
         let _ = std::fs::remove_file(&path);
-        return Err(format!(
-            "{SOCKET_VAR}: cannot set the socket mode ({})",
-            e.kind()
-        ));
+        return Err(format!("{var}: cannot set the socket mode ({})", e.kind()));
     }
     Ok(listener)
 }
@@ -122,13 +129,18 @@ pub fn require_dir(name: &str, value: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// `GET /healthz` over the unix socket. Success is HTTP 200, including when
+/// `GET /healthz` over the unix socket. Require HTTP 200 and a writable log, even when
 /// the body says the relay is down: restarting would not bring the relay back,
 /// and it would drop approvals that are still waiting.
 pub fn check_health(value: &str) -> Result<(), String> {
-    let path = check_absolute(SOCKET_VAR, value)?;
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|e| format!("{SOCKET_VAR}: cannot connect ({})", e.kind()))?;
+    check_health_for(SOCKET_VAR, value)
+}
+
+/// [`check_health`] for a socket path read from `var`.
+pub fn check_health_for(var: &str, value: &str) -> Result<(), String> {
+    let path = check_absolute(var, value)?;
+    let mut stream =
+        UnixStream::connect(&path).map_err(|e| format!("{var}: cannot connect ({})", e.kind()))?;
     let timeout = Duration::from_secs(2);
     stream
         .set_read_timeout(Some(timeout))
@@ -137,28 +149,31 @@ pub fn check_health(value: &str) -> Result<(), String> {
         .set_write_timeout(Some(timeout))
         .map_err(|e| format!("cannot time out the health check write ({})", e.kind()))?;
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .map_err(|e| format!("cannot write the health check ({})", e.kind()))?;
-    let mut buf = [0u8; 512];
-    let mut n = 0;
-    while n < buf.len() {
-        match stream.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => {
-                n += k;
-                if buf[..n].windows(2).any(|w| w == b"\r\n") {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("cannot read the health check ({})", e.kind())),
-        }
+    // HTTP/1.0 with close avoids chunk framing. The status line alone
+    // isn't sufficient: a failed audit write makes the broker unhealthy.
+    let mut response = Vec::new();
+    stream
+        .take(8193)
+        .read_to_end(&mut response)
+        .map_err(|e| format!("cannot read the health check ({})", e.kind()))?;
+    if !http_status_ok(&response) {
+        return Err("health check did not return HTTP 200".into());
     }
-    if http_status_ok(&buf[..n]) {
-        Ok(())
-    } else {
-        Err("health check did not return HTTP 200".into())
+    let body = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| &response[at + 4..]);
+    if response.len() > 8192
+        || !body.is_some_and(|b| {
+            b.split(|&c| c == b'\n')
+                .any(|l| l == b"audit writable: yes")
+        })
+    {
+        return Err("health check did not confirm a writable audit log".into());
     }
+    Ok(())
 }
 
 fn http_status_ok(buf: &[u8]) -> bool {
@@ -172,11 +187,11 @@ fn http_status_ok(buf: &[u8]) -> bool {
     matches!(version, Some(b"HTTP/1.0" | b"HTTP/1.1")) && matches!(status, Some(b"200"))
 }
 
-fn checked_mode(mode: u32) -> Result<u32, String> {
+fn checked_mode(var: &str, mode: u32) -> Result<u32, String> {
     // 0600..0666, owner read and write, no execute and no setuid/setgid/sticky.
     if mode & !0o666 != 0 || mode & 0o600 != 0o600 {
         return Err(format!(
-            "{SOCKET_MODE_VAR} must be an octal mode from 600 to 666 with no execute bit"
+            "{var} must be an octal mode from 600 to 666 with no execute bit"
         ));
     }
     Ok(mode)
@@ -336,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn healthcheck_reads_the_status_line() {
+    fn healthcheck_reads_the_status_and_audit_state() {
         let dir = crate::testutil::temp_dir("health");
         let path = dir.join("web.sock");
         let listener = UnixListener::bind(&path).expect("bind");
@@ -345,7 +360,7 @@ mod tests {
             let mut buf = [0u8; 256];
             let _ = stream.read(&mut buf);
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nrelay connected: no\n")
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\nrelay connected: no\naudit writable: yes\n")
                 .expect("write");
         });
         check_health(path.to_str().expect("utf-8"))

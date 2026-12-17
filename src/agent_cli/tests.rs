@@ -54,7 +54,8 @@ async fn lab() -> Lab {
     let creds = temp_dir("agent-cli-creds");
     write_private(&creds.join("up.token"), CREDENTIAL);
     let json = format!(
-        r#"{{"vaults":[{{"name":"lab","services":[
+        r#"{{"rules":[{{"name":"no-private","path":"/private/*","action":"block"}}],
+          "vaults":[{{"name":"lab","services":[
             {{"name":"up","host":"127.0.0.1:{port}","scheme":"http",
               "credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},
               "permission":"approval",
@@ -369,6 +370,27 @@ async fn check_exit_codes_follow_the_outcome() {
     let blocked = ran(&lab.env, check_cmd(&lab, "GET", "/admin/x"), Format::Table).await;
     assert!(blocked.stdout.contains("no-admin"), "{}", blocked.stdout);
     assert!(blocked.stdout.contains("block_rule"), "{}", blocked.stdout);
+    let global = ran(&lab.env, check_cmd(&lab, "GET", "/private/x"), Format::Json).await;
+    assert_eq!(global.code, exit::DENIED);
+    let report: CheckReport = serde_json::from_str(&global.stdout).expect("report");
+    assert_eq!(report.step, 2);
+    assert_eq!(report.rule.as_deref(), Some("no-private"));
+    assert_eq!(report.rule_scope.as_deref(), Some("global"));
+    assert_eq!(report.message, "blocked by global rule no-private");
+    let global = ran(
+        &lab.env,
+        check_cmd(&lab, "GET", "/private/x"),
+        Format::Table,
+    )
+    .await;
+    assert!(
+        global
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("RULE SCOPE") && line.ends_with("global")),
+        "{}",
+        global.stdout
+    );
     let tsv = ran(&lab.env, check_cmd(&lab, "GET", "/admin/x"), Format::Tsv).await;
     assert!(
         tsv.stdout.starts_with("outcome\tmethod\thost\tpath\t"),
@@ -616,4 +638,70 @@ fn relative_times_read_naturally() {
     assert_eq!(relative(1_000 + 7_380, 1_000), "in 2h 3m");
     assert_eq!(relative(1_000, 1_000 + 120), "2m ago");
     assert_eq!(relative(1_000 + 90_000, 1_000), "in 1d 1h");
+}
+
+#[test]
+fn a_listing_prints_names_permissions_and_variables_in_every_format() {
+    use crate::secret_protocol::{ListedBundle, ListedSecret, Mapping};
+    let listing = Listing {
+        secrets: vec![
+            ListedSecret {
+                name: "NPM_TOKEN".into(),
+                permission: Permission::Always,
+            },
+            ListedSecret {
+                name: "DEPLOY_KEY".into(),
+                permission: Permission::Approval,
+            },
+        ],
+        bundles: vec![ListedBundle {
+            name: "deploy".into(),
+            permission: Permission::Approval,
+            secrets: vec![
+                Mapping {
+                    env: "NPM_CONFIG_TOKEN".into(),
+                    secret: "NPM_TOKEN".into(),
+                },
+                Mapping::same("DEPLOY_KEY"),
+            ],
+        }],
+    };
+    let json: serde_json::Value =
+        serde_json::from_str(&render_listing(&listing, Format::Json)).expect("json");
+    assert_eq!(json["secrets"][0]["name"], "NPM_TOKEN");
+    assert_eq!(json["secrets"][1]["permission"], "approval");
+    assert_eq!(json["bundles"][0]["secrets"][0]["env"], "NPM_CONFIG_TOKEN");
+
+    let table = render_listing(&listing, Format::Table);
+    assert!(table.starts_with("SECRET"));
+    assert!(table.contains("BUNDLE"));
+    assert!(table.lines().any(|l| l.split_whitespace().eq([
+        "deploy",
+        "approval",
+        "NPM_CONFIG_TOKEN",
+        "NPM_TOKEN"
+    ])));
+
+    let tsv = render_listing(&listing, Format::Tsv);
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(lines[0], "kind\tname\tpermission\tvariable\tsecret");
+    assert_eq!(lines[1], "secret\tNPM_TOKEN\talways\t-\t-");
+    assert_eq!(
+        lines[3],
+        "bundle\tdeploy\tapproval\tNPM_CONFIG_TOKEN\tNPM_TOKEN"
+    );
+    assert_eq!(lines.len(), 5);
+    assert!(render_listing(&listing, Format::None).is_empty());
+
+    // No bundles: one table, no empty second one.
+    let only = Listing {
+        secrets: listing.secrets.clone(),
+        bundles: Vec::new(),
+    };
+    assert!(!render_listing(&only, Format::Table).contains("BUNDLE"));
+    assert_eq!(
+        parse_output_only("secrets", &["-o".into(), "tsv".into()]),
+        Ok(Some(Format::Tsv))
+    );
+    assert!(parse_output_only("secrets", &["NAME".into()]).is_err());
 }

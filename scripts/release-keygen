@@ -1,0 +1,89 @@
+#!/bin/sh
+# Make the release signing key. A maintainer runs this once, on a machine
+# they trust, and commits the two files it changes.
+#
+#   scripts/release-keygen <private key file>
+#
+# It writes the Ed25519 private key to <private key file> (mode 0600; the
+# file must not exist and must be outside this repository), and the public
+# key to release/public-key.pem and the release_key block of install.sh.
+#
+# Then store the private key where only the release workflow can read it,
+# keep an offline copy, and delete the file. The steps are printed at the end
+# and are under "Releases" in the README.
+set -eu
+
+die() {
+	printf 'release-keygen: %s\n' "$*" >&2
+	exit 1
+}
+
+[ $# -eq 1 ] || die "usage: scripts/release-keygen <private key file>"
+private=$1
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+
+[ ! -e "$private" ] && [ ! -L "$private" ] || die "$private already exists"
+parent=$(cd -- "$(dirname -- "$private")" 2>/dev/null && pwd -P) ||
+	die "the directory for $private does not exist"
+case $parent/ in
+"$root"/*) die "keep the private key outside this repository" ;;
+esac
+private=$parent/$(basename -- "$private")
+
+command -v openssl >/dev/null 2>&1 || die "openssl is required"
+case $(openssl version 2>/dev/null) in
+"OpenSSL "[3-9]* | "OpenSSL "[1-9][0-9]*) ;;
+*) die "OpenSSL 3 or newer is required" ;;
+esac
+
+if grep -q 'BEGIN PUBLIC KEY' "$root/release/public-key.pem"; then
+	die "release/public-key.pem already holds a key. Installed binaries trust that key, so
+a new one means each of them must run boopie update --key <new key> once. To rotate
+anyway, remove the key block from release/public-key.pem and run this again."
+fi
+
+umask 077
+openssl genpkey -algorithm ed25519 -out "$private" 2>/dev/null ||
+	die "cannot make an Ed25519 key"
+public=$(openssl pkey -in "$private" -pubout)
+
+# A round trip, the way the release workflow signs and install.sh checks.
+check=$(mktemp -d)
+trap 'rm -rf -- "$check"' EXIT
+printf 'release-keygen check\n' >"$check/msg"
+printf '%s\n' "$public" >"$check/pub.pem"
+if ! openssl pkeyutl -sign -rawin -inkey "$private" -in "$check/msg" -out "$check/sig" ||
+	! openssl pkeyutl -verify -pubin -inkey "$check/pub.pem" -rawin \
+		-in "$check/msg" -sigfile "$check/sig" >/dev/null; then
+	die "the new key does not sign and verify"
+fi
+
+umask 022
+{
+	printf '%s\n' \
+		"The Ed25519 public key that release checksums are signed with." \
+		"" \
+		"scripts/release-keygen wrote it, here and in install.sh. Every boopie binary" \
+		"is built with this key and checks each update against it." \
+		""
+	printf '%s\n' "$public"
+} >"$root/release/public-key.pem"
+
+awk -v key="$public" '
+	skip && $0 == "'\''" { skip = 0 }
+	skip { next }
+	{ print }
+	$0 == "release_key='\''" { print key; skip = 1; found = 1 }
+	END { if (!found) exit 1 }
+' "$root/install.sh" >"$check/install.sh" || die "install.sh has no release_key block"
+cat "$check/install.sh" >"$root/install.sh"
+
+cat <<EOF
+Wrote the public key to release/public-key.pem and install.sh. Commit both.
+
+The private key is $private. Next:
+  1. Create a GitHub environment named "release" that only v* tags may use,
+     and store the key there as the secret RELEASE_SIGNING_KEY:
+       gh secret set RELEASE_SIGNING_KEY --env release < "$private"
+  2. Keep an offline copy, then delete $private.
+EOF

@@ -8,22 +8,38 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use aac_broker::admin_cli;
 use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
-use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
-use aac_broker::identities::valid_env_name;
-use aac_broker::run::{self, ChildEnv};
+use aac_broker::config_cli;
+use aac_broker::console::{
+    Console, OpenOpts, TrustConfig, bind_admin_socket, notifier, router, serve_admin_socket,
+    serve_proxy,
+};
+use aac_broker::push::{NotifierSettings, Vars};
+use aac_broker::run::{self, ChildEnv, RelayError};
+use aac_broker::{socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
-usage: boopie                 serve the console and proxy (started by systemd)
+usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
+       boopie audit-verify [DIR|-]  verify retained audit files or stdin
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
-       boopie exec -- <command> [args]
-       boopie run [--secret NAME]... -- <command> [args]
+       boopie secrets [-o FORMAT]
+       boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
+       boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
+                  [--shell SH] -- <command> [args]
+       boopie state export [--to FILE]
+       boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
+       boopie admin [--socket PATH] [-o FORMAT] <command>   (see boopie admin --help)
+       boopie update [--check] [--version VERSION] [--key FILE] [--from URL]
+       boopie healthcheck     GET /healthz on BOOPIE_SOCKET (exit 0 on HTTP 200)
+       boopie config check [--config PATH] [-o FORMAT]
+       boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -32,15 +48,30 @@ call. check sends nothing and asks nobody. They never print the session
 token or a credential. FORMAT is json, table, tsv, or none: a table at a
 terminal, JSON when piped.
 
+secrets asks central boopie which secrets and bundles this identity may
+request, with each one's permission (always or approval). It never shows a
+value. It needs BOOPIE_RELAY_URL and BOOPIE_IDENTITY_FILE, as run --secret
+does.
+
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. It never fetches a secret, so the command holds no
-service credential. run with no --secret does the same.
+service credential. run with no --secret or --bundle does the same.
 
---secret NAME asks central boopie for that one value. NAME is the environment
-variable set on the command. The value is not written to disk.
+--secret NAME asks central boopie for that value, set as variable NAME on
+the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
+a bundle from this identity's grants: one approval covers all of it. The
+values are not written to disk.
+
+--no-inherit-env gives the command only PATH and the variables boopie sets.
+--shell SH runs the one string after -- as SH -c STRING. The approval is
+bound to that full command.
 
 The session is BOOPIE_PROXY_URL with BOOPIE_SESSION_FILE, or BOOPIE_SESSION
 (which run and exec set on the command).
+
+admin runs the console's operator commands (sessions, services, grants,
+approvals, windows, reload) over BOOPIE_ADMIN_SOCKET, for root and the user
+the console runs as.
 
 seal-key prints a new unseal key (private on stdout, public on stderr).
 seal-pub prints the public key of the private key on stdin.
@@ -49,8 +80,22 @@ reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
 CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
 from stdin, and no command prints one.
 
-exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
-5 denied. exec and run exit with the command's own code.
+update replaces this binary, and the aac-broker beside it, with the latest
+signed release, or VERSION. SHA256SUMS must carry a valid signature from the
+release key built in (or --key FILE), and each binary must match it, before
+anything is replaced. --check only reports whether a newer release exists.
+
+config check validates the trust file alone and lists its services.
+config test also runs each call in the CASES file through the policy the
+proxy uses, and compares the outcome with the one the case expects. PATH
+defaults to BOOPIE_CONFIG. Neither reads a credential, asks the secret
+store, or needs a running boopie. --require-coverage fails if any service,
+tool or rule is untested.
+
+exit codes: 0 ok, 1 error (for config, a file that cannot be read or is
+not valid), 2 usage or session needed, 3 not found, 4 a config test case
+failed or required coverage missing, 5 denied. exec and run exit with the
+command's own code.
 ";
 
 fn main() -> ExitCode {
@@ -72,6 +117,18 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Some("state") => {
+            let words: Vec<_> = args.collect();
+            let Some(args) = words
+                .iter()
+                .map(|word| word.to_str())
+                .collect::<Option<Vec<_>>>()
+            else {
+                eprintln!("boopie: arguments must be UTF-8");
+                return ExitCode::from(2);
+            };
+            aac_broker::state_backup::Role::Console.command(&args)
+        }
         Some(name) if aac_broker::sealed::is_command(name) => {
             let name = name.to_owned();
             let mut words = Vec::new();
@@ -84,14 +141,59 @@ fn main() -> ExitCode {
             }
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
+        Some("admin") => admin_cmd(args),
+        Some("audit-verify") => aac_broker::audit::verify_command(args),
         Some("run") => run_cmd(args, Mode::Run),
+        Some("update") => update_cmd(args),
+        Some("healthcheck") => {
+            if args.next().is_some() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            healthcheck()
+        }
         Some("exec") => run_cmd(args, Mode::Exec),
+        Some("secrets") => secrets_cmd(args),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
+        Some("config") => config_cmd(args),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+/// `boopie admin`: one operator request over the admin socket.
+fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{}", admin_cli::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let parsed = match admin_cli::parse_args(&words) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{}", admin_cli::USAGE);
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let socket = match admin_cli::socket_path(&parsed) {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
+    let ran = admin_cli::run(Path::new(&socket), &parsed.request, format);
+    ExitCode::from(agent_cli::emit(&ran))
 }
 
 fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -119,53 +221,240 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     ExitCode::from(agent_cli::emit(&ran))
 }
 
+fn config_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(config_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let parsed = match config_cli::parse_args(&words) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
+            return ExitCode::from(config_cli::exit::USAGE);
+        }
+    };
+    let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
+    let env_config = std::env::var(config_cli::CONFIG_VAR)
+        .ok()
+        .filter(|path| !path.is_empty());
+    let ran = config_cli::run_command(&parsed, env_config, format);
+    ExitCode::from(agent_cli::emit(&ran))
+}
+
+fn update_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(update::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let opts = match update::parse_args(&words) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("boopie update: {err}");
+            return ExitCode::from(update::exit::USAGE);
+        }
+    };
+    let Some(target) = update::this_target() else {
+        eprintln!(
+            "boopie update: releases are published for x86_64 and aarch64 Linux (glibc) and macOS only"
+        );
+        return ExitCode::from(update::exit::USAGE);
+    };
+    let installed = match semver::Version::parse(env!("CARGO_PKG_VERSION")) {
+        Ok(version) => version,
+        Err(_) => {
+            eprintln!("boopie update: this build's version is not a release version");
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    let key = match update::release_key(opts.key.as_deref()) {
+        Ok(key) => key,
+        Err(failure) => {
+            eprintln!("boopie update: {}", failure.message);
+            return ExitCode::from(failure.code);
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("boopie update: cannot find this binary ({})", err.kind());
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("boopie update: cannot start the runtime ({})", err.kind());
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    match runtime.block_on(update::run(&opts, &key, &exe, &installed, target)) {
+        Ok(report) => {
+            for line in &report.lines {
+                println!("{line}");
+            }
+            if !report.replaced.is_empty() {
+                eprintln!(
+                    "boopie update: restart running boopie and aac-broker services to use it"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("boopie update: {}", failure.message);
+            ExitCode::from(failure.code)
+        }
+    }
+}
+
+/// `GET /healthz` on the admin socket, for a container probe.
+fn healthcheck() -> ExitCode {
+    let path = match std::env::var(SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => path,
+        _ => {
+            eprintln!("boopie: {SOCKET_VAR} is not set");
+            return ExitCode::from(2);
+        }
+    };
+    match socket::check_health_for(SOCKET_VAR, &path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `boopie secrets`: what this identity may ask central boopie for.
+fn secrets_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let format = match agent_cli::parse_output_only("secrets", &words) {
+        Ok(format) => format.unwrap_or_else(Format::default_for_stdout),
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let relay = match Relay::from_env() {
+        Ok(relay) => relay,
+        Err((code, err)) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(code);
+        }
+    };
+    let Relay {
+        pairing,
+        proxy,
+        runtime,
+    } = relay;
+    match runtime.block_on(run::list_secrets(proxy, &pairing)) {
+        Ok(listing) => {
+            print!("{}", agent_cli::render_listing(&listing, format));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("boopie: {}", err.message());
+            ExitCode::from(relay_exit(&err))
+        }
+    }
+}
+
+fn relay_exit(err: &RelayError) -> u8 {
+    match err {
+        RelayError::Denied => agent_cli::exit::DENIED,
+        RelayError::Failed(_) => agent_cli::exit::ERROR,
+    }
+}
+
+/// What a request to central boopie needs: the identity credential, the
+/// relay, and a runtime to wait on it.
+struct Relay {
+    pairing: run::Pairing,
+    proxy: Box<dyn ProxyClient>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Relay {
+    fn from_env() -> Result<Self, (u8, String)> {
+        let path = match std::env::var(run::identity_file_var()) {
+            Ok(path) if !path.is_empty() => path,
+            _ => {
+                return Err((
+                    agent_cli::exit::USAGE,
+                    format!("{} is not set", run::identity_file_var()),
+                ));
+            }
+        };
+        let pairing =
+            run::read_pairing(Path::new(&path)).map_err(|e| (agent_cli::exit::ERROR, e))?;
+        let proxy = run::proxy_from_env().map_err(|e| (agent_cli::exit::USAGE, e))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                (
+                    agent_cli::exit::ERROR,
+                    format!("cannot start the runtime ({})", err.kind()),
+                )
+            })?;
+        Ok(Self {
+            pairing,
+            proxy: Box::new(proxy),
+            runtime,
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Run,
-    /// `run` with no `--secret`: the proxy path only.
+    /// `run` with no `--secret` or `--bundle`: the proxy path only.
     Exec,
 }
 
 fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
     let args: Vec<OsString> = args.collect();
-    let mut names = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let Some(flag) = args[i].to_str() else {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        };
-        if flag == "--" {
-            i += 1;
-            break;
-        }
-        if flag == "--secret" && mode == Mode::Exec {
-            eprintln!("boopie: exec never fetches a secret; use boopie run --secret");
+    if args.first().is_some_and(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match run::parse_run_args(&args, mode == Mode::Run) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
             return ExitCode::from(2);
         }
-        if flag == "--secret" {
-            i += 1;
-            let Some(name) = args.get(i).and_then(|s| s.to_str()) else {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            };
-            if !valid_env_name(name) || names.iter().any(|n: &String| n == name) {
-                eprintln!("boopie: --secret needs a distinct environment variable name");
-                return ExitCode::from(2);
-            }
-            names.push(name.to_owned());
-            i += 1;
-            continue;
-        }
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
-    let saw_dd = args[..i].last().is_some_and(|a| a == "--");
-    if !saw_dd || i >= args.len() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
-    let argv = &args[i..];
+    };
+    let argv = &parsed.argv;
     let digest = match run::command_line_digest(argv) {
         Ok(digest) => digest,
         Err(err) => {
@@ -178,6 +467,7 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
         proxy: None,
         session: None,
         secrets: Vec::new(),
+        inherit_env: parsed.inherit_env,
     };
     let env = AgentEnv::from_process();
     match (&env.proxy_url, agent_cli::read_token(&env)) {
@@ -193,7 +483,7 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
             eprintln!("boopie: {err}");
             return ExitCode::from(2);
         }
-        (None, _) if !names.is_empty() && env.session_file.is_none() => {}
+        (None, _) if parsed.release.is_some() && env.session_file.is_none() => {}
         _ => {
             eprintln!(
                 "boopie: set {} and {} (or {})",
@@ -205,46 +495,24 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
         }
     }
 
-    if !names.is_empty() {
-        let path = match std::env::var(run::identity_file_var()) {
-            Ok(path) if !path.is_empty() => path,
-            _ => {
-                eprintln!("boopie: {} is not set", run::identity_file_var());
-                return ExitCode::from(2);
-            }
-        };
-        let pairing = match run::read_pairing(Path::new(&path)) {
-            Ok(pairing) => pairing,
-            Err(err) => {
+    if let Some(release) = &parsed.release {
+        let Relay {
+            pairing,
+            proxy,
+            runtime,
+        } = match Relay::from_env() {
+            Ok(relay) => relay,
+            Err((code, err)) => {
                 eprintln!("boopie: {err}");
-                return ExitCode::FAILURE;
+                return ExitCode::from(code);
             }
         };
-        let proxy = match run::proxy_from_env() {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                eprintln!("boopie: {err}");
-                return ExitCode::from(2);
-            }
-        };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                eprintln!("boopie: cannot start the runtime ({})", err.kind());
-                return ExitCode::FAILURE;
-            }
-        };
-        let proxy: Box<dyn ProxyClient> = Box::new(proxy);
-        let line = aac_broker::secret_protocol::command_line(argv);
         let values =
-            match runtime.block_on(run::fetch_secrets(proxy, &pairing, &names, &digest, &line)) {
+            match runtime.block_on(run::fetch_secrets(proxy, &pairing, release, &digest, argv)) {
                 Ok(values) => values,
                 Err(err) => {
-                    eprintln!("boopie: {err}");
-                    return ExitCode::FAILURE;
+                    eprintln!("boopie: {}", err.message());
+                    return ExitCode::from(relay_exit(&err));
                 }
             };
         drop(pairing);
@@ -280,13 +548,22 @@ fn serve() -> ExitCode {
     }
 }
 
+/// The admin socket to bind when no supervisor passes one in, and its mode.
+const SOCKET_VAR: &str = "BOOPIE_SOCKET";
+const SOCKET_MODE_VAR: &str = "BOOPIE_SOCKET_MODE";
+
+/// The socket from systemd, or else the unix socket `BOOPIE_SOCKET` names.
+/// Never a TCP port.
 fn take_socket() -> Result<UnixListener, String> {
     let mut fds = listenfd::ListenFd::from_env();
-    if fds.len() != 1 {
-        return Err(format!(
-            "expected exactly one socket from systemd (LISTEN_FDS), got {}; boopie never opens its own admin socket",
-            fds.len()
-        ));
+    match fds.len() {
+        0 => return bind_socket(),
+        1 => {}
+        n => {
+            return Err(format!(
+                "expected one socket from systemd (LISTEN_FDS), got {n}"
+            ));
+        }
     }
     let listener = match fds.take_unix_listener(0) {
         Ok(Some(listener)) => listener,
@@ -301,6 +578,24 @@ fn take_socket() -> Result<UnixListener, String> {
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
+    Ok(listener)
+}
+
+fn bind_socket() -> Result<UnixListener, String> {
+    let path = std::env::var(SOCKET_VAR).map_err(|_| {
+        format!(
+            "no socket from systemd (LISTEN_FDS) and {SOCKET_VAR} is not set; boopie never opens a TCP admin port"
+        )
+    })?;
+    let mode = socket::parse_mode_for(
+        SOCKET_MODE_VAR,
+        std::env::var(SOCKET_MODE_VAR).ok().as_deref(),
+    )?;
+    let listener = socket::bind_socket_for(SOCKET_VAR, SOCKET_MODE_VAR, &path, mode)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
+    eprintln!("boopie: listening on {path}");
     Ok(listener)
 }
 
@@ -350,25 +645,26 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let state = env_dir("STATE_DIRECTORY")?;
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
+    let metrics = aac_broker::metrics::Endpoint::from_env("BOOPIE_METRICS_BIND", &creds).await?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
-    match (
-        std::env::var("BOOPIE_NTFY_URL"),
-        std::env::var("BOOPIE_NTFY_TOPIC"),
-    ) {
-        (Ok(url), Ok(topic)) if !url.is_empty() && !topic.is_empty() => {
-            opts.notifier = Some(ntfy_notifier(&creds, &url, &topic)?);
-        }
-        (Ok(url), _) if !url.is_empty() => {
-            return Err("BOOPIE_NTFY_TOPIC is not set".into());
-        }
-        (_, Ok(topic)) if !topic.is_empty() => {
-            return Err("BOOPIE_NTFY_URL is not set".into());
-        }
-        _ => {}
-    }
+    opts.config_path = Some(config_path.clone());
+    opts.metrics_bind = metrics.address();
+    opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
+    let notifiers =
+        NotifierSettings::from_lookup(&Vars::CONSOLE, false, |k| std::env::var(k).ok())?;
+    opts.notifier = notifier(&creds, &notifiers)?;
+    let notifier_names = if notifiers.is_empty() {
+        "(none)".to_string()
+    } else {
+        notifiers.names().join(", ")
+    };
     if config.uses_secret_store() {
         opts.secret_store = Some(secret_store(&creds)?);
     }
+    let operator = match std::env::var(aac_broker::admin_api::SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => Some((bind_admin_socket(&path)?, path)),
+        _ => None,
+    };
     let console = Console::open(config, &state, &creds, opts)?;
     let vaults = console.vaults();
     let listed = if vaults.is_empty() {
@@ -381,9 +677,10 @@ async fn run(listener: UnixListener) -> Result<(), String> {
             .join(", ")
     };
     eprintln!(
-        "boopie {} started: origin {}, proxy {bind}, vaults {listed}",
+        "boopie {} started: origin {}, proxy {bind}, vaults {listed}, notifiers {notifier_names}, metrics {:?}",
         env!("CARGO_PKG_VERSION"),
         console.origin(),
+        metrics.address(),
     );
 
     let listener = tokio::net::UnixListener::from_std(listener)
@@ -402,6 +699,25 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let mut proxy_task =
         tokio::spawn(async move { serve_proxy(proxy_console, proxy_listener).await });
 
+    if let Some((listener, path)) = operator {
+        let listener = tokio::net::UnixListener::from_std(listener)
+            .map_err(|err| format!("cannot use the operator socket ({})", err.kind()))?;
+        let operator_console = std::sync::Arc::clone(&console);
+        tokio::spawn(async move { serve_admin_socket(operator_console, listener).await });
+        eprintln!("boopie: operator socket {path}");
+    }
+
+    // SIGHUP reloads the trust config. A bad file keeps the old one.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|err| format!("cannot watch SIGHUP ({})", err.kind()))?;
+    let reloader = std::sync::Arc::clone(&console);
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            let console = std::sync::Arc::clone(&reloader);
+            let _ = tokio::task::spawn_blocking(move || console.reload("SIGHUP")).await;
+        }
+    });
+
     let keeper = std::sync::Arc::clone(&console);
     let mut keeper_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -413,7 +729,9 @@ async fn run(listener: UnixListener) -> Result<(), String> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|err| format!("cannot watch SIGTERM ({})", err.kind()))?;
+    let metrics_console = console.clone();
     let result = tokio::select! {
+        _ = metrics.serve(move |refused| metrics_console.render_metrics(refused)) => Err("metrics stopped".to_string()),
         web = &mut web_task => match web {
             Ok(Ok(())) => Err("admin server stopped".to_string()),
             Ok(Err(err)) => Err(format!("admin server failed ({})", err.kind())),

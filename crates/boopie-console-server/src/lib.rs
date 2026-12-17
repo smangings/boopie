@@ -176,17 +176,22 @@
                         //!    let config = ConsoleServiceConfig::builder().build();
                         //!    let app = ConsoleService::builder(config)
                         //!        .approve_proxy_request(approve_proxy_request)
+//!        .connect_oauth_app(connect_oauth_app)
 //!        .create_session(create_session)
 //!        .deny_proxy_request(deny_proxy_request)
+//!        .disconnect_oauth_app(disconnect_oauth_app)
 //!        .end_session(end_session)
+//!        .finish_oauth_consent(finish_oauth_consent)
 //!        .get_approval(get_approval)
 //!        .get_overview(get_overview)
 //!        .get_proxy_health(get_proxy_health)
 //!        .get_session(get_session)
 //!        .get_session_token(get_session_token)
 //!        .grant_session(grant_session)
+//!        .list_oauth_apps(list_oauth_apps)
 //!        .list_sessions(list_sessions)
 //!        .new_session(new_session)
+//!        .revoke_approval_window(revoke_approval_window)
 //!        .revoke_session_grant(revoke_session_grant)
 //!        .set_session_expiry(set_session_expiry)
 //!        .set_session_services(set_session_services)
@@ -211,6 +216,10 @@
 //!     todo!()
 //! }
 //!
+//! async fn connect_oauth_app(input: input::ConnectOauthAppInput) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
+//!     todo!()
+//! }
+//!
 //! async fn create_session(input: input::CreateSessionInput) -> Result<output::CreateSessionOutput, error::CreateSessionError> {
 //!     todo!()
 //! }
@@ -219,7 +228,15 @@
 //!     todo!()
 //! }
 //!
+//! async fn disconnect_oauth_app(input: input::DisconnectOauthAppInput) -> Result<output::DisconnectOauthAppOutput, error::DisconnectOauthAppError> {
+//!     todo!()
+//! }
+//!
 //! async fn end_session(input: input::EndSessionInput) -> Result<output::EndSessionOutput, error::EndSessionError> {
+//!     todo!()
+//! }
+//!
+//! async fn finish_oauth_consent(input: input::FinishOauthConsentInput) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
 //!     todo!()
 //! }
 //!
@@ -247,11 +264,19 @@
 //!     todo!()
 //! }
 //!
+//! async fn list_oauth_apps(input: input::ListOauthAppsInput) -> output::ListOauthAppsOutput {
+//!     todo!()
+//! }
+//!
 //! async fn list_sessions(input: input::ListSessionsInput) -> output::ListSessionsOutput {
 //!     todo!()
 //! }
 //!
 //! async fn new_session(input: input::NewSessionInput) -> output::NewSessionOutput {
+//!     todo!()
+//! }
+//!
+//! async fn revoke_approval_window(input: input::RevokeApprovalWindowInput) -> Result<output::RevokeApprovalWindowOutput, error::RevokeApprovalWindowError> {
 //!     todo!()
 //! }
 //!

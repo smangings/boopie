@@ -45,15 +45,55 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Unicode 16.0.0 UCD: sorted, merged union of DerivedGeneralCategory.txt
+/// (Cc, Cf, Zl, Zp) and DerivedCoreProperties.txt (Default_Ignorable_Code_Point).
+pub(crate) const DISPLAY_CONTROLS: &[(u32, u32)] = &[
+    (0x0000, 0x001f),
+    (0x007f, 0x009f),
+    (0x00ad, 0x00ad),
+    (0x034f, 0x034f),
+    (0x0600, 0x0605),
+    (0x061c, 0x061c),
+    (0x06dd, 0x06dd),
+    (0x070f, 0x070f),
+    (0x0890, 0x0891),
+    (0x08e2, 0x08e2),
+    (0x115f, 0x1160),
+    (0x17b4, 0x17b5),
+    (0x180b, 0x180f),
+    (0x200b, 0x200f),
+    (0x2028, 0x202e),
+    (0x2060, 0x206f),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0f),
+    (0xfeff, 0xfeff),
+    (0xffa0, 0xffa0),
+    (0xfff0, 0xfffb),
+    (0x110bd, 0x110bd),
+    (0x110cd, 0x110cd),
+    (0x13430, 0x1343f),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0000, 0xe0fff),
+];
+
+pub(crate) fn is_display_control(c: char) -> bool {
+    let n = c as u32;
+    let i = DISPLAY_CONTROLS.partition_point(|&(_, end)| end < n);
+    DISPLAY_CONTROLS
+        .get(i)
+        .is_some_and(|&(start, _)| start <= n)
+}
+
 /// Untrusted text made safe for one line of a push, the page or the audit log:
-/// control characters become spaces, whitespace runs collapse, and the result
+/// display controls become spaces, whitespace runs collapse, and the result
 /// is cut to `max_chars`.
 pub fn clean_text(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     let mut last_space = true;
     for c in s.chars() {
-        let c = if c.is_control() || c.is_whitespace() {
+        let c = if is_display_control(c) || c.is_whitespace() {
             ' '
         } else {
             c
@@ -163,6 +203,20 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_797_033_600), "2026-12-12T00:00:00Z");
         assert_eq!(rfc3339(1_797_033_600 + 3_723), "2026-12-12T01:02:03Z");
+    }
+
+    #[test]
+    fn display_control_ranges_are_ordered_and_disjoint() {
+        assert!(DISPLAY_CONTROLS.windows(2).all(|w| w[0].1 < w[1].0));
+        for &(first, last) in DISPLAY_CONTROLS {
+            assert!(first <= last);
+            for n in [first, last] {
+                let ch = char::from_u32(n).expect("scalar");
+                assert_eq!(clean_text(&format!("a{ch}b"), 10), "a b");
+            }
+        }
+        assert_eq!(clean_text("a\u{202e} \u{2066}b", 10), "a b");
+        assert_eq!(clean_text("café ✓", 10), "café ✓");
     }
 
     #[test]

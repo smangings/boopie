@@ -5,11 +5,20 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker-compose
-    directory: /
+    directories:
+      - /
+      - /deploy/login-gates/oidc
+      - /deploy/login-gates/tailscale
+      - /tests/login-gates
     schedule:
       interval: weekly
   # Keeps the SHA-pinned actions in ci.yml and release.yml current.
   - package-ecosystem: github-actions
     directory: /
+    schedule:
+      interval: weekly
+  # The TypeScript client's dev dependencies: the type checker and Node's types.
+  - package-ecosystem: npm
+    directory: /clients/typescript
     schedule:
       interval: weekly

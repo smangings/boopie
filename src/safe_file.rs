@@ -83,6 +83,34 @@ fn check_dir(fd: &OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
+/// Neither a lock nor the audit log may be redirected to another file.
+pub(crate) fn open_writer(path: &Path, access: OFlags) -> std::io::Result<File> {
+    let fd = openat(
+        CWD,
+        path,
+        flags(access | OFlags::CREATE | OFlags::NONBLOCK),
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let stat = fstat(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file()
+        || stat.st_nlink != 1
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & PRIVATE != 0
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(fd.into())
+}
+
+/// Hold this file for the lifetime of a state writer, including an offline import.
+pub(crate) fn lock_state(dir: &Path, name: &str) -> Result<File, String> {
+    let file = open_writer(&dir.join(name), OFlags::RDWR)
+        .map_err(|e| format!("STATE_DIRECTORY: cannot open {name} ({})", e.kind()))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| format!("STATE_DIRECTORY is in use or cannot be locked ({name})"))?;
+    Ok(file)
+}
+
 /// Create `name` mode 0700, or open it, under an already-open private directory.
 pub fn ensure_private_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd, String> {
     if name.contains('/') || name.is_empty() || name == "." || name == ".." {
@@ -121,7 +149,12 @@ pub fn read_in_dir(dir: &OwnedFd, name: &str, max: u64) -> Result<ReadFile, Stri
     if !single_component(name) {
         return Ok(ReadFile::Skip("name"));
     }
-    let fd = match openat(dir, name, flags(OFlags::RDONLY), Mode::empty()) {
+    let fd = match openat(
+        dir,
+        name,
+        flags(OFlags::RDONLY | OFlags::NONBLOCK),
+        Mode::empty(),
+    ) {
         Ok(fd) => fd,
         Err(err) if std::io::Error::from(err).kind() == std::io::ErrorKind::NotFound => {
             return Ok(ReadFile::Missing);

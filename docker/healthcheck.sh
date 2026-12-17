@@ -1,5 +1,5 @@
 #!/bin/sh
-# HTTP 200 from /healthz. Run as the broker user so a 0660 socket is enough;
+# HTTP 200 and a writable audit log. Run as the broker user for a 0660 socket;
 # the container does not need CAP_DAC_OVERRIDE for the probe.
 set -eu
 if [ "$(id -u)" -eq 0 ]; then

@@ -1,5 +1,6 @@
 //! `boopie status`, `boopie services`, and `boopie check`: what an agent can
-//! learn about its own access before it makes a call.
+//! learn about its own access before it makes a call. The output of
+//! `boopie secrets`, which asks central boopie instead, is rendered here too.
 //!
 //! Each command asks the proxy's own routes (`agent_api`) with the session
 //! token and prints names, hosts, permissions, and state. It never prints the
@@ -23,7 +24,8 @@ use crate::agent_api::{
 };
 use crate::permission::Permission;
 use crate::run;
-use crate::util::{clean_text, unix_now};
+use crate::secret_protocol::Listing;
+use crate::util::{clean_text, is_display_control, unix_now};
 
 /// Stable exit codes for the agent commands.
 pub mod exit {
@@ -110,6 +112,36 @@ pub struct Parsed {
 /// Parse the words after `status`, `services`, or `check`. `-o` may come
 /// before or after the other arguments.
 pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
+    let (format, words) = split_output(args)?;
+    let command = match (name, words.as_slice()) {
+        ("status", []) => Command::Status,
+        ("services", []) => Command::Services { name: None },
+        ("services", [one]) => Command::Services {
+            name: Some(one.clone()),
+        },
+        ("check", [method, url]) => Command::Check {
+            method: method.to_ascii_uppercase(),
+            url: url.clone(),
+        },
+        ("status", _) => return Err("status takes no arguments".into()),
+        ("services", _) => return Err("services takes at most one service name".into()),
+        ("check", _) => return Err("check needs <METHOD> <URL>".into()),
+        _ => return Err(format!("unknown command {name}")),
+    };
+    Ok(Parsed { command, format })
+}
+
+/// For a command whose only option is `-o`, such as `secrets`.
+pub fn parse_output_only(name: &str, args: &[String]) -> Result<Option<Format>, String> {
+    let (format, words) = split_output(args)?;
+    if !words.is_empty() {
+        return Err(format!("{name} takes no arguments"));
+    }
+    Ok(format)
+}
+
+/// `-o` / `--output` and the other words, in order.
+pub(crate) fn split_output(args: &[String]) -> Result<(Option<Format>, Vec<String>), String> {
     let mut format = None;
     let mut words = Vec::new();
     let mut i = 0;
@@ -139,22 +171,7 @@ pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
         }
         i += 1;
     }
-    let command = match (name, words.as_slice()) {
-        ("status", []) => Command::Status,
-        ("services", []) => Command::Services { name: None },
-        ("services", [one]) => Command::Services {
-            name: Some(one.clone()),
-        },
-        ("check", [method, url]) => Command::Check {
-            method: method.to_ascii_uppercase(),
-            url: url.clone(),
-        },
-        ("status", _) => return Err("status takes no arguments".into()),
-        ("services", _) => return Err("services takes at most one service name".into()),
-        ("check", _) => return Err("check needs <METHOD> <URL>".into()),
-        _ => return Err(format!("unknown command {name}")),
-    };
-    Ok(Parsed { command, format })
+    Ok((format, words))
 }
 
 /// What a command printed, and its exit code. `stdout` and `stderr` have
@@ -664,7 +681,7 @@ fn methods_text(methods: &[String]) -> String {
     }
 }
 
-fn permission_text(permission: Permission) -> String {
+pub(crate) fn permission_text(permission: Permission) -> String {
     match permission {
         Permission::Always => "always",
         Permission::Approval => "approval",
@@ -805,6 +822,7 @@ fn check_rows(report: &CheckReport) -> Vec<(&'static str, String)> {
         ("step", report.step.to_string()),
         ("reason", report.reason.clone()),
         ("rule", opt(&report.rule)),
+        ("rule_scope", opt(&report.rule_scope)),
         (
             "tools",
             if report.tools.is_empty() {
@@ -825,11 +843,103 @@ fn check_rows(report: &CheckReport) -> Vec<(&'static str, String)> {
     ]
 }
 
+// ---- secrets ---------------------------------------------------------------
+
+/// `boopie secrets` output. Names and permissions only: a listing has no
+/// field that could hold a value.
+pub fn render_listing(listing: &Listing, format: Format) -> String {
+    match format {
+        Format::Json => json_line(listing),
+        Format::Table => listing_table(listing),
+        Format::Tsv => listing_tsv(listing),
+        Format::None => String::new(),
+    }
+}
+
+fn listing_table(listing: &Listing) -> String {
+    let mut rows = vec![vec!["SECRET".to_string(), "PERMISSION".into()]];
+    for secret in &listing.secrets {
+        rows.push(vec![
+            secret.name.clone(),
+            permission_text(secret.permission),
+        ]);
+    }
+    let mut out = grid(&rows);
+    if !listing.bundles.is_empty() {
+        let mut bundles = vec![vec![
+            "BUNDLE".to_string(),
+            "PERMISSION".into(),
+            "VARIABLE".into(),
+            "SECRET".into(),
+        ]];
+        for bundle in &listing.bundles {
+            for member in &bundle.secrets {
+                bundles.push(vec![
+                    bundle.name.clone(),
+                    permission_text(bundle.permission),
+                    member.env.clone(),
+                    member.secret.clone(),
+                ]);
+            }
+        }
+        out.push('\n');
+        out.push_str(&grid(&bundles));
+    }
+    out
+}
+
+/// One line per secret, and one per bundle member. A secret line has `-`
+/// for the bundle columns.
+fn listing_tsv(listing: &Listing) -> String {
+    let mut rows = vec![
+        ["kind", "name", "permission", "variable", "secret"]
+            .map(str::to_string)
+            .to_vec(),
+    ];
+    for secret in &listing.secrets {
+        rows.push(vec![
+            "secret".into(),
+            secret.name.clone(),
+            permission_text(secret.permission),
+            "-".into(),
+            "-".into(),
+        ]);
+    }
+    for bundle in &listing.bundles {
+        for member in &bundle.secrets {
+            rows.push(vec![
+                "bundle".into(),
+                bundle.name.clone(),
+                permission_text(bundle.permission),
+                member.env.clone(),
+                member.secret.clone(),
+            ]);
+        }
+    }
+    tsv(&rows)
+}
+
 // ---- rendering -------------------------------------------------------------
 
-fn json_line<T: Serialize>(value: &T) -> String {
-    let mut out = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
-    out.push('\n');
+pub(crate) fn json_line<T: Serialize>(value: &T) -> String {
+    let mut json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
+    json.push('\n');
+    // serde_json escapes C0 controls in strings. Keep the pretty printer's
+    // newlines but escape the remaining display controls losslessly.
+    let escape = |c| c != '\n' && is_display_control(c);
+    if !json.contains(escape) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if escape(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
     out
 }
 
@@ -844,7 +954,7 @@ fn cell(text: &str) -> String {
     }
 }
 
-fn grid(rows: &[Vec<String>]) -> String {
+pub(crate) fn grid(rows: &[Vec<String>]) -> String {
     let cleaned: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(|c| cell(c)).collect())
@@ -877,7 +987,7 @@ fn grid(rows: &[Vec<String>]) -> String {
     out
 }
 
-fn tsv(rows: &[Vec<String>]) -> String {
+pub(crate) fn tsv(rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     for row in rows {
         let line: Vec<String> = row.iter().map(|c| cell(c)).collect();
@@ -887,7 +997,7 @@ fn tsv(rows: &[Vec<String>]) -> String {
     out
 }
 
-fn kv_table(rows: &[(&'static str, String)]) -> String {
+pub(crate) fn kv_table(rows: &[(&'static str, String)]) -> String {
     let grid_rows: Vec<Vec<String>> = rows
         .iter()
         .map(|(key, value)| vec![key.to_ascii_uppercase().replace('_', " "), value.clone()])
@@ -896,7 +1006,7 @@ fn kv_table(rows: &[(&'static str, String)]) -> String {
 }
 
 /// A header line of keys, then one line of values.
-fn kv_tsv(rows: &[(&'static str, String)]) -> String {
+pub(crate) fn kv_tsv(rows: &[(&'static str, String)]) -> String {
     let keys = rows.iter().map(|(k, _)| (*k).to_string()).collect();
     let values = rows.iter().map(|(_, v)| v.clone()).collect();
     tsv(&[keys, values])

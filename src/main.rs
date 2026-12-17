@@ -21,8 +21,11 @@ use serde_json::json;
 
 const USAGE: &str = "\
 usage: aac-broker                 serve
+       aac-broker audit-verify [DIR|-]  verify retained audit files or stdin
+       aac-broker state export [--to FILE]
+       aac-broker state import FILE [--dry-run] [--sha256 HEX]
        aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
-       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)
+       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (HTTP 200, audit writable)
        aac-broker seal-key        new unseal key: private key on stdout, public key on stderr
        aac-broker seal-pub        public key of the private key on stdin
        aac-broker seal --to PUBLIC NAME
@@ -32,7 +35,14 @@ usage: aac-broker                 serve
                                   CREDENTIALS_DIRECTORY, seal it again for PUBLIC";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("aac-broker: arguments must be UTF-8");
+        return ExitCode::from(2);
+    };
     match args
         .iter()
         .map(String::as_str)
@@ -40,6 +50,8 @@ fn main() -> ExitCode {
         .as_slice()
     {
         [] => serve(),
+        ["audit-verify", ..] => aac_broker::audit::verify_command(std::env::args_os().skip(2)),
+        ["state", rest @ ..] => aac_broker::state_backup::Role::Broker.command(rest),
         ["init-identity"] => init_identity(),
         ["healthcheck"] => healthcheck(),
         [name, rest @ ..] if aac_broker::sealed::is_command(name) => {
@@ -166,7 +178,7 @@ fn open_listener(inherited: Option<UnixListener>) -> Result<UnixListener, String
     }
     let path = std::env::var(aac_broker::socket::SOCKET_VAR).map_err(|_| {
         format!(
-            "{} is not set and no socket was inherited; the broker never opens a TCP port",
+            "{} is not set and no socket was inherited; the approval page requires a unix socket",
             aac_broker::socket::SOCKET_VAR
         )
     })?;
@@ -187,7 +199,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     // Before the credentials, so a missing setting is reported first.
     let Endpoints {
         origin,
-        ntfy_topic_url,
+        notifiers,
         relay_url: relay,
     } = Endpoints::from_lookup(|k| std::env::var(k).ok())?;
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
@@ -204,12 +216,15 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     }
     let Secrets {
         item,
-        ntfy_token,
         identity,
         mut psks,
     } = secrets::load(&creds)?;
-    let notifier: Arc<dyn Notifier> = Arc::new(push::Ntfy::new(&ntfy_topic_url, &ntfy_token)?);
-    drop(ntfy_token);
+    let notifiers = push::FanOut::new(notifiers.build(
+        || secrets::load_ntfy_token(&creds),
+        || secrets::load_slack_webhook_url(&creds),
+    )?);
+    let notifier_names = notifiers.names().join(", ");
+    let notifier: Arc<dyn Notifier> = Arc::new(notifiers);
 
     let loaded = identities::load(std::env::var_os(identities::FILE_VAR).as_deref(), &creds)?;
     let identities = match loaded {
@@ -229,13 +244,17 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         None => None,
     };
 
+    let metrics =
+        aac_broker::metrics::Endpoint::from_env("AAC_BROKER_METRICS_BIND", &creds).await?;
     let own_fp = identity.identity().fingerprint();
     let psk_names: Vec<String> = psks.iter().map(|p| p.name.clone()).collect();
     let item_label = item.label.clone();
+    let sinks = aac_broker::audit::Sinks::broker(&creds)?;
     let start = json!({
+        "sinks": sinks.names(),
         "fingerprint": fp_grouped(&own_fp), "item_id": item.id, "item_label": item.label,
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
-        "origin": origin,
+        "origin": origin, "metrics": metrics.address(),
     });
     let broker = Broker::new(
         Settings::new(origin.clone()),
@@ -258,12 +277,14 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     // After the state directory is known-good, and before `start` is audited,
     // so a failure to bind does not record a broker that never listened.
     let listener = open_listener(inherited)?;
+    broker.start_audit_sinks(sinks)?;
     broker.audit("start", start)?;
     eprintln!(
-        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}",
+        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, notifiers {notifier_names}, relay {relay}, metrics {:?}",
         env!("CARGO_PKG_VERSION"),
         fp_short(&own_fp),
-        psk_names.join(", ")
+        psk_names.join(", "),
+        metrics.address()
     );
 
     let listener = tokio::net::UnixListener::from_std(listener)
@@ -293,7 +314,9 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("cannot watch SIGTERM ({})", e.kind()))?;
+    let metrics_broker = broker.clone();
     let result = tokio::select! {
+        _ = metrics.serve(move |refused| metrics_broker.render_metrics(refused)) => Err("metrics stopped".to_string()),
         r = &mut web_task => match r {
             Ok(Ok(())) => Err("web server stopped".to_string()),
             Ok(Err(e)) => Err(format!("web server failed ({})", e.kind())),

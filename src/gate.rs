@@ -71,6 +71,13 @@ where
                 is_head,
             );
         };
+        // This GET redeems a one-use consent. Never promote a HEAD probe to it.
+        if is_head && path.starts_with("/oauth/") && path.ends_with("/callback") {
+            return finalize_early(
+                refuse_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
+                true,
+            );
+        }
         if method == Method::POST {
             let origin_ok = parts
                 .headers
@@ -285,10 +292,8 @@ fn security_headers(mut resp: Response<BoxBody>) -> Response<BoxBody> {
     resp
 }
 
-// TODO: introduce a login-gate trait. This only reads the approver header a
-// proxy sets. Still missing: native OIDC in boopie, and documented
-// forward-auth setups for Authelia, Authentik, oauth2-proxy, and Caddy with
-// an OIDC plugin.
+// TODO: introduce a login-gate trait for native OIDC. The proxy recipes in
+// deploy/login-gates/ all supply the same single, unambiguous identity.
 fn approver_email(headers: &HeaderMap) -> Option<String> {
     let mut values = headers.get_all(APPROVER_HEADER).iter();
     let value = values.next()?;
@@ -296,7 +301,8 @@ fn approver_email(headers: &HeaderMap) -> Option<String> {
         return None;
     }
     let s = value.to_str().ok()?.trim();
-    if s.is_empty() || s.len() > MAX_EMAIL || s.chars().any(|c| c.is_control()) {
+    // An intermediary can fold repeated fields into one comma-separated value.
+    if s.is_empty() || s.len() > MAX_EMAIL || s.contains(',') || s.chars().any(|c| c.is_control()) {
         return None;
     }
     Some(s.to_owned())

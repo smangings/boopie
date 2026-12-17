@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// `always` needs no approval. `approval` waits for a person. `never` denies,
 /// and a later grant cannot loosen it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Permission {
     Always,

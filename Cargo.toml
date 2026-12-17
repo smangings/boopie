@@ -3,6 +3,7 @@ name = "aac-broker"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/smangings/boopie"
 rust-version = "1.94.1"
 description = "Agent Access approval broker, and a console that injects service credentials"
 publish = false
@@ -20,20 +21,26 @@ async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = "0.10.1"
+ed25519-dalek = "2.2"
 hex = "0.4"
 hkdf = "0.12.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+httparse = "1"
 listenfd = "1"
+memchr = "2"
 rand = "0.8.6"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
+semver = "1.0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
 sha2 = "0.10.9"
-tokio = { version = "1.36", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio = { version = "1.36", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-native-tls = "0.3"
 tower = { version = "0.5", features = ["util"] }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1.8"

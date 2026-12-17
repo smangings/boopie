@@ -2,26 +2,35 @@
 
 use std::time::Duration;
 
+use crate::push::{NotifierSettings, Vars};
+
 /// Relay used unless `AAC_BROKER_RELAY_URL` names another (same as `aac`'s default).
 pub const DEFAULT_RELAY_URL: &str = "wss://ap.lesspassword.dev";
 
 /// The page's public origin, e.g. `https://aac.example.com`. Required.
 pub const ORIGIN_VAR: &str = "AAC_BROKER_ORIGIN";
-/// The ntfy server, e.g. `https://ntfy.example.com`. Required.
+/// The notifiers pushes go to: a comma-separated list of `ntfy` and `slack`.
+/// Optional; default `ntfy`.
+pub const NOTIFIERS_VAR: &str = "AAC_BROKER_NOTIFIERS";
+/// The ntfy server, e.g. `https://ntfy.example.com`. Required when ntfy is a
+/// notifier.
 pub const NTFY_URL_VAR: &str = "AAC_BROKER_NTFY_URL";
-/// The ntfy topic approval pushes go to, e.g. `approvals`. Required.
+/// The ntfy topic approval pushes go to, e.g. `approvals`. Required when
+/// ntfy is a notifier.
 pub const NTFY_TOPIC_VAR: &str = "AAC_BROKER_NTFY_TOPIC";
+/// `here` adds `@here` to high-priority Slack pushes. Optional; default none.
+pub const SLACK_MENTION_VAR: &str = "AAC_BROKER_SLACK_MENTION";
 /// The relay, `wss://` only. Optional; default [`DEFAULT_RELAY_URL`].
 pub const RELAY_URL_VAR: &str = "AAC_BROKER_RELAY_URL";
 
 /// Where the broker is reached and where it pushes. There are no built-in
-/// defaults for the page or ntfy: each deployment sets its own.
+/// defaults for the page or a notifier: each deployment sets its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoints {
     /// The page's only accepted `Origin`, and the base of every link in a push.
     pub origin: String,
-    /// Full ntfy topic URL: `<server>/<topic>`.
-    pub ntfy_topic_url: String,
+    /// At least one notifier: ntfy unless [`NOTIFIERS_VAR`] says otherwise.
+    pub notifiers: NotifierSettings,
     pub relay_url: String,
 }
 
@@ -34,10 +43,7 @@ impl Endpoints {
         };
         let origin = required(ORIGIN_VAR)?;
         check_origin(&origin).map_err(|e| format!("{ORIGIN_VAR}: {e}"))?;
-        let server = required(NTFY_URL_VAR)?;
-        check_ntfy_server(&server).map_err(|e| format!("{NTFY_URL_VAR}: {e}"))?;
-        let topic = required(NTFY_TOPIC_VAR)?;
-        check_ntfy_topic(&topic).map_err(|e| format!("{NTFY_TOPIC_VAR}: {e}"))?;
+        let notifiers = NotifierSettings::from_lookup(&Vars::BROKER, true, &get)?;
         let relay_url = match get(RELAY_URL_VAR) {
             None => DEFAULT_RELAY_URL.to_owned(),
             Some(url) if url.starts_with("wss://") && url.len() > "wss://".len() => url,
@@ -45,7 +51,7 @@ impl Endpoints {
         };
         Ok(Self {
             origin,
-            ntfy_topic_url: format!("{server}/{topic}"),
+            notifiers,
             relay_url,
         })
     }
@@ -123,6 +129,8 @@ pub struct Settings {
     pub max_window_minutes: u32,
 }
 
+pub(crate) const REPLAY_WINDOW_SECS: u64 = 24 * 3600;
+
 impl Settings {
     /// The fixed timings, for the page at `origin`.
     pub fn new(origin: impl Into<String>) -> Self {
@@ -132,7 +140,7 @@ impl Settings {
             reminder: Duration::from_secs(45),
             max_waiting: 16,
             keep_finished: Duration::from_secs(3600),
-            replay_window_secs: 24 * 3600,
+            replay_window_secs: REPLAY_WINDOW_SECS,
             csrf_ttl: Duration::from_secs(30 * 60),
             max_window_minutes: 120,
         }
@@ -163,13 +171,33 @@ mod tests {
     fn reads_required_values_and_defaults_the_relay() {
         let e = Endpoints::from_lookup(lookup(&GOOD)).expect("ok");
         assert_eq!(e.origin, "https://aac.example.com");
-        assert_eq!(e.ntfy_topic_url, "https://ntfy.example.com/approvals");
+        assert_eq!(
+            e.notifiers.ntfy.as_deref(),
+            Some("https://ntfy.example.com/approvals")
+        );
+        assert_eq!(e.notifiers.slack, None);
         assert_eq!(e.relay_url, DEFAULT_RELAY_URL);
 
         let mut with_relay = GOOD.to_vec();
         with_relay.push((RELAY_URL_VAR, "wss://relay.example.com"));
         let e = Endpoints::from_lookup(lookup(&with_relay)).expect("ok");
         assert_eq!(e.relay_url, "wss://relay.example.com");
+    }
+
+    #[test]
+    fn a_slack_only_broker_needs_no_ntfy_settings() {
+        let e = Endpoints::from_lookup(lookup(&[
+            (ORIGIN_VAR, "https://aac.example.com"),
+            (NOTIFIERS_VAR, "slack"),
+            (SLACK_MENTION_VAR, "here"),
+        ]))
+        .expect("ok");
+        assert_eq!(e.notifiers.names(), ["slack"]);
+        assert_eq!(e.notifiers.ntfy, None);
+        let mut both = GOOD.to_vec();
+        both.push((NOTIFIERS_VAR, "ntfy,slack"));
+        let e = Endpoints::from_lookup(lookup(&both)).expect("both");
+        assert_eq!(e.notifiers.names(), ["ntfy", "slack"]);
     }
 
     #[test]
@@ -214,7 +242,10 @@ mod tests {
         let mut sub = GOOD.to_vec();
         sub[1] = (NTFY_URL_VAR, "https://example.com:8443/ntfy");
         let e = Endpoints::from_lookup(lookup(&sub)).expect("server with a path");
-        assert_eq!(e.ntfy_topic_url, "https://example.com:8443/ntfy/approvals");
+        assert_eq!(
+            e.notifiers.ntfy.as_deref(),
+            Some("https://example.com:8443/ntfy/approvals")
+        );
         sub[0] = (ORIGIN_VAR, "https://aac.example.com:8443");
         assert!(Endpoints::from_lookup(lookup(&sub)).is_ok());
     }

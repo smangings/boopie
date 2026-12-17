@@ -18,6 +18,10 @@
 //! itself carries `X-Boopie-Decision`; an upstream copy of that header is
 //! dropped.
 //!
+//! The upstream's response is read whole and checked before the agent gets
+//! it: the injected value, and well-known token formats, are replaced (see
+//! `scrub`). Partial and compressed responses cannot be checked.
+//!
 //! The listener is plain TCP. Bind it to loopback, WireGuard, or Tailscale.
 
 use std::sync::Arc;
@@ -25,20 +29,23 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+
+use zeroize::Zeroize;
 
 use super::config::canonical_host;
-use super::placement;
-use super::policy::Injection;
-use super::{Console, HoldNow, Start, Stop};
+use super::metrics::ServiceMetrics;
+use super::{Console, ForwardNow, HoldNow, ResponseNote, Start, Stop};
+use super::{placement, scrub};
 use crate::agent_api::{
-    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, ROUTE_PREFIX,
-    SESSION_ROUTE,
+    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, REDACTED_HEADER,
+    ROUTE_PREFIX, SESSION_ROUTE,
 };
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 40;
+// Limit concurrent decoded views independently of the listener's socket cap.
+static SCRUB_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const BODY_DEADLINE: Duration = Duration::from_secs(30);
 /// Origin-form `/r/<service-host>/<path>`: a service call from a client
@@ -47,7 +54,7 @@ pub(crate) const REVERSE_PREFIX: &str = "/r/";
 
 pub async fn serve(console: Arc<Console>, listener: TcpListener) {
     console.set_proxy_up(true);
-    let slots = Arc::new(Semaphore::new(64));
+    let slots = &console.proxy_slots;
     loop {
         let sock = match listener.accept().await {
             Ok((sock, _)) => sock,
@@ -62,14 +69,19 @@ pub async fn serve(console: Arc<Console>, listener: TcpListener) {
             Ok(permit) => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle(console, sock).await {
+                    if let Err(err) = handle(&console, sock).await {
                         eprintln!("{}", log_line(&err));
                     }
                 });
             }
             Err(_) => {
                 tokio::spawn(async move {
-                    let _ = write_text(sock, 503, "too many requests", None, Decision::Busy).await;
+                    let client = Client {
+                        stream: sock,
+                        series: &console.metrics.unmatched,
+                    };
+                    let _ =
+                        write_text(client, 503, "too many requests", None, Decision::Busy).await;
                 });
             }
         }
@@ -82,8 +94,20 @@ fn log_line(err: &str) -> String {
     format!("boopie proxy: {}", crate::util::scrub_hex_runs(err))
 }
 
-async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String> {
-    let head_buf = match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock)).await {
+// One response per connection. Record the final decision at the writer,
+// not at policy evaluation (an approval or a forward can still fail).
+struct Client<'a> {
+    stream: TcpStream,
+    series: &'a ServiceMetrics,
+}
+
+async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
+    let mut sock = Client {
+        stream,
+        series: &console.metrics.unmatched,
+    };
+    let head_buf = match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock.stream)).await
+    {
         Ok(Ok(buf)) => buf,
         Ok(Err(HeadRead::TooLarge)) => {
             write_text(
@@ -122,7 +146,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
     };
     let body = match tokio::time::timeout(
         BODY_DEADLINE,
-        read_body(&mut sock, rest, parsed.content_length),
+        read_body(&mut sock.stream, rest, parsed.content_length),
     )
     .await
     {
@@ -139,7 +163,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
     let (host, path, query) = match parsed.target {
         Target::Service { host, path, query } => (host, path, query),
         Target::Proxy { path } => {
-            return agent_route(&console, sock, &parsed.method, &path, &parsed.token, &body).await;
+            return agent_route(console, sock, &parsed.method, &path, &parsed.token, &body).await;
         }
     };
     let request = Request {
@@ -159,7 +183,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
 /// connects to a service.
 async fn agent_route(
     console: &Console,
-    sock: TcpStream,
+    sock: Client<'_>,
     method: &str,
     path: &str,
     token: &str,
@@ -171,7 +195,7 @@ async fn agent_route(
             Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
         },
         ("POST", CHECK_ROUTE) => {
-            let call = match check_target(body) {
+            let call = match check_target(body, token) {
                 Ok(call) => call,
                 Err(message) => {
                     return write_text(sock, 400, message, None, Decision::BadRequest).await;
@@ -198,7 +222,7 @@ async fn agent_route(
 
 /// The method, host, and path a check asks about, parsed exactly as the
 /// proxy parses a request line, so a check sees what the call would.
-fn check_target(body: &[u8]) -> Result<(String, String, String), &'static str> {
+fn check_target(body: &[u8], token: &str) -> Result<(String, String, String), &'static str> {
     if body.is_empty() || body.len() > MAX_CHECK_BODY {
         return Err("send a JSON body of at most 4096 bytes");
     }
@@ -207,14 +231,23 @@ fn check_target(body: &[u8]) -> Result<(String, String, String), &'static str> {
     if !proxy_method(&request.method) {
         return Err("method is not accepted");
     }
-    if !safe_token(&request.url) {
-        return Err("the proxy only accepts an absolute http:// URL");
-    }
-    let (host, path, _query) = parse_target(&request.url)?;
+    let (host, path) = call_target(&request.url)?;
+    reject_token_in_url(&request.url, token)?;
     Ok((request.method, host, path))
 }
 
-fn proxy_method(method: &str) -> bool {
+/// The host and path policy sees for `http://<service-host>/<path>`, parsed
+/// as a request line is. The check route and `boopie config test` both use
+/// this, so neither can accept a URL the proxy would refuse.
+pub(super) fn call_target(url: &str) -> Result<(String, String), &'static str> {
+    if !safe_token(url) {
+        return Err("the proxy only accepts an absolute http:// URL");
+    }
+    let (host, path, _query) = parse_target(url)?;
+    Ok((host, path))
+}
+
+pub(super) fn proxy_method(method: &str) -> bool {
     matches!(
         method,
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
@@ -306,12 +339,12 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn dispatch(
-    console: Arc<Console>,
-    mut sock: TcpStream,
+async fn dispatch<'a>(
+    console: &'a Console,
+    mut sock: Client<'a>,
     request: Request,
 ) -> Result<(), String> {
-    let start = console.start_request(
+    let (start, series) = console.start_metered(
         &request.token,
         &request.method,
         &request.host,
@@ -319,6 +352,7 @@ async fn dispatch(
         &request.query,
         &request.body,
     );
+    sock.series = series;
     let Request {
         via,
         method,
@@ -329,25 +363,9 @@ async fn dispatch(
         body,
         token: _,
     } = request;
-    match start {
-        Start::Stop(stop) => write_stop(sock, &stop, via).await,
-        Start::Forward(forward_now) => {
-            forward(
-                &console,
-                &mut sock,
-                Upstream {
-                    via,
-                    session_id: &forward_now.session_id,
-                    method: &method,
-                    path: &path,
-                    query: &query,
-                    headers: &headers,
-                    body: &body,
-                    injection: &forward_now.injection,
-                },
-            )
-            .await
-        }
+    let permit = match start {
+        Start::Stop(stop) => return write_stop(sock, &stop, via).await,
+        Start::Forward(permit) => permit,
         Start::Hold(hold) => {
             let HoldNow {
                 approval_id,
@@ -373,55 +391,53 @@ async fn dispatch(
                 }
             }
             match console.release_request(&session_id, &method, &host, &path) {
-                Ok(injection) => {
-                    forward(
-                        &console,
-                        &mut sock,
-                        Upstream {
-                            via,
-                            session_id: &session_id,
-                            method: &method,
-                            path: &path,
-                            query: &query,
-                            headers: &headers,
-                            body: &body,
-                            injection: &injection,
-                        },
-                    )
-                    .await
-                }
-                Err(stop) => write_stop(sock, &stop, via).await,
+                Ok(permit) => permit,
+                Err(stop) => return write_stop(sock, &stop, via).await,
             }
         }
-    }
+    };
+    forward(
+        console,
+        &mut sock,
+        Upstream {
+            via,
+            permit: &permit,
+            method: &method,
+            path: &path,
+            query: &query,
+            headers: &headers,
+            body: &body,
+        },
+    )
+    .await
 }
 
 struct Upstream<'a> {
     via: Via,
-    session_id: &'a str,
+    permit: &'a ForwardNow,
     method: &'a str,
     path: &'a str,
     query: &'a str,
     headers: &'a [(String, String)],
     body: &'a [u8],
-    injection: &'a Injection,
 }
 
 async fn forward(
     console: &Console,
-    sock: &mut TcpStream,
+    sock: &mut Client<'_>,
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
     let Upstream {
         via,
-        session_id,
+        permit,
         method,
         path,
         query,
         headers,
         body,
-        injection,
     } = upstream;
+    let session_id = &permit.session_id;
+    let injection = &permit.injection;
     let url = upstream_url(&injection.scheme, &injection.host, path, query);
     if !parsed_url_has_path(&url, path) {
         return write_text_ref(
@@ -436,13 +452,22 @@ async fn forward(
     let verb = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "method is not accepted".to_string())?;
     let credential = &injection.credential;
-    let placed = match console.credential_value(credential).await {
-        Ok(value) => {
-            placement::place(&credential.placement, &value, path, query).map_err(str::to_string)
-        }
-        Err(err) => Err(err),
-    };
-    let placed = match placed {
+    let placed = console
+        .credential_value(credential, session_id)
+        .await
+        .and_then(|value| {
+            let placed = placement::place(&credential.placement, &value, path, query)
+                .map_err(str::to_string)?;
+            let scrubber =
+                scrub::Scrubber::new(&credential.placement, &value, injection.scrub_patterns);
+            // Only keep an OAuth mint identity for handling a possible 401.
+            let mint = match &credential.source {
+                super::Source::OAuth(app) => Some((app, value)),
+                _ => None,
+            };
+            Ok((placed, scrubber, mint))
+        });
+    let (placed, scrubber, mint) = match placed {
         Ok(placed) => placed,
         Err(err) => {
             console.note_credential_error(session_id, injection, &err);
@@ -482,9 +507,24 @@ async fn forward(
     if let Some((name, value)) = placed.header {
         builder = builder.header(name, value);
     }
+    // A compressed answer could not be checked for the value.
+    builder = builder.header("accept-encoding", "identity");
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
     }
+    if !console.fence(permit, method, path) {
+        drop(builder);
+        return write_text_ref(
+            sock,
+            403,
+            "access changed before the call was sent",
+            None,
+            Decision::Denied,
+        )
+        .await;
+    }
+    // Time the upstream from the send until its body is read.
+    let timer = sock.series.duration.timer();
     let mut response = match builder.send().await {
         Ok(response) => response,
         Err(_) => {
@@ -492,6 +532,12 @@ async fn forward(
                 .await;
         }
     };
+    sock.series.response(response.status().as_u16());
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some((app, value)) = mint
+    {
+        console.reject_oauth_access(app, &value);
+    }
     if response
         .content_length()
         .is_some_and(|n| n > MAX_BODY as u64)
@@ -506,7 +552,27 @@ async fn forward(
         .await;
     }
     let status = response.status();
-    let mut out_headers = Vec::new();
+    let note = ResponseNote {
+        session_id,
+        injection,
+        method,
+        path,
+        status: status.as_u16(),
+    };
+    // A slice can split a credential across responses, leaving no complete
+    // match for the scrubber. Refuse unsolicited ranges, even on a 200.
+    if status == reqwest::StatusCode::PARTIAL_CONTENT || ranged(response.headers()) {
+        console.note_response_refused(note, "partial_content");
+        return write_text_ref(
+            sock,
+            502,
+            "upstream response is partial, so boopie cannot check it",
+            None,
+            Decision::UpstreamError,
+        )
+        .await;
+    }
+    let mut out_headers = zeroize::Zeroizing::new(Vec::new());
     for (name, value) in response.headers() {
         let name = name.as_str();
         if !forward_response_header(name) {
@@ -538,7 +604,7 @@ async fn forward(
             .await;
         }
     }
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
@@ -561,8 +627,68 @@ async fn forward(
             }
         }
     }
+    drop(timer);
+    // HEAD and 304 can describe an encoded representation without sending it.
+    if !bytes.is_empty() && encoded(response.headers()) {
+        console.note_response_refused(note, "content_encoding");
+        return write_text_ref(
+            sock,
+            502,
+            "upstream response is compressed, so boopie cannot check it",
+            None,
+            Decision::UpstreamError,
+        )
+        .await;
+    }
+    drop(response);
+    let permit = SCRUB_SLOTS
+        .acquire()
+        .await
+        .expect("scrub slots never close");
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut found = scrub::Redactions::default();
+        out_headers.retain_mut(|(name, value)| {
+            // Never forward or record a name containing a match. Dropping
+            // the field also removes its value, so count the drop once.
+            if scrubber.drop_header(name, &mut found) {
+                name.zeroize();
+                value.zeroize();
+                return false;
+            }
+            if let Some(clean) = scrubber.scrub(value.as_bytes(), &mut found) {
+                value.zeroize();
+                *value = String::from_utf8(clean).expect("ASCII response header");
+                found.changed_header(name);
+            }
+            true
+        });
+        if let Some(clean) = scrubber.scrub(&bytes, &mut found) {
+            bytes.zeroize();
+            *bytes = clean;
+            // A digest of the upstream body does not match the copy sent on.
+            out_headers.retain(|(name, _)| !body_digest(name));
+        }
+        (out_headers, bytes, found)
+    })
+    .await;
+    let Ok((mut out_headers, bytes, found)) = result else {
+        return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError).await;
+    };
+    if found.total() > 0 {
+        console.note_scrubbed(note, &found);
+        out_headers.push((REDACTED_HEADER.to_string(), found.total().to_string()));
+    }
+    sock.series.forwarded.inc();
     let reason = status.canonical_reason().unwrap_or("OK");
-    write_response(sock, status.as_u16(), reason, &out_headers, &bytes).await
+    write_response(
+        &mut sock.stream,
+        status.as_u16(),
+        reason,
+        &out_headers,
+        &bytes,
+    )
+    .await
 }
 
 /// Where a redirect from the service sends a `/r/` client: back through
@@ -597,6 +723,41 @@ fn reverse_location(value: &str, scheme: &str, host: &str) -> Option<String> {
     Some(value.to_string())
 }
 
+fn body_digest(name: &str) -> bool {
+    matches!(
+        name,
+        "content-md5" | "digest" | "content-digest" | "repr-digest"
+    )
+}
+
+fn ranged(headers: &reqwest::header::HeaderMap) -> bool {
+    headers.contains_key("content-range")
+        || headers.get_all("content-type").iter().any(|value| {
+            value.as_bytes().split(|&b| b == b',').any(|part| {
+                part.split(|&b| b == b';').next().is_some_and(|ty| {
+                    ty.trim_ascii()
+                        .eq_ignore_ascii_case(b"multipart/byteranges")
+                })
+            })
+        })
+}
+
+/// True when the body is in a coding other than identity (or chunked, for
+/// the transfer). The proxy asks for identity, so this is an upstream that
+/// compressed anyway. A coding that is not readable text counts as one.
+fn encoded(headers: &reqwest::header::HeaderMap) -> bool {
+    let other = |name: &str, plain: &[&str]| {
+        headers.get_all(name).iter().any(|value| {
+            value.to_str().map_or(true, |text| {
+                text.split(',')
+                    .map(|coding| coding.trim().to_ascii_lowercase())
+                    .any(|coding| !coding.is_empty() && !plain.contains(&coding.as_str()))
+            })
+        })
+    };
+    other("content-encoding", &["identity"]) || other("transfer-encoding", &["identity", "chunked"])
+}
+
 fn parsed_url_has_path(url: &str, path: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| parsed.path() == path)
 }
@@ -609,11 +770,12 @@ fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
     }
 }
 
-fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
+pub(super) fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
     !is_hop(name)
         && !is_provenance(name)
         && name != "host"
         && name != "content-length"
+        && !matches!(name, "accept-encoding" | "range" | "if-range")
         && credential.is_none_or(|header| name != header)
         && name != "x-http-method-override"
         && name != "x-original-url"
@@ -664,7 +826,11 @@ fn is_provenance(name: &str) -> bool {
 }
 
 fn forward_response_header(name: &str) -> bool {
-    !is_hop(name) && name != "content-length" && name != "set-cookie" && name != DECISION_HEADER
+    !is_hop(name)
+        && name != "content-length"
+        && name != "set-cookie"
+        && name != DECISION_HEADER
+        && name != REDACTED_HEADER
 }
 
 fn is_hop(name: &str) -> bool {
@@ -733,7 +899,8 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         }
         return Err("method is not accepted");
     }
-    let (target, via) = if target.starts_with(ROUTE_PREFIX) {
+    let raw_target = target;
+    let (target, via) = if target.starts_with(ROUTE_PREFIX) || target == "/metrics" {
         if target.len() > 64 || !target.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("no such proxy route");
         }
@@ -794,6 +961,7 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         headers.push((name, value.to_string()));
     }
     let token = session_token(&headers, via)?;
+    reject_token_in_url(raw_target, &token)?;
     if via == Via::Reverse {
         headers.retain(|(name, _)| name != "authorization");
     }
@@ -805,6 +973,21 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         headers,
         content_length,
     })
+}
+
+/// Check both the original URL and a single decoding of unreserved bytes.
+/// Do this before policy, including for check requests whose query is then
+/// discarded. Never echo the offending URL or pass it on to another host.
+fn reject_token_in_url(url: &str, token: &str) -> Result<(), &'static str> {
+    let contains_token = |text: &str| {
+        text.as_bytes()
+            .windows(token.len())
+            .any(|part| part.eq_ignore_ascii_case(token.as_bytes()))
+    };
+    if contains_token(url) || (url.contains('%') && contains_token(&decode_unreserved(url))) {
+        return Err("the session token is not accepted in the URL");
+    }
+    Ok(())
 }
 
 /// The token from exactly one of the bearer header for `via` and
@@ -1030,7 +1213,7 @@ async fn read_body(
     Ok(got)
 }
 
-async fn write_stop(sock: TcpStream, stop: &Stop, via: Via) -> Result<(), String> {
+async fn write_stop(sock: Client<'_>, stop: &Stop, via: Via) -> Result<(), String> {
     write_text(
         sock,
         via.status(stop.status),
@@ -1041,17 +1224,17 @@ async fn write_stop(sock: TcpStream, stop: &Stop, via: Via) -> Result<(), String
     .await
 }
 
-async fn write_json<T: serde::Serialize>(mut sock: TcpStream, value: &T) -> Result<(), String> {
+async fn write_json<T: serde::Serialize>(mut sock: Client<'_>, value: &T) -> Result<(), String> {
     let body = serde_json::to_vec(value).map_err(|_| "cannot encode the reply".to_string())?;
     let headers = [
         ("content-type".to_string(), "application/json".to_string()),
         ("cache-control".to_string(), "no-store".to_string()),
     ];
-    write_response(&mut sock, 200, "OK", &headers, &body).await
+    write_response(&mut sock.stream, 200, "OK", &headers, &body).await
 }
 
 async fn write_text(
-    mut sock: TcpStream,
+    mut sock: Client<'_>,
     status: u16,
     message: &str,
     retry_after: Option<u64>,
@@ -1062,12 +1245,13 @@ async fn write_text(
 
 /// A response the proxy writes itself, so it always says why.
 async fn write_text_ref(
-    sock: &mut TcpStream,
+    sock: &mut Client<'_>,
     status: u16,
     message: &str,
     retry_after: Option<u64>,
     decision: Decision,
 ) -> Result<(), String> {
+    sock.series.decision(decision);
     let mut headers = vec![
         (
             "content-type".to_string(),
@@ -1084,7 +1268,14 @@ async fn write_text_ref(
     if status == 401 {
         headers.push(("www-authenticate".to_string(), "Bearer".to_string()));
     }
-    write_response(sock, status, reason(status), &headers, message.as_bytes()).await
+    write_response(
+        &mut sock.stream,
+        status,
+        reason(status),
+        &headers,
+        message.as_bytes(),
+    )
+    .await
 }
 
 async fn write_response(
@@ -1296,8 +1487,10 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
 
     struct Running {
         console: Arc<Console>,
+        push: Arc<Recorder>,
         proxy: std::net::SocketAddr,
         hits: Arc<AtomicUsize>,
+        seen: Seen,
         token: String,
         port: u16,
         creds: std::path::PathBuf,
@@ -1305,7 +1498,31 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         id: String,
     }
 
-    async fn echo_upstream(mut sock: TcpStream, hits: Arc<AtomicUsize>) -> std::io::Result<()> {
+    /// What the test upstream received, one entry per request, in the
+    /// shape of its echo body. The agent's copy of that echo is scrubbed, so
+    /// the tests read the upstream's copy to see what was injected.
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn last_seen(seen: &Seen) -> String {
+        seen.lock()
+            .expect("seen")
+            .last()
+            .cloned()
+            .expect("the upstream got a request")
+    }
+
+    /// A synthetic token in a well-known format. Not a real credential.
+    fn synthetic_github_token() -> String {
+        format!("ghp_{}", "Ab3x".repeat(9))
+    }
+
+    const PEM: &str = "-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----";
+
+    async fn echo_upstream(
+        mut sock: TcpStream,
+        hits: Arc<AtomicUsize>,
+        seen: Seen,
+    ) -> std::io::Result<()> {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 1024];
         loop {
@@ -1374,9 +1591,84 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
             .collect();
         let names = names.join(",");
         let marker = text.contains(SPOOF);
+        let enc = header("accept-encoding").unwrap_or_default();
         let body = format!(
-            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\nnames={names}\nmarker={marker}\n"
+            "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\nnames={names}\nmarker={marker}\nenc={enc}\n"
         );
+        seen.lock().expect("seen").push(body.clone());
+        if target.starts_with("/partial-") {
+            let status = match target {
+                "/partial-status" => "206 Partial Content",
+                "/partial-range" => "200 OK\r\nContent-Range: bytes 0-3/16",
+                _ => {
+                    "200 OK\r\nContent-Type: text/plain\r\nContent-Type: Multipart/ByteRanges ; boundary=example"
+                }
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nX-Slice: part\r\nContent-Length: 4\r\nConnection: close\r\n\r\npart"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target.contains("/gzip") {
+            let (status, length, data) = match target {
+                "/gzip-empty" => ("200 OK", 0, ""),
+                "/gzip-204" => ("204 No Content", 0, ""),
+                "/gzip-304" => ("304 Not Modified", 4, ""),
+                _ if request_line.starts_with("HEAD ") => ("200 OK", 4, ""),
+                _ => ("200 OK", 4, "zzzz"),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-encoding: gzip\r\nx-echo-key: {key}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{data}"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target.starts_with("/field-") {
+            let (name, value) = match target {
+                "/field-both" => (key.to_uppercase(), key.clone()),
+                "/field-encoded" => (key.replacen('s', "%73", 1), "ok".into()),
+                "/field-token" => (synthetic_github_token(), key.clone()),
+                _ => (key.clone(), "ok".into()),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nx-{name}: {value}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target == "/html" {
+            let first = key.as_bytes()[0];
+            let rest = &key[1..];
+            let numeric = format!("&#{first}{rest}");
+            let named = key.replace('_', "&lowbar;").replace('.', "&period;");
+            let body = format!("<{numeric}> <%26%23{first}{rest}> <{named}>");
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nx-{numeric}: {key}\r\nx-custom: {numeric}\r\nlocation: /{named}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target == "/partial" {
+            let path = key.replacen('s', "%73", 1);
+            let body = key.replacen('s', r"\u0073", 1).replacen('o', "&#111;", 1);
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nlocation: /{path}/end\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
+        if target.contains("/leak") {
+            let json = |text: &str| text.replace('/', "\\/");
+            let body = format!(
+                r#"{{"auth":"{}","key":"{key}","target":"{}","pat":"{}","pem":"{PEM}"}}"#,
+                json(&auth),
+                json(target),
+                synthetic_github_token()
+            );
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nlocation: {target}\r\nx-echo-auth: {auth}\r\nx-echo-key: {key}\r\nx-boopie-redacted: 0\r\ncontent-digest: sha-256=:AAAA:\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
         let resp = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nset-cookie: session=nope\r\nx-boopie-decision: denied\r\nconnection: close\r\n\r\n{body}",
             body.len()
@@ -1384,7 +1676,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         sock.write_all(resp.as_bytes()).await
     }
 
-    async fn spawn_upstream(hits: Arc<AtomicUsize>) -> u16 {
+    async fn spawn_upstream(hits: Arc<AtomicUsize>, seen: Seen) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("upstream");
@@ -1394,9 +1686,10 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
                 let Ok((sock, _)) = listener.accept().await else {
                     break;
                 };
-                let seen = Arc::clone(&hits);
+                let hits = Arc::clone(&hits);
+                let seen = Arc::clone(&seen);
                 tokio::spawn(async move {
-                    let _ = echo_upstream(sock, seen).await;
+                    let _ = echo_upstream(sock, hits, seen).await;
                 });
             }
         });
@@ -1404,22 +1697,37 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
     }
 
     async fn running(wait: Duration) -> Running {
-        running_with(wait, |creds| write_secret(creds, "up.token", "file-token")).await
+        running_with_rules(wait, "[]", "[]").await
+    }
+
+    async fn running_with_rules(wait: Duration, global: &str, vault: &str) -> Running {
+        running_with(wait, global, vault, |creds| {
+            write_secret(creds, "up.token", "file-token")
+        })
+        .await
     }
 
     /// `setup` puts `up.token` (or `up.token.sealed`) in the credentials directory.
-    async fn running_with(wait: Duration, setup: impl FnOnce(&std::path::Path)) -> Running {
+    async fn running_with(
+        wait: Duration,
+        global: &str,
+        vault: &str,
+        setup: impl FnOnce(&std::path::Path),
+    ) -> Running {
         let hits = Arc::new(AtomicUsize::new(0));
-        let port = spawn_upstream(Arc::clone(&hits)).await;
+        let seen = Seen::default();
+        let port = spawn_upstream(Arc::clone(&hits), Arc::clone(&seen)).await;
         let state = temp_dir("boopie-proxy-state");
         let creds = temp_dir("boopie-proxy-creds");
         setup(&creds);
         let json = format!(
-            r#"{{"vaults":[{{"name":"lab","services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},"permission":"always","rules":[{{"name":"no-admin","path":"/admin/*","action":"block"}},{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}},{{"name":"slow","methods":["GET"],"path":"/slow/*","action":"rate_limit","max_requests":1,"window_secs":86400}}]}}]}}]}}"#
+            r#"{{"rules":{global},"vaults":[{{"name":"lab","rules":{vault},"services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},"permission":"always","rules":[{{"name":"no-admin","path":"/admin/*","action":"block"}},{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}},{{"name":"slow","methods":["GET"],"path":"/slow/*","action":"rate_limit","max_requests":1,"window_secs":86400}}]}}]}}]}}"#
         );
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
         opts.approval_wait = wait;
+        let push = Arc::new(Recorder::default());
+        opts.notifier = Some(push.clone());
         let console = Console::open(config, &state, &creds, opts).expect("console");
         let id = console
             .create_session("agent", "a@example.com", "lab", &["up".into()], 2)
@@ -1435,8 +1743,10 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         });
         Running {
             console,
+            push,
             proxy,
             hits,
+            seen,
             token,
             port,
             creds,
@@ -1500,17 +1810,20 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         assert!(refused.contains("seal_key: missing"), "{refused}");
         assert!(!refused.contains(&value), "{refused}");
 
-        let run = running_with(Duration::from_secs(3), |creds| {
+        let run = running_with(Duration::from_secs(3), "[]", "[]", |creds| {
             seal_file(creds, &key, "up.token", value.as_bytes());
         })
         .await;
         let ok = call(&run, "GET", "/v1/items", "").await;
         assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
-        assert!(ok.contains(&format!("auth=Bearer {value}\n")), "{ok}");
+        let up = last_seen(&run.seen);
+        assert!(up.contains(&format!("auth=Bearer {value}\n")), "{up}");
         assert!(
-            !ok.contains("boopie-sealed"),
-            "the sealed text went upstream: {ok}"
+            !up.contains("boopie-sealed"),
+            "the sealed text went upstream: {up}"
         );
+        assert!(ok.contains("auth=Bearer [redacted]\n"), "{ok}");
+        assert!(!ok.contains(&value), "{ok}");
 
         // The key moves and the file is not resealed yet: nothing is sent.
         let other = SealKey::generate();
@@ -1523,7 +1836,8 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         // Resealed for the new key: the next request works, with no restart.
         seal_file(&run.creds, &other, "up.token", value.as_bytes());
         let again = call(&run, "GET", "/v1/items", "").await;
-        assert!(again.contains(&format!("auth=Bearer {value}\n")), "{again}");
+        assert!(again.contains("auth=Bearer [redacted]\n"), "{again}");
+        assert!(last_seen(&run.seen).contains(&format!("auth=Bearer {value}\n")));
 
         let audit =
             std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
@@ -1544,11 +1858,17 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
             "GET",
             "/v1/items",
             "Authorization: Bearer client-supplied\r\nX-From-Agent: keep-me\r\n\
-X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /admin/root\r\n",
+X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /admin/root\r\n\
+Accept-Encoding: gzip, br\r\n",
         )
         .await;
+        let upstream = last_seen(&run.seen);
+        assert!(upstream.contains("auth=Bearer file-token\n"), "{upstream}");
+        assert!(upstream.contains("enc=identity\n"), "{upstream}");
         assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
-        assert!(resp.contains("auth=Bearer file-token\n"), "{resp}");
+        assert!(resp.contains("auth=Bearer [redacted]\n"), "{resp}");
+        assert!(!resp.contains("file-token"), "{resp}");
+        assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("1"));
         assert!(resp.contains("from=keep-me\n"), "{resp}");
         assert!(resp.contains("leaked=false"), "{resp}");
         assert!(resp.contains("override=false"), "{resp}");
@@ -1676,7 +1996,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             )
             .await;
             assert_no_provenance(&resp);
-            assert!(resp.contains("auth=Bearer file-token\n"), "{resp}");
+            assert!(last_seen(&run.seen).contains("auth=Bearer file-token\n"));
+            assert!(resp.contains("auth=Bearer [redacted]\n"), "{resp}");
             assert!(resp.contains("hex=false\n"), "{resp}");
         }
         let mixed = reverse(
@@ -1744,7 +2065,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(slash.starts_with("HTTP/1.1 400 "), "{slash}");
         let decoded = call(&run, "GET", "/v1/file%2etxt", "").await;
         assert!(decoded.starts_with("HTTP/1.1 200 "), "{decoded}");
-        assert!(decoded.contains("auth=Bearer file-token"), "{decoded}");
+        assert!(
+            last_seen(&run.seen).contains("auth=Bearer file-token"),
+            "{decoded}"
+        );
         assert_eq!(run.hits.load(Ordering::SeqCst), 1);
     }
 
@@ -1789,7 +2113,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             .expect("approve");
         let resp = task.await.expect("task");
         assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
-        assert!(resp.contains("auth=Bearer file-token"), "{resp}");
+        assert!(last_seen(&run.seen).contains("auth=Bearer file-token"));
+        assert!(resp.contains("auth=Bearer [redacted]"), "{resp}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 1);
     }
 
@@ -1800,6 +2125,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(resp.contains("approval timed out"), "{resp}");
         assert_eq!(decision(&resp).as_deref(), Some("approval_timeout"));
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        let metrics = run.console.render_metrics(0);
+        assert!(metrics.contains("boopie_approvals_total{outcome=\"timed_out\"} 1\n"));
+        assert!(metrics.contains("service=\"up\",outcome=\"approval_timeout\"} 1\n"));
+        assert!(metrics.contains("boopie_approval_wait_seconds_count 1\n"));
     }
 
     #[tokio::test]
@@ -1829,6 +2158,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         }
         let approval = found.expect("approval waiting");
         assert_eq!(approval.query, "q=1");
+        assert!(
+            run.console
+                .render_metrics(0)
+                .contains("boopie_approvals_pending 1\n")
+        );
         assert_eq!(approval.body_len, 5);
         assert_eq!(
             approval.body_sha256,
@@ -1840,6 +2174,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let resp = task.await.expect("task");
         assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
         assert_eq!(decision(&resp).as_deref(), Some("approval_denied"));
+        let metrics = run.console.render_metrics(0);
+        assert!(metrics.contains("boopie_approvals_pending 0\n"));
+        assert!(metrics.contains("boopie_approvals_total{outcome=\"denied\"} 1\n"));
+        assert!(metrics.contains("service=\"up\",outcome=\"approval_denied\"} 1\n"));
+        assert!(!metrics.contains(&approval.body_sha256));
     }
 
     #[tokio::test]
@@ -1875,6 +2214,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(extra.starts_with("HTTP/1.1 503 "), "{extra}");
         assert!(extra.contains("this session"), "{extra}");
         assert_eq!(decision(&extra).as_deref(), Some("busy"));
+        assert!(
+            run.console
+                .render_metrics(0)
+                .contains("service=\"up\",outcome=\"busy\"} 1\n")
+        );
         for approval in run.console.approvals() {
             if approval.state == crate::console::ApprovalState::Waiting {
                 run.console
@@ -1891,6 +2235,12 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     struct FakeStore {
         values: HashMap<String, String>,
         calls: std::sync::Mutex<Vec<String>>,
+        pause: std::sync::Mutex<Option<FetchPause>>,
+    }
+
+    struct FetchPause {
+        started: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
     }
 
     impl SecretSource for FakeStore {
@@ -1907,7 +2257,14 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 .cloned()
                 .map(Zeroizing::new)
                 .ok_or_else(|| "secret store: secret was not found".to_string());
-            Box::pin(async move { result })
+            let pause = self.pause.lock().expect("pause").take();
+            Box::pin(async move {
+                if let Some(pause) = pause {
+                    pause.started.send(()).expect("signal fetch");
+                    pause.resume.await.expect("resume fetch");
+                }
+                result
+            })
         }
     }
 
@@ -1916,11 +2273,13 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     const PATH_VALUE: &str = "123:store-path-value";
     const BASIC_VALUE: &str = "file-basic-value";
     const BAD_VALUE: &str = "bad\nstore-bad-value";
+    const PLAIN_VALUE: &str = "store-plain-value";
 
     struct Placements {
         console: Arc<Console>,
         proxy: std::net::SocketAddr,
         hits: Arc<AtomicUsize>,
+        seen: Seen,
         token: String,
         ports: HashMap<&'static str, u16>,
         store: Arc<FakeStore>,
@@ -1930,13 +2289,30 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
 
     /// One service per placement, on its own upstream. `qry` and `bot` hold
     /// a POST for approval; `gone` names a secret the store does not have,
-    /// and `bad` one whose value cannot go in a header.
+    /// and `bad` one whose value cannot go in a header. `plain` turns off
+    /// the token formats in its responses.
     async fn placements() -> Placements {
+        placements_with(HEADER_VALUE, None).await
+    }
+
+    async fn placements_with_header(header_value: &str) -> Placements {
+        placements_with(header_value, None).await
+    }
+
+    async fn placements_with_collector(collector: Option<(&str, &str)>) -> Placements {
+        placements_with(HEADER_VALUE, collector).await
+    }
+
+    async fn placements_with(header_value: &str, collector: Option<(&str, &str)>) -> Placements {
         let hits = Arc::new(AtomicUsize::new(0));
-        let names = ["hdr", "qry", "bot", "basic", "gone", "bad"];
+        let seen = Seen::default();
+        let names = ["hdr", "qry", "bot", "basic", "gone", "bad", "plain"];
         let mut ports = HashMap::new();
         for name in names {
-            ports.insert(name, spawn_upstream(Arc::clone(&hits)).await);
+            ports.insert(
+                name,
+                spawn_upstream(Arc::clone(&hits), Arc::clone(&seen)).await,
+            );
         }
         let hold_posts =
             r#","rules":[{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}]"#;
@@ -1969,6 +2345,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 "",
             ),
             service("bad", r#"{"header":"authorization","secret":"BAD"}"#, ""),
+            service(
+                "plain",
+                r#"{"header":"x-api-key","secret":"PLAIN_KEY"}"#,
+                r#","scrub_patterns":false"#,
+            ),
         ]
         .join(",");
         let json = format!(r#"{{"vaults":[{{"name":"lab","services":[{services}]}}]}}"#);
@@ -1984,11 +2365,13 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             format!("{BASIC_VALUE}\n").as_bytes(),
         );
         let store = Arc::new(FakeStore {
+            pause: std::sync::Mutex::new(None),
             values: [
-                ("HDR_KEY", HEADER_VALUE),
+                ("HDR_KEY", header_value),
                 ("QRY_KEY", QUERY_VALUE),
                 ("BOT_TOKEN", PATH_VALUE),
                 ("BAD", BAD_VALUE),
+                ("PLAIN_KEY", PLAIN_VALUE),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2010,6 +2393,16 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         .expect("a secret without a secret store is refused");
         assert!(refused.contains("no secret store"), "{refused}");
         opts.secret_store = Some(Arc::clone(&store) as Arc<dyn SecretSource>);
+        opts.config_path = Some(state.join("trust.json"));
+        if let Some((url, marker)) = collector {
+            crate::testutil::write_private(
+                &creds.join("audit_otlp_headers"),
+                format!("Authorization: {marker}").as_bytes(),
+            );
+            opts.audit_sinks =
+                crate::audit::Sinks::configure("boopie", &creds, None, None, Some(url))
+                    .expect("audit sink");
+        }
         let console = Console::open(config, &state, &creds, opts).expect("console");
         assert!(
             store.calls.lock().expect("calls").is_empty(),
@@ -2032,6 +2425,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             console,
             proxy,
             hits,
+            seen,
             token,
             ports,
             store,
@@ -2061,6 +2455,112 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         extra: &str,
     ) -> String {
         raw(run.proxy, &request_to(run, service, method, target, extra)).await
+    }
+
+    #[tokio::test]
+    async fn a_slow_credential_fetch_cannot_outlive_access() {
+        use crate::console::{ApproveMode, Target};
+        use crate::permission::Permission;
+        use tokio::sync::oneshot;
+
+        for change in [
+            "revoke",
+            "expire",
+            "end",
+            "remove",
+            "reload",
+            "grant",
+            "unchanged",
+        ] {
+            let run = placements().await;
+            let c = &run.console;
+            let id = &c.sessions().0[0].id;
+            c.grant(id, "operator", "hdr", None, Permission::Approval)
+                .expect("require approval");
+            let host = format!("{}:{}", std::net::Ipv4Addr::LOCALHOST, run.ports["hdr"]);
+            let Start::Hold(hold) = c.start_request(&run.token, "GET", &host, "/", "", b"") else {
+                panic!("expected a permission hold");
+            };
+            c.approve(
+                &hold.approval_id,
+                "operator",
+                ApproveMode::Window { minutes: 1 },
+            )
+            .expect("open window");
+
+            // Pause the actual asynchronous fetch after the policy decision.
+            let (started, fetching) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            *run.store.pause.lock().expect("pause") = Some(FetchPause {
+                started,
+                resume: paused,
+            });
+            let edit = async {
+                tokio::time::timeout(Duration::from_secs(5), fetching)
+                    .await
+                    .expect("fetch timeout")
+                    .expect("fetch started");
+                match change {
+                    "revoke" => c
+                        .revoke_window(
+                            id,
+                            &Target {
+                                service: "hdr".into(),
+                                tool: None,
+                            },
+                            "operator",
+                        )
+                        .expect("revoke"),
+                    "expire" => c.end_windows_now(),
+                    "end" => c.stop_session(id, "operator").expect("end"),
+                    "remove" => c
+                        .remove_services(id, "operator", &["hdr".into()])
+                        .expect("remove"),
+                    "reload" => {
+                        std::fs::write(run.state.join("trust.json"), r#"{"vaults":[]}"#)
+                            .expect("config");
+                        c.reload("test").expect("reload");
+                    }
+                    "grant" => c
+                        .grant(id, "operator", "hdr", None, Permission::Never)
+                        .expect("revoke access"),
+                    "unchanged" => (),
+                    _ => unreachable!(),
+                }
+                resume.send(()).expect("resume");
+            };
+            let (reply, ()) = tokio::join!(call_to(&run, "hdr", "GET", "/", ""), edit);
+            let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+            assert!(!audit.contains(HEADER_VALUE));
+            assert!(!audit.contains(&run.token));
+            if change == "unchanged" {
+                assert!(reply.starts_with("HTTP/1.1 200 "));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+                assert!(!audit.contains("changed_before_send"));
+            } else {
+                assert!(reply.starts_with("HTTP/1.1 403 "), "{change}");
+                assert_eq!(decision(&reply).as_deref(), Some("denied"));
+                assert!(reply.contains("access changed before the call was sent"));
+                assert!(!reply.contains(HEADER_VALUE));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 0, "{change}");
+                assert!(audit.lines().any(
+                    |line| line.contains("proxy_deny") && line.contains("changed_before_send")
+                ));
+            }
+        }
+    }
+
+    fn reverse_request(
+        run: &Placements,
+        service: &str,
+        method: &str,
+        target: &str,
+        extra: &str,
+    ) -> String {
+        format!(
+            "{method} /r/127.0.0.1:{}{target} HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
+            run.ports[service], run.token
+        )
     }
 
     async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
@@ -2118,6 +2618,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             BASIC_VALUE.into(),
             basic_header(),
             "store-bad-value".into(),
+            PLAIN_VALUE.into(),
         ]
     }
 
@@ -2134,27 +2635,38 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         )
         .await;
         assert!(hdr.starts_with("HTTP/1.1 200 "), "{hdr}");
-        assert!(hdr.contains(&format!("key={HEADER_VALUE}\n")), "{hdr}");
-        assert!(hdr.contains("target=/v1/items\n"), "{hdr}");
-        assert!(!hdr.contains("client-copy"), "{hdr}");
+        let up = last_seen(&run.seen);
+        assert!(up.contains(&format!("key={HEADER_VALUE}\n")), "{up}");
+        assert!(up.contains("target=/v1/items\n"), "{up}");
+        assert!(!up.contains("client-copy"), "{up}");
+        assert!(hdr.contains("key=[redacted]\n"), "{hdr}");
         let again = call_to(&run, "hdr", "GET", "/v1/items", "").await;
-        assert!(again.contains(&format!("key={HEADER_VALUE}\n")), "{again}");
+        assert!(again.contains("key=[redacted]\n"), "{again}");
+        let up = last_seen(&run.seen);
+        assert!(up.contains(&format!("key={HEADER_VALUE}\n")), "{up}");
 
         let qry = call_to(&run, "qry", "GET", "/v1/search?q=1&api_key=client-copy", "").await;
         assert!(qry.starts_with("HTTP/1.1 200 "), "{qry}");
+        let up = last_seen(&run.seen);
         assert!(
-            qry.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            up.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            "{up}"
+        );
+        assert!(!up.contains("client-copy"), "{up}");
+        assert!(up.contains("auth=\n"), "{up}");
+        assert!(
+            qry.contains("target=/v1/search?q=1&api_key=[redacted]\n"),
             "{qry}"
         );
-        assert!(!qry.contains("client-copy"), "{qry}");
-        assert!(qry.contains("auth=\n"), "{qry}");
 
         let bot = call_to(&run, "bot", "GET", "/getMe?x=1", "").await;
         assert!(bot.starts_with("HTTP/1.1 200 "), "{bot}");
+        let up = last_seen(&run.seen);
         assert!(
-            bot.contains(&format!("target=/bot{PATH_VALUE}/getMe?x=1\n")),
-            "{bot}"
+            up.contains(&format!("target=/bot{PATH_VALUE}/getMe?x=1\n")),
+            "{up}"
         );
+        assert!(bot.contains("target=/bot[redacted]/getMe?x=1\n"), "{bot}");
 
         let basic = call_to(
             &run,
@@ -2165,11 +2677,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         )
         .await;
         assert!(basic.starts_with("HTTP/1.1 200 "), "{basic}");
-        assert!(
-            basic.contains(&format!("auth={}\n", basic_header())),
-            "{basic}"
-        );
-        assert!(!basic.contains("client-supplied"), "{basic}");
+        let up = last_seen(&run.seen);
+        assert!(up.contains(&format!("auth={}\n", basic_header())), "{up}");
+        assert!(!up.contains("client-supplied"), "{up}");
+        assert!(basic.contains("auth=Basic [redacted]\n"), "{basic}");
 
         assert_eq!(run.hits.load(Ordering::SeqCst), 5);
         assert_eq!(
@@ -2211,9 +2722,22 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
 
     #[tokio::test]
     async fn injected_values_stay_out_of_pages_pushes_and_the_audit_log() {
-        let run = placements().await;
+        // The collector never completes its TLS handshake. This must not
+        // interfere with approvals, or expose its endpoint or credential.
+        let listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("collector");
+        let url = format!(
+            "https://{}/v1/logs",
+            listener.local_addr().expect("address")
+        );
+        let marker = "private-collector-marker";
+        let run = placements_with_collector(Some((&url, marker))).await;
+        assert!(audit_text(&run).contains("\"sinks\":[\"otlp\"]"));
         for (service, target) in [
             ("hdr", "/v1/items"),
+            ("hdr", "/field-token"),
+            ("hdr", "/html"),
+            ("hdr", "/partial"),
             ("basic", "/v1/report"),
             ("gone", "/v1/items"),
         ] {
@@ -2250,9 +2774,14 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             .expect("approve");
         let resp = held.await.expect("task");
         assert!(
-            resp.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            last_seen(&run.seen)
+                .contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n"))
+        );
+        assert!(
+            resp.contains("target=/v1/search?q=1&api_key=[redacted]\n"),
             "{resp}"
         );
+        let mut shown = vec![resp];
 
         let request = request_to(&run, "bot", "POST", "/sendMessage", "Content-Length: 0\r\n");
         let held = tokio::spawn(async move { raw(proxy, &request).await });
@@ -2266,29 +2795,356 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             .decide_approval(&approval.id, "a@example.com", true)
             .expect("approve");
         let resp = held.await.expect("task");
+        assert!(last_seen(&run.seen).contains(&format!("target=/bot{PATH_VALUE}/sendMessage\n")));
         assert!(
-            resp.contains(&format!("target=/bot{PATH_VALUE}/sendMessage\n")),
+            resp.contains("target=/bot[redacted]/sendMessage\n"),
             "{resp}"
         );
+        shown.push(resp);
 
         let pushes = run.push.take();
         assert_eq!(pushes.len(), 2);
-        let mut shown: Vec<String> = pushes
-            .iter()
-            .flat_map(|push| [push.title.clone(), push.body.clone()])
-            .collect();
-        assert!(shown[1].contains("/v1/search?q=1 "), "{}", shown[1]);
-        assert!(!shown[1].contains("api_key"), "{}", shown[1]);
+        assert!(
+            pushes[0].body.contains("/v1/search?q=1 "),
+            "{}",
+            pushes[0].body
+        );
+        assert!(!pushes[0].body.contains("api_key"), "{}", pushes[0].body);
+        shown.extend(
+            pushes
+                .iter()
+                .flat_map(|push| [push.title.clone(), push.body.clone()]),
+        );
         for approval in run.console.approvals() {
             shown.push(admin_page(&run.console, &format!("/approvals/{}", approval.id)).await);
         }
         shown.push(admin_page(&run.console, "/").await);
         shown.push(audit_text(&run));
+        for text in &shown {
+            assert!(
+                !text
+                    .to_ascii_lowercase()
+                    .contains(&synthetic_github_token().to_ascii_lowercase())
+            );
+            assert!(!text.contains("header-value"));
+            assert!(!text.contains(&run.token));
+        }
+        let metrics = run.console.render_metrics(0);
+        assert!(metrics.contains("boopie_approvals_total{outcome=\"approved\"} 2\n"));
+        assert!(
+            metrics.contains("boopie_credential_fetch_duration_seconds_count{source=\"file\"} 1\n")
+        );
+        // Four secret-store services, and three more calls to `hdr`.
+        assert!(metrics.contains(
+            "boopie_credential_fetch_duration_seconds_count{source=\"secret_store\"} 7\n"
+        ));
+        for value in [
+            "/v1/search",
+            "?q=1",
+            "api_key",
+            "client-copy",
+            "127.0.0.1",
+            "HDR_KEY",
+            "basic.password",
+            "a@example.com",
+            "agent",
+            &run.token,
+            &approval.session_id,
+            &crate::console::body_sha256(run.token.as_bytes()),
+        ] {
+            assert!(!metrics.contains(value));
+        }
+        crate::metrics::tests::series(
+            &metrics,
+            &["hdr", "qry", "bot", "basic", "gone", "bad", "plain"],
+        );
+        shown.push(metrics);
+        assert!(
+            shown
+                .iter()
+                .all(|s| !s.contains(marker) && !s.contains(&url))
+        );
         for form in value_forms() {
             for text in &shown {
                 assert!(!text.contains(&form), "{form} was shown: {text}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_service_that_echoes_its_credential_gives_the_agent_a_scrubbed_copy() {
+        let run = placements().await;
+        let token = synthetic_github_token();
+        for (service, target) in [
+            ("hdr", "/leak"),
+            ("qry", "/leak?q=1"),
+            ("bot", "/leak"),
+            ("basic", "/leak"),
+            ("plain", "/leak"),
+        ] {
+            let resp = call_to(&run, service, "GET", target, "").await;
+            assert!(resp.starts_with("HTTP/1.1 401 "), "{service}: {resp}");
+            assert_eq!(decision(&resp), None, "{service}: the service answered");
+            let (head, body) = resp.split_once("\r\n\r\n").expect("head");
+            let body: serde_json::Value = serde_json::from_str(body).expect("still JSON");
+            for form in value_forms() {
+                assert!(!resp.contains(&form), "{service}: {form} reached the agent");
+            }
+            let count: usize = header_of(&resp, REDACTED_HEADER)
+                .expect("redaction header")
+                .parse()
+                .expect("count");
+            assert_eq!(
+                head.matches(REDACTED_HEADER).count(),
+                1,
+                "the upstream copy was not dropped: {head}"
+            );
+            assert!(
+                !head.contains("content-digest"),
+                "a digest of the old body: {head}"
+            );
+            if service == "plain" {
+                assert_eq!(body["pat"], token.as_str(), "{service}");
+                assert!(resp.contains("-----BEGIN PRIVATE KEY-----"), "{service}");
+                assert_eq!(count, 2, "{service}: {resp}");
+            } else {
+                assert_eq!(body["pat"], "[redacted]", "{service}");
+                assert_eq!(body["pem"], "[redacted]", "{service}");
+                assert!(!resp.contains(&token), "{service}");
+                assert!(!resp.contains("PRIVATE KEY"), "{service}");
+            }
+        }
+        let qry = call_to(&run, "qry", "GET", "/leak?q=1", "").await;
+        assert!(
+            qry.contains("\r\nlocation: /leak?q=1&api_key=[redacted]\r\n"),
+            "{qry}"
+        );
+        let bot = call_to(&run, "bot", "GET", "/leak", "").await;
+        assert!(
+            bot.contains("\r\nlocation: /bot[redacted]/leak\r\n"),
+            "{bot}"
+        );
+        assert!(bot.contains(r#""target":"\/bot[redacted]\/leak""#), "{bot}");
+        let basic = call_to(&run, "basic", "GET", "/leak", "").await;
+        assert!(
+            basic.contains("\r\nx-echo-auth: Basic [redacted]\r\n"),
+            "{basic}"
+        );
+
+        let audit = audit_text(&run);
+        let lines: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .filter(|line: &serde_json::Value| line["event"] == "response_scrubbed")
+            .collect();
+        assert_eq!(lines.len(), 8, "{audit}");
+        let hdr = &lines[0];
+        assert_eq!(hdr["service"], "hdr");
+        assert_eq!(hdr["method"], "GET");
+        assert_eq!(hdr["path"], "/leak");
+        assert_eq!(hdr["status"], 401);
+        assert_eq!(
+            hdr["redacted"],
+            serde_json::json!({"value": 2, "github_token": 1, "private_key": 1})
+        );
+        assert_eq!(hdr["headers"], serde_json::json!([]));
+        assert_eq!(hdr["other_headers"], 1);
+        assert_eq!(lines[1]["headers"], serde_json::json!(["location"]));
+        assert_eq!(lines[1]["other_headers"], 0);
+        assert!(!audit.contains("x-echo-key"));
+        let plain = &lines[4];
+        assert_eq!(plain["service"], "plain");
+        assert_eq!(plain["redacted"], serde_json::json!({"value": 2}));
+        for form in value_forms() {
+            assert!(!audit.contains(&form), "{form} reached the audit log");
+        }
+        assert!(!audit.contains(&token), "{audit}");
+        assert!(
+            !audit.contains("PRIVATE KEY") && !audit.contains("AAAA"),
+            "{audit}"
+        );
+        assert!(!audit.contains("[redacted]"), "{audit}");
+    }
+
+    fn last_scrub_event(audit: &str) -> serde_json::Value {
+        audit
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str(line).expect("audit JSON"))
+            .find(|row: &serde_json::Value| row["event"] == "response_scrubbed")
+            .expect("scrub event")
+    }
+
+    #[tokio::test]
+    async fn secret_header_names_never_reach_the_agent_or_the_audit_log() {
+        let run = placements().await;
+        for route in [request_to, reverse_request] {
+            for path in [
+                "/field-name",
+                "/field-both",
+                "/field-encoded",
+                "/field-token",
+            ] {
+                let resp = raw(run.proxy, &route(&run, "hdr", "GET", path, "")).await;
+                assert!(resp.starts_with("HTTP/1.1 200 "));
+                assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("1"));
+                let audit = audit_text(&run);
+                for shown in [resp, audit.to_lowercase()] {
+                    assert!(!shown.contains("header-value"));
+                    assert!(!shown.contains(&synthetic_github_token().to_lowercase()));
+                    assert!(!shown.contains(&run.token));
+                }
+                let row = last_scrub_event(&audit);
+                assert_eq!(row["path"], path);
+                assert_eq!(row["dropped_headers"], 1);
+                assert_eq!(row["other_headers"], 0);
+                assert_eq!(row["headers"], serde_json::json!([]));
+                let kind = if path == "/field-token" {
+                    "github_token"
+                } else {
+                    "value"
+                };
+                assert_eq!(row["redacted"][kind], 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn html_echoes_are_removed_and_only_standard_names_are_audited_on_both_routes() {
+        for key in [format!("abcdefgh{}", 1234), format!("abc_def.{}", 12345)] {
+            let run = placements_with_header(&key).await;
+            for route in [request_to, reverse_request] {
+                let resp = raw(run.proxy, &route(&run, "hdr", "GET", "/html", "")).await;
+                assert!(resp.starts_with("HTTP/1.1 400 "));
+                assert!(resp.ends_with("\r\n\r\n<[redacted]> <[redacted]> <[redacted]>"));
+                assert_eq!(header_of(&resp, "x-custom").as_deref(), Some("[redacted]"));
+                assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("6"));
+                let audit = audit_text(&run);
+                for shown in [&resp, &audit, &admin_page(&run.console, "/").await] {
+                    for form in [&key, &run.token, "&#97", "%26%2397", "&lowbar;", "&period;"] {
+                        assert!(!shown.contains(form));
+                    }
+                }
+                assert!(!audit.contains("x-custom"));
+                let row = last_scrub_event(&audit);
+                assert_eq!(row["headers"], serde_json::json!(["location"]));
+                assert_eq!(row["other_headers"], 1);
+                assert_eq!(row["dropped_headers"], 1);
+                assert_eq!(row["redacted"]["value"], 6);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_escapes_are_scrubbed_on_both_routes() {
+        let run = placements().await;
+        for (request, prefix) in [
+            (
+                request_to(&run, "hdr", "GET", "/partial", ""),
+                String::new(),
+            ),
+            (
+                reverse_request(&run, "hdr", "GET", "/partial", ""),
+                format!("/r/127.0.0.1:{}", run.ports["hdr"]),
+            ),
+        ] {
+            let resp = raw(run.proxy, &request).await;
+            assert!(resp.starts_with("HTTP/1.1 400 "));
+            assert_eq!(
+                header_of(&resp, "location"),
+                Some(format!("{prefix}/[redacted]/end"))
+            );
+            assert!(resp.ends_with("\r\n\r\n[redacted]"));
+            assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("2"));
+            assert!(!audit_text(&run).contains("header-value"));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_encoded_responses_keep_the_status_and_scrub_the_headers() {
+        let run = placements().await;
+        for (method, path, status) in [
+            ("HEAD", "/gzip", 200),
+            ("GET", "/gzip-empty", 200),
+            ("GET", "/gzip-204", 204),
+            ("GET", "/gzip-304", 304),
+        ] {
+            let resp = call_to(&run, "hdr", method, path, "").await;
+            assert!(resp.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert_eq!(
+                header_of(&resp, "x-echo-key").as_deref(),
+                Some("[redacted]")
+            );
+            assert!(resp.ends_with("\r\n\r\n"));
+        }
+        assert!(!audit_text(&run).contains("response_refused"));
+    }
+
+    #[tokio::test]
+    async fn ranges_are_stripped_and_partial_responses_refused() {
+        let run = placements().await;
+        let headers = "RaNgE: bytes=0-3\r\nIf-Range: \"tag\"\r\n";
+        for path in ["/partial-status", "/partial-range", "/partial-multipart"] {
+            let resp = call_to(&run, "hdr", "GET", path, headers).await;
+            assert!(resp.starts_with("HTTP/1.1 502 "), "{resp}");
+            assert_eq!(decision(&resp).as_deref(), Some("upstream_error"));
+            assert!(header_of(&resp, "x-slice").is_none());
+            assert!(!resp.ends_with("part"));
+            let seen = last_seen(&run.seen);
+            let names = seen
+                .lines()
+                .find(|line| line.starts_with("names="))
+                .expect("upstream header names");
+            assert!(!names.contains("range"), "{names}");
+        }
+        assert_eq!(audit_text(&run).matches("partial_content").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_compressed_response_is_refused_because_it_cannot_be_checked() {
+        let run = placements().await;
+        let resp = call_to(&run, "hdr", "GET", "/gzip", "Accept-Encoding: gzip\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 502 "), "{resp}");
+        assert_eq!(decision(&resp).as_deref(), Some("upstream_error"));
+        assert!(resp.ends_with("boopie cannot check it"), "{resp}");
+        assert!(last_seen(&run.seen).contains("enc=identity\n"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+        let audit = audit_text(&run);
+        let refused: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .filter(|line: &serde_json::Value| line["event"] == "response_refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "{audit}");
+        assert_eq!(refused[0]["service"], "hdr");
+        assert_eq!(refused[0]["reason"], "content_encoding");
+        assert_eq!(refused[0]["status"], 200);
+        for form in value_forms() {
+            assert!(!audit.contains(&form) && !resp.contains(&form), "{form}");
+        }
+    }
+
+    #[test]
+    fn only_identity_and_chunked_are_passed_on() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (name, value) in pairs {
+                map.append(*name, reqwest::header::HeaderValue::from_static(value));
+            }
+            map
+        };
+        assert!(!encoded(&headers(&[])));
+        assert!(!encoded(&headers(&[("content-encoding", "identity")])));
+        assert!(!encoded(&headers(&[("transfer-encoding", "chunked")])));
+        assert!(encoded(&headers(&[("content-encoding", "gzip")])));
+        assert!(encoded(&headers(&[("content-encoding", "Identity, br")])));
+        assert!(encoded(&headers(&[("transfer-encoding", "gzip, chunked")])));
+        assert!(encoded(&headers(&[
+            ("content-encoding", "identity"),
+            ("content-encoding", "deflate"),
+        ])));
+        assert!(!forward_request_header("accept-encoding", None));
+        assert!(!forward_response_header(REDACTED_HEADER));
     }
 
     fn decision(resp: &str) -> Option<String> {
@@ -2330,6 +3186,24 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             ),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn request_data_cannot_add_series_or_reach_the_metrics_route() {
+        let run = running(Duration::from_secs(3)).await;
+        let keys = || crate::metrics::tests::series(&run.console.render_metrics(0), &["up"]);
+        let before = keys();
+        let resp = route(&run, "GET", "/metrics", Some(&run.token), "").await;
+        assert!(resp.starts_with("HTTP/1.1 404 "));
+        assert_eq!(decision(&resp).as_deref(), Some("not_found"));
+        for i in 0..1000 {
+            let unique = crate::util::random_hex(8);
+            let path = format!("http://{unique}.example.com/{unique}?q={unique}");
+            let method = if i % 2 == 0 { "GET" } else { &unique };
+            let resp = route(&run, method, &path, Some(&run.token), "").await;
+            assert!(decision(&resp).is_some());
+        }
+        assert_eq!(keys(), before);
     }
 
     #[tokio::test]
@@ -2375,6 +3249,18 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             Some("credential_unavailable")
         );
 
+        let metrics = run.console.render_metrics(0);
+        for outcome in ["forwarded", "rate_limited", "credential_unavailable"] {
+            assert!(metrics.contains(&format!("boopie_proxy_requests_total{{vault=\"lab\",service=\"up\",outcome=\"{outcome}\"}} 1\n")));
+        }
+        assert!(
+            metrics.contains(
+                "boopie_upstream_duration_seconds_count{vault=\"lab\",service=\"up\"} 1\n"
+            )
+        );
+        assert!(metrics.contains(
+            "boopie_upstream_responses_total{vault=\"lab\",service=\"up\",class=\"2xx\"} 1\n"
+        ));
         let unknown = route(&run, "GET", "/.boopie/v1/nothing", Some(&run.token), "").await;
         assert!(unknown.starts_with("HTTP/1.1 404 "), "{unknown}");
         assert_eq!(decision(&unknown).as_deref(), Some("not_found"));
@@ -2428,6 +3314,438 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(report.state, crate::agent_api::SessionState::Ended);
         assert!(report.services.is_empty());
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_session_token_in_the_url_never_reaches_policy_or_check() {
+        let run = running(Duration::from_millis(200)).await;
+        let token = &run.token;
+        let encoded = format!("%{:02X}{}", token.as_bytes()[0], &token[1..]);
+        for target in [
+            format!("/v1/{token}"),
+            format!("/v1/items?q={token}"),
+            format!("/v1/prefix-{}-suffix", token.to_ascii_uppercase()),
+            format!("/v1/{encoded}"),
+            format!("/v1/items?q={encoded}"),
+        ] {
+            let check = format!(
+                r#"{{"method":"GET","url":"http://127.0.0.1:{}{target}"}}"#,
+                run.port
+            );
+            for response in [
+                call(&run, "GET", &target, "").await,
+                reverse(&run, "POST", &target, "Content-Length: 0\r\n").await,
+                route(&run, "POST", CHECK_ROUTE, Some(token), &check).await,
+            ] {
+                assert!(response.starts_with("HTTP/1.1 400 "));
+                assert_eq!(decision(&response).as_deref(), Some("bad_request"));
+                assert_eq!(
+                    body(&response),
+                    "the session token is not accepted in the URL"
+                );
+                assert!(!response.to_ascii_lowercase().contains(token));
+                assert!(!response.contains(&encoded));
+            }
+        }
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        assert!(run.console.approvals().is_empty());
+        assert!(run.push.take().is_empty());
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        assert!(!audit.to_ascii_lowercase().contains(token));
+        assert!(!audit.contains(&encoded));
+        assert!(!audit.contains("\"path\""));
+    }
+
+    #[tokio::test]
+    async fn sensitive_paths_are_redacted_on_every_console_audit_event() {
+        let mut run = running_with_rules(
+            Duration::from_secs(3),
+            r#"[{"name":"budget","methods":["GET"],"path":"/v1/*","action":"rate_limit","max_requests":1,"window_secs":86400}]"#,
+            "[]",
+        ).await;
+        let hex = crate::util::random_hex(32);
+        let opaque = "Ab1Z".repeat(10);
+        let target = format!("/v1/{hex}/{opaque}");
+        let query_value = "Q7".repeat(20);
+        let url = format!("{target}?q=1&key={query_value}");
+        for allow in [true, false] {
+            let (response, ()) = tokio::join!(
+                reverse(&run, "POST", &url, "Content-Length: 0\r\n"),
+                async {
+                    let approval = waiting_approval(&run.console).await;
+                    let page =
+                        admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
+                    assert!(page.contains(&target) && page.contains(&query_value));
+                    assert!(!page.contains(&run.token) && !page.contains("file-token"));
+                    run.console
+                        .decide_approval(&approval.id, "operator", allow)
+                        .expect("decision");
+                }
+            );
+            if allow {
+                assert!(response.starts_with("HTTP/1.1 200 "));
+                assert!(
+                    response.contains(&url),
+                    "redaction changed the upstream request"
+                );
+            } else {
+                assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
+            }
+        }
+        // Expire a third hold without waiting for the wall clock.
+        let host = format!("127.0.0.1:{}", run.port);
+        let Start::Hold(hold) =
+            run.console
+                .start_request(&run.token, "POST", &host, &target, "", &[])
+        else {
+            panic!("expected a hold");
+        };
+        run.console.note_timeout(&hold.approval_id);
+        let pushes = run.push.take();
+        assert_eq!(pushes.len(), 3);
+        assert!(
+            pushes[0]
+                .body
+                .contains("/v1/[redacted]/[redacted]?q=1&[redacted]")
+        );
+        for push in pushes {
+            for secret in [&hex, &opaque, &query_value, &run.token] {
+                assert!(!push.body.contains(secret));
+            }
+        }
+
+        // Exercise the real file credential in the client path, including
+        // on the first refusal after the global budget is spent.
+        let credential = "Z8xY".repeat(10);
+        write_secret(&run.creds, "up.token", &credential);
+        let target = format!("/v1/{hex}/{credential}");
+        let ok = call(&run, "GET", &target, "").await;
+        assert!(ok.starts_with("HTTP/1.1 200 "));
+        // The upstream got the value; the agent's copy of its echo has it replaced.
+        assert!(ok.contains("auth=Bearer [redacted]"), "{ok}");
+        assert!(!ok.contains(&credential));
+        let limited = reverse(&run, "GET", &target, "").await;
+        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+        let blocked = call(&run, "GET", &format!("/admin/{hex}/{credential}"), "").await;
+        assert_eq!(decision(&blocked).as_deref(), Some("denied"));
+        let token = std::mem::replace(&mut run.token, "0".repeat(64));
+        let anonymous = call(&run, "GET", &format!("/v1/{token}/{credential}"), "").await;
+        assert_eq!(decision(&anonymous).as_deref(), Some("unauthenticated"));
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        for text in [&audit, &limited, &blocked, &anonymous] {
+            for secret in [&hex, &opaque, &token, &query_value, &credential] {
+                assert!(!text.contains(secret));
+            }
+        }
+        let mut events = Vec::new();
+        for line in audit.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).expect("audit line");
+            if let Some(path) = record["path"].as_str() {
+                assert!(path.ends_with("/[redacted]/[redacted]"));
+                assert_eq!(record["path_redacted"], true);
+                assert!(record.get("query").is_none());
+                events.push(record["event"].as_str().expect("event").to_string());
+            }
+        }
+        events.sort();
+        assert_eq!(
+            events,
+            [
+                "approval_request",
+                "approval_request",
+                "approval_request",
+                "approval_timeout",
+                "approve",
+                "deny",
+                "proxy_deny",
+                "proxy_deny",
+                "proxy_forward",
+                "proxy_forward",
+                "proxy_rate_limited",
+                "response_scrubbed",
+                "response_scrubbed"
+            ]
+        );
+    }
+
+    fn audited_refusals(audit: &str) -> Vec<serde_json::Value> {
+        audit
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("audit line"))
+            .filter(|line| line["event"] == "proxy_deny" || line["event"] == "proxy_rate_limited")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn global_and_vault_rules_refuse_before_the_service_rules() {
+        let run = running_with_rules(
+            Duration::from_millis(200),
+            r#"[{"name":"no-exports","path":"/v1/export*","action":"block"},
+                {"name":"daily","methods":["GET"],"path":"/v1/*","action":"rate_limit","max_requests":2,"window_secs":86400}]"#,
+            r#"[{"name":"hold-puts","methods":["PUT"],"path":"*","action":"approval"},
+                {"name":"no-admin","path":"/admin/*","action":"block"}]"#,
+        )
+        .await;
+        let mut shown = Vec::new();
+        let check = |method: &str, path: &str| {
+            format!(
+                r#"{{"method":"{method}","url":"http://127.0.0.1:{}{path}"}}"#,
+                run.port
+            )
+        };
+
+        let report = route(
+            &run,
+            "POST",
+            "/.boopie/v1/check",
+            Some(&run.token),
+            &check("GET", "/v1/export"),
+        )
+        .await;
+        let block: crate::agent_api::CheckReport =
+            serde_json::from_str(body(&report)).expect("check report");
+        assert_eq!(block.outcome, crate::agent_api::Outcome::Deny);
+        assert_eq!(block.rule_scope.as_deref(), Some("global"));
+        assert_eq!(block.rule.as_deref(), Some("no-exports"));
+        shown.push(report);
+        for blocked in [
+            call(&run, "GET", "/v1/export", "").await,
+            reverse(&run, "GET", "/v1/export", "").await,
+        ] {
+            assert!(blocked.starts_with("HTTP/1.1 403 "), "{blocked}");
+            assert!(
+                blocked.contains("blocked by global rule no-exports"),
+                "{blocked}"
+            );
+            assert_eq!(decision(&blocked).as_deref(), Some("denied"));
+            shown.push(blocked);
+        }
+
+        // The vault's no-admin is named, not the service rule of that name.
+        let admin = call(&run, "GET", "/admin/root", "").await;
+        assert!(admin.contains("blocked by vault rule no-admin"), "{admin}");
+        shown.push(admin);
+
+        let report = route(
+            &run,
+            "POST",
+            "/.boopie/v1/check",
+            Some(&run.token),
+            &check("PUT", "/v1/items"),
+        )
+        .await;
+        shown.push(report.clone());
+        let report: crate::agent_api::CheckReport =
+            serde_json::from_str(body(&report)).expect("check report");
+        assert_eq!(report.outcome, crate::agent_api::Outcome::Approval);
+        assert_eq!((report.step, report.reason.as_str()), (6, "approval_rule"));
+        assert_eq!(report.rule.as_deref(), Some("hold-puts"));
+        assert_eq!(report.rule_scope.as_deref(), Some("vault"));
+        assert_eq!(report.message, "vault rule hold-puts needs approval");
+
+        // Both routes hold the PUT and neither forwards on timeout.
+        for held in [
+            call(&run, "PUT", "/v1/items", "Content-Length: 0\r\n").await,
+            reverse(&run, "PUT", "/v1/items", "Content-Length: 0\r\n").await,
+        ] {
+            assert!(held.starts_with("HTTP/1.1 403 "), "{held}");
+            assert_eq!(decision(&held).as_deref(), Some("approval_timeout"));
+            shown.push(held);
+        }
+        let pushes = run.push.take();
+        assert_eq!(pushes.len(), 2);
+        for push in pushes {
+            assert!(push.body.contains("/v1/items"));
+            shown.extend([push.title, push.body, push.click.expect("approval link")]);
+        }
+        for approval in run.console.approvals() {
+            assert_eq!(approval.path, "/v1/items");
+            shown.push(admin_page(&run.console, &format!("/approvals/{}", approval.id)).await);
+        }
+
+        // The two routes spend the same global budget.
+        for ok in [
+            call(&run, "GET", "/v1/a", "").await,
+            reverse(&run, "GET", "/v1/b", "").await,
+        ] {
+            assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
+        }
+        for limited in [
+            reverse(&run, "GET", "/v1/c", "").await,
+            call(&run, "GET", "/v1/d", "").await,
+        ] {
+            assert!(limited.starts_with("HTTP/1.1 429 "), "{limited}");
+            assert!(
+                limited.contains("rate limit reached for global rule daily (2 per day)"),
+                "{limited}"
+            );
+            assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+            shown.push(limited);
+        }
+        let report = route(
+            &run,
+            "POST",
+            "/.boopie/v1/check",
+            Some(&run.token),
+            &check("GET", "/v1/c"),
+        )
+        .await;
+        let rate: crate::agent_api::CheckReport =
+            serde_json::from_str(body(&report)).expect("check report");
+        assert_eq!(rate.outcome, crate::agent_api::Outcome::RateLimited);
+        assert_eq!(rate.rule_scope.as_deref(), Some("global"));
+        assert_eq!(rate.rule.as_deref(), Some("daily"));
+        shown.push(report);
+        assert_eq!(run.hits.load(Ordering::SeqCst), 2);
+
+        let index = admin_page(&run.console, "/").await;
+        assert!(index.contains("Rules for every vault"), "{index}");
+        assert!(index.contains("no-exports (block)"), "{index}");
+        assert!(index.contains("daily (2 per day)"), "{index}");
+        assert!(index.contains("hold-puts (needs approval)"), "{index}");
+        shown.push(index);
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        assert!(audit.contains("blocked by global rule no-exports"));
+        let refusals = audited_refusals(&audit);
+        assert_eq!(refusals.len(), 3, "one refusal per session and rule");
+        for (line, (event, scope, rule)) in refusals.iter().zip([
+            ("proxy_deny", "global", "no-exports"),
+            ("proxy_deny", "vault", "no-admin"),
+            ("proxy_rate_limited", "global", "daily"),
+        ]) {
+            assert_eq!(line["session"], run.id);
+            assert_eq!(line["event"], event);
+            assert_eq!(line["rule_scope"], scope);
+            assert_eq!(line["rule"], rule);
+        }
+        shown.push(audit);
+        for text in &shown {
+            assert!(!text.contains("file-token"), "the credential was shown");
+            assert!(!text.contains(&run.token), "the token was shown");
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_cases_predict_forwarding_refusal_and_holds_on_the_wire() {
+        use crate::agent_api::Outcome;
+        use crate::console::policy_cases::run_cases;
+
+        let run = running(Duration::from_secs(5)).await;
+        let url = |path: &str| format!("http://127.0.0.1:{}{path}", run.port);
+        let cases = serde_json::json!({"session":{"vault":"lab"},"cases":[
+            {"method":"GET","url":url("/slow/a"),"expect":"allow"},
+            {"method":"GET","url":url("/slow/b"),"sent_before":1,"expect":"rate_limited"},
+            {"method":"GET","url":url("/admin/root"),"expect":"deny"},
+            {"method":"POST","url":url("/v1/items"),"expect":"approval"}
+        ]});
+        let report =
+            run_cases(&run.console.config(), cases.to_string().as_bytes()).expect("offline cases");
+        assert_eq!(report.passed, 4);
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        assert!(run.console.approvals().is_empty());
+        let output = serde_json::to_string(&report).expect("report");
+        assert!(!output.contains(&run.token) && !output.contains("file-token"));
+        // The wire method is case-sensitive; operator tests must not fix it up.
+        let lowercase = call(&run, "get", "/slow/a", "").await;
+        assert!(lowercase.starts_with("HTTP/1.1 400 "));
+        assert_eq!(decision(&lowercase).as_deref(), Some("bad_request"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        for case in report.cases {
+            let before = run.hits.load(Ordering::SeqCst);
+            let got = case.got;
+            let request = call(&run, &got.method, &got.path, "Content-Length: 0\r\n");
+            match got.outcome {
+                Outcome::Allow => assert!(request.await.starts_with("HTTP/1.1 200 ")),
+                Outcome::Deny => assert!(request.await.starts_with("HTTP/1.1 403 ")),
+                Outcome::RateLimited => assert!(request.await.starts_with("HTTP/1.1 429 ")),
+                Outcome::Approval => {
+                    let (response, ()) = tokio::join!(request, async {
+                        let held = waiting_approval(&run.console).await;
+                        assert_eq!(held.path, got.path);
+                        assert_eq!(run.hits.load(Ordering::SeqCst), before);
+                        run.console
+                            .decide_approval(&held.id, "approver", false)
+                            .expect("deny held request");
+                    });
+                    assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
+                }
+            }
+            assert_eq!(
+                run.hits.load(Ordering::SeqCst),
+                before + usize::from(got.outcome == Outcome::Allow)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_cannot_bypass_a_newly_spent_limit() {
+        let mut run = running_with_rules(
+            Duration::from_secs(3),
+            r#"[{"name":"slow","path":"/v1/*","action":"rate_limit","max_requests":1,"window_secs":86400}]"#,
+            r#"[{"name":"hold-puts","methods":["PUT"],"path":"*","action":"approval"}]"#,
+        ).await;
+        let (held, ()) = tokio::join!(
+            reverse(&run, "PUT", "/v1/items", "Content-Length: 0\r\n"),
+            async {
+                let approval = waiting_approval(&run.console).await;
+                let ok = call(&run, "GET", "/v1/a", "").await;
+                assert!(ok.starts_with("HTTP/1.1 200 "));
+                let arrival = call(&run, "GET", "/v1/b", "").await;
+                assert_eq!(decision(&arrival).as_deref(), Some("rate_limited"));
+                run.console
+                    .decide_approval(&approval.id, "operator", true)
+                    .expect("approve");
+            }
+        );
+        assert_eq!(decision(&held).as_deref(), Some("rate_limited"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+
+        // The service's identically named rule gets a separate audit entry.
+        let ok = call(&run, "GET", "/slow/a", "").await;
+        assert!(ok.starts_with("HTTP/1.1 200 "));
+        let limited = call(&run, "GET", "/slow/b", "").await;
+        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+
+        // Sessions share the budget, not the audit throttle.
+        let second = run
+            .console
+            .create_session("other", "operator", "lab", &["up".into()], 2)
+            .expect("session");
+        let first_token = run.token;
+        run.token = run.console.take_reveal(&second, "operator").expect("token");
+        let other = reverse(&run, "GET", "/slow/c?private=not-for-audit", "").await;
+        assert_eq!(decision(&other).as_deref(), Some("rate_limited"));
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        for text in [&held, &limited, &other, &audit] {
+            for secret in ["file-token", &first_token, &run.token, "not-for-audit"] {
+                assert!(!text.contains(secret), "a refusal included sensitive data");
+            }
+        }
+        let limits = audited_refusals(&audit);
+        assert_eq!(limits.len(), 4);
+        assert!(
+            limits
+                .iter()
+                .all(|line| line["event"] == "proxy_rate_limited")
+        );
+        assert_eq!(limits[0]["rule_scope"], "global");
+        assert_eq!(limits[0]["method"], "GET");
+        assert!(limits[0].get("approved").is_none());
+        assert!(
+            limits
+                .iter()
+                .all(|line| line.get("path_redacted").is_none())
+        );
+        assert_eq!(limits[1]["rule_scope"], "global");
+        assert_eq!(limits[1]["method"], "PUT");
+        assert_eq!(limits[1]["approved"], true);
+        assert_eq!(limits[2]["rule_scope"], "service");
+        assert_eq!(limits[3]["session"], second);
+        assert!(limits.iter().all(|line| line["rule"] == "slow"));
     }
 
     #[tokio::test]
@@ -2655,7 +3973,9 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let run = running(Duration::from_secs(3)).await;
         let ok = reverse(&run, "GET", "/v1/items?q=1", "X-From-Agent: keep-me\r\n").await;
         assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
-        assert!(ok.contains("auth=Bearer file-token\n"), "{ok}");
+        let up = last_seen(&run.seen);
+        assert!(up.contains("auth=Bearer file-token\n"), "{up}");
+        assert!(ok.contains("auth=Bearer [redacted]\n"), "{ok}");
         assert!(ok.contains("from=keep-me\n"), "{ok}");
         assert!(ok.contains("hex=false\n"), "{ok}");
         assert!(ok.contains("target=/v1/items?q=1\n"), "{ok}");
@@ -2728,7 +4048,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             .expect("approve");
         let resp = held.await.expect("task");
         assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
-        assert!(resp.contains("auth=Bearer file-token\n"), "{resp}");
+        assert!(last_seen(&run.seen).contains("auth=Bearer file-token\n"));
+        assert!(resp.contains("auth=Bearer [redacted]\n"), "{resp}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 4);
     }
 
@@ -2831,11 +4152,21 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     async fn the_reverse_route_shows_no_token_or_value_anywhere() {
         let run = placements().await;
         let send = |service: &str, method: &str, target: &str, extra: &str| {
-            format!(
-                "{method} /r/127.0.0.1:{}{target} HTTP/1.1\r\nHost: proxy.example\r\nAuthorization: Bearer {}\r\n{extra}Connection: close\r\n\r\n",
-                run.ports[service], run.token
-            )
+            reverse_request(&run, service, method, target, extra)
         };
+        for (service, suffix) in [
+            ("qry", "/leak?api_key=[redacted]"),
+            ("bot", "/bot[redacted]/leak"),
+        ] {
+            let resp = raw(run.proxy, &send(service, "GET", "/leak", "")).await;
+            assert_eq!(
+                header_of(&resp, "location"),
+                Some(format!("/r/127.0.0.1:{}{suffix}", run.ports[service]))
+            );
+            for form in value_forms() {
+                assert!(!resp.contains(&form));
+            }
+        }
 
         let qry = raw(
             run.proxy,
@@ -2843,8 +4174,13 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         )
         .await;
         assert!(qry.starts_with("HTTP/1.1 200 "), "{qry}");
+        let up = last_seen(&run.seen);
         assert!(
-            qry.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            up.contains(&format!("target=/v1/search?q=1&api_key={QUERY_VALUE}\n")),
+            "{up}"
+        );
+        assert!(
+            qry.contains("target=/v1/search?q=1&api_key=[redacted]\n"),
             "{qry}"
         );
         assert!(
@@ -2854,7 +4190,9 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(qry.contains("hex=false\n"), "{qry}");
 
         let hdr = raw(run.proxy, &send("hdr", "GET", "/v1/items", "")).await;
-        assert!(hdr.contains(&format!("key={HEADER_VALUE}\n")), "{hdr}");
+        let up = last_seen(&run.seen);
+        assert!(up.contains(&format!("key={HEADER_VALUE}\n")), "{up}");
+        assert!(hdr.contains("key=[redacted]\n"), "{hdr}");
         assert!(hdr.contains("auth=\n"), "{hdr}");
         assert!(hdr.contains("hex=false\n"), "{hdr}");
 
@@ -2869,10 +4207,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             .decide_approval(&approval.id, "a@example.com", true)
             .expect("approve");
         let bot = held.await.expect("task");
-        assert!(
-            bot.contains(&format!("target=/bot{PATH_VALUE}/sendMessage\n")),
-            "{bot}"
-        );
+        assert!(last_seen(&run.seen).contains(&format!("target=/bot{PATH_VALUE}/sendMessage\n")));
+        assert!(bot.contains("target=/bot[redacted]/sendMessage\n"), "{bot}");
         assert!(
             bot.contains("auth=\n") && bot.contains("hex=false\n"),
             "{bot}"
@@ -2901,7 +4237,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             refused[0]
         );
 
-        let mut shown = vec![page, index, audit_text(&run)];
+        let mut shown = vec![page, index, audit_text(&run), qry.clone(), hdr.clone()];
+        shown.push(bot.clone());
         for push in run.push.take() {
             shown.push(push.title);
             shown.push(push.body);

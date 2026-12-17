@@ -2,15 +2,19 @@
 //! after someone approves it on a web page, and the `boopie` management
 //! console (sessions, trust model, injecting proxy). See the README.
 
+pub mod admin_api;
+pub mod admin_cli;
 pub mod agent_api;
 pub mod agent_cli;
 pub mod audit;
 pub mod broker;
 pub mod bws;
 pub mod config;
+pub mod config_cli;
 pub mod console;
 pub mod gate;
 pub mod identities;
+pub mod metrics;
 pub mod permission;
 pub mod persist;
 pub mod push;
@@ -22,7 +26,9 @@ pub mod secret_grant;
 pub mod secret_protocol;
 pub mod secrets;
 pub mod socket;
+pub mod state_backup;
 pub mod stores;
+pub mod update;
 pub mod util;
 pub mod web;
 

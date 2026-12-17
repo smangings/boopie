@@ -137,6 +137,99 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+#[test]
+fn broker_metrics_bind_is_audited_but_bearers_never_reach_logs() {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+
+    let state = temp_dir("metrics-state");
+    let creds = temp_dir("metrics-creds");
+    let token = util::random_hex(32);
+    let wrong = util::random_hex(32);
+    let secret = util::random_hex(32);
+    for (name, value) in [
+        ("metrics_token", token.clone()),
+        ("ntfy_token", util::random_hex(32)),
+        (
+            "identity",
+            secrets::encode_identity(&IdentityKeyPair::generate()).to_string(),
+        ),
+        (
+            "psks.json",
+            format!(r#"{{"test":"{}"}}"#, Psk::generate().to_hex()),
+        ),
+        (
+            "items.json",
+            format!(r#"{{"{ITEM}":{{"label":"test item","fields":{{"password":"{secret}"}}}}}}"#),
+        ),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(creds.join(name))
+            .expect("credential")
+            .write_all(value.as_bytes())
+            .expect("write");
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aac-broker"))
+        .env_clear()
+        .env("CREDENTIALS_DIRECTORY", &creds)
+        .env("STATE_DIRECTORY", &state)
+        .env("AAC_BROKER_SOCKET", state.join("web.sock"))
+        .env("AAC_BROKER_ORIGIN", ORIGIN)
+        .env("AAC_BROKER_RELAY_URL", "wss://127.0.0.1:0")
+        .env("AAC_BROKER_NTFY_URL", ORIGIN)
+        .env("AAC_BROKER_NTFY_TOPIC", "approvals")
+        .env("AAC_BROKER_METRICS_BIND", "127.0.0.1:0")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start broker");
+    // Discover the ephemeral port from the start record. Reap the child
+    // before making assertions, including on startup or socket failure.
+    let log = state.join(aac_broker::audit::AUDIT_FILE);
+    let address = (0..500).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        let text = std::fs::read_to_string(&log).ok()?;
+        // The first record starts the audit chain; find the start entry.
+        let start = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["event"] == "start")?;
+        start["metrics"].as_str()?.parse::<SocketAddr>().ok()
+    });
+    let scrape = |bearer: &str| -> std::io::Result<String> {
+        let addr = address.ok_or_else(|| std::io::Error::other("no metrics address"))?;
+        let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(
+            sock,
+            "GET /metrics HTTP/1.1\r\nAuthorization: Bearer {bearer}\r\n\r\n"
+        )?;
+        let mut out = String::new();
+        sock.read_to_string(&mut out)?;
+        Ok(out)
+    };
+    let denied = scrape(&wrong);
+    let ok = scrape(&token);
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("reap broker");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let audit = std::fs::read_to_string(log).expect("audit");
+    let denied = denied.expect("denied scrape");
+    let ok = ok.expect("scrape");
+    assert!(denied.starts_with("HTTP/1.1 401 "));
+    assert!(ok.starts_with("HTTP/1.1 200 ") && ok.contains("aac_broker_relay_up 0\n"));
+    assert!(stderr.contains(&address.expect("address").to_string()));
+    for surface in [&*stderr, &audit, &denied, &ok] {
+        for value in [&token, &wrong, &secret] {
+            assert!(!surface.contains(value));
+        }
+    }
+}
+
 struct Setup {
     broker: Arc<Broker>,
     hub: Hub,
@@ -443,6 +536,295 @@ async fn a_relay_cannot_pose_as_a_paired_requester() {
     );
 }
 
+// ---- boopie run and boopie secrets: the real client, over the relay ----
+
+mod secret_release {
+    use std::collections::HashMap;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use aac_broker::broker::Broker;
+    use aac_broker::bws::SecretSource;
+    use aac_broker::config::Settings;
+    use aac_broker::identities::{Bundle, Identity, IdentityGrant, credential_hash};
+    use aac_broker::permission::Permission;
+    use aac_broker::push::{Notifier, Recorder};
+    use aac_broker::run::{self, RelayError};
+    use aac_broker::secret_grant::SecretService;
+    use aac_broker::secret_protocol::{Mapping, Release};
+    use aac_broker::{relay, secrets, util, web};
+    use aac_broker_server::server::body::RequestBody;
+    use ap_client::Psk;
+    use ap_proxy_protocol::IdentityKeyPair;
+    use bytes::Bytes;
+    use http::{Request, StatusCode, header};
+    use http_body_util::{BodyExt, Empty, Full};
+    use tower::ServiceExt;
+    use zeroize::Zeroizing;
+
+    use super::{EMAIL, Hub, ITEM, ORIGIN, temp_dir, wait_for};
+
+    struct Store {
+        values: HashMap<&'static str, &'static str>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl SecretSource for Store {
+        fn fetch<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
+        > {
+            self.calls.lock().expect("calls").push(name.to_owned());
+            let got = self
+                .values
+                .get(name)
+                .map(|v| Zeroizing::new((*v).to_owned()))
+                .ok_or_else(|| "missing".to_string());
+            Box::pin(async move { got })
+        }
+    }
+
+    const NPM_VALUE: &str = "e2e-npm-value-canary";
+    const DEPLOY_VALUE: &str = "e2e-deploy-value-canary";
+
+    /// The approval page, as the approver's browser sees it. A body makes
+    /// it a same-origin form post.
+    async fn page(broker: &Arc<Broker>, uri: &str, form: Option<String>) -> (StatusCode, String) {
+        let req = Request::builder()
+            .uri(uri)
+            .header(web::APPROVER_HEADER, EMAIL);
+        let req = match form {
+            Some(form) => req
+                .method("POST")
+                .header(header::ORIGIN, ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(RequestBody::new(Full::new(Bytes::from(form)))),
+            None => req.body(RequestBody::new(Empty::<Bytes>::new())),
+        }
+        .expect("request");
+        let resp = web::router(Arc::clone(broker))
+            .oneshot(req)
+            .await
+            .expect("infallible");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn listing_a_mapping_and_an_approved_bundle_over_the_relay() {
+        let dir = temp_dir("e2e-secrets");
+        let item = secrets::parse_items(
+            format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
+                .as_bytes(),
+        )
+        .expect("items");
+        let mac = Psk::generate();
+        let ci = Psk::generate();
+        let psks = secrets::parse_psks(
+            format!(r#"{{"mac": "{}", "ci": "{}"}}"#, mac.to_hex(), ci.to_hex()).as_bytes(),
+        )
+        .expect("psks");
+        let key = IdentityKeyPair::generate();
+        let broker_fp = key.identity().fingerprint();
+        let push = Arc::new(Recorder::default());
+        let broker = Broker::new(
+            Settings::new(ORIGIN),
+            item,
+            vec!["mac".into(), "ci".into()],
+            &broker_fp,
+            &dir,
+            Arc::clone(&push) as Arc<dyn Notifier>,
+        )
+        .expect("broker");
+        broker.set_identity_names(["ci".into()]);
+        let grant = |secret: &str, permission| IdentityGrant {
+            secret: secret.into(),
+            permission,
+        };
+        let identity = Identity {
+            name: "ci".into(),
+            hash: credential_hash(&ci.to_hex()),
+            grants: vec![
+                grant("NPM_TOKEN", Permission::Always),
+                grant("DEPLOY_KEY", Permission::Approval),
+                grant("OLD_KEY", Permission::Never),
+            ],
+            bundles: vec![Bundle {
+                name: "deploy".into(),
+                secrets: vec![
+                    Mapping {
+                        env: "NPM_CONFIG_TOKEN".into(),
+                        secret: "NPM_TOKEN".into(),
+                    },
+                    Mapping::same("DEPLOY_KEY"),
+                ],
+                permission: None,
+            }],
+        };
+        let store = Arc::new(Store {
+            values: HashMap::from([
+                ("NPM_TOKEN", NPM_VALUE),
+                ("DEPLOY_KEY", DEPLOY_VALUE),
+                ("OLD_KEY", "e2e-never-released"),
+            ]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let svc = SecretService::open(
+            &dir,
+            vec![identity],
+            Arc::clone(&store) as Arc<dyn SecretSource>,
+            Arc::clone(&push) as Arc<dyn Notifier>,
+            ORIGIN,
+        )
+        .expect("secret service");
+        broker.set_secret_service(Arc::clone(&svc));
+        let hub = Hub::default();
+        let factory: relay::ProxyFactory = {
+            let hub = hub.clone();
+            Box::new(move || Box::new(hub.client()))
+        };
+        tokio::spawn(relay::run(Arc::clone(&broker), key, psks, factory));
+        let b = Arc::clone(&broker);
+        wait_for("relay", move || b.relay_up()).await;
+
+        let token_path = dir.join("identity-token");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&token_path)
+                .expect("token file");
+            writeln!(file, "{}_{}", ci.to_hex(), util::fp_hex(&broker_fp)).expect("write");
+        }
+        let pairing = run::read_pairing(&token_path).expect("pairing");
+
+        // boopie secrets: names and permissions, no value, nothing fetched.
+        let listing = run::list_secrets(Box::new(hub.client()), &pairing)
+            .await
+            .expect("listing");
+        let names: Vec<_> = listing
+            .secrets
+            .iter()
+            .map(|s| (s.name.as_str(), s.permission))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("NPM_TOKEN", Permission::Always),
+                ("DEPLOY_KEY", Permission::Approval)
+            ]
+        );
+        assert_eq!(listing.bundles.len(), 1);
+        assert_eq!(listing.bundles[0].name, "deploy");
+        assert_eq!(listing.bundles[0].permission, Permission::Approval);
+        assert!(store.calls.lock().expect("calls").is_empty());
+
+        // --secret VAR=NAME: always, so released at once, as VAR.
+        let tool = ["tool".into()];
+        let cmd = run::command_line_digest(&tool).expect("digest");
+        let mapped = Release::Secrets(vec![Mapping {
+            env: "NPM_CONFIG_TOKEN".into(),
+            secret: "NPM_TOKEN".into(),
+        }]);
+        let values = run::fetch_secrets(Box::new(hub.client()), &pairing, &mapped, &cmd, &tool)
+            .await
+            .expect("mapped");
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].0, "NPM_CONFIG_TOKEN");
+        assert_eq!(values[0].1.as_str(), NPM_VALUE);
+
+        // A never grant is refused as a denial, and nothing is fetched.
+        let calls = store.calls.lock().expect("calls").len();
+        let never = Release::Secrets(vec![Mapping::same("OLD_KEY")]);
+        let refused =
+            run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
+        assert_eq!(refused.err(), Some(RelayError::Denied));
+        assert_eq!(store.calls.lock().expect("calls").len(), calls);
+
+        // --bundle deploy: one member needs approval, so the whole bundle
+        // waits for one approval on the page, which shows the mapping.
+        let script = format!("deploy.sh --prod #{}", "x".repeat(1006));
+        assert_eq!(script.len(), 1024);
+        let argv = run::parse_run_args(
+            &["--shell", "/bin/sh", "--", &script].map(std::ffi::OsString::from),
+            true,
+        )
+        .expect("shell")
+        .argv;
+        let bundle_cmd = run::command_line_digest(&argv).expect("digest");
+        let client = hub.client();
+        let waiting = tokio::spawn(async move {
+            run::fetch_secrets(
+                Box::new(client),
+                &pairing,
+                &Release::Bundle("deploy".into()),
+                &bundle_cmd,
+                &argv,
+            )
+            .await
+        });
+        let s = Arc::clone(&svc);
+        wait_for("a pending grant", move || !s.list_pending().is_empty()).await;
+        let id = svc.list_pending().remove(0).id;
+        let (status, html) = page(&broker, &format!("/g/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<strong>deploy</strong>"), "{html}");
+        assert!(html.contains("<code>NPM_CONFIG_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
+        assert!(html.contains("/bin/sh -c deploy.sh --prod"));
+        assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
+        assert!(!html.contains(&script));
+        assert!(!html.contains(NPM_VALUE) && !html.contains(DEPLOY_VALUE));
+        let at = html
+            .find(&format!("action=\"/g/{id}/approve\""))
+            .expect("approve form");
+        let rest = &html[at..];
+        let v = rest.find("name=\"csrf\" value=\"").expect("token") + 19;
+        let csrf = &rest[v..v + rest[v..].find('"').expect("quote")];
+        let (status, _) = page(
+            &broker,
+            &format!("/g/{id}/approve"),
+            Some(format!("csrf={csrf}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let mut values = waiting.await.expect("join").expect("bundle released");
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        let got: Vec<_> = values
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("DEPLOY_KEY", DEPLOY_VALUE),
+                ("NPM_CONFIG_TOKEN", NPM_VALUE)
+            ]
+        );
+        assert!(
+            push.take()
+                .iter()
+                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
+        );
+
+        let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
+        for value in [NPM_VALUE, DEPLOY_VALUE] {
+            assert!(!audit.contains(value), "the audit log holds a value");
+        }
+        // The listing is not audited as a release; the two releases are.
+        let events = super::audit_events(&dir);
+        let count = |name: &str| events.iter().filter(|e| *e == name).count();
+        assert_eq!(count("secret_list"), 1, "{events:?}");
+        assert_eq!(count("release"), 2, "{events:?}");
+    }
+}
+
 // ---- boopie: the agent commands, as the real binary, against a running proxy ----
 
 mod agent_commands {
@@ -657,6 +1039,53 @@ mod agent_commands {
         let secret = boopie(&["exec", "--secret", "API_TOKEN", "--", "true"], &env).await;
         assert_eq!(secret.status.code(), Some(2));
         outputs.push(secret);
+        let bundle = boopie(&["exec", "--bundle", "deploy", "--", "true"], &env).await;
+        assert_eq!(bundle.status.code(), Some(2));
+        outputs.push(bundle);
+        let both = boopie(
+            &["run", "--secret", "A=B", "--bundle", "deploy", "--", "true"],
+            &env,
+        )
+        .await;
+        assert_eq!(both.status.code(), Some(2));
+        outputs.push(both);
+
+        // --no-inherit-env: PATH and what boopie sets, nothing from here.
+        // (This output holds the token on purpose, so it is not in `outputs`.)
+        let clean = boopie(&["exec", "--no-inherit-env", "--", "env"], &env).await;
+        assert_eq!(clean.status.code(), Some(0));
+        let mut keys: Vec<String> = String::from_utf8_lossy(&clean.stdout)
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_owned()))
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["BOOPIE_SESSION", "HTTP_PROXY", "PATH", "http_proxy"]);
+
+        // --shell runs one string through the shell.
+        let shelled = boopie(
+            &[
+                "exec",
+                "--shell",
+                "/bin/sh",
+                "--",
+                "test -n \"$BOOPIE_SESSION\" && exit 4",
+            ],
+            &env,
+        )
+        .await;
+        assert_eq!(shelled.status.code(), Some(4));
+        outputs.push(shelled);
+        let split = boopie(&["exec", "--shell", "/bin/sh", "--", "exit", "4"], &env).await;
+        assert_eq!(split.status.code(), Some(2));
+        outputs.push(split);
+
+        // secrets needs the relay and an identity credential.
+        let unset = boopie(&["secrets"], &[]).await;
+        assert_eq!(unset.status.code(), Some(2));
+        outputs.push(unset);
+        let extra = boopie(&["secrets", "NAME"], &[]).await;
+        assert_eq!(extra.status.code(), Some(2));
+        outputs.push(extra);
         let absent = boopie(&["exec", "--", "/nonexistent/boopie-e2e"], &env).await;
         assert_eq!(absent.status.code(), Some(127));
         outputs.push(absent);
@@ -881,5 +1310,185 @@ mod sealing {
             );
         }
         assert!(!resp.contains(VALUE), "the value reached the agent");
+    }
+}
+
+// ---- boopie config: the trust file and policy cases, as the real binary ----
+
+mod config_commands {
+    use std::process::{Output, Stdio};
+
+    use super::temp_dir;
+
+    const CANARY: &str = "e2e-config-credential-canary";
+
+    fn example(name: &str) -> String {
+        format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// The binary with no deployment around it: no credentials directory,
+    /// no state directory, no proxy. `extra` is set on top.
+    fn boopie(args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_boopie"));
+        cmd.args(args).stdin(Stdio::null());
+        for key in [
+            "BOOPIE_CONFIG",
+            "CREDENTIALS_DIRECTORY",
+            "STATE_DIRECTORY",
+            "BOOPIE_PROXY_URL",
+            "BOOPIE_SESSION_FILE",
+            "BOOPIE_SESSION",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run boopie")
+    }
+
+    fn json(out: &Output) -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "not JSON: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    #[test]
+    fn excessive_grant_work_and_reports_exit_one_without_partial_output() {
+        use serde_json::json;
+        let dir = temp_dir("config-limits");
+        let trust = dir.join("trust.json");
+        let suite = dir.join("suite.json");
+        let tools: Vec<_> = (0..900)
+            .map(|i| json!({"name":format!("t{i}"),"path":"*","permission":"always"}))
+            .collect();
+        let config = json!({"vaults":[{"name":"v","services":[{
+            "name":"s","host":"example.com","scheme":"https","permission":"always",
+            "credential":{"header":"x","value_file":"t"},"tools":tools
+        }]}]});
+        std::fs::write(&trust, config.to_string()).expect("trust");
+        let grants: Vec<_> = tools
+            .iter()
+            .map(|t| json!({"service":"s","tool":t["name"],"permission":"always"}))
+            .collect();
+        let call = json!({"method":"GET","url":"http://example.com/","expect":"allow"});
+        for (grants, term) in [(grants, "grant matching"), (vec![], "matched tool names")] {
+            let cases =
+                json!({"session":{"vault":"v","grants":grants},"cases":vec![call.clone();4000]});
+            std::fs::write(&suite, cases.to_string()).expect("cases");
+            let out = boopie(
+                &[
+                    "config",
+                    "test",
+                    "--config",
+                    &trust.to_string_lossy(),
+                    &suite.to_string_lossy(),
+                ],
+                &[],
+            );
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err.lines().count(), 1);
+            assert!(
+                err.contains(term) && err.contains("split the file"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_and_test_the_examples_without_a_deployment() {
+        let trust = example("trust.json");
+        let cases = example("policy-tests.json");
+        let mut outputs = Vec::new();
+
+        let checked = boopie(&["config", "check", "--config", &trust], &[]);
+        assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+        assert_eq!(json(&checked)["vaults"][0]["name"], "agents");
+        outputs.push(checked);
+
+        let tested = boopie(
+            &["config", "test", "--require-coverage", &cases, "-o", "json"],
+            &[("BOOPIE_CONFIG", &trust)],
+        );
+        assert_eq!(tested.status.code(), Some(0), "{tested:?}");
+        let report = json(&tested);
+        assert_eq!(report["total"], 20);
+        assert_eq!(report["uncovered"], serde_json::json!([]));
+        assert_eq!(report["failed"], 0);
+        outputs.push(tested);
+
+        let dir = temp_dir("e2e-config");
+        std::fs::write(dir.join("example-api.token"), CANARY).expect("canary");
+        let creds = dir.to_string_lossy().into_owned();
+        let failing = dir.join("cases.json");
+        std::fs::write(
+            &failing,
+            r#"{"session":{"vault":"agents"},"cases":[
+                {"method":"DELETE","url":"http://api.example.com/v1/items","expect":"allow"}
+            ]}"#,
+        )
+        .expect("cases");
+        let failed = boopie(
+            &[
+                "config",
+                "test",
+                "--config",
+                &trust,
+                &failing.to_string_lossy(),
+                "-o",
+                "table",
+            ],
+            &[
+                ("CREDENTIALS_DIRECTORY", &creds),
+                ("BOOPIE_SESSION", CANARY),
+            ],
+        );
+        assert_eq!(failed.status.code(), Some(4), "{failed:?}");
+        let text = String::from_utf8_lossy(&failed.stdout).into_owned();
+        assert!(text.contains("want allow, got approval"), "{text}");
+        outputs.push(failed);
+
+        std::fs::write(
+            &failing,
+            r#"{"session":{"vault":"agents"},"cases":[
+                {"method":"get","url":"http://api.example.com/v1/items","expect":"allow"}
+            ]}"#,
+        )
+        .expect("lowercase case");
+        let lowercase = boopie(
+            &[
+                "config",
+                "test",
+                "--config",
+                &trust,
+                &failing.to_string_lossy(),
+            ],
+            &[],
+        );
+        assert_eq!(lowercase.status.code(), Some(1));
+        assert!(lowercase.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&lowercase.stderr).contains("cases[0].method:"));
+        outputs.push(lowercase);
+
+        let usage = boopie(&["config", "check"], &[]);
+        assert_eq!(usage.status.code(), Some(2));
+        outputs.push(usage);
+        let invalid = boopie(&["config", "check", "--config", &cases], &[]);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown field"));
+        outputs.push(invalid);
+
+        for out in &outputs {
+            for stream in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(CANARY), "a credential value was printed");
+            }
+        }
     }
 }

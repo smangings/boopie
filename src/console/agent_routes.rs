@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::policy::{self, Verdict, Why};
 use super::sessions::Session;
-use super::{Console, Stop, config, lock, rate_stop};
+use super::{Console, Inner, Stop, config, decide_now, lock, rate_stop};
 use crate::agent_api::{
     CheckReport, Decision, Outcome, ServiceInfo, SessionReport, SessionState, ToolInfo,
 };
@@ -19,11 +19,12 @@ use crate::util::{rfc3339, unix_now};
 
 impl Console {
     pub(crate) fn session_report(&self, token: &str, route: &str) -> Result<SessionReport, Stop> {
-        let now = unix_now();
-        let session = self.session_for(token, route)?;
-        let state = session_state(&session, now);
+        let (session, config) = self.with_session(token, route, |inner, session| {
+            (session.clone(), std::sync::Arc::clone(&inner.config))
+        })?;
+        let state = session_state(&session, unix_now());
         let services = if state == SessionState::Open {
-            self.config
+            config
                 .vault(&session.vault)
                 .map(|vault| {
                     vault
@@ -58,30 +59,36 @@ impl Console {
         host: &str,
         path: &str,
     ) -> Result<CheckReport, Stop> {
-        let now = unix_now();
-        let session = self.session_for(token, route)?;
-        let (verdict, why) = {
-            let inner = lock(&self.inner);
-            policy::decide(
-                &self.config,
-                &session,
-                policy::Query {
-                    method,
-                    host,
-                    path,
-                    now,
-                    approved: false,
-                },
-                &inner.rates,
-            )
-        };
+        let (verdict, mut why, held) = self.with_session(token, route, |inner, session| {
+            decide_now(inner, session, method, host, path, unix_now())
+        })?;
+        // An open approval window lets this call through without asking.
+        if let Some(until) = held.and_then(|held| held.window_until) {
+            why.reason = "approval_window";
+            let mut report = check_report(verdict, why, method, host, path);
+            report.message = format!("allowed by an approval window until {}", rfc3339(until));
+            return Ok(report);
+        }
         Ok(check_report(verdict, why, method, host, path))
     }
 
-    fn session_for(&self, token: &str, route: &str) -> Result<Session, Stop> {
-        let found = lock(&self.inner).sessions.find_token(token).cloned();
+    // Never combine a session's pre-reload grants with the post-reload policy.
+    fn with_session<T>(
+        &self,
+        token: &str,
+        route: &str,
+        read: impl FnOnce(&Inner, &Session) -> T,
+    ) -> Result<T, Stop> {
+        let found = {
+            let inner = lock(&self.inner);
+            inner
+                .sessions
+                .find_token(token)
+                .map(|session| read(&inner, session))
+        };
         found.ok_or_else(|| {
-            self.audit_deny(
+            self.audit_throttled(
+                "proxy_deny",
                 "anon\tsession refused",
                 json!({"route": route, "message": "session refused"}),
             );
@@ -124,7 +131,15 @@ fn service_info(session: &Session, service: &config::Service) -> ServiceInfo {
     }
 }
 
-fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str) -> CheckReport {
+/// The check route's answer for one decision. `boopie config test` reports
+/// each case with this too.
+pub(super) fn check_report(
+    verdict: Verdict,
+    why: Why,
+    method: &str,
+    host: &str,
+    path: &str,
+) -> CheckReport {
     let (outcome, message, retry_after) = match verdict {
         Verdict::Forward(_) => (Outcome::Allow, describe(&why, "allowed"), None),
         Verdict::Hold(_) => (Outcome::Approval, describe(&why, "needs approval"), None),
@@ -143,6 +158,7 @@ fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str
         reason: why.reason.to_string(),
         message,
         service: why.service,
+        rule_scope: why.scope.map(|scope| scope.as_str().to_string()),
         rule: why.rule,
         tools: why.tools,
         permission: why.permission,
@@ -151,9 +167,13 @@ fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str
 }
 
 fn describe(why: &Why, what: &str) -> String {
+    let scope = why.scope.unwrap_or(config::RuleScope::Service);
     match (why.reason, &why.rule) {
         ("allow_rule", Some(rule)) => format!("allowed by {rule}"),
-        ("approval_rule", Some(rule)) => format!("rule {rule} needs approval"),
+        ("approval_rule", Some(rule)) if scope == config::RuleScope::Service => {
+            format!("rule {rule} needs approval")
+        }
+        ("approval_rule", Some(rule)) => format!("{} needs approval", scope.label(rule)),
         ("grant_approval", _) => "a session grant needs approval".to_string(),
         ("grant", _) => format!("{what} by a session grant"),
         ("tool_permission", _) => format!("{what} by tool {}", why.tools.join(", ")),

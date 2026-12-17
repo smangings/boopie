@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::config::{Permission, TrustConfig};
+use super::config::{Permission, Service, TrustConfig};
 use crate::secrets::valid_name;
 use crate::util::{ct_eq, random_hex};
 
 pub const SESSION_FILE: &str = "sessions.json";
 const VERSION: u32 = 1;
+const MAX_SESSIONS: usize = 200;
+const MAX_HOURS: u64 = 2160;
+const MAX_BYTES: u64 = 1024 * 1024;
 const KEEP_CLOSED_SECS: u64 = 7 * 24 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +28,22 @@ pub struct Grant {
     pub service: String,
     pub tool: Option<String>,
     pub permission: Permission,
+    /// Absent in session files written before grants were bound to policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) basis: Option<String>,
+}
+
+impl Grant {
+    pub(super) fn bound_to(&self, service: &Service) -> bool {
+        self.service == service.name && self.basis.as_ref() == Some(&service.basis)
+    }
+
+    pub(super) fn label(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("{}/{tool}", self.service),
+            None => self.service.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +71,87 @@ impl Session {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionFile {
+pub(crate) struct SessionFile {
     version: u32,
     sessions: Vec<Session>,
+}
+
+impl Default for SessionFile {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            sessions: Vec::new(),
+        }
+    }
+}
+
+impl SessionFile {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| "sessions: cannot encode")?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("sessions.json exceeds 1 MiB".into());
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn snapshot(dir: &std::os::fd::OwnedFd) -> Result<Self, String> {
+        let file: Self = crate::state_backup::read(dir, SESSION_FILE, MAX_BYTES)?;
+        file.validate_backup(None)?;
+        Ok(file)
+    }
+
+    fn validate_backup(&self, config: Option<&TrustConfig>) -> Result<(), String> {
+        if self.version != VERSION || self.sessions.len() > MAX_SESSIONS {
+            return Err("unsupported sessions version or too many sessions".into());
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.stopped != s.closed_unix.is_some())
+        {
+            return Err("inconsistent session end state".into());
+        }
+        // Live validation diagnostics include row data. Do not echo backup input.
+        validate_loaded(&self.sessions, config)
+            .map_err(|_| "invalid sessions or incompatible trust configuration".into())
+    }
+
+    pub(crate) fn restore(
+        self,
+        dir: &std::os::fd::OwnedFd,
+        config: &TrustConfig,
+    ) -> Result<crate::state_backup::Plan, String> {
+        use serde_json::json;
+        self.validate_backup(Some(config))?;
+        let mut current = Self::snapshot(dir)?;
+        let now = crate::util::unix_now();
+        let previous = current.sessions.len();
+        let open_before = current.sessions.iter().filter(|s| s.is_open(now)).count();
+        for mut row in self.sessions {
+            // Never change an existing session, even if the backup has more
+            // grants, a later end time, or predates an explicit stop.
+            if current.sessions.iter().any(|s| s.id == row.id) {
+                continue;
+            }
+            // Absence is not proof of access: a revoked session may have
+            // been purged since export, or this may be a fresh host.
+            row.stopped = true;
+            row.closed_unix = Some(now);
+            current.sessions.push(row);
+        }
+        // Recheck the combined file: distinct ids can still share a token hash.
+        current.validate_backup(Some(config))?;
+        let mut plan = crate::state_backup::Plan::default();
+        plan.summary = json!({
+            "sessions": current.sessions.len(),
+            "imported_ended": current.sessions.len() - previous,
+            "open_before": open_before,
+            "open_after": current.sessions.iter().filter(|s| s.is_open(now)).count(),
+        });
+        plan.stage_bytes(SESSION_FILE, current.encode()?);
+        Ok(plan)
+    }
 }
 
 pub struct SessionStore {
@@ -63,11 +160,11 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    pub fn load(dir: &Path, config: &TrustConfig) -> Result<Self, String> {
+    pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(SESSION_FILE);
         let sessions = match std::fs::read(&path) {
             Ok(bytes) => {
-                if bytes.len() > 1024 * 1024 {
+                if bytes.len() as u64 > MAX_BYTES {
                     return Err(format!("{SESSION_FILE}: larger than 1 MiB"));
                 }
                 let file: SessionFile = serde_json::from_slice(&bytes).map_err(|e| {
@@ -83,13 +180,34 @@ impl SessionStore {
                         file.version
                     ));
                 }
-                validate_loaded(&file.sessions, config)?;
+                validate_loaded(&file.sessions, None)?;
                 file.sessions
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{SESSION_FILE}: cannot read ({})", e.kind())),
         };
         Ok(Self { path, sessions })
+    }
+
+    /// Startup reports every limit. Reload reports only newly stale grants.
+    pub fn reconcile(
+        &mut self,
+        config: &TrustConfig,
+        previous: Option<&TrustConfig>,
+    ) -> Result<Vec<(String, Pruned)>, String> {
+        let mut next = self.sessions.clone();
+        let mut changes = Vec::new();
+        for session in &mut next {
+            let pruned = prune_to_config(session, config, previous);
+            check_session_shape(session, config)?;
+            if !pruned.is_empty() {
+                changes.push((session.id.clone(), pruned));
+            }
+        }
+        if next != self.sessions {
+            self.replace_all(next)?;
+        }
+        Ok(changes)
     }
 
     pub fn list(&self) -> &[Session] {
@@ -123,8 +241,7 @@ impl SessionStore {
             version: VERSION,
             sessions: self.sessions.clone(),
         };
-        let bytes =
-            serde_json::to_vec_pretty(&file).map_err(|_| "sessions: cannot encode".to_string())?;
+        let bytes = file.encode()?;
         let tmp = self.path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new()
@@ -134,7 +251,6 @@ impl SessionStore {
                 .mode(0o600)
                 .open(&tmp)?;
             f.write_all(&bytes)?;
-            f.write_all(b"\n")?;
             f.sync_all()?;
             std::fs::rename(&tmp, &self.path)
         };
@@ -148,7 +264,7 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), String> {
+fn validate_loaded(sessions: &[Session], config: Option<&TrustConfig>) -> Result<(), String> {
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for session in sessions {
@@ -177,24 +293,54 @@ fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), Str
         if !hashes.insert(session.token_hash.clone()) {
             return Err(format!("{SESSION_FILE}: two sessions share a token hash"));
         }
-        check_session_shape(session, config)?;
+        // Removed tools can leave valid restrictions behind. Keep their
+        // original names usable by the revoke form and the operator CLI.
+        if session
+            .grants
+            .iter()
+            .any(|g| g.tool.as_deref().is_some_and(|name| !valid_name(name)))
+        {
+            return Err(format!(
+                "{SESSION_FILE}: session {} has an invalid tool name",
+                session.id
+            ));
+        }
+        // Reject an inconsistent file before pruning obsolete targets.
+        if session
+            .grants
+            .iter()
+            .any(|g| !session.services.contains(&g.service))
+        {
+            return Err(format!(
+                "{SESSION_FILE}: session {} grants an unlisted service",
+                session.id
+            ));
+        }
+        if let Some(config) = config {
+            check_session_shape(session, config)?;
+        }
     }
     Ok(())
 }
 
 pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), String> {
-    let Some(vault) = config.vault(&session.vault) else {
-        return Err(format!(
-            "{SESSION_FILE}: session {} names unknown vault {}",
-            session.id, session.vault
-        ));
-    };
     if session.label.is_empty() || session.started_by.is_empty() || session.ends_unix == 0 {
         return Err(format!(
             "{SESSION_FILE}: session {} is incomplete",
             session.id
         ));
     }
+    let Some(vault) = config.vault(&session.vault) else {
+        // A reload that drops a vault leaves its sessions with nothing in
+        // them. Such a session loads; one that still lists something does not.
+        if session.services.is_empty() && session.grants.is_empty() {
+            return Ok(());
+        }
+        return Err(format!(
+            "{SESSION_FILE}: session {} names unknown vault {}",
+            session.id, session.vault
+        ));
+    };
     for name in &session.services {
         if !vault.services.iter().any(|s| s.name == *name) {
             return Err(format!(
@@ -217,6 +363,7 @@ pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<()
             ));
         };
         if let Some(tool) = &grant.tool
+            && grant.bound_to(service)
             && !service.tools.iter().any(|t| t.name == *tool)
         {
             return Err(format!(
@@ -236,7 +383,7 @@ pub fn valid_id(id: &str) -> bool {
 /// publishes the new list, so a failed write leaves the previous list.
 impl SessionStore {
     pub fn insert(&mut self, session: Session) -> Result<(), String> {
-        if self.sessions.len() >= 200 {
+        if self.sessions.len() >= MAX_SESSIONS {
             return Err("200 sessions are already stored; end one first".into());
         }
         let mut next = self.sessions.clone();
@@ -260,6 +407,17 @@ impl SessionStore {
         change(&mut next[pos])?;
         let old = self.sessions.clone();
         self.sessions = next;
+        if let Err(e) = self.save() {
+            self.sessions = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Replace every session at once, as a config reload does. Saved first,
+    /// so a failed write leaves the previous list.
+    pub fn replace_all(&mut self, next: Vec<Session>) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.sessions, next);
         if let Err(e) = self.save() {
             self.sessions = old;
             return Err(e);
@@ -320,7 +478,7 @@ pub fn new_session(
             names.push(name.clone());
         }
     }
-    if !(1..=2160).contains(&hours) {
+    if !(1..=MAX_HOURS).contains(&hours) {
         return Err("hours must be 1 to 2160".into());
     }
     let token = random_hex(32);
@@ -343,7 +501,7 @@ pub fn new_session(
 pub fn apply_grant(
     config: &TrustConfig,
     session: &mut Session,
-    grant: Grant,
+    mut grant: Grant,
 ) -> Result<(), String> {
     if session.stopped {
         return Err("this session has ended".into());
@@ -362,6 +520,7 @@ pub fn apply_grant(
     session
         .grants
         .retain(|g| !(g.service == grant.service && g.tool == grant.tool));
+    grant.basis = Some(service.basis.clone());
     session.grants.push(grant);
     Ok(())
 }
@@ -409,7 +568,7 @@ pub fn set_hours(session: &mut Session, hours: u64, now: u64) -> Result<(), Stri
     if session.stopped {
         return Err("this session has ended".into());
     }
-    if !(1..=2160).contains(&hours) {
+    if !(1..=MAX_HOURS).contains(&hours) {
         return Err("hours must be 1 to 2160".into());
     }
     session.ends_unix = now.saturating_add(hours.saturating_mul(3600));
@@ -423,4 +582,57 @@ pub fn stop(session: &mut Session, now: u64) -> Result<(), String> {
     session.stopped = true;
     session.closed_unix = Some(now);
     Ok(())
+}
+
+/// Revocations and newly service-wide restrictions for one session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub services: Vec<String>,
+    pub grants: Vec<Grant>,
+    pub limited: Vec<Grant>,
+}
+
+impl Pruned {
+    pub fn is_empty(&self) -> bool {
+        self.services.is_empty() && self.grants.is_empty() && self.limited.is_empty()
+    }
+}
+
+/// A changed service cannot inherit an old exception. Keep restrictions
+/// with their original basis even if their tool moved or disappeared.
+fn prune_to_config(
+    session: &mut Session,
+    config: &TrustConfig,
+    previous: Option<&TrustConfig>,
+) -> Pruned {
+    let mut pruned = Pruned::default();
+    let vault = config.vault(&session.vault);
+    let (keep, gone): (Vec<String>, Vec<String>) = std::mem::take(&mut session.services)
+        .into_iter()
+        .partition(|name| vault.is_some_and(|v| v.services.iter().any(|s| s.name == *name)));
+    session.services = keep;
+    pruned.services = gone;
+    for grant in std::mem::take(&mut session.grants) {
+        let Some(service) = config
+            .service(&session.vault, &grant.service)
+            .filter(|_| session.services.contains(&grant.service))
+        else {
+            pruned.grants.push(grant);
+            continue;
+        };
+        if !grant.bound_to(service) {
+            if grant.permission == Permission::Always {
+                pruned.grants.push(grant);
+                continue;
+            }
+            if previous.is_none_or(|old| {
+                old.service(&session.vault, &grant.service)
+                    .is_some_and(|s| grant.bound_to(s))
+            }) {
+                pruned.limited.push(grant.clone());
+            }
+        }
+        session.grants.push(grant);
+    }
+    pruned
 }
