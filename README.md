@@ -15,8 +15,9 @@ without holding credentials.
 MCP hosting is still the direction, not in this repository yet. What is
 here: the approval broker for
 [Bitwarden Agent Access](https://github.com/bitwarden/agent-access), the
-`boopie` management console (sessions, a trust model, and a proxy that
-attaches credentials), and `boopie run`, which starts a command with a
+`boopie` management console (sessions, a trust model, a proxy that
+attaches credentials, and OAuth apps whose refresh token boopie holds), and
+`boopie run`, which starts a command with a
 session and, when asked, one secret fetched from the secret store after
 approval. Bitwarden Secrets Manager (`bws`) is the current implementation
 of that role. The console is under *Management console*. `boopie run` is
@@ -852,8 +853,9 @@ implementation of that role.
 
 `boopie` is the second binary in this crate. An agent calls a service through
 it. The proxy checks that the session may use that service, attaches the
-credential (from a file, or fetched from the secret store), and forwards the
-request. The agent does not receive the credential.
+credential (from a file, fetched from the secret store, or an access token
+minted from an OAuth refresh token), and forwards the request. The agent
+does not receive the credential.
 
 The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
 (Apache-2.0): a vault of services, a session that picks services from one
@@ -923,6 +925,7 @@ the upstream request. Set exactly one source:
 |---|---|
 | `value_file` | A file in `CREDENTIALS_DIRECTORY`, read again on each request |
 | `secret` | A secret name in the secret store, fetched again on each request. Bitwarden Secrets Manager is the current implementation of that role |
+| `oauth` | The name of an app in `oauth_apps`. An access token minted from the refresh token boopie holds (see *OAuth apps*) |
 
 `placement` says where the value goes. It defaults to `header`, so a trust
 file written before placements existed still loads.
@@ -966,8 +969,8 @@ names the session, the service, and the source, not the value.
 
 A service can name a built-in `template` for a common API instead of writing
 out its host, scheme, credential placement, and tools. The trust file still
-names the credential source (`value_file` or `secret`) and the `permission`.
-A template never supplies either.
+names the credential source (`value_file`, `secret`, or `oauth`) and the
+`permission`. A template never supplies either.
 
 ```json
 {"name": "code", "template": "github", "credential": {"secret": "EXAMPLE_CODE_TOKEN"}, "permission": "approval"}
@@ -1009,6 +1012,128 @@ in `src/console/config/templates/`, built into the binary. Each one is shaped
 like a service in the trust file, without `name`, `permission`, `rules`, or a
 credential source. The agent routes and `boopie services` do not say whether
 a service came from a template.
+
+### OAuth apps
+
+Some services take an OAuth access token that lasts an hour or so. For
+those, boopie keeps the refresh token itself and mints an access token when
+a forward needs one, so no key is copied to the agent or by hand. The
+operator brings their own OAuth app: register a client with the provider,
+with `<BOOPIE_ORIGIN>/oauth/callback` as its redirect URI, and list it under
+`oauth_apps` in the trust file. A service then names the app as its
+credential source, with any placement:
+
+```json
+{
+  "oauth_apps": [
+    {
+      "name": "example-mail",
+      "authorize_url": "https://auth.example.com/oauth2/authorize",
+      "token_url": "https://auth.example.com/oauth2/token",
+      "client_id": "boopie-example",
+      "client_secret": {"secret": "EXAMPLE_MAIL_CLIENT_SECRET"},
+      "scopes": ["mail.read", "mail.send"],
+      "authorize_params": {"access_type": "offline", "prompt": "consent"}
+    }
+  ],
+  "vaults": [{"name": "agents", "services": [{
+    "name": "example-mail", "host": "mail.example.com", "scheme": "https",
+    "credential": {"header": "authorization", "prefix": "Bearer ", "oauth": "example-mail"},
+    "permission": "approval"
+  }]}]
+}
+```
+
+| Field | |
+|---|---|
+| `name` | 1-64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. Services name the app by it |
+| `authorize_url`, `token_url` | `https://`, or `http://` only to a loopback address. No user, query, or fragment |
+| `client_id` | 1-256 visible ASCII characters, no spaces |
+| `client_secret` | Optional. `{"value_file": "<file>"}` in `CREDENTIALS_DIRECTORY`, or `{"secret": "<name>"}` in the secret store, read again for each token request. Without one, the app is a public client and sends `client_id` in the form body |
+| `client_auth` | `basic` (the default): `Authorization: Basic` of the form-encoded id and secret. `post`: both in the form body. Only with a `client_secret` |
+| `scopes` | Optional, up to 32, sent space-separated |
+| `authorize_params` | Optional, up to 16 extra parameters for the consent link, for example to ask for offline access. boopie sets `response_type`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`, and `code_challenge_method` itself, so they are refused here |
+
+A credential naming an app that is not in `oauth_apps` stops startup, as
+does a missing `client_secret` file.
+
+**Consent.** The admin page's **OAuth apps** lists each app, the redirect
+URI to register, the services that use the app, and whether it is
+connected. **Connect** makes a consent link that works once, for 10 minutes,
+for the approver who pressed it. It carries a random `state` bound to that
+approver and app, and a PKCE (`S256`) challenge whose verifier never leaves
+boopie. The page links to the provider instead of redirecting, because the
+page's `form-action 'self'` would block a redirect to another origin. The
+provider sends the browser back to `/oauth/callback`, which is behind the
+same login gate. The gate's session must survive a top-level navigation from
+the provider: a `SameSite=Lax` cookie or basic auth does. The callback
+redeems the state for that approver only and exchanges the code at the
+token endpoint. A provider that sends no refresh token is refused and
+nothing is stored. Some providers issue one only when asked for offline
+access, which `authorize_params` is for. **Connect again** replaces the
+stored token. **Disconnect** forgets it. Revoke it at the provider as well.
+
+| Route | |
+|---|---|
+| `GET /oauth` | The apps, their state, and their forms |
+| `POST /oauth/{name}/connect` | `csrf`. A page with the consent link |
+| `GET /oauth/callback` | `state`, and `code` or `error`, from the provider. Other parameters are ignored. A `303` to `/oauth` |
+| `POST /oauth/{name}/disconnect` | `csrf`. A `303` to `/oauth` |
+
+**Storage.** The refresh token is kept in `oauth.json` in
+`STATE_DIRECTORY`, mode 0600, with the granted scopes, who connected the
+app, and when. It is the one secret the console's state directory holds, so
+treat that directory and its backups like the credentials directory. boopie
+never shows the token and writes it nowhere else. A refresh token the
+provider rotates replaces the stored one. The file also holds a SHA-256 of
+the token URL and client id each token was issued to. When either changes in
+the trust file, that token is dropped at startup rather than sent to a
+client it was not issued to, and so is the token of an app that is no longer
+in the trust file. A damaged file, or one readable by group or others, stops
+startup.
+
+**Access tokens.** An access token is minted on the first forward that
+needs one, after the policy (and any approval) says to send the request, and
+is kept in memory only. It is used until a minute before it expires (or
+until half its lifetime, when that is sooner); the next forward refreshes it
+first. A token whose lifetime the provider does not give is kept 5 minutes,
+and none is kept longer than 24 hours. Forwards for one app wait for a
+single refresh rather than each starting one. The token endpoint has 15
+seconds to answer, and at most 64 KiB of its answer is read. The token type
+must be `bearer`, or absent, and the token 1 to 8192 visible ASCII
+characters with no spaces. After a restart the refresh token is still there,
+and the first forward mints a new access token.
+
+Without a token the proxy answers 502 `credential_unavailable` and sends
+nothing upstream, as for any other credential:
+
+- The app is not connected.
+- The token endpoint did not answer, or failed. boopie keeps the refresh
+  token and waits 10 seconds before it asks again.
+- The provider refused the refresh token (`invalid_grant`). boopie drops it,
+  the OAuth apps page says so, and a high-priority push links to that page.
+  Connect again.
+
+An access token the provider revokes early is still sent until it expires.
+Disconnect and connect again to replace it sooner.
+
+**Audit.** Every use of a refresh token is audited: the code exchange that
+issues one, and each refresh. No token, code, verifier, or client secret is
+written to the audit log, a push, a page, or an error.
+
+| Event | When | Fields |
+|---|---|---|
+| `oauth_consent_start` | An approver made a consent link | `app`, `by` |
+| `oauth_connect` | The provider sent the approver back | `app`, `by`, `outcome` (`connected`, `refused`, or `failed`), then `scope` and `replaced` when connected, or `error` |
+| `oauth_refresh` | A refresh token was used | `app`, `outcome` (`ok`, `refused`, or `failed`), then `rotated`, `expires_in`, and `saved` when ok, or `error` |
+| `oauth_disconnect` | A stored token was dropped | `app`, `by` (empty when boopie dropped it), `reason`, `had_token` |
+
+`error` is the provider's OAuth error code (`invalid_grant`,
+`access_denied`, and so on), `unknown` for text that does not look like one,
+or one of boopie's own: `no_answer`, `server_error`, `refused`, `not_json`,
+`too_large`, `no_access_token`, `bad_token`, `not_bearer`, `no_code`,
+`no_refresh_token`, `no_client_secret`, `client_secret_unavailable`, or
+`cannot_save`.
 
 ### Proxy
 
@@ -1072,7 +1197,7 @@ have no decision header.
 | 403 | `approval_timeout` | Nobody answered the approval in time |
 | 408 | `timeout` | The headers did not finish within 10 seconds, or the body within 30 |
 | 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
-| 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, or placed. Nothing is sent |
+| 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, minted from an OAuth refresh token, or placed. Nothing is sent |
 | 502 | `upstream_error` | The upstream failed, or its body passed 1 MiB. The body does not include the upstream URL or the value |
 | 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
 
@@ -1139,7 +1264,7 @@ the session token in the same header as a call through the proxy
 connects to a service, reads a credential file, fetches from the secret
 store, counts against a rate limit, or creates an approval. Neither returns
 the token, the approver, or anything about a service's credential: its
-source (file or secret name) or its placement (header, prefix, query
+source (file, secret name, or OAuth app) or its placement (header, prefix, query
 parameter, path template, or basic-auth user). They write no audit line,
 except a refused token, which is a `proxy_deny` line like any other refused
 token.
@@ -1241,7 +1366,8 @@ and CSP. Request bodies are limited to 16 KiB and must arrive within 30
 seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
 listener of its own. There is no script. Pages: an overview, the list of agent
 sessions, a new session, a session (services, grants, end time, end session),
-the one-time token, and an approval. `GET /healthz` needs no approver. It says
+the one-time token, an approval, and the OAuth apps with their consent link
+and callback (see *OAuth apps*). `GET /healthz` needs no approver. It says
 `proxy: yes` or `proxy: no`.
 
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
@@ -1252,9 +1378,10 @@ include the credential.
 
 ### Files and environment
 
-Credential files are the `value_file` names in the trust file, plus
-`ntfy_token` when ntfy is on, and `bws_token` when a service names a
-`secret`. They are separate from the broker's item, identity, and PSK files.
+Credential files are the `value_file` names in the trust file (a service's
+credential, or an OAuth app's `client_secret`), plus `ntfy_token` when ntfy
+is on, and `bws_token` when a service or a client secret names a `secret`.
+They are separate from the broker's item, identity, and PSK files.
 Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
 *Sealed credential files*). A sealed value file is opened again on each
 request, and all of them are opened once at startup, so a missing key or a
@@ -1264,8 +1391,8 @@ other, and holds 1 to 4096 bytes of visible ASCII. It is read again on each
 request, then dropped. Every `value_file` is read once at startup, and a
 missing one stops it.
 
-When any service names a `secret`, the console needs the secret store, set
-up the same way as for the broker (see `bws_token` under *Credential files*):
+When any service, or any OAuth app's `client_secret`, names a `secret`, the
+console needs the secret store, set up the same way as for the broker (see `bws_token` under *Credential files*):
 `bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`. Without
 them it does not start. A trust file with no `secret` does not read either.
 
@@ -1274,7 +1401,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
 | `BOOPIE_CONFIG` | Path to the trust JSON |
-| `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json` and `audit.log` |
+| `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json`, `audit.log`, and `oauth.json` (OAuth refresh tokens, see *OAuth apps*) |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
@@ -1283,10 +1410,11 @@ them it does not start. A trust file with no `secret` does not read either.
 
 Audit events include session create, grant, revoke, service changes, expiry,
 end, approve, deny, approval timeout, approval request, proxy forward, proxy
-deny, and credential unavailable (after a proxy forward, when the value could
-not be read, fetched, or placed, so nothing was sent). Proxy denials are at
-most one line per key per minute. A token or a credential value is not
-written.
+deny, credential unavailable (after a proxy forward, when the value could
+not be read, fetched, minted, or placed, so nothing was sent), and the OAuth
+consent, refresh, and disconnect events under *OAuth apps*. Proxy denials
+are at most one line per key per minute. A token or a credential value is
+not written.
 
 ```ini
 # boopie.socket
