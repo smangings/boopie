@@ -4,13 +4,13 @@ use crate::console::{Console, OpenOpts};
 use crate::testutil::temp_dir;
 
 const TRUST: &[u8] = include_bytes!("../../../examples/trust.json");
-const CASES: &[u8] = include_bytes!("../../../examples/policy-tests.json");
+pub(super) const CASES: &[u8] = include_bytes!("../../../examples/policy-tests.json");
 
-fn example() -> TrustConfig {
+pub(super) fn example() -> TrustConfig {
     TrustConfig::parse(TRUST).expect("example trust file")
 }
 
-fn one_case(case: &str) -> String {
+pub(super) fn one_case(case: &str) -> String {
     format!(r#"{{"session":{{"vault":"agents"}},"cases":[{case}]}}"#)
 }
 
@@ -132,20 +132,92 @@ fn sent_before_spends_the_vaults_rate_rules() {
     );
 }
 
+fn many_services(count: usize) -> TrustConfig {
+    let services: Vec<_> = (0..count).map(|i| serde_json::json!({
+        "name":format!("s{i}"), "host":format!("h{i}"), "scheme":"https", "permission":"always",
+        "credential":{"header":"x","value_file":"t"}
+    })).collect();
+    let trust = serde_json::json!({"vaults":[{"name":"v","services":services}]});
+    TrustConfig::parse(trust.to_string().as_bytes()).expect("many services")
+}
+
+fn repeated_sessions(count: usize) -> String {
+    let call = r#"{"session":{"vault":"v"},"method":"GET","url":"http://h0/","expect":"allow"}"#;
+    format!(r#"{{"cases":[{}]}}"#, vec![call; count].join(","))
+}
+
 #[test]
-fn matcher_estimate_counts_patterns_by_service_and_canonical_path() {
-    let config = example();
-    let input = one_case(
-        r#"
-        {"method":"GET","url":"http://api.example.com:80/%61?q=ignored","expect":"deny"},
-        {"method":"POST","url":"http://api.example.com/abc","approved":true,"expect":"deny"},
-        {"method":"GET","url":"http://other.example.com/abc","expect":"deny"}
-    "#,
+fn repeated_session_is_expanded_and_checked_only_once() {
+    let config = many_services(900);
+    let input = repeated_sessions(4000);
+    let raw = parse_cases(input.as_bytes()).expect("suite");
+    let (sessions, cases) = preflight::prepare(&config, &raw).expect("plan");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].services.len(), 900);
+    assert!(cases.iter().all(|c| c.session == 0));
+    assert_eq!(
+        run_cases(&config, input.as_bytes()).expect("report").passed,
+        4000
     );
-    let cases = parse_cases(&config, input.as_bytes()).expect("cases");
-    // Two /v1/* tools, /admin/* and /v1/* rules. The last host has no service.
-    let weight = (5 + 5) + 2 * (8 + 5);
-    assert_eq!(matcher_steps(&config, &cases), weight * (3 + 2 * 5));
+}
+
+#[test]
+fn distinct_sessions_and_validation_work_are_bounded_before_expansion() {
+    let config = many_services(1800);
+    let err =
+        run_cases(&config, repeated_sessions(MAX_CASES).as_bytes()).expect_err("scaled suite");
+    assert!(err.contains("vault and host lookup"), "{err}");
+    let cases: Vec<_> = (0..201).map(|i| serde_json::json!({
+        "session":{"vault":"v","grants":[{"service":format!("s{i}"),"permission":"always"}]},
+        "method":"GET","url":"http://h0/","expect":"allow"
+    })).collect();
+    let run = |n: usize| {
+        let input = serde_json::json!({"cases":&cases[..n]});
+        run_cases(&config, input.to_string().as_bytes()).expect_err("too many sessions or checks")
+    };
+    assert!(run(201).contains("200 distinct sessions"));
+    assert!(run(200).contains("session validation"));
+}
+
+#[test]
+fn grant_scans_and_report_amplification_have_independent_limits() {
+    for (count, width, grants, n, expected) in [
+        (900, 4, true, 4000, "grant matching"),
+        (4000, 4, true, MAX_CASES, "grant matching"),
+        (900, 60, false, MAX_CASES, "pattern matching"),
+        (900, 60, false, 4000, "250000 matched tool names"),
+    ] {
+        let tools: Vec<_> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "name":format!("{i:0width$}"),"path":"*","permission":"always"
+                })
+            })
+            .collect();
+        let mut session = serde_json::json!({"vault":"v"});
+        if grants {
+            session["grants"] = tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "service":"s", "tool":tool["name"], "permission":"always"
+                    })
+                })
+                .collect();
+        }
+        let trust = serde_json::json!({"vaults":[{"name":"v","services":[{
+            "name":"s","host":"h","scheme":"https","permission":"always",
+            "credential":{"header":"x","value_file":"t"},"tools":tools
+        }]}]});
+        let config = TrustConfig::parse(trust.to_string().as_bytes()).expect("many tools");
+        let case = r#"{"method":"GET","url":"http://h/","expect":"allow"}"#;
+        let input = format!(
+            r#"{{"session":{session},"cases":[{}]}}"#,
+            vec![case; n].join(",")
+        );
+        let err = run_cases(&config, input.as_bytes()).expect_err("over budget");
+        assert!(err.contains(expected), "{err}");
+    }
 }
 
 #[test]
@@ -213,8 +285,9 @@ fn an_empty_vault_cannot_supply_a_session() {
 #[test]
 fn a_session_shape_error_identifies_the_case() {
     let config = example();
-    let mut cases = parse_cases(&config, CASES).expect("cases");
-    let session = Rc::make_mut(&mut cases[0].session);
+    let raw = parse_cases(CASES).expect("cases");
+    let (mut sessions, cases) = preflight::prepare(&config, &raw).expect("plan");
+    let session = &mut sessions[cases[0].session];
     session.started_by.clear();
     let err = validate_session(&config, session, "cases[0].session").expect_err("incomplete");
     assert!(
@@ -262,6 +335,12 @@ fn a_case_that_cannot_run_fails_the_file_with_its_location() {
         (
             format!(r#"{{"cases":[{{"session":{{"vault":"agents","services":[]}},{call}}}]}}"#),
             "cases[0].session.services: list at least one service",
+        ),
+        (
+            format!(
+                r#"{{"session":{{"vault":"agents","services":["example-api","example-api"]}},"cases":[{{{call}}}]}}"#
+            ),
+            "session.services: a service is listed twice",
         ),
         (
             format!(

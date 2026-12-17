@@ -327,8 +327,9 @@ fn excessive_matcher_work_is_refused_before_running_cases() {
     assert_eq!(ran.code, exit::INVALID);
     assert!(ran.stdout.is_empty());
     assert!(
-        ran.stderr
-            .contains("matcher steps, the limit is 500000000; split it into smaller files"),
+        ran.stderr.contains(
+            "work units, the limit is 50000000; largest term: pattern matching; split the file"
+        ),
         "{}",
         ran.stderr
     );
@@ -431,9 +432,18 @@ fn invalid_names_and_parser_errors_cannot_inject_terminal_commands_or_log_lines(
 #[test]
 fn display_controls_in_case_names_are_refused() {
     let dir = temp_dir("config-cli-escape");
-    for ch in [
-        '\x1b', '\n', '\u{9b}', '\u{2028}', '\u{202e}', '\u{2066}', '\u{200f}',
-    ] {
+    for ch in crate::util::DISPLAY_CONTROLS
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .map(|n| char::from_u32(n).expect("scalar"))
+    {
+        let text = format!("read{ch}FAKE pass");
+        let encoded = json_line(&text);
+        assert!(!encoded.trim_end().contains(ch));
+        assert_eq!(
+            serde_json::from_str::<String>(&encoded).expect("round trip"),
+            text
+        );
         let input = serde_json::json!({"session":{"vault":"agents"},"cases":[{
             "name":format!("read{ch}FAKE pass"),"method":"GET","url":"http://api.example.com/","expect":"allow"
         }]}).to_string();
@@ -444,6 +454,41 @@ fn display_controls_in_case_names_are_refused() {
             assert!(ran.stdout.is_empty());
             assert!(ran.stderr.contains("cases[0].name:") && !ran.stderr.contains("FAKE"));
         }
+        let bad =
+            serde_json::json!({"cases":[{"method":"GET","url":"/","expect":text}]}).to_string();
+        let bad_path = path_text(&write(&dir, "bad.json", &bad));
+        let ran = run(
+            test_cmd(&bad_path),
+            Some(&example("trust.json")),
+            Format::None,
+        );
+        assert_eq!(ran.code, exit::INVALID);
+        assert!(!ran.stderr.strip_suffix('\n').expect("line").contains(ch));
+    }
+}
+
+#[test]
+fn word_joiner_is_hidden_but_visible_unicode_is_preserved() {
+    let text = "café\u{2060}✓";
+    assert_eq!(clean_text(text, 64), "café ✓");
+    assert_eq!(json_line(&text), "\"café\\u2060✓\"\n");
+    let dir = temp_dir("config-cli-word-joiner");
+    for name in [text, "café ✓"] {
+        let input = serde_json::json!({"session":{"vault":"agents"},"cases":[{
+            "name":name,"method":"GET","url":"http://api.example.com/v1/items","expect":"allow"
+        }]})
+        .to_string();
+        let path = path_text(&write(&dir, "cases.json", &input));
+        for format in [Format::Table, Format::Tsv, Format::Json, Format::None] {
+            let ran = run(test_cmd(&path), Some(&example("trust.json")), format);
+            if name == text {
+                assert_eq!(ran.code, exit::INVALID);
+                assert!(ran.stdout.is_empty() && !ran.stderr.contains('\u{2060}'));
+            } else {
+                assert_eq!(ran.code, exit::OK);
+                assert!(format == Format::None || ran.stdout.contains(name));
+            }
+        }
     }
 }
 
@@ -452,15 +497,19 @@ fn report_json_escapes_display_controls_in_file_names_losslessly() {
     let dir = temp_dir("config-cli-json");
     let path = path_text(&write(
         &dir,
-        "\u{9b}\u{2028}\u{202e}\u{2066}\u{200f}.json",
+        "\u{9b}\u{2028}\u{202e}\u{2066}\u{200f}\u{e0001}.json",
         r#"{"vaults":[]}"#,
     ));
     let ran = run(Command::Check, Some(&path), Format::Json);
     assert_eq!(ran.code, exit::OK);
-    assert!(
-        !ran.stdout
-            .contains(['\u{9b}', '\u{2028}', '\u{202e}', '\u{2066}', '\u{200f}'])
-    );
+    assert!(!ran.stdout.contains([
+        '\u{9b}',
+        '\u{2028}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{200f}',
+        '\u{e0001}'
+    ]));
     let report: serde_json::Value = serde_json::from_str(&ran.stdout).expect("report");
     assert_eq!(report["config"], path);
 }

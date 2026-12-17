@@ -929,6 +929,50 @@ mod config_commands {
     }
 
     #[test]
+    fn excessive_grant_work_and_reports_exit_one_without_partial_output() {
+        use serde_json::json;
+        let dir = temp_dir("config-limits");
+        let trust = dir.join("trust.json");
+        let suite = dir.join("suite.json");
+        let tools: Vec<_> = (0..900)
+            .map(|i| json!({"name":format!("t{i}"),"path":"*","permission":"always"}))
+            .collect();
+        let config = json!({"vaults":[{"name":"v","services":[{
+            "name":"s","host":"example.com","scheme":"https","permission":"always",
+            "credential":{"header":"x","value_file":"t"},"tools":tools
+        }]}]});
+        std::fs::write(&trust, config.to_string()).expect("trust");
+        let grants: Vec<_> = tools
+            .iter()
+            .map(|t| json!({"service":"s","tool":t["name"],"permission":"always"}))
+            .collect();
+        let call = json!({"method":"GET","url":"http://example.com/","expect":"allow"});
+        for (grants, term) in [(grants, "grant matching"), (vec![], "matched tool names")] {
+            let cases =
+                json!({"session":{"vault":"v","grants":grants},"cases":vec![call.clone();4000]});
+            std::fs::write(&suite, cases.to_string()).expect("cases");
+            let out = boopie(
+                &[
+                    "config",
+                    "test",
+                    "--config",
+                    &trust.to_string_lossy(),
+                    &suite.to_string_lossy(),
+                ],
+                &[],
+            );
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err.lines().count(), 1);
+            assert!(
+                err.contains(term) && err.contains("split the file"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn check_and_test_the_examples_without_a_deployment() {
         let trust = example("trust.json");
         let cases = example("policy-tests.json");

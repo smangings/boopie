@@ -1291,7 +1291,7 @@ them:
 
 | Case field | |
 |---|---|
-| `name` | Optional. Defaults to `cases[N]`. No control characters, line separators or invisible direction and formatting marks |
+| `name` | Optional. Defaults to `cases[N]`. No Unicode controls, line or paragraph separators, format characters or default-ignorable code points |
 | `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`. Uppercase only, as on the proxy request line |
 | `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is accepted and, as in the proxy, not matched |
 | `expect` | `allow`, `approval`, `deny`, or `rate_limited`, the outcomes of `boopie check` |
@@ -1304,30 +1304,40 @@ them:
 A `session` has a `vault`, an optional `services` list (by default every
 service in the vault), and optional `grants`, each a `service`, an optional
 `tool`, and a `permission`. The session must include at least one service.
-If you list `services`, include every service you grant; unlike the admin
-page, the test does not add it for you. The session is open and has no token.
-A case without a `session` uses the one at the top of the file.
+If you list `services`, list each service only once and include every service
+you grant; unlike the admin page, the test does not add it for you. The
+session is open and has no token. A case without a `session` uses the one
+at the top of the file.
 Each case starts from fresh rate counters, so cases do not
 depend on their order. Every case is decided at the same moment, the start
 of a day, so a `rate_limited` result has the whole window as its
 `retry_after` and the output is the same on every run.
 
-The cases file is at most 1 MiB, holds 1 to 10000 cases, and has no unknown
-fields. A case that cannot be run stops the whole file, before any case is
-decided, with its place in the file: an unknown vault, service, or tool, a
-grant for a service the session does not list, two grants for the same
-service and tool, or a method or URL the proxy would refuse
-(`cases[3].url: path is not accepted`). Exit code 1 means the trust file or
+Unknown fields are rejected. Before deciding any case, `test` checks the
+whole file for unknown vaults, services and tools, grants outside the
+session, duplicate grants, and methods or URLs the proxy would refuse.
+It reports the location of an invalid case (for example,
+`cases[3].url: path is not accepted`). Exit code 1 means the trust file or
 the cases file cannot be read or is not valid. A case that runs and gets
 another outcome, reason, or rule fails with exit code 4.
 
-Before deciding any case, `test` rejects a suite estimated to exceed
-500,000,000 matcher steps (exit 1). For each case, multiply the normalized
-path length in bytes plus one by the total pattern bytes for its service.
-Count tool patterns once and rule patterns twice (rate seeding and policy),
-regardless of method. Double the estimate for `approved: true`. If the sum
-is too large, split the cases into smaller files. This limits path matching,
-not total CPU or memory use. Run untrusted suites in a resource-limited CI job.
+**Suite limits** apply even with `-o none`:
+
+- 1 MiB, 1–10,000 cases and at most 200 distinct sessions, including the
+  top-level session. Identical session definitions count once. Keep service
+  and grant lists in the same order to reuse a definition.
+- 50,000,000 estimated work units. Before expanding sessions or deciding
+  calls, `test` accounts for session validation, vault and service lookups,
+  session membership, method and path matching, grant scans and reporting.
+  The estimate includes all patterns on the target service even if a rule
+  would stop the call early. The error identifies the largest cost.
+- 250,000 matched tool names across all results, counting each occurrence.
+  This is checked as cases run, before any output is written.
+
+Exceeding a limit exits 1 with no partial report. Split the cases into
+smaller files, reuse sessions, or narrow their service and grant lists.
+`--require-coverage` checks each file separately. Run untrusted inputs in a
+resource-limited CI job.
 
 `test` lists uncovered services (`vault/service`), tools (`vault/service/tool/name`)
 and rules (`vault/service/service-rule/name`). A service counts only if the

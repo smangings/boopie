@@ -839,7 +839,9 @@ pub(crate) fn json_line<T: Serialize>(value: &T) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if escape(c) {
-            out.push_str(&format!("\\u{:04x}", c as u32));
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
         } else {
             out.push(c);
         }

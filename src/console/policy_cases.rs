@@ -8,24 +8,25 @@
 //! socket, or holds a session token: a case's session is made up for the
 //! case, and has none.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+mod preflight;
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::config::{Permission, Source, TrustConfig};
+use super::config::{Permission, Source, TrustConfig, Vault};
 use super::policy::{self, Query};
 use super::sessions::{Grant, Session, check_session_shape};
 use super::{agent_routes, proxy};
 use crate::agent_api::{CheckReport, Outcome};
 use crate::secrets::valid_name;
-use crate::util::{clean_text, is_display_control};
+use crate::util::is_display_control;
 
 /// Largest cases file read.
 pub const MAX_CASES_FILE: usize = 1024 * 1024;
 const MAX_CASES: usize = 10_000;
 const MAX_SENT_BEFORE: u64 = 1_000_000;
-const MAX_MATCHER_STEPS: u64 = 500_000_000;
+const MAX_TOOL_NAMES: usize = 250_000;
 /// Every case is decided at this moment, 2026-01-01T00:00:00Z. It starts a
 /// minute, an hour and a day, so each rate window is whole and the output
 /// does not change from run to run.
@@ -200,7 +201,7 @@ struct RawFile {
     cases: Vec<RawCase>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 struct RawSession {
     vault: String,
@@ -210,7 +211,7 @@ struct RawSession {
     grants: Vec<RawGrant>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 struct RawGrant {
     service: String,
@@ -240,34 +241,31 @@ struct RawCase {
 }
 
 /// One case, checked and ready to decide.
-struct Case {
-    name: String,
-    session: Rc<Session>,
-    approved: bool,
-    method: String,
-    url: String,
+struct Case<'a> {
+    raw: &'a RawCase,
+    session: usize,
     host: String,
     path: String,
-    sent_before: u64,
-    want: Want,
 }
 
 /// Check every case in `bytes` against `config`, then decide each one. A
 /// case that cannot be run (an unknown vault, a URL the proxy would refuse)
 /// fails the whole file with its location, before any case is decided.
 pub fn run_cases(config: &TrustConfig, bytes: &[u8]) -> Result<CasesReport, String> {
-    let cases = parse_cases(config, bytes)?;
-    let steps = matcher_steps(config, &cases);
-    if steps > MAX_MATCHER_STEPS {
-        return Err(format!(
-            "cases file: needs about {steps} matcher steps, the limit is {MAX_MATCHER_STEPS}; split it into smaller files"
-        ));
+    let raw = parse_cases(bytes)?;
+    let (sessions, cases) = preflight::prepare(config, &raw)?;
+    let mut results = Vec::with_capacity(cases.len());
+    let mut tool_names = 0usize;
+    for (index, case) in cases.into_iter().enumerate() {
+        let result = decide_case(config, &sessions[case.session], index, case);
+        tool_names = tool_names.saturating_add(result.got.tools.len());
+        if tool_names > MAX_TOOL_NAMES {
+            return Err(format!(
+                "cases file: report exceeds {MAX_TOOL_NAMES} matched tool names; split the file"
+            ));
+        }
+        results.push(result);
     }
-    let results: Vec<CaseResult> = cases
-        .into_iter()
-        .enumerate()
-        .map(|(index, case)| decide_case(config, index, case))
-        .collect();
     let passed = results.iter().filter(|r| r.pass).count();
     Ok(CasesReport {
         total: results.len(),
@@ -278,33 +276,7 @@ pub fn run_cases(config: &TrustConfig, bytes: &[u8]) -> Result<CasesReport, Stri
     })
 }
 
-/// Bound the full suite before matching anything. The glob matcher visits
-/// one row of path.len() + 1 cells per pattern byte. Charge every pattern
-/// regardless of method or early refusal, two rule passes (seeding and
-/// decision), and a second pass for approved cases. Both inputs are bounded.
-fn matcher_steps(config: &TrustConfig, cases: &[Case]) -> u64 {
-    let mut weights = HashMap::new();
-    for vault in &config.vaults {
-        for service in &vault.services {
-            let tools: u64 = service.tools.iter().map(|t| t.path.len() as u64).sum();
-            let rules: u64 = service.rules.iter().map(|r| r.path.len() as u64).sum();
-            weights.insert(
-                (vault.name.as_str(), service.host.as_str()),
-                tools + 2 * rules,
-            );
-        }
-    }
-    cases
-        .iter()
-        .map(|case| {
-            let key = (case.session.vault.as_str(), case.host.as_str());
-            let weight = weights.get(&key).copied().unwrap_or(0);
-            (case.path.len() as u64 + 1) * weight * if case.approved { 2 } else { 1 }
-        })
-        .sum()
-}
-
-fn parse_cases(config: &TrustConfig, bytes: &[u8]) -> Result<Vec<Case>, String> {
+fn parse_cases(bytes: &[u8]) -> Result<RawFile, String> {
     if bytes.len() > MAX_CASES_FILE {
         return Err("cases file is larger than 1 MiB".into());
     }
@@ -315,132 +287,65 @@ fn parse_cases(config: &TrustConfig, bytes: &[u8]) -> Result<Vec<Case>, String> 
     if raw.cases.len() > MAX_CASES {
         return Err(format!("cases: at most {MAX_CASES} cases"));
     }
-    let shared = match &raw.session {
-        Some(session) => Some(build_session(config, session, "session")?),
-        None => None,
-    };
-    let mut cases = Vec::with_capacity(raw.cases.len());
-    for (i, case) in raw.cases.into_iter().enumerate() {
-        let label = format!("cases[{i}]");
-        let session = match (&case.session, &shared) {
-            (Some(own), _) => build_session(config, own, &format!("{label}.session"))?,
-            (None, Some(shared)) => shared.clone(),
-            (None, None) => {
-                return Err(format!(
-                    "{label}.session: required, here or at the top of the file"
-                ));
-            }
-        };
-        if case
-            .name
-            .as_deref()
-            .is_some_and(|s| s.chars().any(is_display_control))
-        {
-            return Err(format!("{label}.name: display controls are not accepted"));
-        }
-        if case.reason.as_deref().is_some_and(|s| {
-            !(1..=64).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        }) {
-            return Err(format!("{label}.reason: must be 1-64 of a-z or _"));
-        }
-        if case.rule.as_deref().is_some_and(|s| !valid_name(s)) {
-            return Err(format!("{label}.rule: must be a valid rule name"));
-        }
-        let method = case.method;
-        if !proxy::proxy_method(&method) {
-            return Err(format!(
-                "{label}.method: must be one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, in upper case as the proxy reads it"
-            ));
-        }
-        let (host, path) =
-            proxy::call_target(&case.url).map_err(|e| format!("{label}.url: {e}"))?;
-        if case.sent_before > MAX_SENT_BEFORE {
-            return Err(format!(
-                "{label}.sent_before: must be at most {MAX_SENT_BEFORE}"
-            ));
-        }
-        cases.push(Case {
-            name: case.name.unwrap_or(label),
-            session,
-            approved: case.approved,
-            method,
-            url: case.url,
-            host,
-            path,
-            sent_before: case.sent_before,
-            want: Want {
-                outcome: case.expect,
-                reason: case.reason,
-                rule: case.rule,
-            },
-        });
+    Ok(raw)
+}
+
+fn check_case<'a>(case: &'a RawCase, label: &str, session: usize) -> Result<Case<'a>, String> {
+    if case
+        .name
+        .as_deref()
+        .is_some_and(|s| s.chars().any(is_display_control))
+    {
+        return Err(format!("{label}.name: display controls are not accepted"));
     }
-    Ok(cases)
+    if case.reason.as_deref().is_some_and(|s| {
+        !(1..=64).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    }) {
+        return Err(format!("{label}.reason: must be 1-64 of a-z or _"));
+    }
+    if case.rule.as_deref().is_some_and(|s| !valid_name(s)) {
+        return Err(format!("{label}.rule: must be a valid rule name"));
+    }
+    if !proxy::proxy_method(&case.method) {
+        return Err(format!(
+            "{label}.method: must be one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, in upper case as the proxy reads it"
+        ));
+    }
+    let (host, path) = proxy::call_target(&case.url).map_err(|e| format!("{label}.url: {e}"))?;
+    if case.sent_before > MAX_SENT_BEFORE {
+        return Err(format!(
+            "{label}.sent_before: must be at most {MAX_SENT_BEFORE}"
+        ));
+    }
+    Ok(Case {
+        raw: case,
+        session,
+        host,
+        path,
+    })
 }
 
 /// A session as the admin page would make it, open at [`NOW`], with no
 /// token. Leaving out `services` lists every service in the vault.
 fn build_session(
     config: &TrustConfig,
+    vault: &Vault,
     raw: &RawSession,
     label: &str,
-) -> Result<Rc<Session>, String> {
-    let Some(vault) = config.vault(&raw.vault) else {
-        return Err(format!(
-            "{label}.vault: the trust config has no vault named {:?}",
-            clean_text(&raw.vault, 64)
-        ));
-    };
-    let services: Vec<String> = match &raw.services {
-        Some(list) => {
-            let mut names = Vec::new();
-            for name in list {
-                if config.service(&vault.name, name).is_none() {
-                    return Err(format!(
-                        "{label}.services: vault {} has no service named {:?}",
-                        vault.name,
-                        clean_text(name, 64)
-                    ));
-                }
-                if !names.contains(name) {
-                    names.push(name.clone());
-                }
-            }
-            names
-        }
-        None => vault.services.iter().map(|s| s.name.clone()).collect(),
-    };
-    let mut seen = HashSet::new();
-    let mut grants = Vec::with_capacity(raw.grants.len());
-    for (j, grant) in raw.grants.iter().enumerate() {
-        let glabel = format!("{label}.grants[{j}]");
-        if !services.contains(&grant.service) {
-            return Err(format!(
-                "{glabel}.service: {:?} is not one of this session's services",
-                clean_text(&grant.service, 64)
-            ));
-        }
-        if let Some(tool) = &grant.tool {
-            let service = config.service(&vault.name, &grant.service);
-            if !service.is_some_and(|s| s.tools.iter().any(|t| t.name == *tool)) {
-                return Err(format!(
-                    "{glabel}.tool: service {} has no tool named {:?}",
-                    grant.service,
-                    clean_text(tool, 64)
-                ));
-            }
-        }
-        if !seen.insert((grant.service.clone(), grant.tool.clone())) {
-            return Err(format!(
-                "{glabel}: a second grant for the same service and tool"
-            ));
-        }
-        grants.push(Grant {
+) -> Result<Session, String> {
+    let services = raw
+        .services
+        .clone()
+        .unwrap_or_else(|| vault.services.iter().map(|s| s.name.clone()).collect());
+    let grants = raw
+        .grants
+        .iter()
+        .map(|grant| Grant {
             service: grant.service.clone(),
             tool: grant.tool.clone(),
             permission: grant.permission,
-        });
-    }
+        })
+        .collect();
     let session = Session {
         id: "0".repeat(32),
         token_hash: "0".repeat(64),
@@ -455,7 +360,7 @@ fn build_session(
         created_unix: NOW,
     };
     validate_session(config, &session, label)?;
-    Ok(Rc::new(session))
+    Ok(session)
 }
 
 /// Stored sessions may be empty, but a new session cannot be created empty.
@@ -468,32 +373,35 @@ fn validate_session(config: &TrustConfig, session: &Session, label: &str) -> Res
     check_session_shape(session, config).map_err(|e| format!("{label}: {e}"))
 }
 
-fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
+fn decide_case(
+    config: &TrustConfig,
+    session: &Session,
+    index: usize,
+    case: Case<'_>,
+) -> CaseResult {
     let Case {
-        name,
-        session,
-        method,
-        url,
-        host,
-        path,
-        sent_before,
-        approved,
-        want,
+        raw, host, path, ..
     } = case;
-    let rates = policy::seed_rates(config, &session, &method, &host, &path, NOW, sent_before);
+    let method = raw.method.as_str();
+    let want = Want {
+        outcome: raw.expect,
+        reason: raw.reason.clone(),
+        rule: raw.rule.clone(),
+    };
+    let rates = policy::seed_rates(config, session, method, &host, &path, NOW, raw.sent_before);
     let (verdict, why) = policy::decide(
         config,
-        &session,
+        session,
         Query {
-            method: &method,
+            method,
             host: &host,
             path: &path,
             now: NOW,
-            approved,
+            approved: raw.approved,
         },
         &rates,
     );
-    let got = agent_routes::check_report(verdict, why, &method, &host, &path);
+    let got = agent_routes::check_report(verdict, why, method, &host, &path);
     let mut failures = Vec::new();
     if got.outcome != want.outcome {
         failures.push(format!(
@@ -517,11 +425,14 @@ fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
     }
     CaseResult {
         index,
-        name,
+        name: raw
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("cases[{index}]")),
         vault: session.vault.clone(),
-        url,
-        sent_before,
-        approved,
+        url: raw.url.clone(),
+        sent_before: raw.sent_before,
+        approved: raw.approved,
         pass: failures.is_empty(),
         want,
         got,
