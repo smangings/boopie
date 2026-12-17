@@ -5,11 +5,9 @@
 //! 2. The data is a public-key login for that key. git signatures go
 //!    through `boopie -Y sign`, not the agent.
 //! 3. The agent connection is bound to a host (`session-bind@openssh.com`):
-//!    the last binding is not a forwarding hop, it is for the same SSH
-//!    session as the login, the host key is ed25519, and the host's
-//!    signature over the session verifies.
-//! 4. That host key is one of the key's `hosts`, and the login user is one
-//!    the entry allows.
+//!    every signature verifies, and only the final binding is a login,
+//!    for the same SSH session as the request.
+//! 4. The key allows every forwarding host and the final host and user.
 //! 5. The entry's permission: never refuses, approval holds, always signs.
 //!
 //! A git signature:
@@ -44,7 +42,7 @@ pub(crate) enum SshRequest {
     Login {
         key_blob: Vec<u8>,
         data: Vec<u8>,
-        bind: Option<Bind>,
+        binds: Vec<Bind>,
     },
     Git {
         key_blob: Vec<u8>,
@@ -57,20 +55,23 @@ pub(crate) enum SshRequest {
 impl SshRequest {
     pub(crate) fn login_from_json(body: &[u8]) -> Result<Self, &'static str> {
         let request: SshSignRequest = serde_json::from_slice(body)
-            .map_err(|_| "send {\"public_key\": ..., \"data\": ..., \"bind\": ...}")?;
-        let bind = match request.bind {
-            Some(bind) => Some(Bind {
+            .map_err(|_| "send {\"public_key\": ..., \"data\": ..., \"binds\": [...]}")?;
+        if request.binds.len() > ssh::MAX_BINDS {
+            return Err("too many host bindings");
+        }
+        let mut binds = Vec::with_capacity(request.binds.len());
+        for bind in request.binds {
+            binds.push(Bind {
                 host_key: b64(&bind.host_key, 4096)?,
                 session_id: b64(&bind.session_id, 64)?,
                 signature: b64(&bind.signature, 4096)?,
                 forwarding: bind.forwarding,
-            }),
-            None => None,
-        };
+            });
+        }
         Ok(Self::Login {
             key_blob: b64(&request.public_key, 1024)?,
             data: b64(&request.data, 16 * 1024)?,
-            bind,
+            binds,
         })
     }
 
@@ -141,7 +142,6 @@ pub(crate) struct Allowed {
 /// One signature to make, once the policy (and a person) allowed it.
 pub(crate) struct SignJob {
     pub session_id: String,
-    pub request: SshRequest,
     pub allowed: Allowed,
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn decide(
             )
         })?;
     match request {
-        SshRequest::Login { data, bind, .. } => decide_login(key, data, bind.as_ref()),
+        SshRequest::Login { data, binds, .. } => decide_login(key, data, binds),
         SshRequest::Git {
             namespace,
             repo,
@@ -184,7 +184,7 @@ pub(crate) fn decide(
     }
 }
 
-fn decide_login(key: &SshKey, data: &[u8], bind: Option<&Bind>) -> Result<Allowed, Refusal> {
+fn decide_login(key: &SshKey, data: &[u8], binds: &[Bind]) -> Result<Allowed, Refusal> {
     if ssh::is_sshsig(data) {
         return Err(refuse(
             "use_git_sign",
@@ -195,33 +195,66 @@ fn decide_login(key: &SshKey, data: &[u8], bind: Option<&Bind>) -> Result<Allowe
     if login.key_blob != key.public.blob() {
         return Err(bad("the login names another key than public_key"));
     }
-    let bind = bind.ok_or_else(|| {
+    let (bind, hops) = binds.split_last().ok_or_else(|| {
         refuse(
             "no_host_binding",
             "the SSH client did not bind the agent to a host (session-bind@openssh.com, \
 OpenSSH 8.9 or later)",
         )
     })?;
+    if binds.len() > ssh::MAX_BINDS || hops.iter().any(|hop| !hop.forwarding) {
+        return Err(bad("invalid host binding chain"));
+    }
+    for (i, item) in binds.iter().enumerate() {
+        if item.session_id.is_empty()
+            || item.session_id.len() > 64
+            || binds[..i]
+                .iter()
+                .any(|prev| prev.session_id == item.session_id)
+        {
+            return Err(bad("invalid or repeated host binding session ID"));
+        }
+    }
     if bind.forwarding {
         return Err(refuse(
             "forwarding_hop",
             "the last host binding is an agent-forwarding hop, not a login",
         ));
     }
+    let verify = |item: &Bind| {
+        item.verified_host()
+            .map_err(|e| refuse("host_unverified", e))
+    };
+    let hop_keys = hops.iter().map(verify).collect::<Result<Vec<_>, _>>()?;
+    let host = verify(bind)?;
     if bind.session_id != login.session_id {
         return Err(refuse(
             "session_mismatch",
             "the login is for another SSH session than the host binding",
         ));
     }
-    let host = bind
-        .verified_host()
-        .map_err(|e| refuse("host_unverified", e))?;
     if login.host_key.as_ref().is_some_and(|k| *k != bind.host_key) {
         return Err(refuse(
             "session_mismatch",
             "the login names another host key than the host binding",
         ));
+    }
+    let mut via = Vec::with_capacity(hop_keys.len());
+    for hop in hop_keys {
+        let entry = key
+            .host(&hop)
+            .filter(|h| h.permission != Permission::Never)
+            .ok_or_else(|| {
+                refuse(
+                    "hop_not_allowed",
+                    format!(
+                        "key {} does not allow forwarding via host key {}",
+                        key.name,
+                        hop.fingerprint()
+                    ),
+                )
+            })?;
+        via.push(entry.name.clone());
     }
     let entry = key.host(&host).ok_or_else(|| {
         refuse(
@@ -257,6 +290,7 @@ OpenSSH 8.9 or later)",
                 host: entry.name.clone(),
                 host_fingerprint: host.fingerprint(),
                 user: login.user,
+                via,
             },
         },
         permission: entry.permission,
@@ -365,10 +399,8 @@ impl Console {
     /// Run the policy for one request and queue an approval when it needs
     /// one. Nothing is read or signed yet.
     pub(crate) fn start_ssh(&self, token: &str, route: &str, request: SshRequest) -> SshStart {
-        let now = unix_now();
-        let inner = lock(&self.inner);
-        let Some(session) = inner.sessions.find_token(token).cloned() else {
-            drop(inner);
+        let session = lock(&self.inner).sessions.find_token(token).cloned();
+        let Some(session) = session else {
             self.audit_deny(
                 "anon\tsession refused",
                 json!({"route": route, "message": "session refused"}),
@@ -380,17 +412,19 @@ impl Console {
                 decision: Decision::Unauthenticated,
             });
         };
-        let allowed = match decide(&self.config, &session, now, &request) {
+        // Verify the chain outside the console lock, then check the mutable
+        // session state again before queuing an approval or fetching a key.
+        let allowed = match decide(&self.config, &session, unix_now(), &request) {
             Ok(allowed) => allowed,
-            Err(refusal) => {
-                drop(inner);
-                return SshStart::Stop(self.ssh_refused(&session.id, route, refusal));
-            }
+            Err(refusal) => return SshStart::Stop(self.ssh_refused(&session.id, route, refusal)),
         };
         let job = SignJob {
             session_id: session.id.clone(),
-            request,
             allowed,
+        };
+        let inner = match self.recheck_ssh(&job, route) {
+            Ok(inner) => inner,
+            Err(stop) => return SshStart::Stop(stop),
         };
         if job.allowed.permission == Permission::Always {
             return SshStart::Sign(job);
@@ -402,28 +436,43 @@ impl Console {
         }
     }
 
-    /// A person approved. The policy runs again: the session may have
-    /// ended, or the key may have left it, while the request waited.
-    pub(crate) fn release_ssh(&self, job: SignJob, route: &str) -> Result<SignJob, Stop> {
-        let now = unix_now();
-        let session = lock(&self.inner).sessions.get(&job.session_id).cloned();
-        let Some(session) = session else {
-            return Err(Stop {
-                status: 403,
-                message: "session ended".into(),
-                retry_after: None,
-                decision: Decision::Denied,
-            });
+    /// The vault and policy are immutable. Recheck what can change and keep
+    /// the lock through signing so revocation cannot race the signature.
+    fn recheck_ssh(
+        &self,
+        job: &SignJob,
+        route: &str,
+    ) -> Result<std::sync::MutexGuard<'_, super::Inner>, Stop> {
+        let inner = lock(&self.inner);
+        let key = &job.allowed.key;
+        let refusal = match inner.sessions.get(&job.session_id) {
+            Some(session) if session.is_open(unix_now()) => {
+                if session.ssh_keys.contains(&key.name) {
+                    return Ok(inner);
+                }
+                refuse(
+                    "key_not_in_session",
+                    format!("no SSH key in this session is {}", key.public.fingerprint()),
+                )
+            }
+            _ => refuse("session_ended", "the session is not open"),
         };
-        match decide(&self.config, &session, now, &job.request) {
-            Ok(allowed) => Ok(SignJob { allowed, ..job }),
-            Err(refusal) => Err(self.ssh_refused(&session.id, route, refusal)),
-        }
+        drop(inner);
+        Err(self.ssh_refused(&job.session_id, route, refusal))
     }
 
     /// Read the private key and sign. The reply is the signature blob for a
     /// login, or the armored SSHSIG for git.
-    pub(crate) async fn ssh_signature(&self, job: &SignJob, approved: bool) -> Result<Value, Stop> {
+    pub(crate) async fn ssh_signature(
+        &self,
+        job: &SignJob,
+        approved: bool,
+        route: &str,
+    ) -> Result<Value, Stop> {
+        if approved {
+            // Don't fetch the key if access changed during approval.
+            drop(self.recheck_ssh(job, route)?);
+        }
         let key = &job.allowed.key;
         let mut fields = serde_json::Map::new();
         fields.insert("session".into(), json!(job.session_id));
@@ -442,7 +491,10 @@ impl Console {
                 });
             }
         };
-        let signature = private.sign(&job.allowed.to_sign);
+        let signature = {
+            let _guard = self.recheck_ssh(job, route)?;
+            private.sign(&job.allowed.to_sign)
+        };
         drop(private);
         if approved {
             fields.insert("approved".into(), json!(true));
@@ -483,7 +535,7 @@ impl Console {
     fn ssh_refused(&self, session_id: &str, route: &str, refusal: Refusal) -> Stop {
         self.audit_deny_as(
             "ssh_deny",
-            &format!("{session_id}\t{}", refusal.reason),
+            &format!("{session_id}\t{}\t{}", refusal.reason, refusal.message),
             json!({
                 "session": session_id,
                 "route": route,
@@ -512,9 +564,12 @@ fn push_text(ask: &SshAsk) -> String {
             host,
             host_fingerprint,
             user,
+            ..
         } => format!(
-            "to sign in to {host} ({host_fingerprint}) as {user} with SSH key {} ({})",
-            ask.key, ask.key_fingerprint
+            "to sign in to {host} ({host_fingerprint}){} as {user} with SSH key {} ({})",
+            ask.target.via_suffix(),
+            ask.key,
+            ask.key_fingerprint
         ),
         SshTarget::Git {
             repo,
@@ -610,7 +665,7 @@ mod tests {
         SshRequest::Login {
             key_blob: seed(1).public().blob(),
             data: userauth(b"sid-1", user, &seed(1).public(), None),
-            bind,
+            binds: bind.into_iter().collect(),
         }
     }
 
@@ -636,6 +691,7 @@ mod tests {
                 host: "build".into(),
                 host_fingerprint: seed(2).public().fingerprint(),
                 user: "deploy".into(),
+                via: Vec::new(),
             }
         );
         let hostbound = SshRequest::Login {
@@ -646,7 +702,7 @@ mod tests {
                 &seed(1).public(),
                 Some(&seed(2).public().blob()),
             ),
-            bind: Some(bind(2, b"sid-1", false)),
+            binds: vec![bind(2, b"sid-1", false)],
         };
         assert!(decide(&cfg, &session(&["deploy"]), 1_500, &hostbound).is_ok());
     }
@@ -723,7 +779,7 @@ mod tests {
                 &seed(1).public(),
                 Some(&seed(4).public().blob()),
             ),
-            bind: ok_bind(),
+            binds: vec![bind(2, b"sid-1", false)],
         };
         assert_eq!(
             reason(decide(&cfg, &open, 1_500, &wrong_host)),
@@ -732,13 +788,13 @@ mod tests {
         let sshsig = SshRequest::Login {
             key_blob: seed(1).public().blob(),
             data: ssh::sshsig_signed_data("git", b"x"),
-            bind: ok_bind(),
+            binds: vec![bind(2, b"sid-1", false)],
         };
         assert_eq!(reason(decide(&cfg, &open, 1_500, &sshsig)), "use_git_sign");
         let other_key = SshRequest::Login {
             key_blob: seed(1).public().blob(),
             data: userauth(b"sid-1", "deploy", &seed(3).public(), None),
-            bind: ok_bind(),
+            binds: vec![bind(2, b"sid-1", false)],
         };
         let refusal = decide(&cfg, &open, 1_500, &other_key).expect_err("refused");
         assert_eq!(refusal.status, 400);
@@ -825,7 +881,7 @@ mod tests {
         let body = serde_json::to_vec(&SshSignRequest {
             public_key: STANDARD.encode(seed(1).public().blob()),
             data: STANDARD.encode(b"x"),
-            bind: None,
+            binds: Vec::new(),
         })
         .expect("encode");
         assert!(SshRequest::login_from_json(&body).is_ok());

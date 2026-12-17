@@ -33,6 +33,8 @@ const OTHER_HOST: u8 = 13;
 const STORE_KEY: u8 = 14;
 /// In the vault but not in the session.
 const UNPICKED: u8 = 15;
+const HOP: u8 = 16;
+const BLOCKED_HOP: u8 = 17;
 
 struct Fixture {
     console: Arc<Console>,
@@ -45,7 +47,16 @@ struct Fixture {
     store_text: Zeroizing<String>,
 }
 
-struct Store(String);
+#[derive(Default)]
+struct FetchGate {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+struct Store {
+    text: Zeroizing<String>,
+    gate: Option<Arc<FetchGate>>,
+}
 
 impl SecretSource for Store {
     fn fetch<'a>(
@@ -56,7 +67,11 @@ impl SecretSource for Store {
     > {
         Box::pin(async move {
             if name == "store_key" {
-                Ok(Zeroizing::new(self.0.clone()))
+                if let Some(gate) = &self.gate {
+                    gate.started.notify_one();
+                    gate.resume.notified().await;
+                }
+                Ok(self.text.clone())
             } else {
                 Err(format!("{name} is not in the store"))
             }
@@ -65,6 +80,15 @@ impl SecretSource for Store {
 }
 
 async fn fixture(permission: &str, wait: Duration, store_seed: u8) -> Fixture {
+    fixture_with_gate(permission, wait, store_seed, None).await
+}
+
+async fn fixture_with_gate(
+    permission: &str,
+    wait: Duration,
+    store_seed: u8,
+    gate: Option<Arc<FetchGate>>,
+) -> Fixture {
     let state = temp_dir("boopie-ssh-state");
     let creds = temp_dir("boopie-ssh-creds");
     let key_text = seed(USER).to_openssh("deploy@example.com");
@@ -77,7 +101,9 @@ async fn fixture(permission: &str, wait: Duration, store_seed: u8) -> Fixture {
     let json = format!(
         r#"{{"vaults":[{{"name":"lab","ssh_keys":[
             {{"name":"deploy","value_file":"deploy.key","public_key":"{user}",
-              "hosts":[{{"name":"build","host_key":"{host}","users":["deploy"],"permission":"{permission}"}}],
+              "hosts":[{{"name":"build","host_key":"{host}","users":["deploy"],"permission":"{permission}"}},
+                       {{"name":"jump","host_key":"{hop}","users":["other"],"permission":"always"}},
+                       {{"name":"blocked","host_key":"{blocked}","permission":"never"}}],
               "repos":[{{"repo":"example.com/team/*","permission":"{permission}"}}]}},
             {{"name":"stored","secret":"store_key","public_key":"{stored}",
               "repos":[{{"repo":"*","permission":"always"}}]}},
@@ -86,6 +112,8 @@ async fn fixture(permission: &str, wait: Duration, store_seed: u8) -> Fixture {
         ]}}]}}"#,
         user = seed(USER).public().line(""),
         host = seed(HOST).public().line(""),
+        hop = seed(HOP).public().line(""),
+        blocked = seed(BLOCKED_HOP).public().line(""),
         stored = seed(STORE_KEY).public().line(""),
         unpicked = seed(UNPICKED).public().line(""),
     );
@@ -94,7 +122,10 @@ async fn fixture(permission: &str, wait: Duration, store_seed: u8) -> Fixture {
     let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
     opts.approval_wait = wait;
     opts.notifier = Some(Arc::clone(&push) as Arc<dyn Notifier>);
-    opts.secret_store = Some(Arc::new(Store(store_text.to_string())));
+    opts.secret_store = Some(Arc::new(Store {
+        text: store_text.clone(),
+        gate,
+    }));
     let console = Console::open(config, &state, &creds, opts).expect("console");
     let picked = Picked {
         services: Vec::new(),
@@ -176,21 +207,25 @@ fn userauth(sid: &[u8], user: &str, key: &PublicKey) -> Vec<u8> {
     w.into_bytes()
 }
 
+fn binding(host: u8, sid: &[u8], forwarding: bool) -> serde_json::Value {
+    let key = seed(host);
+    json!({
+        "host_key": STANDARD.encode(key.public().blob()),
+        "session_id": STANDARD.encode(sid),
+        "signature": STANDARD.encode(key.sign(sid)),
+        "forwarding": forwarding,
+    })
+}
+
 /// A login body for `user` on the host with key `host`, bound the way
 /// OpenSSH binds it: the host signs the session id.
 fn login_body(user: &str, host: u8) -> (String, Vec<u8>) {
     let sid = format!("session-{host}-{user}").into_bytes();
     let data = userauth(&sid, user, &seed(USER).public());
-    let host_key = seed(host);
     let body = json!({
         "public_key": STANDARD.encode(seed(USER).public().blob()),
         "data": STANDARD.encode(&data),
-        "bind": {
-            "host_key": STANDARD.encode(host_key.public().blob()),
-            "session_id": STANDARD.encode(&sid),
-            "signature": STANDARD.encode(host_key.sign(&sid)),
-            "forwarding": false,
-        },
+        "binds": [binding(host, &sid, false)],
     });
     (body.to_string(), data)
 }
@@ -247,7 +282,11 @@ fn audit_text(fix: &Fixture) -> String {
 
 /// Every form the private keys and the token could leak in.
 fn secrets(fix: &Fixture) -> Vec<String> {
-    let mut out = vec![fix.token.clone(), fix.key_text.to_string()];
+    let mut out = vec![
+        fix.token.clone(),
+        STANDARD.encode(&fix.token),
+        fix.key_text.to_string(),
+    ];
     for text in [&fix.key_text, &fix.store_text] {
         out.extend(
             text.lines()
@@ -255,7 +294,7 @@ fn secrets(fix: &Fixture) -> Vec<String> {
                 .map(str::to_string),
         );
     }
-    for n in [USER, STORE_KEY] {
+    for n in [USER, STORE_KEY, HOP, BLOCKED_HOP] {
         out.push(STANDARD.encode([n; 32]));
         out.push(format!("{n:02x}").repeat(32));
     }
@@ -462,18 +501,103 @@ async fn refusals_say_why_and_sign_nothing() {
 }
 
 #[tokio::test]
-async fn a_login_that_needs_approval_names_the_host_key_and_user() {
+async fn invalid_or_disallowed_hops_never_sign() {
+    let fix = fixture("always", Duration::from_secs(3), STORE_KEY).await;
+    let mut body: serde_json::Value =
+        serde_json::from_str(&login_body("deploy", HOST).0).expect("login");
+    let last = body["binds"][0].clone();
+    let hop = binding(HOP, b"hop", true);
+    let mut forged = hop.clone();
+    forged["signature"] = last["signature"].clone();
+    let mut extra = hop.clone();
+    extra["extra"] = json!(true);
+    let mut long: Vec<_> = (0..ssh::MAX_BINDS)
+        .map(|i| binding(HOP, &i.to_be_bytes(), true))
+        .collect();
+    long.push(last.clone());
+    let mut repeated = last.clone();
+    repeated["forwarding"] = json!(true);
+    for (chain, code) in [
+        (
+            json!([binding(OTHER_HOST, b"unknown", true), hop, last]),
+            403,
+        ),
+        (
+            json!([hop, binding(BLOCKED_HOP, b"blocked", true), last]),
+            403,
+        ),
+        (json!([forged, last]), 403),
+        (json!([binding(HOP, b"hop", false), last]), 400),
+        (json!([repeated, last]), 400),
+        (json!([hop, hop, last]), 400),
+        (json!([extra, last]), 400),
+        (json!(long), 400),
+    ] {
+        body["binds"] = chain;
+        let reply = post(&fix, SSH_SIGN_ROUTE, Some(&fix.token), &body.to_string()).await;
+        assert_eq!(status(&reply), code);
+        assert_eq!(
+            decision(&reply),
+            if code == 400 { "bad_request" } else { "denied" }
+        );
+        assert_clean(&fix, "refusal", &reply);
+    }
+    let audit = audit_text(&fix);
+    for host in [OTHER_HOST, BLOCKED_HOP] {
+        assert!(audit.lines().any(|line| line.contains("hop_not_allowed")
+            && line.contains(&seed(host).public().fingerprint())));
+    }
+    assert!(audit.contains("host_unverified"));
+    assert!(!audit.contains("\"event\":\"ssh_sign\""));
+    assert_clean(&fix, "audit", &audit);
+}
+
+#[tokio::test]
+async fn distinct_repo_refusals_are_audited_but_retries_are_deduplicated() {
+    let fix = fixture("always", Duration::from_secs(3), STORE_KEY).await;
+    for repo in ["example.com/a", "example.com/b", "example.com/a"] {
+        let reply = post(
+            &fix,
+            GIT_SIGN_ROUTE,
+            Some(&fix.token),
+            &git_body(USER, repo),
+        )
+        .await;
+        assert_eq!(status(&reply), 403);
+        assert_clean(&fix, "repo refusal", &reply);
+    }
+    let audit = audit_text(&fix);
+    let denials: Vec<_> = audit
+        .lines()
+        .filter(|line| line.contains("ssh_deny") && line.contains("repo_not_allowed"))
+        .collect();
+    assert_eq!(denials.len(), 2);
+    assert!(denials[0].contains("example.com/a"));
+    assert!(denials[1].contains("example.com/b"));
+    assert_clean(&fix, "audit", &audit);
+}
+
+#[tokio::test]
+async fn a_login_that_needs_approval_names_the_host_key_user_and_hops() {
     let fix = fixture("approval", Duration::from_secs(5), STORE_KEY).await;
     let (body, data) = login_body("deploy", HOST);
     let view = fixture_view(&fix);
     let request = {
-        let body = body.clone();
+        let mut body: serde_json::Value = serde_json::from_str(&body).expect("login");
+        // Only the configured label, never the raw hop fields, may be shown.
+        body["binds"]
+            .as_array_mut()
+            .expect("chain")
+            .insert(0, binding(HOP, fix.token.as_bytes(), true));
+        let body = body.to_string();
         tokio::spawn(async move { post(&view, SSH_SIGN_ROUTE, Some(&view.token), &body).await })
     };
     let approval = waiting(&fix.console).await;
     let page = admin_page(&fix.console, &format!("/approvals/{}", approval.id)).await;
     assert!(page.contains("deploy"), "{page}");
     assert!(page.contains("build"), "{page}");
+    assert!(page.contains("via jump"));
+    assert_clean(&fix, "approval page", &page);
     assert!(page.contains(&seed(USER).public().fingerprint()), "{page}");
     assert!(page.contains(&seed(HOST).public().fingerprint()), "{page}");
     let pushes = fix.push.take();
@@ -484,6 +608,7 @@ async fn a_login_that_needs_approval_names_the_host_key_and_user() {
         pushes[0].body
     );
     assert!(pushes[0].body.contains("as deploy"), "{}", pushes[0].body);
+    assert!(pushes[0].body.contains("via jump"));
     fix.console
         .decide_approval(&approval.id, EMAIL, true)
         .expect("approve");
@@ -499,6 +624,12 @@ async fn a_login_that_needs_approval_names_the_host_key_and_user() {
     let audit = audit_text(&fix);
     assert!(audit.contains("\"event\":\"approve\""), "{audit}");
     assert!(audit.contains("\"approved\":true"), "{audit}");
+    assert!(
+        audit
+            .lines()
+            .any(|line| line.contains("ssh_sign") && line.contains("\"via\":[\"jump\"]"))
+    );
+    assert_clean(&fix, "signed reply", &reply);
 
     for path in [
         "/".to_string(),
@@ -590,6 +721,51 @@ async fn a_session_that_ends_while_a_login_waits_signs_nothing() {
 }
 
 #[tokio::test]
+async fn ending_a_session_or_removing_the_key_during_fetch_prevents_signing() {
+    for reason in ["session_ended", "key_not_in_session"] {
+        let gate = Arc::new(FetchGate::default());
+        let wait = Duration::from_secs(3);
+        let fix = fixture_with_gate("always", wait, STORE_KEY, Some(gate.clone())).await;
+        let view = fixture_view(&fix);
+        let request = tokio::spawn(async move {
+            post(
+                &view,
+                GIT_SIGN_ROUTE,
+                Some(&view.token),
+                &git_body(STORE_KEY, "example.com/team/app"),
+            )
+            .await
+        });
+        tokio::time::timeout(wait, gate.started.notified())
+            .await
+            .expect("fetch started");
+        if reason == "session_ended" {
+            fix.console.stop_session(&fix.id, EMAIL).expect("end");
+        } else {
+            let picked = Picked {
+                services: vec![],
+                ssh_keys: vec!["deploy".into()],
+            };
+            fix.console
+                .set_services(&fix.id, EMAIL, &picked)
+                .expect("remove");
+        }
+        gate.resume.notify_one();
+        let reply = request.await.expect("join");
+        assert_eq!(status(&reply), 403);
+        assert_eq!(decision(&reply), "denied");
+        assert!(!reply.contains("BEGIN SSH SIGNATURE"));
+        let audit = audit_text(&fix);
+        assert!(audit.lines().any(|line| line.contains("ssh_deny")
+            && line.contains(reason)
+            && line.contains(GIT_SIGN_ROUTE)));
+        assert!(!audit.contains("\"event\":\"ssh_sign\""));
+        assert_clean(&fix, "refusal", &reply);
+        assert_clean(&fix, "audit", &audit);
+    }
+}
+
+#[tokio::test]
 async fn a_store_key_that_does_not_match_fails_without_showing_it() {
     // The store holds a key, but not the one the trust file names.
     let fix = fixture("always", Duration::from_secs(3), 77).await;
@@ -624,7 +800,7 @@ async fn sessions_keep_their_keys_and_older_files_still_load() {
     let fix = fixture("always", Duration::from_secs(3), STORE_KEY).await;
     let file = fix.state.join(super::sessions::SESSION_FILE);
     let stored = std::fs::read_to_string(&file).expect("sessions file");
-    assert!(!stored.contains(&fix.token));
+    assert_clean(&fix, "sessions", &stored);
     let mut doc: serde_json::Value = serde_json::from_str(&stored).expect("json");
     assert_eq!(doc["sessions"][0]["ssh_keys"], json!(["deploy", "stored"]));
     let config = &fix.console.config;

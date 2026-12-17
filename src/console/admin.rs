@@ -1087,12 +1087,14 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     host,
                     host_fingerprint,
                     user,
+                    ..
                 } => {
                     let _ = write!(
                         body,
-                        "<p>{label} wants to <strong>sign in to {}</strong> as <code>{}</code> \
+                        "<p>{label} wants to <strong>sign in to {}</strong>{} as <code>{}</code> \
 with SSH key <strong>{}</strong>.</p><p>Host key <code>{}</code>, checked against the trust file.</p>",
                         esc(host),
+                        esc(&ask.target.via_suffix()),
                         esc(user),
                         esc(&ask.key),
                         esc(host_fingerprint),

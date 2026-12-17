@@ -263,13 +263,10 @@ async fn ssh_route(
                     .await;
                 }
             }
-            match console.release_ssh(job, path) {
-                Ok(job) => (job, true),
-                Err(stop) => return write_stop(sock, &stop, Via::Proxy).await,
-            }
+            (job, true)
         }
     };
-    match console.ssh_signature(&job, approved).await {
+    match console.ssh_signature(&job, approved, path).await {
         Ok(reply) => write_json(sock, &reply).await,
         Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
     }

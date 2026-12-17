@@ -1058,15 +1058,21 @@ A login is signed only when all of these hold, in this order:
 1. The session is open and lists the key.
 2. The data is an SSH public-key login for that key. Other data, such as a
    git signature sent through the agent, is refused (`use_git_sign`).
-3. The SSH client bound the agent connection to the host with
-   `session-bind@openssh.com` (OpenSSH 8.9 or later), that binding is not an
-   agent-forwarding hop, and it is for the same SSH session as the login.
-4. The host's signature over that session verifies with the host key it
-   names, so a host cannot pass on a login it got from someone else.
-5. That host key is one of the key's `hosts`, and the login's user is
-   allowed there.
-6. The entry's permission decides: always signs, approval asks, never
-   refuses.
+3. The SSH client sent `session-bind@openssh.com` (OpenSSH 8.9 or later).
+   The chain has at most 16 distinct session IDs. Only the last binding is
+   a login; ending on a forwarding hop is refused (`forwarding_hop`).
+4. Each host's signature over its session ID verifies. The login matches
+   the last session ID and, for a hostbound login, its host key too.
+5. Every forwarding host key is in the signing key's `hosts` with a
+   permission other than `never`. Otherwise the console refuses with
+   `hop_not_allowed`. A hop names no user and does not prompt separately.
+6. The final host key is listed and allows the login user. Its permission
+   decides: `always` signs, `approval` asks, `never` refuses.
+
+The agent keeps the bindings in order on each socket connection. Repeating
+an identical binding is harmless. The agent refuses the binding and closes
+the connection if a key or forwarding flag changes for the same session ID,
+a new binding follows a login, a signature fails, or the chain is too long.
 
 A git signature is signed when the session lists the key, the namespace is
 `git`, and the first matching `repos` entry allows it. The console builds
@@ -1078,8 +1084,9 @@ what an honest agent signs. It cannot stop an agent that lies about the
 repository.
 
 Session grants do not apply to SSH keys. An approval waits as long as a
-proxied request does, and the policy runs again after it, so a session that
-ends or drops the key while a signature waits gets nothing.
+proxied request does. The console checks the session and key again after
+approval and immediately before signing, so ending a session
+or removing a key during a slow key fetch stops the signature.
 
 ### Proxy
 
@@ -1249,15 +1256,16 @@ are standard base64. A refusal is a proxy refusal with an
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /.boopie/v1/ssh/sign` | `public_key` (the key blob), `data` (what the SSH client asked the agent to sign), and `bind`: the last host binding, with `host_key`, `session_id`, `signature`, and `forwarding`. At most 64 KiB | `{"signature": ...}`, the SSH signature blob |
+| `POST /.boopie/v1/ssh/sign` | `public_key` (the key blob), `data` (what the SSH client asked the agent to sign), and `binds`: an ordered array of up to 16 bindings, each with `host_key`, `session_id`, `signature`, and `forwarding` (true for hops, false for the final login). At most 64 KiB | `{"signature": ...}`, the SSH signature blob |
 | `POST /.boopie/v1/git/sign` | `public_key`, `namespace` (`git`), `repo` (`host/path`), and `payload`, the commit or tag (at most 256 KiB before encoding) | `{"signature": ...}`, the armored `SSH SIGNATURE` that git stores |
 
 A signing refusal's `reason` in the audit log is one of `session_ended`,
 `key_not_in_session`, `use_git_sign`, `no_host_binding`, `forwarding_hop`,
-`session_mismatch`, `host_unverified`, `host_not_allowed`,
-`user_not_allowed`, `repo_not_allowed`, or `never`. A body that is not a
-login for its key, or names another namespace or a repository that is not
-`host/path`, is 400 `bad_request`.
+`session_mismatch`, `host_unverified`, `hop_not_allowed`, `host_not_allowed`,
+`user_not_allowed`, `repo_not_allowed`, or `never`. An empty chain gives
+`no_host_binding`. A repeated session ID, a non-final login binding, too
+many bindings, a login for a different key, another namespace, or a
+repository that is not `host/path` gives 400 `bad_request`.
 
 ### Agent commands
 
@@ -1338,17 +1346,27 @@ keys in the agent.
   command gets the token as `BOOPIE_SESSION` instead of the session file, so
   a `git commit -S` inside it signs too. `HTTP_PROXY` is not set.
 - `boopie ssh-agent --socket PATH` serves on `PATH` (mode 0600) until it is
-  stopped, and says so on stderr. Mount that socket into a container, or
-  forward it with `ssh -R`, to hand the keys on without the session token.
-  Anyone who can open the socket can ask for any signature the session's
-  keys allow, under each entry's permission.
+  stopped, and says so on stderr. Handing on just the socket keeps the
+  session token out of the recipient's environment. Anyone who can open it
+  can request SSH logins under the session's policy.
 
-The SSH client must be OpenSSH 8.9 or later, which binds the agent
-connection to the host it is signing in to. An older client, or a server
-that offers only a non-ed25519 host key, gets `no_host_binding` or
-`host_unverified`: set `HostKeyAlgorithms ssh-ed25519` for such hosts. With
-`ssh -A`, the host you forward to can ask for logins onward. Each one is
-checked against the host it signs in to, never the hop in between.
+Use OpenSSH 8.9 or later and ed25519 host keys throughout the chain
+(`HostKeyAlgorithms ssh-ed25519`). **Prefer `ssh -A` to `ssh -R`.** With
+`ssh -A`, the trusted local SSH client records the first forwarding hop
+before handing over each connection. The recipient can request onward
+logins, but cannot erase that hop. The approval page, push and audit log
+name the recorded hops in order (`via`).
+
+Host signatures cover session IDs, not the forwarding flags or the chain.
+A raw socket mount or `ssh -R` does not record a hop. A session token holder
+can call `POST /.boopie/v1/ssh/sign` directly and choose which bindings to
+supply. The console still checks signatures and the destination, but cannot
+know about omitted hops. Only forward to hosts you trust.
+
+The agent serves 32 simultaneous connections and logs a line to stderr when
+it drops an extra one. It closes idle connections after 30 seconds. Once a
+message starts, the rest must arrive within 10 seconds. These limits do not
+cut short an approval wait.
 
 To sign git commits, point git at boopie and give it the public key:
 
@@ -1380,9 +1398,10 @@ is sent. A local path or `file://` remote has no name, so set
 | `SSH_AUTH_SOCK` | Set by `boopie ssh-agent -- <command>` for the command |
 
 Both exit 2 without a usable session and 1 when the proxy does not answer.
-`boopie -Y sign` exits 5 when the console refuses, a person denies, or
-nobody answers in time, and prints the console's reason. It waits up to 4
-minutes for an approval.
+On a policy refusal, `boopie -Y sign` checks the session again: it exits 2
+if the session has expired or ended. It exits 5 for a policy denial in an
+open session, a denied approval or an approval timeout. It prints the
+console's reason and waits up to 4 minutes for an approval.
 
 ### Admin page
 
@@ -1417,6 +1436,13 @@ user, or the repository and commit line. It does not include the credential
 or the private key.
 
 ### Files and environment
+
+**Upgrades and rollback.** Older `sessions.json` files load without changes.
+Once a session lists SSH keys, even an ended session can have an `ssh_keys`
+field that prevents an older console from starting. To roll back, stop boopie
+and restore a compatible trust file. Remove the `ssh_keys` fields from
+`sessions.json` or move the file aside before restarting. Moving it aside
+ends every session.
 
 Credential files are the `value_file` names in the trust file (services and
 SSH keys), plus
@@ -1453,10 +1479,11 @@ end, approve, deny, approval timeout, approval request, proxy forward, proxy
 deny, `ssh_sign`, `ssh_deny`, and credential unavailable (after a proxy
 forward, when the value could not be read, fetched, or placed, so nothing
 was sent, or when an SSH key could not be read). An SSH line names the key,
-its fingerprint, and the host, host key fingerprint, and user, or the
-repository and object. It does not record the commit message. Proxy and SSH
-denials are at most one line per key per minute. A token, a credential
-value, or a private key is not written.
+its fingerprint, and the host, host key fingerprint, forwarding hops and
+user, or the repository and object. It does not record the commit message.
+Repeated denials are logged at most once per minute per session and message
+(and reason for SSH), so different refused destinations remain visible.
+A token, a credential value, or a private key is not written.
 
 ```ini
 # boopie.socket

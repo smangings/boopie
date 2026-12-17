@@ -178,7 +178,7 @@ fn sign(env: &AgentEnv, namespace: &str, key_file: &str, file: &str) -> Result<(
     )
     .map_err(|e| (exit::ERROR, e.message().to_string()))?;
     if reply.status != 200 {
-        return Err(sign_refused(&reply, token.as_str()));
+        return Err(sign_refused(&reply, &url, &token));
     }
     let signed: GitSignReply = serde_json::from_slice(&reply.body).map_err(|_| {
         (
@@ -208,7 +208,17 @@ fn sign(env: &AgentEnv, namespace: &str, key_file: &str, file: &str) -> Result<(
 
 /// The exit code and message for a refused signature. The message is
 /// the proxy's, with any copy of the token replaced.
-pub(crate) fn sign_refused(reply: &agent_cli::Reply, token: &str) -> (u8, String) {
+pub(crate) fn sign_refused(reply: &agent_cli::Reply, url: &str, token: &str) -> (u8, String) {
+    // A closed session and a policy denial share the same decision header.
+    if reply.decision == Some(Decision::Denied)
+        && let Ok(session) = agent_cli::fetch_session(url, token)
+        && session.state != crate::agent_api::SessionState::Open
+    {
+        return (
+            exit::USAGE,
+            format!("the session is {}", session.state.as_str()),
+        );
+    }
     let (code, message) = match reply.decision {
         Some(Decision::Denied | Decision::ApprovalDenied | Decision::ApprovalTimeout) => (
             exit::DENIED,

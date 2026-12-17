@@ -162,8 +162,8 @@ pub struct SshRepoInfo {
 }
 
 /// The body of `POST /.boopie/v1/ssh/sign`: what an SSH client asked the
-/// agent to sign, and the last `session-bind@openssh.com` on that agent
-/// connection. Byte fields are standard base64.
+/// agent to sign, and all `session-bind@openssh.com` bindings in order
+/// on that connection. Byte fields are standard base64.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshSignRequest {
@@ -171,8 +171,8 @@ pub struct SshSignRequest {
     pub public_key: String,
     /// The data to sign: an SSH user-authentication request.
     pub data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind: Option<SshBind>,
+    #[serde(default)]
+    pub binds: Vec<SshBind>,
 }
 
 /// `session-bind@openssh.com`: the host key, the session ID, the host's

@@ -163,6 +163,7 @@ pub enum SshTarget {
         host: String,
         host_fingerprint: String,
         user: String,
+        via: Vec<String>,
     },
     /// A git signature. `repo` is the requester's word; `object`, `title`,
     /// and `author` come from the bytes being signed.
@@ -172,6 +173,15 @@ pub enum SshTarget {
         title: String,
         author: String,
     },
+}
+
+impl SshTarget {
+    fn via_suffix(&self) -> String {
+        match self {
+            Self::Login { via, .. } if !via.is_empty() => format!(" via {}", via.join(", ")),
+            _ => String::new(),
+        }
+    }
 }
 
 impl Subject {
@@ -195,7 +205,11 @@ impl Subject {
             }
             Self::Ssh(ask) => match &ask.target {
                 SshTarget::Login { host, user, .. } => {
-                    format!("SSH login to {host} as {user} with key {}", ask.key)
+                    format!(
+                        "SSH login to {host}{} as {user} with key {}",
+                        ask.target.via_suffix(),
+                        ask.key
+                    )
                 }
                 SshTarget::Git { repo, object, .. } => {
                     format!("git {object} signature for {repo} with key {}", ask.key)
@@ -221,11 +235,13 @@ impl Subject {
                         host,
                         host_fingerprint,
                         user,
+                        via,
                     } => {
                         fields.insert("kind".into(), json!("ssh_login"));
                         fields.insert("ssh_host".into(), json!(host));
                         fields.insert("host_fingerprint".into(), json!(host_fingerprint));
                         fields.insert("user".into(), json!(user));
+                        fields.insert("via".into(), json!(via));
                     }
                     SshTarget::Git { repo, object, .. } => {
                         fields.insert("kind".into(), json!("git_sign"));

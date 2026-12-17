@@ -421,6 +421,8 @@ pub fn valid_user(user: &str) -> bool {
 /// signature: the host key, the session ID, the host's signature over that
 /// ID, and whether this hop is only forwarding the agent.
 pub const SESSION_BIND: &str = "session-bind@openssh.com";
+/// Forwarding hops plus the final login on one agent connection.
+pub const MAX_BINDS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bind {
@@ -568,7 +570,7 @@ pub mod agent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn host_bind(seed: u8, session_id: &[u8], forwarding: bool) -> Bind {

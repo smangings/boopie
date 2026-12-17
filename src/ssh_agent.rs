@@ -3,14 +3,13 @@
 //! It speaks the agent protocol on a unix socket, so `ssh`, `scp`, `git`
 //! over SSH, and `ssh-add -L` work unchanged with `SSH_AUTH_SOCK` pointed at
 //! it. The socket can be handed on: mounted into a container, or forwarded
-//! with `ssh -R`.
+//! with `ssh -A`.
 //!
 //! - Listing identities asks the proxy for the session's SSH keys.
-//! - A sign request goes to the proxy with the last
-//!   `session-bind@openssh.com` the client sent on that connection. The
-//!   console checks the host's signature, the key's hosts and users, asks a
-//!   person when the entry says so, and signs. The private key never comes
-//!   here.
+//! - A sign request goes to the proxy with every `session-bind@openssh.com`
+//!   on that connection. The console checks the signatures, hosts and users,
+//!   asks a person when the entry says so, and signs. The private key never
+//!   comes here.
 //! - Adding, removing, and locking keys are refused: there are no keys here.
 //!
 //! The session token is sent to the proxy and nowhere else. It is not put
@@ -18,13 +17,13 @@
 //! before it is printed.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -34,7 +33,7 @@ use crate::agent_api::{SSH_SIGN_ROUTE, SessionState, SshBind, SshSignReply, SshS
 use crate::agent_cli::{AgentEnv, call_proxy, exit, fetch_session, session_setup};
 use crate::git_sign::sign_refused;
 use crate::run::{self, ChildEnv};
-use crate::ssh::{Bind, PublicKey, Reader, SESSION_BIND, Writer, agent};
+use crate::ssh::{Bind, MAX_BINDS, PublicKey, Reader, SESSION_BIND, Writer, agent};
 use crate::util::random_hex;
 
 /// What the agent asks the console. A trait so the protocol handling can be
@@ -43,13 +42,15 @@ pub trait Backend: Send + Sync {
     /// The session's keys: wire blob and comment.
     fn identities(&self) -> Result<Vec<(Vec<u8>, String)>, String>;
     /// A signature blob, or why there is none.
-    fn sign(&self, key_blob: &[u8], data: &[u8], bind: Option<&Bind>) -> Result<Vec<u8>, String>;
+    fn sign(&self, key_blob: &[u8], data: &[u8], binds: &[Bind]) -> Result<Vec<u8>, String>;
 }
 
 /// Longer than the console waits for an approval.
 const SIGN_WAIT: Duration = Duration::from_secs(240);
 /// Connections served at once. More are closed.
 const MAX_CONNECTIONS: usize = 32;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKET_LABEL: &str = "ssh-agent --socket";
 
 /// The proxy, with this session's token.
@@ -83,16 +84,19 @@ impl Backend for ProxyBackend {
         Ok(keys)
     }
 
-    fn sign(&self, key_blob: &[u8], data: &[u8], bind: Option<&Bind>) -> Result<Vec<u8>, String> {
+    fn sign(&self, key_blob: &[u8], data: &[u8], binds: &[Bind]) -> Result<Vec<u8>, String> {
         let request = SshSignRequest {
             public_key: STANDARD.encode(key_blob),
             data: STANDARD.encode(data),
-            bind: bind.map(|bind| SshBind {
-                host_key: STANDARD.encode(&bind.host_key),
-                session_id: STANDARD.encode(&bind.session_id),
-                signature: STANDARD.encode(&bind.signature),
-                forwarding: bind.forwarding,
-            }),
+            binds: binds
+                .iter()
+                .map(|bind| SshBind {
+                    host_key: STANDARD.encode(&bind.host_key),
+                    session_id: STANDARD.encode(&bind.session_id),
+                    signature: STANDARD.encode(&bind.signature),
+                    forwarding: bind.forwarding,
+                })
+                .collect(),
         };
         let body = serde_json::to_vec(&request).map_err(|_| "cannot encode".to_string())?;
         let reply = call_proxy(
@@ -105,7 +109,7 @@ impl Backend for ProxyBackend {
         )
         .map_err(|e| self.scrub(e.message().to_string()))?;
         if reply.status != 200 {
-            return Err(sign_refused(&reply, &self.token).1);
+            return Err(sign_refused(&reply, &self.url, &self.token).1);
         }
         let signed: SshSignReply = serde_json::from_slice(&reply.body)
             .map_err(|_| "the proxy reply is not a signature".to_string())?;
@@ -115,10 +119,31 @@ impl Backend for ProxyBackend {
     }
 }
 
-/// Per-connection state: the last host binding the client sent.
+/// The trusted client records the first hop before handing on the socket.
+/// The forwarding flag isn't signed: never let a later peer rewrite it.
 #[derive(Default)]
 struct Connection {
-    bind: Option<Bind>,
+    binds: Vec<Bind>,
+    failed_bind: bool,
+}
+
+impl Connection {
+    fn bind(&mut self, payload: &[u8]) -> bool {
+        let Ok(bind) = Bind::parse(payload) else {
+            return false;
+        };
+        if bind.verified_host().is_err() {
+            return false;
+        }
+        if let Some(old) = self.binds.iter().find(|b| b.session_id == bind.session_id) {
+            return old.host_key == bind.host_key && old.forwarding == bind.forwarding;
+        }
+        if self.binds.len() >= MAX_BINDS || self.binds.last().is_some_and(|b| !b.forwarding) {
+            return false;
+        }
+        self.binds.push(bind);
+        true
+    }
 }
 
 /// The reply to one agent message. `log` gets a line for each refusal.
@@ -156,7 +181,7 @@ fn answer(
             if !r.is_empty() {
                 return failure;
             }
-            match backend.sign(key, data, conn.bind.as_ref()) {
+            match backend.sign(key, data, &conn.binds) {
                 Ok(signature) => {
                     let mut w = Writer::new();
                     w.u8(agent::SIGN_RESPONSE).string(&signature);
@@ -171,13 +196,16 @@ fn answer(
         agent::EXTENSION => {
             let mut r = Reader::new(rest);
             match r.string() {
-                Ok(name) if name == SESSION_BIND.as_bytes() => match Bind::parse(r.rest()) {
-                    Ok(bind) => {
-                        conn.bind = Some(bind);
+                Ok(name) if name == SESSION_BIND.as_bytes() => {
+                    if conn.bind(r.rest()) {
                         vec![agent::SUCCESS]
+                    } else {
+                        // A forwarding client can ignore FAILURE. Don't let
+                        // the next peer start a shorter chain on this socket.
+                        conn.failed_bind = true;
+                        failure
                     }
-                    Err(_) => failure,
-                },
+                }
                 _ => failure,
             }
         }
@@ -185,19 +213,79 @@ fn answer(
     }
 }
 
-/// Serve one client until it closes the connection.
-pub fn serve_connection(
-    mut stream: impl Read + Write,
+/// A fresh idle deadline between frames, then one deadline for the entire
+/// length prefix and body. Dripping bytes cannot extend either deadline.
+struct MessageReader<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+    frame_timeout: Option<Duration>,
+}
+
+impl Read for MessageReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        let n = self.stream.read(buf)?;
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some(timeout) = self.frame_timeout.take() {
+            self.deadline = now + timeout;
+        }
+        Ok(n)
+    }
+}
+
+fn serve_connection(
+    mut stream: UnixStream,
     backend: &dyn Backend,
-    log: &mut dyn FnMut(&str),
+    idle: Duration,
+    frame: Duration,
 ) {
+    if stream.set_write_timeout(Some(frame)).is_err() {
+        return;
+    }
     let mut conn = Connection::default();
-    while let Ok(Some(message)) = agent::read_message(&mut stream) {
-        let reply = answer(&message, &mut conn, backend, log);
-        if agent::write_message(&mut stream, &reply).is_err() {
+    loop {
+        let mut reader = MessageReader {
+            stream: &stream,
+            deadline: Instant::now() + idle,
+            frame_timeout: Some(frame),
+        };
+        let Ok(Some(message)) = agent::read_message(&mut reader) else {
+            return;
+        };
+        let reply = answer(&message, &mut conn, backend, &mut |line| {
+            eprintln!("boopie ssh-agent: {line}");
+        });
+        if agent::write_message(&mut stream, &reply).is_err() || conn.failed_bind {
             return;
         }
     }
+}
+
+fn start_client(
+    stream: UnixStream,
+    backend: &Arc<dyn Backend>,
+    live: &Arc<AtomicUsize>,
+    idle: Duration,
+    frame: Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+        live.fetch_sub(1, Ordering::SeqCst);
+        eprintln!("boopie ssh-agent: connection limit reached; dropping client");
+        return None;
+    }
+    let backend = Arc::clone(backend);
+    let live = Arc::clone(live);
+    Some(std::thread::spawn(move || {
+        serve_connection(stream, backend.as_ref(), idle, frame);
+        live.fetch_sub(1, Ordering::SeqCst);
+    }))
 }
 
 /// Accept clients until the listener fails. Each one gets a thread.
@@ -208,19 +296,7 @@ pub fn serve(listener: &UnixListener, backend: Arc<dyn Backend>) {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         };
-        if live.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            live.fetch_sub(1, Ordering::SeqCst);
-            drop(stream);
-            continue;
-        }
-        let backend = Arc::clone(&backend);
-        let live = Arc::clone(&live);
-        std::thread::spawn(move || {
-            serve_connection(stream, backend.as_ref(), &mut |line| {
-                eprintln!("boopie ssh-agent: {line}");
-            });
-            live.fetch_sub(1, Ordering::SeqCst);
-        });
+        start_client(stream, &backend, &live, IDLE_TIMEOUT, MESSAGE_TIMEOUT);
     }
 }
 
@@ -368,11 +444,12 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::ssh::PrivateKey;
+    use crate::ssh::{PrivateKey, tests::host_bind};
+    use std::io::Write;
 
     struct Fake {
         key: PrivateKey,
-        seen: Mutex<Vec<Option<Bind>>>,
+        seen: Mutex<Vec<Vec<Bind>>>,
     }
 
     impl Backend for Fake {
@@ -380,8 +457,8 @@ mod tests {
             Ok(vec![(self.key.public().blob(), "deploy".into())])
         }
 
-        fn sign(&self, key: &[u8], data: &[u8], bind: Option<&Bind>) -> Result<Vec<u8>, String> {
-            self.seen.lock().expect("lock").push(bind.cloned());
+        fn sign(&self, key: &[u8], data: &[u8], binds: &[Bind]) -> Result<Vec<u8>, String> {
+            self.seen.lock().expect("lock").push(binds.to_vec());
             if key != self.key.public().blob().as_slice() {
                 return Err("not signed (denied): no such key".into());
             }
@@ -420,13 +497,14 @@ mod tests {
         assert_eq!(r.string().expect("blob"), fake.key.public().blob());
         assert_eq!(r.string().expect("comment"), b"deploy");
 
-        let host = PrivateKey::from_seed(&[2; 32]);
-        let bind = Bind {
-            host_key: host.public().blob(),
-            session_id: b"sid".to_vec(),
-            signature: host.sign(b"sid"),
-            forwarding: false,
-        };
+        let hop = host_bind(3, b"first", true);
+        for _ in 0..2 {
+            assert_eq!(
+                answer(&bind_message(&hop), &mut conn, &fake, &mut log),
+                [agent::SUCCESS]
+            );
+        }
+        let bind = host_bind(2, b"sid", false);
         assert_eq!(
             answer(&bind_message(&bind), &mut conn, &fake, &mut log),
             vec![agent::SUCCESS]
@@ -443,7 +521,7 @@ mod tests {
             .public()
             .verify(r.string().expect("sig"), b"data")
             .expect("verify");
-        assert_eq!(fake.seen.lock().expect("lock")[0], Some(bind));
+        assert_eq!(fake.seen.lock().expect("lock")[0], [hop, bind]);
 
         let refused = answer(&sign_request(b"other", b"data"), &mut conn, &fake, &mut log);
         assert_eq!(refused, vec![agent::FAILURE]);
@@ -459,6 +537,90 @@ mod tests {
             );
         }
         assert_eq!(logged, vec!["not signed (denied): no such key"]);
+    }
+
+    #[test]
+    fn bindings_are_verified_append_only_and_bounded() {
+        let fake = Fake {
+            key: PrivateKey::from_seed(&[1; 32]),
+            seen: Mutex::default(),
+        };
+        let send = |conn: &mut Connection, bind: &Bind| {
+            answer(&bind_message(bind), conn, &fake, &mut |_| {})
+        };
+        let hop = host_bind(2, b"first", true);
+        let login = host_bind(3, b"last", false);
+        let mut forged = hop.clone();
+        forged.signature[20] ^= 1;
+        for (first, rejected) in [
+            (&hop, host_bind(2, b"first", false)),
+            (&hop, host_bind(3, b"first", true)),
+            (&login, hop.clone()),
+            (&hop, forged),
+        ] {
+            let mut conn = Connection::default();
+            assert_eq!(send(&mut conn, first), [agent::SUCCESS]);
+            assert_eq!(send(&mut conn, first), [agent::SUCCESS]);
+            assert_eq!(send(&mut conn, &rejected), [agent::FAILURE]);
+            assert!(conn.failed_bind);
+            assert_eq!(conn.binds, std::slice::from_ref(first));
+        }
+        let mut conn = Connection::default();
+        for i in 0..MAX_BINDS {
+            assert_eq!(
+                send(&mut conn, &host_bind(2, &i.to_be_bytes(), true)),
+                [agent::SUCCESS]
+            );
+        }
+        assert_eq!(send(&mut conn, &login), [agent::FAILURE]);
+        assert_eq!(conn.binds.len(), MAX_BINDS);
+    }
+
+    #[test]
+    fn a_failed_first_binding_cannot_be_ignored_by_a_forwarding_client() {
+        let backend: Arc<dyn Backend> = Arc::new(Fake {
+            key: PrivateKey::from_seed(&[1; 32]),
+            seen: Mutex::default(),
+        });
+        let live = Arc::new(AtomicUsize::new(0));
+        let (mut client, server) = UnixStream::pair().expect("pair");
+        let worker =
+            start_client(server, &backend, &live, IDLE_TIMEOUT, MESSAGE_TIMEOUT).expect("slot");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let mut invalid = host_bind(2, b"hop", true);
+        invalid.signature.clear();
+        agent::write_message(&mut client, &bind_message(&invalid)).expect("write");
+        assert_eq!(
+            agent::read_message(&mut client).expect("failure"),
+            Some(vec![agent::FAILURE])
+        );
+        assert_eq!(client.read(&mut [0]).expect("closed"), 0);
+        worker.join().expect("join");
+    }
+
+    #[test]
+    fn idle_and_stalled_clients_release_the_last_slot() {
+        let backend: Arc<dyn Backend> = Arc::new(Fake {
+            key: PrivateKey::from_seed(&[1; 32]),
+            seen: Mutex::default(),
+        });
+        let live = Arc::new(AtomicUsize::new(MAX_CONNECTIONS - 1));
+        let short = Duration::from_millis(50);
+        let long = Duration::from_secs(5);
+        for partial in [&[][..], &[0], &[0, 0, 0, 2, agent::SIGN_REQUEST]] {
+            let (mut client, server) = UnixStream::pair().expect("pair");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            client.write_all(partial).expect("write");
+            let idle = if partial.is_empty() { short } else { long };
+            let worker = start_client(server, &backend, &live, idle, short).expect("slot");
+            assert_eq!(client.read(&mut [0]).expect("closed"), 0);
+            worker.join().expect("join");
+            assert_eq!(live.load(Ordering::SeqCst), MAX_CONNECTIONS - 1);
+        }
     }
 
     #[test]
