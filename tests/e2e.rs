@@ -831,7 +831,7 @@ mod secret_release {
 // ---- boopie: the agent commands, as the real binary, against a running proxy ----
 
 mod agent_commands {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     use std::process::{Output, Stdio};
     use std::sync::Arc;
@@ -961,6 +961,8 @@ mod agent_commands {
         // nested client, even when the default points elsewhere.
         let config_dir = session_dir.join(".config/boopie");
         std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private config dir");
         let wrong = std::net::TcpListener::bind("127.0.0.1:0").expect("other proxy");
         let other_url = format!("http://{}", wrong.local_addr().expect("other addr"));
         let other_path = session_dir.join("other");
@@ -1004,9 +1006,52 @@ mod agent_commands {
             assert_eq!(json(&out)["token_source"], "BOOPIE_SESSION");
             outputs.push(out);
         }
-        let unbound = boopie(&["status"], &[("HOME", home), ("BOOPIE_SESSION", &token)]).await;
-        assert!(!unbound.status.success());
-        outputs.push(unbound);
+        // Neither form of inherited session may borrow the default or
+        // explicitly selected profile's proxy. Reject before starting a child.
+        let file = ("BOOPIE_SESSION_FILE", session_path.as_str());
+        let raw = ("BOOPIE_SESSION", token.as_str());
+        let marker = session_dir.join("child-started");
+        for inherited in [
+            vec![("HOME", home), raw],
+            vec![("HOME", home), file],
+            vec![("HOME", home), file, raw, ("BOOPIE_PROXY_URL", "")],
+        ] {
+            for args in [
+                vec!["status"],
+                vec!["--profile", "other", "services"],
+                vec![
+                    "run",
+                    "--profile",
+                    "other",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    ": > \"$HOME/child-started\"",
+                ],
+                vec!["exec", "--", "/bin/sh", "-c", ": > \"$HOME/child-started\""],
+            ] {
+                let out = boopie(&args, &inherited).await;
+                assert_eq!(out.status.code(), Some(2));
+                assert!(String::from_utf8_lossy(&out.stderr).contains("BOOPIE_PROXY_URL"));
+                assert!(!marker.exists());
+                outputs.push(out);
+            }
+        }
+        // An explicit pair still wins, and the file outranks a stale token.
+        let paired = boopie(
+            &["status", "--profile", "other"],
+            &[
+                ("HOME", home),
+                env[0],
+                file,
+                ("BOOPIE_SESSION", &other_token),
+            ],
+        )
+        .await;
+        assert!(paired.status.success());
+        assert_eq!(json(&paired)["session"]["id"], id.as_str());
+        assert_eq!(json(&paired)["token_source"], "BOOPIE_SESSION_FILE");
+        outputs.push(paired);
         let mismatch = boopie(
             &["status", "--profile", "active"],
             &[("HOME", home), ("BOOPIE_PROXY_URL", &other_url)],

@@ -1241,8 +1241,10 @@ reported files, fix the error and repeat the import before restarting.
 `status`, `services`, `check`, `secrets`, `run` and `exec` can read
 `$HOME/.config/boopie/config.toml`. This optional file is separate from the
 console's trust config (`BOOPIE_CONFIG`). Boopie never searches the working
-folder. With no profile selected, it uses the environment alone. A selected
-profile must exist, even if the environment provides every setting.
+folder. Boopie resolves symlinks in `HOME` but refuses links below it in the
+config path. An unset, relative or inaccessible `HOME` means no config file.
+With no profile selected, boopie uses the environment alone. An explicitly
+selected profile must exist, even if the environment provides every setting.
 
 ```toml
 default_profile = "local"
@@ -1271,8 +1273,9 @@ Keep **only URLs and file paths** in each profile, never a token. Use
 Use absolute file paths without `..` or symlinks; `~` and variables are not
 expanded in TOML. The config (at most 64 KiB), session and identity files
 must be ordinary files owned by the reader, mode 0600 or 0400, with no other
-links. Malformed or unsafe config, unknown keys and unknown selected profiles
-are errors. Keep the directory private too: it controls where tokens go.
+links. When `config.toml` is present, its `boopie` directory must also be
+owned by the reader and private (`chmod 700 ~/.config/boopie`). Malformed or
+unsafe config, unknown keys and unknown selected profiles are errors.
 
 - Put client options before or after the command name, before `--`.
   `--profile NAME` overrides `BOOPIE_PROFILE`, then `default_profile`.
@@ -1281,10 +1284,10 @@ are errors. Keep the directory private too: it controls where tokens go.
 - `BOOPIE_PROXY_URL` overrides `proxy_url`. The session comes from
   `BOOPIE_SESSION_FILE`, then `BOOPIE_SESSION`, then `session_file`. Changing
   the proxy URL requires an explicit session source in the environment:
-  boopie won't forward the profile's token to another proxy. Set
-  `BOOPIE_PROXY_URL` alongside `BOOPIE_SESSION` so an inherited token never
-  picks up a destination from a profile. To switch to a profile's session,
-  unset all three proxy and session variables first.
+  boopie won't forward the profile's token to another proxy. Conversely,
+  if you set `BOOPIE_SESSION_FILE` or `BOOPIE_SESSION`, set `BOOPIE_PROXY_URL`
+  too. Neither source can borrow a proxy URL from a profile. To switch to a
+  profile's session, unset all three proxy and session variables first.
 - `BOOPIE_RELAY_URL` overrides `relay_url`. `--identity-file PATH` overrides
   `BOOPIE_IDENTITY_FILE`, then `identity_file`. Only `secrets` and
   `run --secret` or `--bundle` open the identity file. These can use a

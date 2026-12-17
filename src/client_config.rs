@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::io::Errno;
 use serde::Deserialize;
 
 use crate::agent_cli::{AgentEnv, SESSION_VAR};
@@ -52,16 +54,44 @@ fn check_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+// HOME may itself be symlinked or unavailable to an environment-only
+// client. Pin it once, then refuse symlinks at every step below it.
+fn read_config_file() -> Result<ReadFile, String> {
+    let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return Ok(ReadFile::Missing);
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = match open(home.join("."), flags, Mode::empty()) {
+        Ok(dir) => dir,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::ACCESS | Errno::PERM | Errno::LOOP) => {
+            return Ok(ReadFile::Missing);
+        }
+        Err(_) => return Err("cannot open home directory".into()),
+    };
+    for name in [".config", "boopie"] {
+        dir = match openat(&dir, name, flags | OFlags::NOFOLLOW, Mode::empty()) {
+            Ok(dir) => dir,
+            Err(Errno::NOENT) => return Ok(ReadFile::Missing),
+            Err(_) => {
+                return Err(format!(
+                    "cannot open {name} directory without following links"
+                ));
+            }
+        };
+    }
+    let file = safe_file::read_in_dir(&dir, "config.toml", MAX_CONFIG)?;
+    if !matches!(file, ReadFile::Missing) {
+        safe_file::require_private_dir(&dir)?;
+    }
+    Ok(file)
+}
+
 impl Config {
     fn read() -> Result<Self, String> {
-        let Some(home) = env::var_os("HOME") else {
-            return Ok(Self::default());
-        };
-        let path = PathBuf::from(home).join(".config/boopie");
-        let Some(dir) = safe_file::open_dir_if_present(&path)? else {
-            return Ok(Self::default());
-        };
-        let bytes = match safe_file::read_in_dir(&dir, "config.toml", MAX_CONFIG)? {
+        let bytes = match read_config_file().map_err(|err| format!("client config.toml: {err}"))? {
             ReadFile::Missing => return Ok(Self::default()),
             ReadFile::Skip(why) => return Err(format!("client config.toml refused ({why})")),
             ReadFile::Bytes(bytes) => bytes,
@@ -137,12 +167,15 @@ impl ClientConfig {
         } else {
             None
         };
-        // A nested client must never infer a destination for an inherited
-        // bearer token from a newly selected (or default) profile.
-        if session.is_some() && proxy.is_none() && self.profile.proxy_url.is_some() {
-            return Err("set BOOPIE_PROXY_URL alongside BOOPIE_SESSION".into());
-        }
-        if session_file.is_none() && session.is_none() {
+        // Neither inherited source is bound to a profile's destination.
+        // Require the pair before reading a file or applying any defaults.
+        if session_file.is_some() || session.is_some() {
+            if proxy.is_none() && self.profile.proxy_url.is_some() {
+                return Err(
+                    "set BOOPIE_PROXY_URL alongside BOOPIE_SESSION_FILE or BOOPIE_SESSION".into(),
+                );
+            }
+        } else {
             // A file in the profile is trusted only for that profile's proxy.
             if self.profile.session_file.is_some()
                 && proxy.is_some()

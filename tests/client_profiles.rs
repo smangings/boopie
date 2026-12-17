@@ -37,7 +37,13 @@ impl Home {
     }
 
     fn config(&self, text: &str) -> PathBuf {
-        self.file(".config/boopie/config.toml", text)
+        let file = self.file(".config/boopie/config.toml", text);
+        fs::set_permissions(
+            file.parent().expect("config dir"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("private config dir");
+        file
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -119,8 +125,11 @@ fn default_selection_overrides_and_literal_child_arguments() {
     assert!(file_wins.status.success());
     assert_eq!(file_wins.stdout, b"http://127.0.0.1:2");
     let file = home.run(&args, &[("BOOPIE_SESSION_FILE", path(&other))]);
-    assert_eq!(file.status.code(), Some(7));
-    assert_eq!(file.stdout, b"http://127.0.0.1:1");
+    assert_eq!(file.status.code(), Some(2));
+    assert!(file.stdout.is_empty());
+    let error = String::from_utf8_lossy(&file.stderr);
+    assert!(error.contains("BOOPIE_PROXY_URL") && error.contains("BOOPIE_SESSION_FILE"));
+    assert!(!error.contains(path(&other)));
     assert!(
         !home
             .run(&args, &[("BOOPIE_PROFILE", CANARY)])
@@ -210,6 +219,54 @@ fn invalid_input_never_appears_in_diagnostics_or_status() {
 }
 
 #[test]
+fn only_home_may_resolve_symlinks_and_unavailable_home_never_means_cwd() {
+    let cwd = Home::new();
+    cwd.config("[profiles.cwd]");
+    let home = Home::new();
+    let link = cwd.0.join("linked-home");
+    symlink(&home.0, &link).expect("link home");
+    let token = "ab".repeat(32);
+    let args = ["exec", "--", "/bin/true"];
+    let missing = cwd.0.join("missing");
+    for value in [path(&link), path(&missing), "", "."] {
+        let env = [
+            ("HOME", value),
+            ("BOOPIE_PROXY_URL", "http://127.0.0.1:1"),
+            ("BOOPIE_SESSION", token.as_str()),
+        ];
+        assert!(cwd.run(&args, &env).status.success());
+        let selected = cwd.run(&["exec", "--profile", "cwd", "--", "/bin/true"], &env);
+        assert_eq!(selected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&selected.stderr).contains("unknown client profile"));
+    }
+
+    let session = home.file("session", &token);
+    home.config(&format!("default_profile = 'test'\n[profiles.test]\nproxy_url = 'http://127.0.0.1:1'\nsession_file = '{}'", path(&session)));
+    let linked_home = [("HOME", path(&link))];
+    assert!(cwd.run(&args, &linked_home).status.success());
+    let via_link = link.join("session");
+    let out = cwd.run(
+        &args,
+        &[
+            linked_home[0],
+            ("BOOPIE_PROXY_URL", "http://127.0.0.1:1"),
+            ("BOOPIE_SESSION_FILE", path(&via_link)),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "credential lookup followed a symlink"
+    );
+
+    let dir = home.0.join(".config/boopie");
+    fs::rename(&dir, home.0.join("moved")).expect("move config directory");
+    symlink("../moved", dir).expect("link config directory");
+    let out = cwd.run(&args, &linked_home);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("client config"));
+}
+
+#[test]
 fn missing_is_optional_but_unsafe_is_fatal_even_with_environment_settings() {
     let home = Home::new();
     let session = "ab".repeat(32);
@@ -232,6 +289,15 @@ fn missing_is_optional_but_unsafe_is_fatal_even_with_environment_settings() {
     assert!(!home.run(&args, &env).status.success());
     fs::remove_file(&path).expect("unlink");
     assert!(home.run(&args, &env).status.success());
+    home.config("");
+    let dir = path.parent().expect("config directory");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).expect("chmod");
+    let exposed = home.run(&args, &env);
+    assert_eq!(exposed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&exposed.stderr).contains("client config"));
+    fs::remove_file(&path).expect("unlink");
+    assert!(home.run(&args, &env).status.success());
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod");
     let target = home.file("target", "");
     fs::hard_link(&target, &path).expect("link");
     assert!(!home.run(&args, &env).status.success());
@@ -240,5 +306,7 @@ fn missing_is_optional_but_unsafe_is_fatal_even_with_environment_settings() {
     assert!(!home.run(&args, &env).status.success());
     fs::remove_dir_all(home.0.join(".config")).expect("remove dir");
     symlink("missing", home.0.join(".config")).expect("symlink");
-    assert!(!home.run(&args, &env).status.success());
+    let out = home.run(&args, &env);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("client config"));
 }

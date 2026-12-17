@@ -72,8 +72,10 @@ values are not written to disk.
 --shell SH runs the one string after -- as SH -c STRING. The approval is
 bound to that full command.
 
-The session is BOOPIE_PROXY_URL with BOOPIE_SESSION_FILE, or BOOPIE_SESSION
-(which run and exec set on the command).
+Use a profile's proxy and session together, or set BOOPIE_PROXY_URL with
+BOOPIE_SESSION_FILE or BOOPIE_SESSION. An environment session cannot use a
+profile's proxy URL. run and exec set BOOPIE_PROXY_URL and BOOPIE_SESSION
+on the command when there is a session.
 
 admin runs the console's operator commands (sessions, services, grants,
 approvals, windows, reload) over BOOPIE_ADMIN_SOCKET, for root and the user
