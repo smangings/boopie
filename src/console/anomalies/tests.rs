@@ -44,10 +44,13 @@ fn volume_uses_a_bounded_rolling_window_and_not_wall_time() {
         |secs, unix| history.observe(settings, "a", at + Duration::from_secs(secs), unix);
     assert!(call(0, 59).is_empty());
     assert!(call(1, 60).is_empty());
-    assert_eq!(call(2, 0), [Reason::Volume(2)]);
+    let spike = Reason::VolumeSpike {
+        requests_per_minute: 2,
+    };
+    assert_eq!(call(2, 0), [spike]);
     assert!(call(59, 86400).is_empty());
     assert!(call(60, 86401).is_empty()); // still three prior calls
-    assert_eq!(call(62, 86402), [Reason::Volume(2)]); // only 59 and 60 remain
+    assert_eq!(call(62, 86402), [spike]); // only 59 and 60 remain
     for _ in 0..1000 {
         assert!(call(62, 86402).is_empty());
     }
@@ -81,33 +84,151 @@ fn utc_intervals_are_half_open_and_can_cross_midnight() {
     assert_eq!(call(8, 10, 128), [Reason::OffHours]);
 }
 
-#[test]
-fn closed_queue_reports_only_the_lost_batch_count_when_audit_recovers() {
-    let (queue, receiver) = mpsc::channel(QUEUE_LEN);
-    drop(receiver);
-    let reporter = Reporter {
-        queue,
-        dropped: Arc::default(),
-    };
-    let state = temp_dir("anomaly-loss");
-    let audit = AuditFile::open(&state).expect("audit");
-    for _ in 0..3 {
-        reporter.submit(vec![Alert {
-            session: "private-marker".into(),
-            vault: "one".into(),
-            service: "api".into(),
-            reason: Reason::NewHost,
-        }]);
+fn alert() -> Alert {
+    Alert {
+        unix: 123,
+        session: "a".repeat(32),
+        vault: "b".repeat(64),
+        service: "c".repeat(64),
+        reason: Reason::VolumeSpike {
+            requests_per_minute: 10000,
+        },
     }
-    audit.fail_next_append(0);
-    reporter.check_closed(&audit);
-    assert_eq!(reporter.dropped.load(Ordering::Relaxed), 3);
-    reporter.check_closed(&audit);
-    reporter.check_closed(&audit);
+}
+
+fn open(state: &std::path::Path, notifier: Option<Arc<dyn Notifier>>) -> Arc<Console> {
+    let creds = temp_dir("anomaly-creds");
+    crate::testutil::write_private(&creds.join("key"), b"test-value");
+    let config = vault_config();
+    let host = &config.service("one", "api").expect("service").host;
+    let mut opts = crate::console::OpenOpts::new(format!("https://{host}"), "proxy");
+    opts.notifier = notifier;
+    Console::open(config, state, &creds, opts).expect("console")
+}
+
+#[tokio::test]
+async fn closed_queue_and_omitted_counts_survive_a_failed_append() {
+    let state = temp_dir("anomaly-loss");
+    let console = open(&state, Some(Arc::new(crate::push::Recorder::default())));
+    let reporter = console
+        .reporter
+        .get_or_init(|| Reporter::new(console.notifier.as_ref()));
+    let pushes = reporter.pushes.as_ref().expect("worker");
+    pushes.worker.abort();
+    tokio::time::timeout(Duration::from_secs(5), pushes.queue.closed())
+        .await
+        .expect("closed");
+    for _ in 0..SUMMARY_LIMIT + 1 {
+        console.enqueue_anomalies(vec![alert()]);
+    }
+    console.audit.fail_next_append(0);
+    console.audit("attempt", json!({}));
+    console.enqueue_anomalies(vec![alert()]);
+    console.audit("next", json!({"path": "d".repeat(64)}));
+    console.audit("last", json!({}));
     let log = std::fs::read_to_string(state.join(crate::audit::AUDIT_FILE)).expect("read");
-    assert!(!log.contains("private-marker"));
-    assert_eq!(log.matches("proxy_anomaly_dropped").count(), 1);
-    assert!(log.contains(r#""batches":3"#));
+    assert!(!log.contains(&"d".repeat(64)));
+    assert_eq!(log.matches("proxy_anomalies").count(), 1);
+    let record: Value = serde_json::from_str(
+        log.lines()
+            .find(|s| s.contains("proxy_anomalies"))
+            .expect("summary"),
+    )
+    .expect("record");
+    assert_eq!(record["event"], "next");
+    assert_eq!(record["path_redacted"], true);
+    let summary = &record["proxy_anomalies"];
+    assert_eq!(summary["omitted_detections"], SUMMARY_LIMIT + 1);
+    assert_eq!(summary["dropped_push_batches"], SUMMARY_LIMIT + 2);
+    assert_eq!(summary["detections"][0]["unix"], 123);
+}
+
+#[test]
+fn a_large_ordinary_record_wins_and_the_next_one_carries_loss_counts() {
+    let state = temp_dir("anomaly-size");
+    let console = open(&state, None);
+    for _ in 0..SUMMARY_LIMIT + 2 {
+        console.enqueue_anomalies(vec![alert()]);
+    }
+    let size = 1024 * 1024 - 512;
+    console.audit("large", json!({"data": "x".repeat(size)}));
+    for _ in 0..SUMMARY_LIMIT + 1 {
+        console.enqueue_anomalies(vec![alert()]);
+    }
+    console.audit("next", json!({"session": "different"}));
+    let log = std::fs::read_to_string(state.join(crate::audit::AUDIT_FILE)).expect("log");
+    let mut lines = log.lines().rev();
+    let next: Value = serde_json::from_str(lines.next().expect("next")).expect("json");
+    let large: Value = serde_json::from_str(lines.next().expect("large")).expect("json");
+    assert_eq!(large["data"].as_str().expect("data").len(), size);
+    assert!(large.get("proxy_anomalies").is_none());
+    assert_eq!(next["session"], "different");
+    let summary = &next["proxy_anomalies"];
+    assert_eq!(
+        summary["detections"].as_array().expect("alerts").len(),
+        SUMMARY_LIMIT
+    );
+    assert_eq!(summary["omitted_detections"], SUMMARY_LIMIT + 3);
+    assert_eq!(summary["dropped_push_batches"], 0);
+}
+
+#[test]
+fn a_blocked_notifier_cannot_keep_the_console_locked_or_resume_queued_work() {
+    struct Gate {
+        entered: tokio::sync::Notify,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        calls: AtomicU64,
+    }
+    impl Notifier for Gate {
+        fn send(&self, _: Push) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(release) = lock(&self.release).take() {
+                self.entered.notify_one();
+                let _ = release.blocking_recv();
+            }
+        }
+    }
+    let state = temp_dir("anomaly-reopen");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (resume, release) = tokio::sync::oneshot::channel();
+    let gate = Arc::new(Gate {
+        entered: tokio::sync::Notify::new(),
+        release: Mutex::new(Some(release)),
+        calls: AtomicU64::new(0),
+    });
+    let log = || std::fs::read_to_string(state.join(crate::audit::AUDIT_FILE)).expect("log");
+    let (reopened, before_release) = runtime.block_on(async {
+        let console = open(&state, Some(gate.clone()));
+        console.enqueue_anomalies(vec![alert(), alert()]);
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("stalled");
+        console.enqueue_anomalies(vec![alert()]);
+        let pushes = console
+            .reporter
+            .get()
+            .expect("reporter")
+            .pushes
+            .as_ref()
+            .expect("pushes");
+        let queue = pushes.queue.clone();
+        drop(console);
+        tokio::time::timeout(Duration::from_secs(5), queue.closed())
+            .await
+            .expect("backlog cancelled");
+        let reopened = open(&state, Some(gate.clone()));
+        reopened.audit("reopened", json!({}));
+        (reopened, log())
+    });
+    resume.send(()).expect("release");
+    drop(runtime); // join the already-started blocking callback
+    assert_eq!(gate.calls.load(Ordering::Relaxed), 1);
+    assert!(!before_release.contains("proxy_anomalies"));
+    assert_eq!(log(), before_release);
+    drop(reopened);
 }
 
 fn vault_config() -> TrustConfig {
@@ -170,14 +291,14 @@ fn reload_forgets_removed_destinations_disabled_checks_and_changed_intervals() {
 
 #[test]
 fn ending_or_reopening_an_expired_session_clears_its_history() {
-    use crate::console::{OpenOpts, Start, lock};
-    let creds = temp_dir("anomaly-creds");
-    crate::testutil::write_private(&creds.join("key"), b"test-value");
-    let config = vault_config();
-    let host = config.service("one", "api").expect("service").host.clone();
-    let opts = OpenOpts::new(format!("https://{host}"), "proxy");
-    let console =
-        Console::open(config, &temp_dir("anomaly-console"), &creds, opts).expect("console");
+    use crate::console::Start;
+    let console = open(&temp_dir("anomaly-console"), None);
+    let host = console
+        .config()
+        .service("one", "api")
+        .expect("service")
+        .host
+        .clone();
     let (id, token) = console
         .create_session_with_token("test", "operator", "one", &["api".into()], 1)
         .expect("session");
@@ -231,7 +352,12 @@ fn sessions_have_independent_histories_and_expired_entries_are_pruned() {
         if vault == "one" {
             assert_eq!(first[0].reason, Reason::NewHost);
             assert_eq!(second.len(), 1);
-            assert_eq!(second[0].reason, Reason::Volume(1));
+            assert_eq!(
+                second[0].reason,
+                Reason::VolumeSpike {
+                    requests_per_minute: 1
+                }
+            );
         } else {
             assert_eq!(first[0].reason, Reason::OffHours);
             assert!(second.is_empty());

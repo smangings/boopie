@@ -1597,20 +1597,41 @@ Alerts neither change access nor consume rate limits. History is in memory:
 ending or expiring a session or restarting the console clears it. A successful
 reload resets changed checks and forgets destinations removed from the vault.
 
-A worker records `proxy_anomaly` events (`new_host`, `volume_spike` or
-`off_hours`) even without a notifier. They record detection, not delivery.
-Pushes use the console's configured notifiers at default priority, behind
-approval prompts. They identify the public session ID, vault and service,
-not the session label, host, URL, request contents or credentials.
+Pushes go straight to a separate queue at default priority, behind approval
+prompts. The proxy never waits for delivery. One worker handles up to 32
+queued batches per console, one batch per alerting call. A full or closed
+queue drops the incoming push batch, not the detection. Neither pushes nor
+detection summaries include the session label, host, URL, request contents
+or credentials.
 
-Reports can arrive after the response. The proxy never waits for reporting:
-one worker handles up to 32 queued batches per console, one batch per call.
-If the queue is full or closed, the incoming batch is lost, including its
-pushes and individual audit events. Detection history still advances. When
-reporting resumes, `proxy_anomaly_dropped` records the number of lost batches;
-housekeeping reports losses if the worker stopped. Queued reports and pending
-counts can be lost on shutdown. Normal authorization audits still use the
-same audit file synchronously, so stalled storage can still delay requests.
+Even without a notifier, the **next ordinary console audit record** can
+carry a `proxy_anomalies` summary. It describes earlier activity, **not the
+event or session on the enclosing line**. Each detection has its own Unix
+time (seconds), public session ID, vault, service and reason (`new_host`,
+`volume_spike` or `off_hours`). Only a volume spike includes the threshold.
+For example, the extra field on a line could be:
+
+```json
+{
+  "proxy_anomalies": {
+    "detections": [{"unix": 1700000000, "session": "<public session id>",
+      "vault": "agents", "service": "api", "reason": "volume_spike",
+      "requests_per_minute": 120}],
+    "omitted_detections": 0,
+    "dropped_push_batches": 0
+  }
+}
+```
+
+The summary holds up to 12 detections and adds at most 4 KiB. Excess
+detections count toward `omitted_detections`. If the summary would exceed
+the line limit or force rotation, the ordinary record goes first without
+it. Omitted details are counted, and both counts carry forward after a
+skipped summary or failed write. `dropped_push_batches` counts local queue
+or worker losses, not delivery failures. No standalone alert write occurs:
+evidence can wait indefinitely on a quiet console. Shutdown discards queued
+pushes and any pending evidence. Normal authorization audits still depend
+on storage and can delay requests.
 
 ### Credentials
 

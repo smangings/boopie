@@ -2,18 +2,17 @@
 //! persisted nor shared with policy rate limits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
-
-use crate::audit::AuditFile;
 
 use super::config::{Anomalies, Hours, TrustConfig};
 use super::sessions::SessionStore;
-use super::{Console, Priority, Push};
+use super::{Console, Notifier, Priority, Push, lock};
 
 #[cfg(test)]
 mod tests;
@@ -25,19 +24,23 @@ struct History {
     last_interval: Option<u64>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
 enum Reason {
     NewHost,
-    Volume(u16),
+    VolumeSpike { requests_per_minute: u16 },
     OffHours,
 }
 
 // Only public identifiers cross the reporting boundary, never a request,
 // session label, raw host or credential.
+#[derive(Clone, Serialize)]
 pub(super) struct Alert {
+    unix: u64,
     session: String,
     vault: String,
     service: String,
+    #[serde(flatten)]
     reason: Reason,
 }
 
@@ -59,7 +62,9 @@ impl History {
                 self.recent.pop_front();
             }
             match self.recent.len().cmp(&usize::from(limit)) {
-                std::cmp::Ordering::Equal => reasons.push(Reason::Volume(limit)),
+                std::cmp::Ordering::Equal => reasons.push(Reason::VolumeSpike {
+                    requests_per_minute: limit,
+                }),
                 std::cmp::Ordering::Greater => {
                     self.recent.pop_front();
                 }
@@ -111,6 +116,7 @@ impl Tracker {
             .observe(settings, host, Instant::now(), unix)
             .into_iter()
             .map(|reason| Alert {
+                unix,
                 session: session.to_owned(),
                 vault: vault.to_owned(),
                 service: service.to_owned(),
@@ -165,31 +171,105 @@ enum Report {
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
+// Twelve validated identifiers/reasons fit inside the writer's 4 KiB
+// optional-field budget, even at maximum lengths. Never queue requests.
+const SUMMARY_LIMIT: usize = 12;
+
+#[derive(Default, Serialize)]
+pub(super) struct Summary {
+    detections: Vec<Alert>,
+    omitted_detections: u64,
+    dropped_push_batches: u64,
+}
+
+impl Summary {
+    pub(super) fn fields(&self) -> Value {
+        json!(self)
+    }
+}
+
 pub(super) struct Reporter {
-    queue: mpsc::Sender<Report>,
+    pending: Mutex<Summary>,
+    pushes: Option<PushQueue>,
     dropped: Arc<AtomicU64>,
 }
 
 impl Reporter {
-    fn start(console: &Console) -> Self {
-        let (queue, mut incoming) = mpsc::channel(QUEUE_LEN);
+    fn new(notifier: Option<&Arc<dyn Notifier>>) -> Self {
         let dropped = Arc::new(AtomicU64::new(0));
-        let losses = Arc::clone(&dropped);
-        let audit = Arc::downgrade(&console.audit);
-        let notifier = console.notifier.as_ref().map(Arc::downgrade);
-        tokio::spawn(async move {
+        let pushes = notifier.map(|n| PushQueue::start(n, Arc::clone(&dropped)));
+        Self {
+            pending: Mutex::default(),
+            pushes,
+            dropped,
+        }
+    }
+
+    fn submit(&self, alerts: Vec<Alert>) {
+        let mut pending = lock(&self.pending);
+        for alert in &alerts {
+            if pending.detections.len() < SUMMARY_LIMIT {
+                pending.detections.push(alert.clone());
+            } else {
+                pending.omitted_detections += 1;
+            }
+        }
+        if let Some(pushes) = &self.pushes
+            && pushes.queue.try_send(Report::Batch(alerts)).is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn take_summary(&self) -> Option<Summary> {
+        let mut pending = lock(&self.pending);
+        pending.dropped_push_batches += self.dropped.swap(0, Ordering::Relaxed);
+        if pending.detections.is_empty()
+            && pending.omitted_detections == 0
+            && pending.dropped_push_batches == 0
+        {
+            return None;
+        }
+        Some(std::mem::take(&mut *pending))
+    }
+
+    // Merge counts, never overwrite detections that arrived during the write.
+    pub(super) fn count_omitted(&self, summary: Summary) {
+        let mut pending = lock(&self.pending);
+        pending.omitted_detections += summary.omitted_detections + summary.detections.len() as u64;
+        pending.dropped_push_batches += summary.dropped_push_batches;
+    }
+}
+
+struct PushQueue {
+    queue: mpsc::Sender<Report>,
+    stopped: Arc<AtomicBool>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl PushQueue {
+    fn start(notifier: &Arc<dyn Notifier>, losses: Arc<AtomicU64>) -> Self {
+        let (queue, mut incoming) = mpsc::channel(QUEUE_LEN);
+        let notifier = Arc::downgrade(notifier);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&stopped);
+        let worker = tokio::spawn(async move {
             while let Some(report) = incoming.recv().await {
-                let Some(audit) = audit.upgrade() else { break };
-                let notifier = notifier.as_ref().and_then(Weak::upgrade);
-                let counter = Arc::clone(&losses);
-                // Only the worker waits for I/O. Finish this batch before
-                // taking another, even when the blocking pool is busy.
+                let stopped = Arc::clone(&cancelled);
+                let notifier = notifier.clone();
+                // Only one blocking callback at a time. No console, state
+                // directory or audit handle is reachable from this worker.
                 let task = tokio::task::spawn_blocking(move || match report {
                     Report::Batch(alerts) => {
                         for alert in alerts {
-                            alert.report(&audit, notifier.as_deref());
+                            if stopped.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let Some(notifier) = notifier.upgrade() else {
+                                break;
+                            };
+                            notifier.send(alert.push());
                         }
-                        Self::report_losses(&audit, &counter);
                     }
                     #[cfg(test)]
                     Report::Barrier(done) => {
@@ -201,31 +281,20 @@ impl Reporter {
                 }
             }
         });
-        Self { queue, dropped }
-    }
-
-    fn submit(&self, alerts: Vec<Alert>) {
-        if self.queue.try_send(Report::Batch(alerts)).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        Self {
+            queue,
+            stopped,
+            worker,
         }
     }
+}
 
-    fn report_losses(audit: &AuditFile, dropped: &AtomicU64) {
-        let batches = dropped.swap(0, Ordering::Relaxed);
-        if batches != 0
-            && Console::write_audit(audit, "proxy_anomaly_dropped", json!({"batches": batches}))
-                .is_err()
-        {
-            // Keep the count for the next pass if the audit file is down.
-            dropped.fetch_add(batches, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn check_closed(&self, audit: &AuditFile) {
-        // A stopped worker can't announce its own losses. Housekeeping can.
-        if self.queue.is_closed() {
-            Self::report_losses(audit, &self.dropped);
-        }
+impl Drop for PushQueue {
+    fn drop(&mut self) {
+        // Drop the receiver and its backlog without waiting for an in-flight
+        // callback. That callback may finish, but not start the next alert.
+        self.stopped.store(true, Ordering::Release);
+        self.worker.abort();
     }
 }
 
@@ -233,17 +302,17 @@ impl Console {
     pub(super) fn enqueue_anomalies(&self, alerts: Vec<Alert>) {
         if !alerts.is_empty() {
             self.reporter
-                .get_or_init(|| Reporter::start(self))
+                .get_or_init(|| Reporter::new(self.notifier.as_ref()))
                 .submit(alerts);
         }
     }
 
     #[cfg(test)]
     pub(super) async fn flush_anomalies(&self) {
-        if let Some(reporter) = self.reporter.get() {
+        if let Some(pushes) = self.reporter.get().and_then(|r| r.pushes.as_ref()) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 let (done, wait) = tokio::sync::oneshot::channel();
-                reporter
+                pushes
                     .queue
                     .send(Report::Barrier(done))
                     .await
@@ -257,35 +326,22 @@ impl Console {
 }
 
 impl Alert {
-    fn report(self, audit: &AuditFile, notifier: Option<&dyn super::Notifier>) {
-        let Alert {
-            session,
-            vault,
-            service,
-            reason,
-        } = self;
-        let (code, message) = match reason {
-            Reason::NewHost => ("new_host", "First use of a destination".to_owned()),
-            Reason::Volume(limit) => (
-                "volume_spike",
-                format!("More than {limit} calls in 60 seconds"),
-            ),
-            Reason::OffHours => ("off_hours", "Activity during off-hours".to_owned()),
+    fn push(self) -> Push {
+        let message = match self.reason {
+            Reason::NewHost => "First use of a destination".to_owned(),
+            Reason::VolumeSpike {
+                requests_per_minute,
+            } => format!("More than {requests_per_minute} calls in 60 seconds"),
+            Reason::OffHours => "Activity during off-hours".to_owned(),
         };
-        if let Some(notifier) = notifier {
-            notifier.send(Push {
-                title: "boopie: unusual activity".into(),
-                body: format!("{message}: session {session}, vault {vault}, service {service}"),
-                priority: Priority::Default,
-                click: None,
-            });
+        Push {
+            title: "boopie: unusual activity".into(),
+            body: format!(
+                "{message}: session {}, vault {}, service {}",
+                self.session, self.vault, self.service
+            ),
+            priority: Priority::Default,
+            click: None,
         }
-        let mut fields = json!({
-            "session": session, "vault": vault, "service": service, "reason": code,
-        });
-        if let Reason::Volume(limit) = reason {
-            fields["requests_per_minute"] = json!(limit);
-        }
-        let _ = Console::write_audit(audit, "proxy_anomaly", fields);
     }
 }

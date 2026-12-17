@@ -1519,18 +1519,11 @@ impl Console {
                 }),
             );
         }
-        if let Some(reporter) = self.reporter.get() {
-            reporter.check_closed(&self.audit);
-        }
         self.oauth.housekeeping();
         self.retry_oauth_save();
     }
 
-    fn audit(&self, event: &str, fields: Value) {
-        let _ = Self::write_audit(&self.audit, event, fields);
-    }
-
-    fn write_audit(audit: &AuditFile, event: &str, mut fields: Value) -> Result<(), String> {
+    fn audit(&self, event: &str, mut fields: Value) {
         // All console events pass this boundary, including anonymous refusals.
         if let Some(path) = fields.get("path").and_then(Value::as_str) {
             let safe = redact_url_text(path);
@@ -1539,8 +1532,21 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        // A failed append is retried and reported by the writer itself.
-        audit.write(event, fields)
+        // Take a snapshot before I/O. Only this ordinary event may initiate
+        // an append; the advisory worker has no access to the audit writer.
+        if let Some(reporter) = self.reporter.get()
+            && let Some(summary) = reporter.take_summary()
+        {
+            let optional = Some(("proxy_anomalies", summary.fields()));
+            if !matches!(
+                self.audit.write_with_optional(event, fields, optional),
+                Ok(true)
+            ) {
+                reporter.count_omitted(summary);
+            }
+        } else {
+            let _ = self.audit.write(event, fields);
+        }
     }
 
     fn refusal(

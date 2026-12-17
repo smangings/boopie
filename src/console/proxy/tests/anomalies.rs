@@ -8,7 +8,12 @@ fn detections(run: &Placements) -> Vec<Value> {
     audit_text(run)
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("audit"))
-        .filter(|line| line["event"] == "proxy_anomaly")
+        .flat_map(
+            |mut line| match line["proxy_anomalies"]["detections"].take() {
+                Value::Array(alerts) => alerts,
+                _ => Vec::new(),
+            },
+        )
         .collect()
 }
 
@@ -63,6 +68,8 @@ async fn only_dispatched_calls_count_and_reports_contain_no_request_data() {
     let other = call_to(&run, "hdr", "GET", "/disconnect", "").await;
     assert!(other.starts_with("HTTP/1.1 502 "));
     run.console.flush_anomalies().await;
+    // The failed upstream send itself has no ordinary response audit.
+    run.console.set_hours(id, "operator", 2).expect("extend");
     let events = detections(&run);
     assert_eq!(events.len(), 3);
     assert_eq!(events[1]["reason"], "volume_spike");
@@ -74,6 +81,7 @@ async fn only_dispatched_calls_count_and_reports_contain_no_request_data() {
     for (event, push) in events.iter().zip(&pushes) {
         assert_eq!(event["session"], pending.session_id);
         assert_eq!(event["vault"], "lab");
+        assert!(event["unix"].as_u64().is_some());
         assert_eq!(push.priority, Priority::Default);
         assert!(push.click.is_none());
         assert!(push.body.contains(&pending.session_id));
@@ -142,8 +150,8 @@ async fn concurrent_requests_share_one_crossing_and_reload_only_resets_changed_c
     assert_eq!(detections(&run)[2]["requests_per_minute"], 2);
 }
 
-// Stall the first notifier enqueue, before the reporter takes the audit
-// mutex. Dropping the sender also releases the worker if the test fails.
+// Stall the first notifier enqueue. Dropping the sender also releases
+// the worker if the test fails.
 struct Gate {
     entered: tokio::sync::Notify,
     release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -185,7 +193,8 @@ async fn a_stalled_reporter_does_not_hold_responses_or_proxy_slots() {
         tokens.push(token);
     }
     let deadline = Duration::from_secs(5);
-    let first = timeout(deadline, call_to(&run, "hdr", "GET", "/", ""))
+    let before = audit_text(&run).lines().count();
+    let first = timeout(deadline, call_to(&run, "hdr", "GET", "/clean", ""))
         .await
         .expect("first response");
     assert!(first.starts_with("HTTP/1.1 200 "));
@@ -195,7 +204,7 @@ async fn a_stalled_reporter_does_not_hold_responses_or_proxy_slots() {
     for wave in tokens.chunks(8) {
         let mut calls = tokio::task::JoinSet::new();
         for token in wave {
-            let request = request_to(&run, "hdr", "GET", "/", "").replace(&run.token, token);
+            let request = request_to(&run, "hdr", "GET", "/clean", "").replace(&run.token, token);
             let proxy = run.proxy;
             calls.spawn(async move { raw(proxy, &request).await });
         }
@@ -219,35 +228,60 @@ async fn a_stalled_reporter_does_not_hold_responses_or_proxy_slots() {
         "GET {SESSION_ROUTE} HTTP/1.1\r\nProxy-Authorization: Bearer {}\r\nConnection: close\r\n\r\n",
         run.token
     );
-    let reply = timeout(deadline, raw(run.proxy, &unrelated))
+    let status = timeout(deadline, raw(run.proxy, &unrelated))
+        .await
+        .expect("session response");
+    assert!(status.starts_with("HTTP/1.1 200 "));
+    assert!(gate.pushes.take().is_empty());
+    let stalled = audit_text(&run);
+    assert_eq!(stalled.lines().count(), before + 1 + tokens.len());
+    // Hold the actual audit write mutex. The worker must deliver all queued
+    // pushes and account for losses without ever needing this lock.
+    let (entered, locked) = tokio::sync::oneshot::channel();
+    let (release, unlock) = tokio::sync::oneshot::channel();
+    let writer = Arc::clone(&run.console.audit);
+    let blocker = tokio::task::spawn_blocking(move || writer.stall_writes(entered, unlock));
+    timeout(deadline, locked)
+        .await
+        .expect("lock timeout")
+        .expect("lock");
+    resume.send(()).expect("release");
+    run.console.flush_anomalies().await;
+    assert_eq!(audit_text(&run), stalled);
+    release.send(()).expect("unlock");
+    blocker.await.expect("write boundary");
+    // A non-alerting call supplies the next ordinary record.
+    let reply = timeout(deadline, call_to(&run, "hdr", "GET", "/clean", ""))
         .await
         .expect("unrelated response");
     assert!(reply.starts_with("HTTP/1.1 200 "));
-    assert!(detections(&run).is_empty());
-    assert!(gate.pushes.take().is_empty());
-
-    resume.send(()).expect("release");
-    run.console.flush_anomalies().await;
-    assert_eq!(detections(&run).len(), 1 + QUEUE_LEN);
+    assert_eq!(detections(&run).len(), 1 + tokens.len());
     let pushes = gate.pushes.take();
     assert_eq!(pushes.len(), 1 + QUEUE_LEN);
     let audit = audit_text(&run);
-    let losses: Vec<_> = audit
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("audit"))
-        .filter(|line| line["event"] == "proxy_anomaly_dropped")
-        .collect();
-    assert_eq!(losses.len(), 1);
-    assert_eq!(losses[0]["batches"], tokens.len() - QUEUE_LEN);
-    assert!(losses[0].get("session").is_none());
-    let shown = format!("{pushes:?}{audit}{reply}");
+    assert_eq!(audit.lines().count(), before + 2 + tokens.len());
+    let mut lost = 0;
+    for line in audit.lines().skip(before) {
+        let record: Value = serde_json::from_str(line).expect("audit");
+        assert_eq!(record["event"], "proxy_forward");
+        assert_eq!(record["path"], "/clean");
+        lost += record["proxy_anomalies"]["dropped_push_batches"]
+            .as_u64()
+            .unwrap_or(0);
+    }
+    assert_eq!(lost as usize, tokens.len() - QUEUE_LEN);
+    assert_eq!(
+        crate::audit::verify_command(std::iter::once(run.state.clone().into_os_string())),
+        std::process::ExitCode::SUCCESS
+    );
+    let shown = format!("{pushes:?}{audit}{reply}{status}");
     assert!(!shown.contains(HEADER_VALUE) && !shown.contains(&run.token));
     assert!(tokens.iter().all(|token| !shown.contains(token.as_str())));
     let recovered = call_to(&run, "qry", "GET", "/", "").await;
     assert!(recovered.starts_with("HTTP/1.1 200 "));
     run.console.flush_anomalies().await;
     assert_eq!(gate.pushes.take().len(), 1);
-    assert_eq!(detections(&run).len(), 2 + QUEUE_LEN);
+    assert_eq!(detections(&run).len(), 2 + tokens.len());
 }
 
 struct Unavailable;
@@ -266,7 +300,7 @@ impl Deliver for Unavailable {
 async fn detection_does_not_depend_on_delivery() {
     for enabled in [false, true] {
         let (tx, mut logs) = tokio::sync::mpsc::unbounded_channel();
-        let run = configured_placements(HEADER_VALUE, None, ALERTS, |opts| {
+        let run = configured_placements(HEADER_VALUE, None, r#"{"new_host":true}"#, |opts| {
             opts.notifier = enabled.then(|| {
                 Arc::new(FanOut::with_log(
                     vec![Arc::new(Unavailable)],
@@ -277,7 +311,7 @@ async fn detection_does_not_depend_on_delivery() {
             });
         })
         .await;
-        let reply = call_to(&run, "hdr", "GET", "/", "").await;
+        let reply = call_to(&run, "hdr", "GET", "/clean", "").await;
         assert!(reply.starts_with("HTTP/1.1 200 "));
         if enabled {
             let line = tokio::time::timeout(Duration::from_secs(2), logs.recv())
@@ -288,6 +322,12 @@ async fn detection_does_not_depend_on_delivery() {
             assert!(!line.contains(HEADER_VALUE) && !line.contains(&run.token));
         }
         run.console.flush_anomalies().await;
+        let before = audit_text(&run);
+        run.console.housekeeping();
+        assert_eq!(audit_text(&run), before);
+        assert!(detections(&run).is_empty());
+        let reply = call_to(&run, "hdr", "GET", "/clean", "").await;
+        assert!(reply.starts_with("HTTP/1.1 200 "));
         assert_eq!(detections(&run).len(), 1);
         assert_eq!(detections(&run)[0]["reason"], "new_host");
         assert!(!audit_text(&run).contains("cannot connect"));

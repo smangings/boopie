@@ -1559,6 +1559,11 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
             return Ok(());
         }
         hits.fetch_add(1, Ordering::SeqCst);
+        if request_line.contains(" /clean ") {
+            return sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
         let header = |name: &str| {
             text.lines().find_map(|line| {
                 let (key, value) = line.split_once(':')?;
@@ -2556,7 +2561,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
             assert!(!audit.contains(HEADER_VALUE));
             assert!(!audit.contains(&run.token));
-            assert_eq!(audit.contains("proxy_anomaly"), change == "unchanged");
+            assert_eq!(audit.contains("\"proxy_anomalies\""), change == "unchanged");
             if change == "unchanged" {
                 assert!(reply.starts_with("HTTP/1.1 200 "));
                 assert_eq!(run.hits.load(Ordering::SeqCst), 1);
