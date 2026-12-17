@@ -1566,9 +1566,22 @@ console, 100 seconds for broker secrets). One eligible denial ends the request.
 Only the second distinct approval can release it. Block, never and rate limits
 are checked again at release. Partial votes do not survive a restart, a
 change to a session grant on that service, or removal of the service.
-Each vote must reach the local audit log first: `approval_vote` then `approve`
-on the console, `secret_vote` on the broker, with `id`, `by`, `count` and
+
+Each vote must reach the local audit log before it counts: `approval_vote`
+on the console or `secret_vote` on the broker, with `id`, `by`, `count` and
 `required`. Broker denials use `secret_deny`.
+
+The console records the requested `mode` with each vote. A vote is **not**
+a completed approval: `approve` follows only after quorum, another deadline
+check and any required window or remembered grant update. A late vote ends
+in `approval_timeout`. A failed Remember save ends in `approval_cancelled`
+with reason `remember_save_failed`. Changes to grants, session services or
+trust policy that cancel pending approvals also log `approval_cancelled`
+with the request ID and reason. Cancellation history shows only status;
+after an approver list changes, only people eligible under both lists can
+see it. A completed approval still needs a release check. A mismatched,
+expired or superseded proof results in `proxy_deny` with the approval ID
+and reason, not a forward or another approval decision.
 
 The last access check is just before the proxy hands the request to the
 HTTP client, after it fetches and places the credential. If access was
@@ -2591,8 +2604,9 @@ read, fetched, minted, or placed, so nothing was sent), response scrubbed,
 response refused (see *Response scrubbing*), `window_open`,
 `window_revoke` (with `why`), `window_end`, `config_reload`,
 `config_reload_failed`, `admin_refused`, and the OAuth consent, refresh, and
-disconnect events under *OAuth apps*. Proxy denials and refused
-operator-socket users are at most one line per key per minute. A token or a
+disconnect events under *OAuth apps*. Initial proxy denials and refused
+operator-socket users are at most one line per key per minute. Refusals at
+release after a human approval are not throttled. A token or a
 credential value is not written.
 
 ```ini

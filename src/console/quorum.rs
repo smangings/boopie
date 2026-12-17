@@ -1,7 +1,10 @@
 //! Approval authority lives on the server, never in a form or socket request.
 
-use super::{ApproveMode, Console, Inner, OpError, Pending, TrustConfig, decision_fields, policy};
-use serde_json::json;
+use super::{
+    ApprovalState, ApproveMode, Console, Inner, OpError, Pending, TrustConfig, decision_fields,
+    policy, record,
+};
+use serde_json::{Value, json};
 use std::time::Instant;
 
 /// Only the receiver for this particular held request can obtain this proof.
@@ -61,26 +64,41 @@ impl Console {
         &self,
         inner: &mut Inner,
         session: &str,
+        reason: &'static str,
         affected: impl Fn(&str) -> bool,
     ) {
-        for (_, pending) in inner
-            .pending
-            .extract_if(|_, p| p.session_id == session && p.first.is_some() && affected(&p.service))
-        {
+        self.cancel_pending(inner, reason, |p| {
+            p.session_id == session && p.first.is_some() && affected(&p.service)
+        });
+    }
+
+    /// Removal is final even if the cancellation audit cannot be written.
+    /// Keep no request details in cancellation history or the audit event.
+    pub(super) fn cancel_pending(
+        &self,
+        inner: &mut Inner,
+        reason: &'static str,
+        affected: impl Fn(&Pending) -> bool,
+    ) {
+        let cancelled: Vec<_> = inner.pending.extract_if(|_, p| affected(p)).collect();
+        for (id, pending) in cancelled {
             self.count_outcome(&pending, "denied");
+            record(inner, &pending, ApprovalState::Cancelled, None, "");
+            self.audit("approval_cancelled", json!({"id": id, "reason": reason}));
             let _ = pending.tx.send(None);
         }
     }
 
     /// Under the pending lock, before either recording a first vote or
-    /// committing any side effect. Returns true only when quorum is met.
+    /// committing any side effect. Returns the fields for the final decision
+    /// only at quorum. A vote alone never claims the decision succeeded.
     pub(super) fn vote(
         &self,
         inner: &mut Inner,
         id: &str,
         by: &str,
         mode: ApproveMode,
-    ) -> Result<bool, OpError> {
+    ) -> Result<Option<Value>, OpError> {
         let pending = inner
             .pending
             .get(id)
@@ -127,13 +145,20 @@ impl Console {
         if let ApproveMode::Window { minutes } = mode {
             fields["minutes"] = json!(minutes);
         }
-        self.audit_required(if first { "approval_vote" } else { "approve" }, fields)?;
-        if Instant::now() >= pending.deadline {
-            return Err(OpError::invalid("approval expired"));
+        self.check_live(inner, id, by)?;
+        let logged = self.audit_required("approval_vote", fields.clone());
+        #[cfg(test)]
+        if let Some(p) = inner.pending.get_mut(id)
+            && p.expire_during_vote
+        {
+            p.deadline = Instant::now();
         }
+        self.check_live(inner, id, by)?;
+        logged?;
         if first {
             inner.pending.get_mut(id).expect("checked under lock").first = key;
+            return Ok(None);
         }
-        Ok(!first)
+        Ok(Some(fields))
     }
 }

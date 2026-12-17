@@ -173,7 +173,7 @@ pub struct Created {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalInfo {
     pub id: String,
-    /// `waiting`, `approved`, `denied`, or `timed_out`.
+    /// `waiting`, `approved`, `denied`, `cancelled`, or `timed_out`.
     pub state: String,
     /// How it was approved: `once`, `window`, or `remember`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

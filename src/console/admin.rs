@@ -1428,6 +1428,12 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         ApprovalState::Denied => {
             let _ = write!(body, "<p class=\"warn\">Denied by {}.</p>", esc(&view.by));
         }
+        ApprovalState::Cancelled => {
+            return page(
+                "Approval",
+                "<h1>Approval cancelled</h1><p>The request was not sent.</p>",
+            );
+        }
         ApprovalState::TimedOut => {
             body.push_str("<p class=\"warn\">Timed out. The request was not sent.</p>");
         }

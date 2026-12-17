@@ -3522,6 +3522,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 "approval_request",
                 "approval_request",
                 "approval_timeout",
+                "approval_vote",
                 "approve",
                 "deny",
                 "proxy_deny",

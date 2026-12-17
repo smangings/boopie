@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::windows::Closed;
-use super::{Console, OpError, TrustConfig, check_credentials, lock};
+use super::{ApprovalState, ApprovalView, Console, OpError, TrustConfig, check_credentials, lock};
 
 /// What one reload removed or restricted for one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,19 +118,31 @@ impl Console {
         inner.generation += 1;
         if *inner.config != config {
             inner.trust_revision += 1;
-            // Invalidate protected prompts, including partial votes. A
-            // revoked voter must not retain access to old request details.
-            inner.history.retain(|item| {
-                inner.config.vault(&item.vault).map(|v| &v.approvers)
-                    == config.vault(&item.vault).map(|v| &v.approvers)
+            let old = Arc::clone(&inner.config);
+            self.cancel_pending(inner, "config_changed", |p| !p.can_carry(&old, &config));
+            // Redact before publishing the new audience. Keep a status-only
+            // slot for an approval whose proof may still be in flight.
+            inner.history.retain_mut(|item| {
+                let (Some(before), Some(after)) =
+                    (old.vault(&item.vault), config.vault(&item.vault))
+                else {
+                    return false;
+                };
+                if before.approvers == after.approvers {
+                    return true;
+                }
+                if item.previous_approvers.is_some()
+                    || !matches!(
+                        item.view.state,
+                        ApprovalState::Approved | ApprovalState::Cancelled
+                    )
+                {
+                    return false;
+                }
+                item.previous_approvers = Some(before.approvers.clone());
+                item.view = ApprovalView::status_only(&item.view.id, item.view.state);
+                true
             });
-            for (_, pending) in inner
-                .pending
-                .extract_if(|_, p| !p.can_carry(&inner.config, &config))
-            {
-                self.count_outcome(&pending, "denied");
-                let _ = pending.tx.send(None);
-            }
         }
         let config = Arc::new(config);
         inner.config = Arc::clone(&config);

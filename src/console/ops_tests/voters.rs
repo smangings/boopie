@@ -1,5 +1,8 @@
 use super::*;
 
+mod outcomes;
+use outcomes::{approval, terminal};
+
 const SECOND: &str = "b@example.com";
 const OUTSIDE: &str = "c@example.com";
 
@@ -195,15 +198,26 @@ fn two_votes_are_atomic_and_neither_allow_nor_always_can_skip_them() {
     let proof = hold.rx.try_recv().expect("decision").expect("approved");
     assert!(f.console.release_request(id, proof).is_ok());
     let log = audit(&f);
-    let first = events(&log, "approval_vote");
-    let second = events(&log, "approve");
-    assert_eq!((first.len(), second.len()), (1, 1));
-    assert_eq!(first[0]["id"], *id);
-    assert_eq!(second[0]["id"], *id);
-    assert_eq!(first[0]["count"], 1);
-    assert_eq!(second[0]["count"], 2);
-    assert_ne!(first[0]["by"], second[0]["by"]);
-    assert_eq!(events(&log, "proxy_forward").len(), 1);
+    let rows: Vec<_> = log.iter().filter(|row| row["id"] == *id).collect();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["event"].as_str().expect("event"))
+            .collect::<Vec<_>>(),
+        [
+            "approval_request",
+            "approval_vote",
+            "approval_vote",
+            "approve",
+            "proxy_forward"
+        ]
+    );
+    assert_eq!(rows[1]["count"], 1);
+    assert_eq!(rows[2]["count"], 2);
+    assert_ne!(rows[1]["by"], rows[2]["by"]);
+    for vote in &rows[1..3] {
+        assert_eq!(vote["required"], 2);
+        assert_eq!(vote["mode"], "once");
+    }
     held(start(&f, "GET", "/v1/a"));
     f.console
         .grant(&f.id, EMAIL, "up", None, Permission::Never)
@@ -234,20 +248,25 @@ fn without_a_list_only_gate_voters_count_and_regranting_cancels_a_partial_vote()
         .expect("restore");
     assert!(hold.rx.try_recv().expect("cancelled").is_none());
     assert!(f.console.approve(id, EMAIL, ApproveMode::Once).is_err());
+    assert_eq!(approval(&f, id, EMAIL).state, ApprovalState::Cancelled);
+    terminal(&audit(&f), id, "approval_cancelled", "grant_changed");
     let fresh = held(start(&f, "GET", "/v1/a"));
-    assert_eq!(f.console.approvals_for(EMAIL)[0].quorum_votes, Some(0));
+    assert_eq!(
+        approval(&f, &fresh.approval_id, EMAIL).quorum_votes,
+        Some(0)
+    );
     f.console.deny(&fresh.approval_id, EMAIL).expect("deny");
 }
 
 #[test]
-fn audit_failure_timeout_and_reload_do_not_complete_a_vote() {
+fn audit_failure_and_timeout_do_not_complete_a_vote() {
     let config = protected();
     let f = fixture(&config.to_string());
     let mut hold = held(start(&f, "GET", "/v1/a"));
     let id = &hold.approval_id;
     f.console.audit.fail_next_append(5);
     assert!(f.console.approve(id, EMAIL, ApproveMode::Once).is_err());
-    assert_eq!(f.console.approvals_for(EMAIL)[0].quorum_votes, Some(0));
+    assert_eq!(approval(&f, id, EMAIL).quorum_votes, Some(0));
     f.console
         .approve(id, EMAIL, ApproveMode::Once)
         .expect("vote");
@@ -265,7 +284,21 @@ fn audit_failure_timeout_and_reload_do_not_complete_a_vote() {
     assert!(f.console.approve(id, SECOND, ApproveMode::Once).is_err());
     assert!(hold.rx.try_recv().is_err());
 
-    let mut waiting = held(start(&f, "GET", "/v1/b"));
+    assert_eq!(approval(&f, id, EMAIL).state, ApprovalState::TimedOut);
+}
+
+#[tokio::test]
+async fn reload_cancels_once_and_never_shows_old_details_to_a_new_audience() {
+    let config = protected();
+    let f = fixture(&config.to_string());
+    let mut waiting = held(f.console.start_request(
+        &f.token,
+        "GET",
+        HOST,
+        "/v1/private",
+        "private-query",
+        b"private-body",
+    ));
     f.console
         .approve(&waiting.approval_id, EMAIL, ApproveMode::Once)
         .expect("first vote");
@@ -284,11 +317,46 @@ fn audit_failure_timeout_and_reload_do_not_complete_a_vote() {
             .is_err()
     );
     assert!(waiting.rx.try_recv().expect("reload denial").is_none());
-    assert!(
-        f.console
-            .release_request(&ready.approval_id, proof)
-            .is_err()
+    let Err(stop) = f.console.release_request(&ready.approval_id, proof) else {
+        panic!("stale proof accepted")
+    };
+    assert_eq!(stop.status, 403);
+    let log = audit(&f);
+    terminal(
+        &log,
+        &waiting.approval_id,
+        "approval_cancelled",
+        "config_changed",
     );
+    terminal(
+        &log,
+        &ready.approval_id,
+        "proxy_deny",
+        "approval_superseded",
+    );
+    assert_eq!(events(&log, "proxy_deny")[0]["approved"], true);
+    assert_eq!(events(&log, "approve").len(), 1);
+    assert_eq!(f.console.metrics.denied.get(), 1);
+    assert_eq!(f.console.metrics.approved.get(), 1);
+    assert_eq!(f.console.metrics.timed_out.get(), 0);
+    for id in [&waiting.approval_id, &ready.approval_id] {
+        let path = format!("/approvals/{id}");
+        for actor in [EMAIL, OUTSIDE] {
+            assert_eq!(
+                status(&f.console, as_actor(get(&path), actor)).await,
+                StatusCode::NOT_FOUND
+            );
+        }
+        let view = approval(&f, id, SECOND);
+        assert_eq!(view.state, ApprovalState::Cancelled);
+        assert!(view.query.is_empty() && view.path.is_empty() && view.by.is_empty());
+        assert!(view.session_id.is_empty() && view.body_sha256.is_empty());
+        let page = text(send(&f.console, as_actor(get(&path), SECOND)).await).await;
+        assert!(page.contains("Approval cancelled"));
+        for hidden in ["private", HOST, "Timed out", "csrf", &f.token, &f.id, EMAIL] {
+            assert!(!page.contains(hidden));
+        }
+    }
 }
 
 #[test]
