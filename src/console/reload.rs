@@ -5,8 +5,8 @@
 //! `value_file` can be read, and a `secret` has a secret store to come from.
 //! On any error the old config stays, and the reason is logged and audited.
 //! Otherwise, under the console lock, each session loses the services that
-//! are no longer in its vault, with their grants and any grant on a tool
-//! that is gone; `sessions.json` is saved; the new config takes over; and
+//! are no longer in its vault and any stale always grants. Stale restrictions
+//! cover the service. Sessions are saved, the new config takes over, and
 //! approval windows that no longer fit are closed. A call that is already
 //! waiting for approval is checked against the new config when it is
 //! released. Every reload is audited, whether it took effect or not.
@@ -19,7 +19,7 @@ use serde_json::json;
 use super::windows::Closed;
 use super::{Console, OpError, TrustConfig, check_credentials, lock};
 
-/// What one reload took off one session.
+/// What one reload removed or restricted for one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionChange {
     pub id: String,
@@ -27,6 +27,9 @@ pub struct SessionChange {
     pub removed_services: Vec<String>,
     /// `service` for a whole-service grant, `service/tool` for a tool's.
     pub removed_grants: Vec<String>,
+    /// Restrictions that now apply to the entire service.
+    #[serde(default)]
+    pub limited_grants: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,20 +101,14 @@ impl Console {
         let mut guard = lock(&self.inner);
         let inner = &mut *guard;
         let mut changed = Vec::new();
-        for (id, pruned) in inner.sessions.reconcile(&config)? {
+        for (id, pruned) in inner.sessions.reconcile(&config, Some(&inner.config))? {
             let session = inner.sessions.get(&id).expect("reconcile keeps sessions");
             changed.push(SessionChange {
                 id,
                 label: session.label.clone(),
                 removed_services: pruned.services,
-                removed_grants: pruned
-                    .grants
-                    .iter()
-                    .map(|grant| match &grant.tool {
-                        Some(tool) => format!("{}/{tool}", grant.service),
-                        None => grant.service.clone(),
-                    })
-                    .collect(),
+                removed_grants: pruned.grants.iter().map(|g| g.label()).collect(),
+                limited_grants: pruned.limited.iter().map(|g| g.label()).collect(),
             });
         }
         inner.generation += 1;

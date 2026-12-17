@@ -12,6 +12,8 @@ use http_body_util::{BodyExt, Empty, Full};
 use serde_json::Value;
 use tower::ServiceExt;
 
+mod grants;
+
 use super::*;
 use crate::admin_api::{self, ErrorKind, Request};
 use crate::agent_api::Outcome;
@@ -352,10 +354,8 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
     let session = f.console.session(&f.id).expect("session");
     assert_eq!(
         session.grants,
-        vec![Grant {
-            basis: Some(policy::basis(
-                f.console.config().service("lab", "up").expect("up")
-            )),
+        vec![GrantInfo {
+            stale: false,
             service: "up".into(),
             tool: Some("read".into()),
             permission: Permission::Always,
@@ -374,10 +374,8 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
         .expect("remember");
     forwarded(start_on(&f, OTHER, "POST", "/y"));
     let session = f.console.session(&f.id).expect("session");
-    assert!(session.grants.contains(&Grant {
-        basis: Some(policy::basis(
-            f.console.config().service("lab", "other").expect("other")
-        )),
+    assert!(session.grants.contains(&GrantInfo {
+        stale: false,
         service: "other".into(),
         tool: None,
         permission: Permission::Always,
@@ -455,64 +453,80 @@ fn remembered_access_cannot_survive_a_tighter_config_on_reload_or_startup() {
 }
 
 #[test]
-fn legacy_grants_are_stamped_and_restrictions_survive_definition_changes() {
-    let config = FULL.replace(r#""permission":"approval""#, r#""permission":"always""#);
-    let mut f = fixture(&config);
-    for (tool, permission) in [("read", Permission::Approval), ("write", Permission::Never)] {
-        f.console
-            .grant(&f.id, EMAIL, "up", Some(tool.into()), permission)
-            .expect("grant");
-    }
+fn legacy_always_grants_are_removed_and_audited_before_serving() {
+    let mut f = fixture(FULL);
     let mut file = session_file(&f);
-    let grants = &mut file["sessions"][0]["grants"];
-    let old_basis = grants[0]
-        .as_object_mut()
-        .expect("grant")
-        .remove("basis")
-        .expect("basis");
+    file["sessions"][0]["grants"] = json!([
+        {"service":"up", "tool":"read", "permission":"always"},
+        {"service":"up", "tool":"write", "permission":"always"}
+    ]);
     std::fs::write(f.state.join("sessions.json"), file.to_string()).expect("legacy file");
+    let mut changed: Value = serde_json::from_str(FULL).expect("config");
+    changed["vaults"][0]["services"][0]["tools"][0]["permission"] = json!("never");
+    std::fs::write(&f.config_path, changed.to_string()).expect("tighten read");
     drop(f.console);
     f.console = open(&f.state, &f.creds, &f.config_path).expect("upgrade");
-    assert_eq!(
-        session_file(&f)["sessions"][0]["grants"][0]["basis"],
-        old_basis
-    );
-    std::fs::write(&f.config_path, config.replace("/v1/", "/v2/")).expect("change paths");
-    assert!(
-        f.console
-            .reload("test")
-            .expect("reload")
-            .sessions_changed
-            .is_empty()
-    );
-    held(start(&f, "GET", "/v2/a"));
+    assert_eq!(session_file(&f)["sessions"][0]["grants"], json!([]));
     assert!(matches!(
-        start(&f, "POST", "/v2/a"),
+        start(&f, "GET", "/v1/a"),
         Start::Stop(Stop { status: 403, .. })
     ));
-    let file = session_file(&f);
-    let basis = policy::basis(f.console.config().service("lab", "up").expect("up"));
-    assert_ne!(old_basis, basis);
-    for i in 0..2 {
-        assert_eq!(file["sessions"][0]["grants"][i]["basis"], basis);
+    held(start(&f, "POST", "/v1/a"));
+    let log = audit(&f);
+    let dropped = events(&log, "grant_revoke");
+    assert_eq!(dropped.len(), 2);
+    for (event, tool) in dropped.iter().zip(["read", "write"]) {
+        assert_eq!(event["tool"], tool);
+        assert_eq!(event["by"], "config");
+        assert_eq!(event["why"], "config_changed");
     }
 }
 
 #[test]
-fn a_whole_service_grant_is_checked_against_every_tool() {
-    let f = fixture(FULL);
-    f.console
-        .grant(&f.id, EMAIL, "up", None, Permission::Approval)
-        .expect("grant");
-    let mut changed: Value = serde_json::from_str(FULL).expect("config");
-    changed["vaults"][0]["services"][0]["tools"][1]["permission"] = json!("never");
-    std::fs::write(&f.config_path, changed.to_string()).expect("change write");
-    let report = f.console.reload("test").expect("reload");
-    assert_eq!(report.sessions_changed[0].removed_grants, ["up"]);
-    assert!(matches!(
-        start(&f, "POST", "/v1/a"),
-        Start::Stop(Stop { status: 403, .. })
-    ));
+fn a_stale_whole_service_grant_can_only_tighten_each_tool() {
+    let mut config: Value = serde_json::from_str(FULL).expect("config");
+    let tools = &mut config["vaults"][0]["services"][0]["tools"];
+    tools[0]["permission"] = json!("always");
+    tools[1]["permission"] = json!("never");
+    for reload_first in [true, false] {
+        let mut f = fixture(&config.to_string());
+        f.console
+            .grant(&f.id, EMAIL, "up", None, Permission::Approval)
+            .expect("grant");
+        let before = session_file(&f);
+        let mut changed = config.clone();
+        changed["vaults"][0]["services"][0]["tools"][1]["path"] = json!("/admin/*");
+        std::fs::write(&f.config_path, changed.to_string()).expect("change path");
+        let check = |f: &Fix| {
+            held(start(f, "GET", "/v1/a"));
+            assert!(matches!(
+                start(f, "POST", "/admin/a"),
+                Start::Stop(Stop { status: 403, .. })
+            ));
+            assert!(
+                f.console
+                    .release_request(&f.id, "POST", HOST, "/admin/a")
+                    .is_err()
+            );
+            assert_eq!(session_file(f), before);
+        };
+        if reload_first {
+            let report = f.console.reload("test").expect("reload");
+            assert_eq!(report.sessions_changed[0].limited_grants, ["up"]);
+            assert!(report.sessions_changed[0].removed_grants.is_empty());
+            check(&f);
+            assert!(
+                f.console
+                    .reload("test")
+                    .expect("repeat")
+                    .sessions_changed
+                    .is_empty()
+            );
+        }
+        drop(f.console);
+        f.console = open(&f.state, &f.creds, &f.config_path).expect("restart");
+        check(&f);
+    }
 }
 
 #[test]
@@ -710,16 +724,21 @@ fn a_valid_reload_drops_what_is_gone_and_is_audited() {
             id: f.id.clone(),
             label: "agent".into(),
             removed_services: vec!["other".into()],
-            removed_grants: vec!["up/read".into(), "up/write".into(), "other".into()],
+            removed_grants: vec!["up/read".into(), "other".into()],
+            limited_grants: vec!["up/write".into()],
         }]
     );
     let session = f.console.session(&f.id).expect("session");
     assert_eq!(session.services, vec!["up".to_string()]);
-    assert!(session.grants.is_empty());
+    assert_eq!(session.grants.len(), 1);
+    assert!(session.grants[0].stale);
     assert_eq!(f.console.vaults()[0].services.len(), 1);
     assert!(f.console.windows().is_empty());
-    // A changed service no longer carries the previous always grant.
-    held(start(&f, "GET", "/v1/a"));
+    // The removed write tool's never grant now protects the whole service.
+    assert!(matches!(
+        start(&f, "GET", "/v1/a"),
+        Start::Stop(Stop { status: 403, .. })
+    ));
     match start_on(&f, OTHER, "GET", "/x") {
         Start::Stop(stop) => assert_eq!(stop.status, 403),
         _ => panic!("a removed service is still served"),

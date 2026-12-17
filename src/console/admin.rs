@@ -1006,7 +1006,15 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
             ),
             esc(&grant.service),
             esc(&tool),
-            esc(&format!("{who}: {}", grant.permission.label()))
+            esc(&format!(
+                "{who}: {}{}",
+                grant.permission.label(),
+                if grant.stale {
+                    " (stale: limits every call to this service until revoked or set again)"
+                } else {
+                    ""
+                }
+            ))
         );
     }
     body.push_str("<form method=\"post\" action=\"");

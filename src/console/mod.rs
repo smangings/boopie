@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::admin_api::GrantInfo;
 use crate::agent_api::Decision;
 use crate::audit::AuditFile;
 use crate::bws::SecretSource;
@@ -197,7 +198,7 @@ pub struct SessionView {
     pub started_by: String,
     pub vault: String,
     pub services: Vec<String>,
-    pub grants: Vec<Grant>,
+    pub grants: Vec<GrantInfo>,
     pub ends_unix: u64,
     pub open: bool,
     pub stopped: bool,
@@ -330,7 +331,7 @@ impl Console {
             .map_err(|_| "cannot build the HTTP client".to_string())?;
         let audit = AuditFile::open(state)?;
         let mut sessions = SessionStore::load(state)?;
-        let removed = sessions.reconcile(&config)?;
+        let changes = sessions.reconcile(&config, None)?;
         let console = Self {
             inner: Mutex::new(Inner {
                 generation: 0,
@@ -358,15 +359,20 @@ impl Console {
             secret_store: opts.secret_store,
             proxy_up: AtomicBool::new(false),
         };
-        for (id, pruned) in removed {
-            for grant in pruned.grants {
-                console.audit(
-                    "grant_revoke",
-                    json!({
-                        "id": id, "service": grant.service, "tool": grant.tool,
-                        "by": "config", "why": "config_changed",
-                    }),
-                );
+        for (id, pruned) in changes {
+            for (event, grants) in [
+                ("grant_revoke", pruned.grants),
+                ("grant_limited", pruned.limited),
+            ] {
+                for grant in grants {
+                    console.audit(
+                        event,
+                        json!({
+                            "id": id, "service": grant.service, "tool": grant.tool,
+                            "by": "config", "why": "config_changed",
+                        }),
+                    );
+                }
             }
         }
         console.audit(
@@ -415,7 +421,7 @@ impl Console {
         let mut open = Vec::new();
         let mut closed = Vec::new();
         for session in inner.sessions.list() {
-            let view = session_view(session, now);
+            let view = session_view(session, &inner.config, now);
             if view.open {
                 open.push(view);
             } else {
@@ -429,10 +435,11 @@ impl Console {
 
     pub fn session(&self, id: &str) -> Option<SessionView> {
         let now = unix_now();
-        lock(&self.inner)
+        let inner = lock(&self.inner);
+        inner
             .sessions
             .get(id)
-            .map(|s| session_view(s, now))
+            .map(|s| session_view(s, &inner.config, now))
     }
 
     pub fn approvals(&self) -> Vec<ApprovalView> {
@@ -1616,14 +1623,25 @@ fn decided_view(item: &Decided) -> ApprovalView {
     }
 }
 
-fn session_view(session: &Session, now: u64) -> SessionView {
+fn session_view(session: &Session, config: &TrustConfig, now: u64) -> SessionView {
     SessionView {
         id: session.id.clone(),
         label: session.label.clone(),
         started_by: session.started_by.clone(),
         vault: session.vault.clone(),
         services: session.services.clone(),
-        grants: session.grants.clone(),
+        grants: session
+            .grants
+            .iter()
+            .map(|grant| GrantInfo {
+                service: grant.service.clone(),
+                tool: grant.tool.clone(),
+                permission: grant.permission,
+                stale: !config
+                    .service(&session.vault, &grant.service)
+                    .is_some_and(|s| grant.bound_to(s)),
+            })
+            .collect(),
         ends_unix: session.ends_unix,
         open: session.is_open(now),
         stopped: session.stopped,

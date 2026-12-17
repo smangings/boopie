@@ -97,6 +97,9 @@ impl Credential {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    /// Fingerprint of the resolved definition, computed once at load.
+    #[serde(skip)]
+    pub(super) basis: String,
     pub name: String,
     pub host: String,
     pub scheme: String,
@@ -423,7 +426,8 @@ impl RawService {
             }
             rules.push(rule.into_rule(&rlabel)?);
         }
-        Ok(Service {
+        let mut service = Service {
+            basis: String::new(),
             name: self.name,
             host,
             scheme,
@@ -431,7 +435,9 @@ impl RawService {
             permission: self.permission,
             tools,
             rules,
-        })
+        };
+        service.basis = super::policy::basis(&service);
+        Ok(service)
     }
 }
 

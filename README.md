@@ -988,9 +988,10 @@ taken from that project. Three differences matter:
 - **Fail closed.** Every service names a permission. A host that is not a
   service in the session's vault is not forwarded.
 - **Session grants.** The admin page can grant a permission to one session,
-  for a whole service or one tool. A block rule still denies. An approval
-  rule still holds the request even when the grant says always. A grant of
-  never still denies. An allow rule can skip the service's own approval, but
+  for a whole service or one tool. A grant is tied to that service definition.
+  After a change it can only restrict access (see *Reload the trust config*).
+  A block rule still denies. An approval rule still holds the request even
+  when the grant says always. A grant of never still denies. An allow rule can skip the service's own approval, but
   not a grant of approval or never, and not a block or a spent rate limit.
 - **No TLS interception and no tunnel.** The agent sends
   `http://<service-host>/<path>` to the proxy, or calls
@@ -1009,7 +1010,9 @@ take its host, scheme, credential placement, and tools from a built-in
 template (see *Service templates*). Tools narrow
 that by method and a path glob (`*` matches across slashes). If a service has
 tools and none match, the configured permission is never, unless an allow
-rule matches.
+rule matches. A whole-service grant cannot open an unmatched path, even
+with **Approve once**. A grant of `approval` still requires approval for
+an unmatched path that an allow rule opens.
 Rules on a service are checked in this order:
 
 1. The session is open, the vault has the host, and the session lists the service.
@@ -1305,11 +1308,12 @@ token.
 | `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, and its `services`. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). A session that is not open lists no services |
 | `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `tools`, `permission`, `retry_after`, and a `message` |
 
-A listed `permission` is the session's: a session grant replaces the
-configured value, and a grant for the whole service covers each tool without
-its own grant. Rules still apply on top. A service with tools, called on a
-path no tool matches, is `never` unless an allow rule matches. `check`
-answers for one call.
+A listed `permission` is the session's: a current grant replaces the
+configured value, and a current whole-service grant covers each tool without
+its own current grant. Stale restrictions apply to the entire service and
+can only tighten these permissions. Rules still apply on top. For a service
+with tools, a path no tool matches is `never` unless an allow rule matches.
+`check` answers for one call.
 
 `step` is the number in the trust-model order above. `reason` is one of:
 
@@ -1456,7 +1460,7 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `sessions extend ID HOURS` | Set the end time HOURS (1 to 2160) from now. Reopens a session that only expired |
 | `sessions end ID` | End the session. Final |
 | `services add ID SERVICE...`, `services remove ID SERVICE...` | Change the session's services. Removing one drops its grants and windows |
-| `grants list ID` | The session's grants |
+| `grants list ID` | The session's grants, including stale restrictions that apply to the whole service |
 | `grants set ID SERVICE[/TOOL] always\|approval\|never` | Set a grant, as the session page's *Grant* form |
 | `grants revoke ID SERVICE[/TOOL]` | Remove a grant |
 | `approvals list` | Waiting approvals and the last 64 decided, with what each offers (`once`, `window`, `remember`) |
@@ -1494,35 +1498,46 @@ and written its audit entry.
    console started with. On any error the old config stays in force, the
    reason is logged, and a `config_reload_failed` line is audited.
 2. Otherwise, under the console's lock, each session loses every service
-   that is no longer in its vault, with its grants, and every grant on a tool
-   that is gone. A session whose vault is gone loses all of them; it stays,
-   so a later reload that brings the vault back lets the operator add
-   services again. `sessions.json` is saved before the new config takes over;
+   that is no longer in its vault, along with that service's grants. Grants
+   on remaining services follow the rules below. A session whose vault is
+   gone loses all services and grants. The operator can add services again
+   if a later reload restores the vault. `sessions.json` is saved before the new config takes over;
    if that write fails, nothing changes.
 3. Windows close if their service disappears or its definition changes
    (`window_revoke`, `why: reload`). A pending approval from the old
    definition cannot open a window or set a grant. **Approve once** still
    checks the call against the current policy.
 4. A `config_reload` line names who asked (`SIGHUP`, or `uid:<n>`), the
-   vaults, the number of services, each session that changed with what it
-   lost, and the number of windows closed.
+   vaults, the number of services, and the number of windows closed. For
+   each affected session it lists `removed_services`, `removed_grants` and
+   `limited_grants` (grants that became service-wide restrictions).
 
 Grants and windows bind to a SHA-256 fingerprint of the resolved service:
 name, host, scheme, credential source and placement, permissions, tools and
 rules. Credential **values** are not included. Reformatting the JSON or
 rotating a value in place does not change the fingerprint.
 
-On reload or restart, a changed definition invalidates grants more permissive
-than the new target permission. For a whole-service grant, the console checks
-the service and every tool. A stale whole-service `always` is also removed
-when the service has tools: otherwise it would open unmatched paths, which
-default to `never`. Equal or stricter grants are kept and rebound.
-For example, changing a remembered tool from `approval` to `never` removes
-its `always` grant. Startup saves any changes to `sessions.json` before
-serving and logs each removed grant as `grant_revoke` with `by: config` and
-`why: config_changed`. **When upgrading**, review existing grants first:
-grants without a `basis` fingerprint are stamped on first load, so the
-console cannot detect edits made before that load.
+**Upgrade and policy changes.** Startup and reload treat a grant as stale
+if its stored `basis` differs from the current fingerprint or is missing
+(as in older `sessions.json` files). The console never updates a grant's
+fingerprint automatically.
+
+- Stale `always` grants are removed, including remembered approvals. Restoring
+  the old configuration does not bring them back.
+- Stale `approval` and `never` grants restrict **every call to that service
+  in the session**, even if the original tool was renamed or removed. This
+  prevents moving a path to another tool from bypassing a restriction.
+  `never` denies; `approval` requires approval for otherwise permitted calls
+  and cannot open a denied path. The strictest restriction wins.
+- The session page and the `sessions get ID` and `grants list ID` admin
+  commands mark these grants as stale (`stale: true` in JSON). Revoke the
+  original target, even if the tool no longer exists, or set that target
+  again against the current definition. Restoring the exact old definition
+  restores the original scope of a retained grant with a fingerprint.
+
+Startup saves removals before serving. It audits each removed grant as
+`grant_revoke` and each remaining stale restriction as `grant_limited`,
+with `by: config` and `why: config_changed`.
 
 A reload changes the trust config only. The environment, the notifier, and
 the secret store are read at startup, so a trust file's first `secret` needs
@@ -1561,7 +1576,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd |
 | `BOOPIE_ADMIN_SOCKET` | Optional. Absolute path of the operator socket for `boopie admin`, in a directory of mode 0700 that belongs to the console's user. The console binds it (mode 0600). `boopie admin` reads it too, unless given `--socket` |
 
-Audit events include session create, grant, revoke, service changes, expiry,
+Audit events include session create, grant, revoke, `grant_limited`, service changes, expiry,
 end, approve (with `mode`: `once`, `window` with `minutes`, or `remember`),
 deny, approval timeout, approval request, proxy forward, proxy deny,
 credential unavailable (after a proxy forward, when the value could not be

@@ -26,8 +26,8 @@ use super::policy::Target;
 use super::sessions::valid_id;
 use super::{ApprovalState, ApprovalView, ApproveMode, Console, OpError, SessionView, WindowView};
 use crate::admin_api::{
-    ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REQUEST, Reply, Request, SOCKET_VAR,
-    SessionInfo, WindowInfo,
+    ApprovalInfo, Created, ErrorKind, MAX_REQUEST, Reply, Request, SOCKET_VAR, SessionInfo,
+    WindowInfo,
 };
 use crate::agent_api::SessionState;
 use crate::secrets::valid_name;
@@ -194,7 +194,7 @@ pub(crate) fn dispatch(console: &Console, request: Request, by: &str) -> Reply {
             changed(console, &id, |c| c.remove_services(&id, by, &services))
         }
         Request::GrantsList { id } => match known_session(console, &id) {
-            Ok(view) => Reply::ok(grant_infos(&view)),
+            Ok(view) => Reply::ok(view.grants),
             Err(reply) => reply,
         },
         Request::GrantSet {
@@ -345,19 +345,8 @@ fn session_info(view: &SessionView) -> SessionInfo {
         ends_unix: view.ends_unix,
         ends: rfc3339(view.ends_unix),
         services: view.services.clone(),
-        grants: grant_infos(view),
+        grants: view.grants.clone(),
     }
-}
-
-fn grant_infos(view: &SessionView) -> Vec<GrantInfo> {
-    view.grants
-        .iter()
-        .map(|grant| GrantInfo {
-            service: grant.service.clone(),
-            tool: grant.tool.clone(),
-            permission: grant.permission,
-        })
-        .collect()
 }
 
 fn approval_info(view: &ApprovalView) -> ApprovalInfo {

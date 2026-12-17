@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::config::{Permission, Service, TrustConfig};
-use super::policy;
 use crate::secrets::valid_name;
 use crate::util::{ct_eq, random_hex};
 
@@ -32,39 +31,15 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Never discard a restriction just because the definition changed.
-    /// A whole-service grant can override any of the tool permissions.
-    fn revalidate(&mut self, service: &Service, basis: &str) -> bool {
-        let configured = match &self.tool {
-            Some(name) => {
-                let Some(tool) = service.tools.iter().find(|tool| tool.name == *name) else {
-                    return false;
-                };
-                tool.permission
-            }
-            None => service
-                .tools
-                .iter()
-                .fold(service.permission, |p, t| p.stricter(t.permission)),
-        };
-        if let Some(previous) = &self.basis {
-            if previous == basis {
-                return true;
-            }
-            // Even when every tool says always, an unmatched call defaults
-            // to never. A stale whole-service always would open it as well.
-            if self.tool.is_none()
-                && self.permission == Permission::Always
-                && !service.tools.is_empty()
-            {
-                return false;
-            }
-            if self.permission.stricter(configured) != self.permission {
-                return false;
-            }
+    pub(super) fn bound_to(&self, service: &Service) -> bool {
+        self.service == service.name && self.basis.as_ref() == Some(&service.basis)
+    }
+
+    pub(super) fn label(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("{}/{tool}", self.service),
+            None => self.service.clone(),
         }
-        self.basis = Some(basis.to_owned());
-        true
     }
 }
 
@@ -133,23 +108,25 @@ impl SessionStore {
         Ok(Self { path, sessions })
     }
 
-    /// The same transition at startup and reload. Even when no grant was
-    /// revoked, stamping a legacy or restrictive grant must reach disk.
-    pub fn reconcile(&mut self, config: &TrustConfig) -> Result<Vec<(String, Pruned)>, String> {
+    /// Startup reports every limit. Reload reports only newly stale grants.
+    pub fn reconcile(
+        &mut self,
+        config: &TrustConfig,
+        previous: Option<&TrustConfig>,
+    ) -> Result<Vec<(String, Pruned)>, String> {
         let mut next = self.sessions.clone();
-        let mut removed = Vec::new();
-        let mut bases = std::collections::HashMap::new();
+        let mut changes = Vec::new();
         for session in &mut next {
-            let pruned = prune_to_config(session, config, &mut bases);
+            let pruned = prune_to_config(session, config, previous);
             check_session_shape(session, config)?;
             if !pruned.is_empty() {
-                removed.push((session.id.clone(), pruned));
+                changes.push((session.id.clone(), pruned));
             }
         }
         if next != self.sessions {
             self.replace_all(next)?;
         }
-        Ok(removed)
+        Ok(changes)
     }
 
     pub fn list(&self) -> &[Session] {
@@ -240,6 +217,18 @@ fn validate_loaded(sessions: &[Session]) -> Result<(), String> {
         if !hashes.insert(session.token_hash.clone()) {
             return Err(format!("{SESSION_FILE}: two sessions share a token hash"));
         }
+        // Removed tools can leave valid restrictions behind. Keep their
+        // original names usable by the revoke form and the operator CLI.
+        if session
+            .grants
+            .iter()
+            .any(|g| g.tool.as_deref().is_some_and(|name| !valid_name(name)))
+        {
+            return Err(format!(
+                "{SESSION_FILE}: session {} has an invalid tool name",
+                session.id
+            ));
+        }
         // Reject an inconsistent file before pruning obsolete targets.
         if session
             .grants
@@ -295,6 +284,7 @@ fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), St
             ));
         };
         if let Some(tool) = &grant.tool
+            && grant.bound_to(service)
             && !service.tools.iter().any(|t| t.name == *tool)
         {
             return Err(format!(
@@ -451,7 +441,7 @@ pub fn apply_grant(
     session
         .grants
         .retain(|g| !(g.service == grant.service && g.tool == grant.tool));
-    grant.basis = Some(policy::basis(service));
+    grant.basis = Some(service.basis.clone());
     session.grants.push(grant);
     Ok(())
 }
@@ -515,28 +505,26 @@ pub fn stop(session: &mut Session, now: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// What a config reload took off one session.
+/// Revocations and newly service-wide restrictions for one session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pruned {
     pub services: Vec<String>,
     pub grants: Vec<Grant>,
+    pub limited: Vec<Grant>,
 }
 
 impl Pruned {
     pub fn is_empty(&self) -> bool {
-        self.services.is_empty() && self.grants.is_empty()
+        self.services.is_empty() && self.grants.is_empty() && self.limited.is_empty()
     }
 }
 
-/// Fit a session to a new trust config. It loses every service that is no
-/// longer in its vault, and every grant on a service it lost or on a tool
-/// that is gone. A session whose vault is gone loses everything, and stays
-/// as it was otherwise: a later reload that brings the vault back lets the
-/// operator add services again.
-fn prune_to_config<'a>(
+/// A changed service cannot inherit an old exception. Keep restrictions
+/// with their original basis even if their tool moved or disappeared.
+fn prune_to_config(
     session: &mut Session,
-    config: &'a TrustConfig,
-    bases: &mut std::collections::HashMap<(&'a str, &'a str), String>,
+    config: &TrustConfig,
+    previous: Option<&TrustConfig>,
 ) -> Pruned {
     let mut pruned = Pruned::default();
     let vault = config.vault(&session.vault);
@@ -545,19 +533,27 @@ fn prune_to_config<'a>(
         .partition(|name| vault.is_some_and(|v| v.services.iter().any(|s| s.name == *name)));
     session.services = keep;
     pruned.services = gone;
-    for mut grant in std::mem::take(&mut session.grants) {
-        if let Some(vault) = vault
-            && let Some(service) = vault.services.iter().find(|s| s.name == grant.service)
-        {
-            let basis = bases
-                .entry((&vault.name, &service.name))
-                .or_insert_with(|| policy::basis(service));
-            if grant.revalidate(service, basis) {
-                session.grants.push(grant);
+    for grant in std::mem::take(&mut session.grants) {
+        let Some(service) = config
+            .service(&session.vault, &grant.service)
+            .filter(|_| session.services.contains(&grant.service))
+        else {
+            pruned.grants.push(grant);
+            continue;
+        };
+        if !grant.bound_to(service) {
+            if grant.permission == Permission::Always {
+                pruned.grants.push(grant);
                 continue;
             }
+            if previous.is_none_or(|old| {
+                old.service(&session.vault, &grant.service)
+                    .is_some_and(|s| grant.bound_to(s))
+            }) {
+                pruned.limited.push(grant.clone());
+            }
         }
-        pruned.grants.push(grant);
+        session.grants.push(grant);
     }
     pruned
 }

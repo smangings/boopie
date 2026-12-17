@@ -400,6 +400,7 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
                     "LABEL".into(),
                     "REMOVED SERVICES".into(),
                     "REMOVED GRANTS".into(),
+                    "LIMITED GRANTS".into(),
                 ]];
                 for change in &report.sessions_changed {
                     rows.push(vec![
@@ -407,6 +408,7 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
                         change.label.clone(),
                         list_text(&change.removed_services),
                         list_text(&change.removed_grants),
+                        list_text(&change.limited_grants),
                     ]);
                 }
                 out.push('\n');
@@ -467,6 +469,17 @@ fn session_fields(session: &SessionInfo) -> Vec<(&'static str, String)> {
         ("ends", session.ends.clone()),
         ("started_by", session.started_by.clone()),
         ("grants", session.grants.len().to_string()),
+        (
+            "stale_grants",
+            list_text(
+                &session
+                    .grants
+                    .iter()
+                    .filter(|g| g.stale)
+                    .map(|g| target_text(&g.service, g.tool.as_deref()))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
     ]
 }
 
@@ -500,7 +513,7 @@ fn session_rows(list: &[SessionInfo]) -> Vec<Vec<String>> {
 
 fn grant_rows(grants: &[GrantInfo]) -> Vec<Vec<String>> {
     let mut rows = vec![
-        ["SERVICE", "TOOL", "PERMISSION"]
+        ["SERVICE", "TOOL", "PERMISSION", "SCOPE"]
             .map(str::to_string)
             .to_vec(),
     ];
@@ -509,6 +522,12 @@ fn grant_rows(grants: &[GrantInfo]) -> Vec<Vec<String>> {
             grant.service.clone(),
             grant.tool.clone().unwrap_or_else(|| "-".into()),
             permission_text(grant.permission),
+            if grant.stale {
+                "stale: limits every call to this service"
+            } else {
+                "current"
+            }
+            .into(),
         ]);
     }
     rows
