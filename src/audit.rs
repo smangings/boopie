@@ -7,10 +7,9 @@
 //! rotate the history out quickly; see the README for the numbers.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::hash::Hash;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -35,11 +34,8 @@ struct Inner {
 }
 
 fn open(path: &Path) -> std::io::Result<(File, u64)> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
+    use rustix::fs::OFlags;
+    let file = crate::safe_file::open_writer(path, OFlags::WRONLY | OFlags::APPEND)?;
     let size = file.metadata()?.len();
     Ok((file, size))
 }

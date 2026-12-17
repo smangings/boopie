@@ -12,7 +12,7 @@ mod config;
 mod placement;
 mod policy;
 mod proxy;
-mod sessions;
+pub(crate) mod sessions;
 
 pub use admin::router;
 pub use config::TrustConfig;
@@ -39,6 +39,7 @@ use config::{Action, Credential, Permission, Source};
 use policy::{Injection, RateDeny, Verdict};
 use sessions::{Grant, Session, SessionStore};
 
+pub(crate) const LOCK_FILE: &str = "console.lock";
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_SESSION: usize = 4;
 
@@ -160,6 +161,7 @@ pub struct Console {
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     proxy_up: AtomicBool,
+    _state_lock: std::fs::File,
 }
 
 pub struct SessionView {
@@ -250,6 +252,7 @@ impl Console {
     ) -> Result<std::sync::Arc<Self>, String> {
         check_origin(&opts.origin).map_err(|e| format!("BOOPIE_ORIGIN: {e}"))?;
         check_private_dir(state)?;
+        let state_lock = crate::safe_file::lock_state(state, LOCK_FILE)?;
         for vault in &config.vaults {
             for service in &vault.services {
                 match &service.credential.source {
@@ -293,6 +296,7 @@ impl Console {
             notifier: opts.notifier,
             secret_store: opts.secret_store,
             proxy_up: AtomicBool::new(false),
+            _state_lock: state_lock,
         };
         console.audit(
             "start",

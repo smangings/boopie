@@ -10,6 +10,21 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod backup;
+
+pub(crate) const WINDOW_FILE: &str = "window-records.json";
+
+/// Historical metadata, never a release authorization.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowRecord {
+    pub fp: String,
+    pub name: String,
+    pub item: String,
+    pub until_unix: u64,
+    pub by: String,
+}
+
 pub const REPLAY_FILE: &str = "replay.json";
 pub const DENY_FILE: &str = "deny-list.json";
 pub const PAIRINGS_FILE: &str = "pairings.json";
@@ -67,11 +82,13 @@ pub enum ReplayCheck {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplayFile {
     entries: Vec<ReplayEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReplayEntry {
     id: String,
     seen: u64,
@@ -125,6 +142,7 @@ impl ReplaySet {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DenyEntry {
     pub fp: String,
     pub added: u64,
@@ -134,6 +152,7 @@ pub struct DenyEntry {
 /// A deny-listed PSK name: requests that decrypt under it are refused,
 /// whatever fingerprint they come from.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DenyName {
     pub name: String,
     pub added: u64,
@@ -141,6 +160,7 @@ pub struct DenyName {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DenyFile {
     fingerprints: Vec<DenyEntry>,
     /// Absent in files written before PSK names were deny-listed.
@@ -253,6 +273,7 @@ impl DenyList {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pairing {
     pub fp: String,
     pub name: String,
@@ -261,6 +282,7 @@ pub struct Pairing {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PairingsFile {
     pairings: Vec<Pairing>,
 }

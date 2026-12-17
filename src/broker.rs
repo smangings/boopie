@@ -26,9 +26,7 @@
 //! fingerprint without a new PSK.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -218,6 +216,7 @@ struct Inner {
     pairings: Pairings,
     requests: HashMap<String, Arc<Request>>,
     windows: HashMap<WindowKey, Window>,
+    state_dir: std::os::fd::OwnedFd,
     csrf: HashMap<String, CsrfEntry>,
     throttle: Throttle<ThrottleKey>,
 }
@@ -247,7 +246,33 @@ impl Inner {
                 true
             }
         });
+        if !closed.is_empty() {
+            self.snapshot_windows();
+        }
         closed
+    }
+
+    /// Recovery inventory only. Never read it back into the release path:
+    /// a file, even a genuine old snapshot, cannot stand in for a tap.
+    fn snapshot_windows(&self) {
+        use crate::persist::{WINDOW_FILE, WindowRecord};
+        let records: Vec<_> = self
+            .windows
+            .iter()
+            .map(|((fp, name, item), w)| WindowRecord {
+                fp: fp_hex(fp),
+                name: name.clone(),
+                item: item.clone(),
+                until_unix: w.until_unix,
+                by: w.by.clone(),
+            })
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&records)
+            && crate::safe_file::write_in_dir(&self.state_dir, WINDOW_FILE, &bytes).is_ok()
+        {
+            return;
+        }
+        eprintln!("cannot update window inventory");
     }
 }
 
@@ -323,54 +348,7 @@ fn parse_query(query: &CredentialQuery, item_id: &str) -> Result<String, Refusal
     Ok(reason)
 }
 
-const LOCK_FILE: &str = "broker.lock";
-
-/// Exclusive non-blocking `flock` on `$STATE_DIRECTORY/broker.lock`.
-/// The returned file is held open so the lock lasts as long as the broker.
-fn lock_state(dir: &Path) -> Result<File, String> {
-    let path = dir.join(LOCK_FILE);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err("STATE_DIRECTORY: broker.lock must not be a symlink".into());
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err("STATE_DIRECTORY: broker.lock is not a regular file".into());
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "STATE_DIRECTORY: cannot stat broker.lock ({})",
-                e.kind()
-            ));
-        }
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("STATE_DIRECTORY: cannot open broker.lock ({})", e.kind()))?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| {
-            format!(
-                "STATE_DIRECTORY: cannot set broker.lock mode ({})",
-                e.kind()
-            )
-        })?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-            Err("STATE_DIRECTORY is in use by another process (broker.lock)".into())
-        }
-        Err(e) => Err(format!(
-            "STATE_DIRECTORY: cannot lock broker.lock ({})",
-            e.kind()
-        )),
-    }
-}
+pub(crate) const LOCK_FILE: &str = "broker.lock";
 
 impl Broker {
     pub fn new(
@@ -383,7 +361,7 @@ impl Broker {
     ) -> Result<Arc<Self>, String> {
         // Before any state is read, so two processes cannot load and write it
         // at the same time. The lock lives in the returned broker.
-        let state_lock = lock_state(state_dir)?;
+        let state_lock = crate::safe_file::lock_state(state_dir, LOCK_FILE)?;
         let inner = Inner {
             queue: VecDeque::new(),
             session_names: HashMap::new(),
@@ -392,6 +370,7 @@ impl Broker {
             pairings: Pairings::load(state_dir)?,
             requests: HashMap::new(),
             windows: HashMap::new(),
+            state_dir: crate::safe_file::open_dir(state_dir)?,
             csrf: HashMap::new(),
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
         };
@@ -1080,6 +1059,7 @@ impl Broker {
                     by: by.to_owned(),
                 },
             );
+            inner.snapshot_windows();
             (m, until_unix)
         });
         drop(inner);
@@ -1444,6 +1424,9 @@ impl Broker {
                     false
                 }
             });
+            if !ended.is_empty() {
+                inner.snapshot_windows();
+            }
             inner.requests.retain(|_, r| {
                 r.is_waiting() || now.saturating_duration_since(r.received_at) < keep
             });

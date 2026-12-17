@@ -163,7 +163,7 @@ fn validate(query: &SecretQuery) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())

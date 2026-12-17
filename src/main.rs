@@ -21,6 +21,8 @@ use serde_json::json;
 
 const USAGE: &str = "\
 usage: aac-broker                 serve
+       aac-broker state export [--to FILE]
+       aac-broker state import FILE [--dry-run] [--sha256 HEX]
        aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
        aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)
        aac-broker seal-key        new unseal key: private key on stdout, public key on stderr
@@ -32,7 +34,14 @@ usage: aac-broker                 serve
                                   CREDENTIALS_DIRECTORY, seal it again for PUBLIC";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("aac-broker: arguments must be UTF-8");
+        return ExitCode::from(2);
+    };
     match args
         .iter()
         .map(String::as_str)
@@ -40,6 +49,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         [] => serve(),
+        ["state", rest @ ..] => aac_broker::state_backup::Role::Broker.command(rest),
         ["init-identity"] => init_identity(),
         ["healthcheck"] => healthcheck(),
         [name, rest @ ..] if aac_broker::sealed::is_command(name) => {

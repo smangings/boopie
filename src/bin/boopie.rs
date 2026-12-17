@@ -23,6 +23,8 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
+       boopie state export [--to FILE]
+       boopie state import FILE [--dry-run] [--sha256 HEX] [--open-sessions]
        boopie seal-key | seal-pub | seal | reseal
        boopie --version
 
@@ -71,6 +73,18 @@ fn main() -> ExitCode {
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Some("state") => {
+            let words: Vec<_> = args.collect();
+            let Some(args) = words
+                .iter()
+                .map(|word| word.to_str())
+                .collect::<Option<Vec<_>>>()
+            else {
+                eprintln!("boopie: arguments must be UTF-8");
+                return ExitCode::from(2);
+            };
+            aac_broker::state_backup::Role::Console.command(&args)
         }
         Some(name) if aac_broker::sealed::is_command(name) => {
             let name = name.to_owned();

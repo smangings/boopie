@@ -17,6 +17,9 @@ use crate::util::{ct_eq, random_hex};
 
 pub const SESSION_FILE: &str = "sessions.json";
 const VERSION: u32 = 1;
+const MAX_SESSIONS: usize = 200;
+const MAX_HOURS: u64 = 2160;
+const MAX_BYTES: u64 = 1024 * 1024;
 const KEEP_CLOSED_SECS: u64 = 7 * 24 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +55,96 @@ impl Session {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionFile {
+pub(crate) struct SessionFile {
     version: u32,
     sessions: Vec<Session>,
+}
+
+impl Default for SessionFile {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            sessions: Vec::new(),
+        }
+    }
+}
+
+impl SessionFile {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| "sessions: cannot encode")?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("sessions.json exceeds 1 MiB".into());
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn snapshot(dir: &std::os::fd::OwnedFd) -> Result<Self, String> {
+        let file: Self = crate::state_backup::read(dir, SESSION_FILE, MAX_BYTES)?;
+        file.validate_backup(None)?;
+        Ok(file)
+    }
+
+    fn validate_backup(&self, config: Option<&TrustConfig>) -> Result<(), String> {
+        if self.version != VERSION || self.sessions.len() > MAX_SESSIONS {
+            return Err("unsupported sessions version or too many sessions".into());
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.stopped != s.closed_unix.is_some())
+        {
+            return Err("inconsistent session end state".into());
+        }
+        // Live validation diagnostics include row data. Do not echo backup input.
+        validate_loaded(&self.sessions, config)
+            .map_err(|_| "invalid sessions or incompatible trust configuration".into())
+    }
+
+    pub(crate) fn restore(
+        self,
+        dir: &std::os::fd::OwnedFd,
+        config: &TrustConfig,
+        open: bool,
+    ) -> Result<crate::state_backup::Plan, String> {
+        use serde_json::json;
+        self.validate_backup(Some(config))?;
+        let mut current = Self::snapshot(dir)?;
+        let now = crate::util::unix_now();
+        for mut row in self.sessions {
+            // Never change an existing session, even if the backup has more
+            // grants, a later end time, or predates an explicit stop.
+            if current.sessions.iter().any(|s| s.id == row.id) {
+                continue;
+            }
+            if open && row.is_open(now) {
+                if row.ends_unix > now.saturating_add(MAX_HOURS * 3600) {
+                    return Err("restored session exceeds maximum lifetime".into());
+                }
+            } else if !row.stopped {
+                stop(&mut row, now)?;
+            }
+            current.sessions.push(row);
+        }
+        // Recheck the combined file: distinct ids can still share a token hash.
+        current.validate_backup(Some(config))?;
+        let active: Vec<_> = current
+            .sessions
+            .iter()
+            .filter(|s| s.is_open(now))
+            .map(|s| {
+                json!({
+                    "id": s.id, "label": s.label, "started_by": s.started_by,
+                    "vault": s.vault, "ends_unix": s.ends_unix,
+                })
+            })
+            .collect();
+        let mut plan = crate::state_backup::Plan::default();
+        plan.summary = json!({"sessions": current.sessions.len(), "open": active.len()});
+        plan.open_sessions = serde_json::Value::Array(active);
+        plan.stage_bytes(SESSION_FILE, current.encode()?);
+        Ok(plan)
+    }
 }
 
 pub struct SessionStore {
@@ -67,7 +157,7 @@ impl SessionStore {
         let path = dir.join(SESSION_FILE);
         let sessions = match std::fs::read(&path) {
             Ok(bytes) => {
-                if bytes.len() > 1024 * 1024 {
+                if bytes.len() as u64 > MAX_BYTES {
                     return Err(format!("{SESSION_FILE}: larger than 1 MiB"));
                 }
                 let file: SessionFile = serde_json::from_slice(&bytes).map_err(|e| {
@@ -83,7 +173,7 @@ impl SessionStore {
                         file.version
                     ));
                 }
-                validate_loaded(&file.sessions, config)?;
+                validate_loaded(&file.sessions, Some(config))?;
                 file.sessions
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -123,8 +213,7 @@ impl SessionStore {
             version: VERSION,
             sessions: self.sessions.clone(),
         };
-        let bytes =
-            serde_json::to_vec_pretty(&file).map_err(|_| "sessions: cannot encode".to_string())?;
+        let bytes = file.encode()?;
         let tmp = self.path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new()
@@ -134,7 +223,6 @@ impl SessionStore {
                 .mode(0o600)
                 .open(&tmp)?;
             f.write_all(&bytes)?;
-            f.write_all(b"\n")?;
             f.sync_all()?;
             std::fs::rename(&tmp, &self.path)
         };
@@ -148,7 +236,7 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), String> {
+fn validate_loaded(sessions: &[Session], config: Option<&TrustConfig>) -> Result<(), String> {
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for session in sessions {
@@ -177,7 +265,9 @@ fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), Str
         if !hashes.insert(session.token_hash.clone()) {
             return Err(format!("{SESSION_FILE}: two sessions share a token hash"));
         }
-        check_session_shape(session, config)?;
+        if let Some(config) = config {
+            check_session_shape(session, config)?;
+        }
     }
     Ok(())
 }
@@ -236,7 +326,7 @@ pub fn valid_id(id: &str) -> bool {
 /// publishes the new list, so a failed write leaves the previous list.
 impl SessionStore {
     pub fn insert(&mut self, session: Session) -> Result<(), String> {
-        if self.sessions.len() >= 200 {
+        if self.sessions.len() >= MAX_SESSIONS {
             return Err("200 sessions are already stored; end one first".into());
         }
         let mut next = self.sessions.clone();
@@ -320,7 +410,7 @@ pub fn new_session(
             names.push(name.clone());
         }
     }
-    if !(1..=2160).contains(&hours) {
+    if !(1..=MAX_HOURS).contains(&hours) {
         return Err("hours must be 1 to 2160".into());
     }
     let token = random_hex(32);
@@ -409,7 +499,7 @@ pub fn set_hours(session: &mut Session, hours: u64, now: u64) -> Result<(), Stri
     if session.stopped {
         return Err("this session has ended".into());
     }
-    if !(1..=2160).contains(&hours) {
+    if !(1..=MAX_HOURS).contains(&hours) {
         return Err("hours must be 1 to 2160".into());
     }
     session.ends_unix = now.saturating_add(hours.saturating_mul(3600));
