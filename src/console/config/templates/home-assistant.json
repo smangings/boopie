@@ -1,0 +1,22 @@
+{
+  "scheme": "https",
+  "credential": {
+    "placement": "header",
+    "header": "authorization",
+    "prefix": "Bearer "
+  },
+  "tools": [
+    {
+      "name": "read",
+      "methods": ["GET"],
+      "path": "/api/*",
+      "permission": "always"
+    },
+    {
+      "name": "write",
+      "methods": ["POST", "DELETE"],
+      "path": "/api/*",
+      "permission": "approval"
+    }
+  ]
+}

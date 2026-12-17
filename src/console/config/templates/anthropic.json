@@ -1,0 +1,34 @@
+{
+  "host": "api.anthropic.com",
+  "scheme": "https",
+  "credential": {
+    "placement": "header",
+    "header": "x-api-key"
+  },
+  "tools": [
+    {
+      "name": "models",
+      "methods": ["GET", "HEAD"],
+      "path": "/v1/models*",
+      "permission": "always"
+    },
+    {
+      "name": "messages",
+      "methods": ["POST"],
+      "path": "/v1/messages",
+      "permission": "always"
+    },
+    {
+      "name": "count-tokens",
+      "methods": ["POST"],
+      "path": "/v1/messages/count_tokens",
+      "permission": "always"
+    },
+    {
+      "name": "batches",
+      "methods": ["GET", "POST", "DELETE"],
+      "path": "/v1/messages/batches*",
+      "permission": "approval"
+    }
+  ]
+}

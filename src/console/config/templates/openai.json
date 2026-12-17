@@ -1,0 +1,35 @@
+{
+  "host": "api.openai.com",
+  "scheme": "https",
+  "credential": {
+    "placement": "header",
+    "header": "authorization",
+    "prefix": "Bearer "
+  },
+  "tools": [
+    {
+      "name": "models",
+      "methods": ["GET", "HEAD"],
+      "path": "/v1/models*",
+      "permission": "always"
+    },
+    {
+      "name": "responses",
+      "methods": ["POST"],
+      "path": "/v1/responses",
+      "permission": "always"
+    },
+    {
+      "name": "chat",
+      "methods": ["POST"],
+      "path": "/v1/chat/completions",
+      "permission": "always"
+    },
+    {
+      "name": "embeddings",
+      "methods": ["POST"],
+      "path": "/v1/embeddings",
+      "permission": "always"
+    }
+  ]
+}

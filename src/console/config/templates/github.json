@@ -1,0 +1,23 @@
+{
+  "host": "api.github.com",
+  "scheme": "https",
+  "credential": {
+    "placement": "header",
+    "header": "authorization",
+    "prefix": "Bearer "
+  },
+  "tools": [
+    {
+      "name": "read",
+      "methods": ["GET", "HEAD"],
+      "path": "*",
+      "permission": "always"
+    },
+    {
+      "name": "write",
+      "methods": ["POST", "PUT", "PATCH", "DELETE"],
+      "path": "*",
+      "permission": "approval"
+    }
+  ]
+}
