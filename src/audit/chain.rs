@@ -249,12 +249,20 @@ impl Link {
     pub fn feed(&mut self, raw: &Raw) -> Step {
         let record = match parse(&raw.bytes) {
             Entry::Chained(r) => r,
-            Entry::Legacy if self.head.as_ref().is_none_or(|h| h.seq == 0) => {
+            entry if self.head.as_ref().is_none_or(|h| h.seq == 0) => {
+                // Old writers could leave malformed fragments. Count the
+                // entire prefix, but only a valid legacy line can anchor an
+                // upgrade. Do not accept this prefix before any other root.
                 self.legacy += 1;
-                self.head = Some(Head {
-                    seq: 0,
-                    hash: raw.hash(),
-                });
+                if matches!(entry, Entry::Legacy) {
+                    self.head = Some(Head {
+                        seq: 0,
+                        hash: raw.hash(),
+                    });
+                }
+                if self.held.len() < MAX_HELD {
+                    self.held.push(raw.hash());
+                }
                 return Step::Prefix;
             }
             _ => {
@@ -282,6 +290,12 @@ impl Link {
 
     fn check(&mut self, r: &Record) -> Result<(), &'static str> {
         let start = r.event == "chain_start";
+        if self.legacy > 0 && self.head.as_ref().is_none_or(|h| h.seq == 0) {
+            if !(start && r.why == "upgrade" && r.seq == 1) {
+                return Err("unvouched prefix");
+            }
+            self.held.clear();
+        }
         if let Some(head) = &self.head {
             if head.seq.checked_add(1) != Some(r.seq) {
                 return Err("seq gap");
@@ -308,9 +322,6 @@ impl Link {
             };
         }
         let recovery = r.recovery.as_ref().ok_or("invalid resume")?;
-        if self.head.is_none() && !self.held.is_empty() {
-            return Err("unvouched prefix");
-        }
         if recovery.torn.len() > MAX_HELD
             || !recovery.torn.iter().all(|s| valid_digest(s))
             || (!self.held.is_empty() && self.held != recovery.torn)

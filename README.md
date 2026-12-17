@@ -791,10 +791,13 @@ The broker and console each need their **own state directory**. Each writer
 holds `audit.lock` and increments `seq` across rotation and restart. `prev`
 is SHA-256 of the preceding line's exact bytes **excluding LF**, encoded
 as unpadded base64url. The first `chain_start` has `seq` 1 and `why`:
-`new` links to the hash of empty input, `upgrade` to the last legacy line
-(earlier history is not protected), `unlinked` reports a lost chain and
-fails verification. Recovery adds a missing final LF. After a chained record,
-the verifier holds up to eight non-record lines. Only a correctly linked
+`new` links to the hash of empty input, `upgrade` to the last parseable
+legacy line, `unlinked` reports a lost chain and fails verification. Only
+an `upgrade` can follow a legacy prefix. That prefix includes malformed
+old lines in the `legacy` count; earlier history is not protected.
+
+Recovery adds a missing final LF. After a chained record, the verifier
+holds up to eight non-record lines. Only a correctly linked
 `chain_resume` listing their exact SHA-256 digests in order (`torn`) can
 account for them. An inserted fragment before an ordinary record fails.
 The collector receives the resume record but never the fragments.

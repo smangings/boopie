@@ -80,6 +80,37 @@ fn changes_fail_at_the_next_broken_link_without_echoing_content() {
 }
 
 #[test]
+fn malformed_legacy_lines_are_skipped_only_before_an_upgrade() {
+    let dir = temp_dir("legacy");
+    let path = dir.join(AUDIT_FILE);
+    let last = r#"{"event":"stop","unix":1}"#;
+    write_private(
+        &path,
+        format!("{{\"event\":\"start\",\"unix\":0}}\ninvalid\n{last}\n{{\"cut").as_bytes(),
+    );
+    let log = AuditFile::open(&dir).expect("upgrade");
+    log.write("start", json!({})).expect("write");
+    let text = fs::read_to_string(&path).expect("read");
+    assert!(text.contains(&digest(last.as_bytes())));
+    assert!(
+        verify(&dir)
+            .expect("upgrade accepted")
+            .contains("legacy 4 torn 0")
+    );
+    let suffix = text.lines().last().expect("mid-chain record");
+    for prefix in ["invalid", last] {
+        let mut check = Check::default();
+        assert!(
+            check
+                .read("log", format!("{prefix}\n{suffix}\n").as_bytes())
+                .is_err()
+        );
+    }
+    fs::write(&path, text.replace(last, &last.replace("stop", "edit"))).expect("tamper");
+    assert!(verify(&dir).is_err());
+}
+
+#[test]
 fn upgrade_torn_tail_and_unlinked() {
     let dir = temp_dir("upgrade");
     let path = dir.join(AUDIT_FILE);
