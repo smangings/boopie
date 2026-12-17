@@ -61,7 +61,7 @@ unsigned = raises(ServiceError, anonymous.get_overview)
 assert unsigned.status == 401 and type(unsigned) is ServiceError
 assert unsigned.server_message() == "Sign in first."
 
-assert admin.get_proxy_health().body.text() == "proxy: no\n"
+assert admin.get_proxy_health().body.text() == "proxy: no\naudit writable: yes\n"
 
 overview = admin.get_overview()
 show("overview:", overview)
@@ -126,7 +126,7 @@ raises(NotFound, admin.get_session, id="0" * 32)
 phone = ApprovalServiceClient(
     env("BOOPIE_E2E_PAGE"), origin=env("BOOPIE_E2E_PAGE_ORIGIN"), headers=lambda: GATE
 )
-assert re.fullmatch(r"relay connected: (yes|no)\n", phone.get_health().body.text())
+assert re.fullmatch(r"relay connected: (yes|no)\naudit writable: yes\n", phone.get_health().body.text())
 
 request = env("BOOPIE_E2E_REQUEST")
 assert env("BOOPIE_E2E_DECISION") == "deny", "this script denies; the TypeScript one approves"

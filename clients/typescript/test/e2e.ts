@@ -59,7 +59,7 @@ assert.equal(unsigned.name, "ServiceError");
 assert.equal(unsigned.serverMessage(), "Sign in first.");
 
 const health = await admin.getProxyHealth();
-assert.equal(health.body.text(), "proxy: no\n");
+assert.equal(health.body.text(), "proxy: no\naudit writable: yes\n");
 
 const overview = await admin.getOverview();
 show("overview:", overview);
@@ -128,7 +128,7 @@ const page = new ApprovalServiceClient({
   headers: () => gate,
 });
 const pageHealth = await page.getHealth();
-assert.match(pageHealth.body.text(), /^relay connected: (yes|no)\n$/);
+assert.match(pageHealth.body.text(), /^relay connected: (yes|no)\naudit writable: yes\n$/);
 
 const request = env("BOOPIE_E2E_REQUEST");
 const requestPage = await page.getRequest({ id: request });

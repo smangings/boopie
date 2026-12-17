@@ -140,7 +140,11 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run check
-          npm test
+
+      - name: TypeScript client tests
+        working-directory: clients/typescript
+        timeout-minutes: 2
+        run: npm test
 
       - name: Python client
         working-directory: clients/python

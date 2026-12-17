@@ -28,7 +28,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc -p tsconfig.json",
-    "test": "node --test \"test/*.test.ts\""
+    "test": "node --test --test-timeout=15000 \"test/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "24.19.5",

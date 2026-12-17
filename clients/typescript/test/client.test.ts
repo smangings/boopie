@@ -75,11 +75,16 @@ describe("requests", () => {
     await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
     const env = { ...process.env, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: url, http_proxy: url, NO_PROXY: "", no_proxy: "" };
-    const run = (source: string) => promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], { env });
+    // Bound each child independently: a stalled child also keeps the test runner alive.
+    const run = (source: string) => promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], {
+      env, timeout: 10_000, killSignal: "SIGKILL",
+    });
     try {
       if (process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
-        await run(`await fetch("${base}").catch(() => {})`);
-        assert.ok(hits > 0, "control fetch did not reach the proxy");
+        // Exercise the same transport as the client, but with Node's global agent.
+        await run(`import { get } from "node:http";
+          get("${base}", (res) => res.resume())`);
+        assert.ok(hits > 0, "control request did not reach the proxy");
         hits = 0;
       }
       await run(`import { ApprovalServiceClient } from "./src/approval.ts";
