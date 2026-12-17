@@ -19,6 +19,10 @@ pub const CHECK_ROUTE: &str = "/.boopie/v1/check";
 /// Set on every refusal or error the proxy writes itself. An upstream copy
 /// is dropped, so an error without it came from the service.
 pub const DECISION_HEADER: &str = "x-boopie-decision";
+/// Set on a service's response when boopie replaced text in it: the injected
+/// value, or a well-known token format. The value is how many replacements.
+/// An upstream copy is dropped.
+pub const REDACTED_HEADER: &str = "x-boopie-redacted";
 /// Largest check request body the proxy reads.
 pub const MAX_CHECK_BODY: usize = 4096;
 

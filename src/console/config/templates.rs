@@ -364,12 +364,25 @@ mod tests {
             }
         }
 
+        /// What each upstream received, in the shape of its answer. The
+        /// agent's copy of the answer has the value replaced.
+        type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+        fn last_seen(seen: &Seen) -> String {
+            seen.lock()
+                .expect("seen")
+                .last()
+                .cloned()
+                .expect("the upstream got a request")
+        }
+
         /// Answers with the request line and the credential headers it got.
-        async fn upstream() -> u16 {
+        async fn upstream(seen: Seen) -> u16 {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
             let port = listener.local_addr().expect("addr").port();
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
+                    let seen = Arc::clone(&seen);
                     tokio::spawn(async move {
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 1024];
@@ -395,6 +408,7 @@ mod tests {
                             header("authorization"),
                             header("private-token")
                         );
+                        seen.lock().expect("seen").push(body.clone());
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
@@ -414,10 +428,15 @@ mod tests {
             bot: u16,
             push: Arc<Recorder>,
             state: std::path::PathBuf,
+            seen: Seen,
         }
 
         async fn start() -> Run {
-            let (code, bot) = (upstream().await, upstream().await);
+            let seen = Seen::default();
+            let (code, bot) = (
+                upstream(Arc::clone(&seen)).await,
+                upstream(Arc::clone(&seen)).await,
+            );
             let json = format!(
                 r#"{{"vaults":[{{"name":"lab","services":[
                     {{"name":"code","template":"github","host":"127.0.0.1:{code}","scheme":"http","credential":{{"secret":"CODE_TOKEN"}},"permission":"approval"}},
@@ -467,6 +486,7 @@ mod tests {
                 bot,
                 push,
                 state,
+                seen,
             }
         }
 
@@ -522,19 +542,22 @@ mod tests {
 
             let read = send(run.proxy, request(&run, "GET", run.code, "/repos/o/r")).await;
             assert!(read.starts_with("HTTP/1.1 200 "), "{read}");
-            assert!(read.contains("target=/repos/o/r\n"), "{read}");
-            assert!(
-                read.contains(&format!("auth=Bearer {CODE_VALUE}\n")),
-                "{read}"
-            );
+            let up = last_seen(&run.seen);
+            assert!(up.contains("target=/repos/o/r\n"), "{up}");
+            assert!(up.contains(&format!("auth=Bearer {CODE_VALUE}\n")), "{up}");
+            assert!(read.contains("auth=Bearer [redacted]\n"), "{read}");
+            shown.push(read);
 
             let me = send(run.proxy, request(&run, "GET", run.bot, "/getMe")).await;
             assert!(me.starts_with("HTTP/1.1 200 "), "{me}");
+            let up = last_seen(&run.seen);
             assert!(
-                me.contains(&format!("target=/bot{BOT_VALUE}/getMe\n")),
-                "{me}"
+                up.contains(&format!("target=/bot{BOT_VALUE}/getMe\n")),
+                "{up}"
             );
-            assert!(me.contains("auth=\n"), "{me}");
+            assert!(up.contains("auth=\n"), "{up}");
+            assert!(me.contains("target=/bot[redacted]/getMe\n"), "{me}");
+            shown.push(me);
 
             let other = send(run.proxy, request(&run, "POST", run.bot, "/deleteMessage")).await;
             assert!(
@@ -566,10 +589,8 @@ mod tests {
                 .expect("approve");
             let write = held.await.expect("task");
             assert!(write.starts_with("HTTP/1.1 200 "), "{write}");
-            assert!(
-                write.contains(&format!("auth=Bearer {CODE_VALUE}\n")),
-                "{write}"
-            );
+            assert!(last_seen(&run.seen).contains(&format!("auth=Bearer {CODE_VALUE}\n")));
+            shown.push(write);
 
             let listing = send(run.proxy, request(&run, "GET", 0, "/.boopie/v1/session")).await;
             assert!(listing.starts_with("HTTP/1.1 200 "), "{listing}");

@@ -853,7 +853,8 @@ implementation of that role.
 `boopie` is the second binary in this crate. An agent calls a service through
 it. The proxy checks that the session may use that service, attaches the
 credential (from a file, or fetched from the secret store), and forwards the
-request. The agent does not receive the credential.
+request. The agent does not receive the credential, and a copy the service
+echoes back is replaced before the agent reads the response.
 
 The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
 (Apache-2.0): a vault of services, a session that picks services from one
@@ -882,7 +883,9 @@ taken from that project. Three differences matter:
 A vault is a box of services. A service is one host, a scheme (`http` or
 `https`), one credential (see *Credentials*), and a permission. A service can
 take its host, scheme, credential placement, and tools from a built-in
-template (see *Service templates*). Tools narrow
+template (see *Service templates*). An optional `scrub_patterns` (default
+`true`) says whether well-known token formats are replaced in the service's
+responses (see *Response scrubbing*). Tools narrow
 that by method and a path glob (`*` matches across slashes). If a service has
 tools and none match, the configured permission is never, unless an allow
 rule matches.
@@ -1043,8 +1046,10 @@ signed-in user are also dropped: `Forwarded`, `Via`, every `X-Forwarded-*`,
 `X-Original-Host`, `X-Approver-Email`, `Remote-User`, and similar
 (`is_provenance` in `src/console/proxy.rs` has the list). boopie does not set
 them itself, so an upstream sees boopie's own address and no client claim.
-Redirects are not followed. Headers must finish within 10
-seconds and the body within 30. The upstream body is read with a running
+The client's `Accept-Encoding` is replaced with `identity`, so the response
+can be checked (see *Response scrubbing*). Redirects are not followed.
+Headers must finish within 10 seconds and the body within 30. The upstream
+body is read with a running
 count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
 when it contains `%2f` or `%5c`. The request is not sent unless the path the
@@ -1073,7 +1078,7 @@ have no decision header.
 | 408 | `timeout` | The headers did not finish within 10 seconds, or the body within 30 |
 | 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
 | 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, or placed. Nothing is sent |
-| 502 | `upstream_error` | The upstream failed, or its body passed 1 MiB. The body does not include the upstream URL or the value |
+| 502 | `upstream_error` | The upstream failed, its body passed 1 MiB, or it sent a compressed body that boopie cannot check. The body does not include the upstream URL or the value |
 | 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
 
 ### Reverse route
@@ -1128,6 +1133,58 @@ client can use `https://<proxy>/r/...` only when a TLS terminator sits in
 front of it and passes the request through unchanged. The `Forwarded` and
 `X-Forwarded-*` headers such a terminator adds are dropped like any client
 copy, as *Proxy* says; boopie does not pass them on to the service.
+
+### Response scrubbing
+
+A service can echo its credential back: a debug route that returns the
+request headers, a redirect whose `Location` keeps the query, an error page
+that quotes the URL. Before the agent gets a service's response, on the
+proxy or the reverse route, the proxy replaces each of these with
+`[redacted]`, in the body and in every forwarded header value, whatever the
+status:
+
+- **The injected value.** Always on, for every placement. The proxy looks for
+  the value as sent and as an upstream is likely to write it back:
+  percent-encoded (upper or lower case hex, `:` kept or encoded, a space as
+  `+`), JSON-escaped (with `\/`, or with `\u003c`-style escapes), and
+  HTML-escaped. For `basic`, it also looks for the base64 of `user:value`,
+  standard or URL-safe, with or without padding. A value shorter than 8 bytes
+  is not looked for, because a match that short would rewrite ordinary text.
+  The `basic` header made from it still is.
+- **Well-known token formats.** On unless the service sets
+  `"scrub_patterns": false`. These are credentials whatever service they came
+  from: a PEM private key block (to its `END` line, or to the end of the text
+  when there is none), a JSON Web Token, and tokens with a fixed prefix. That
+  is GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), GitLab
+  (`glpat-` and the other `gl…-` kinds), Slack (`xox…-`, `xapp-`), `sk-` API
+  keys, Stripe secret and restricted keys, Google API keys (`AIza`), npm
+  (`npm_`), and PyPI (`pypi-AgE`). Turn this off for a service whose job is
+  to hand out tokens like these.
+
+Overlapping matches become one replacement. The response gets an
+`X-Boopie-Redacted` header with the number of replacements. An upstream's copy
+of that header is dropped, so a response without it was not changed. When the
+body changed, an upstream `Content-Digest`, `Repr-Digest`, `Digest` or
+`Content-MD5` is dropped too, because it no longer matches. Each scrubbed
+response writes a `response_scrubbed` audit line with the session, service,
+method, host, client path, status, a count per kind (`value` or the format's
+name, for example `github_token`), and the names of the headers that changed.
+It holds none of the matched text.
+
+The proxy asks for `Accept-Encoding: identity`. An upstream that compresses
+anyway (any `Content-Encoding` other than `identity`, or a `Transfer-Encoding`
+other than `chunked`) is answered with 502 `upstream_error` and a
+`response_refused` audit line, because a compressed body cannot be checked.
+
+The search runs on the body the proxy already holds, which is at most 1 MiB:
+one linear pass for each form of the value and one for each token format,
+whatever the body holds. A replacement is at most 2 bytes longer than what it
+replaces.
+
+This catches an echo. It does not catch a value the upstream changes in some
+other way: hashed, split, reversed, returned in pieces (a `Range` request,
+say), or inside content that is itself compressed or encrypted, such as an
+archive. The value is matched as bytes, so UTF-16 text is not searched.
 
 ### Agent routes
 
@@ -1283,10 +1340,10 @@ them it does not start. A trust file with no `secret` does not read either.
 
 Audit events include session create, grant, revoke, service changes, expiry,
 end, approve, deny, approval timeout, approval request, proxy forward, proxy
-deny, and credential unavailable (after a proxy forward, when the value could
-not be read, fetched, or placed, so nothing was sent). Proxy denials are at
-most one line per key per minute. A token or a credential value is not
-written.
+deny, credential unavailable (after a proxy forward, when the value could
+not be read, fetched, or placed, so nothing was sent), response scrubbed, and
+response refused (see *Response scrubbing*). Proxy denials are at most one
+line per key per minute. A token or a credential value is not written.
 
 ```ini
 # boopie.socket

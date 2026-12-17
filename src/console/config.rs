@@ -104,6 +104,9 @@ pub struct Service {
     pub permission: Permission,
     pub tools: Vec<Tool>,
     pub rules: Vec<Rule>,
+    /// Replace well-known token formats in this service's responses, as
+    /// well as the injected value. The value is always replaced.
+    pub scrub_patterns: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,6 +284,8 @@ struct RawService {
     tools: Option<Vec<RawTool>>,
     #[serde(default)]
     rules: Vec<RawRule>,
+    #[serde(default)]
+    scrub_patterns: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -431,6 +436,7 @@ impl RawService {
             permission: self.permission,
             tools,
             rules,
+            scrub_patterns: self.scrub_patterns.unwrap_or(true),
         })
     }
 }
@@ -796,6 +802,25 @@ mod tests {
         let tools: Vec<_> = git.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tools, ["read", "write", "graphql"]);
         assert!(cfg.uses_secret_store());
+        assert!(
+            vault.services.iter().all(|s| s.scrub_patterns),
+            "token formats are replaced unless a service turns it off"
+        );
+    }
+
+    #[test]
+    fn scrub_patterns_is_a_boolean_that_defaults_to_on() {
+        let service = |extra: &str| {
+            let json = format!(
+                r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{{"header":"authorization","value_file":"tok"}},"permission":"always"{extra}}}]}}]}}"#
+            );
+            TrustConfig::parse(json.as_bytes()).map(|cfg| cfg.vaults[0].services[0].scrub_patterns)
+        };
+        assert_eq!(service(""), Ok(true));
+        assert_eq!(service(r#","scrub_patterns":true"#), Ok(true));
+        assert_eq!(service(r#","scrub_patterns":false"#), Ok(false));
+        assert!(service(r#","scrub_patterns":"no""#).is_err());
+        assert!(service(r#","scrub":false"#).is_err());
     }
 
     fn one_credential(credential: &str) -> Result<Credential, String> {

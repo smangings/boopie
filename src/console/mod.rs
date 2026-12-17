@@ -12,6 +12,7 @@ mod config;
 mod placement;
 mod policy;
 mod proxy;
+mod scrub;
 mod sessions;
 
 pub use admin::router;
@@ -222,6 +223,17 @@ pub(crate) struct Stop {
     pub message: String,
     pub retry_after: Option<u64>,
     pub decision: Decision,
+}
+
+/// Which forwarded call a response audit line is about. `path` is the
+/// client's, as on every other proxy line.
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseNote<'a> {
+    pub session_id: &'a str,
+    pub injection: &'a Injection,
+    pub method: &'a str,
+    pub path: &'a str,
+    pub status: u16,
 }
 
 pub(crate) struct ForwardNow {
@@ -865,6 +877,48 @@ impl Console {
                 "service": injection.service,
                 "source": injection.credential.source_kind(),
                 "error": crate::util::scrub_hex_runs(error),
+            }),
+        );
+    }
+
+    /// The service's response held the injected value or a known token
+    /// format, and the agent got a copy with each match replaced. The line
+    /// counts the matches and names the headers they were in. It holds none
+    /// of the matched text.
+    pub(crate) fn note_scrubbed(
+        &self,
+        response: ResponseNote<'_>,
+        found: &scrub::Redactions,
+        headers: &[String],
+    ) {
+        self.audit(
+            "response_scrubbed",
+            json!({
+                "session": response.session_id,
+                "service": response.injection.service,
+                "method": response.method,
+                "host": response.injection.host,
+                "path": response.path,
+                "status": response.status,
+                "redacted": found.counts(),
+                "headers": headers,
+            }),
+        );
+    }
+
+    /// The service's response was not passed on, because boopie could not
+    /// check it for the value (a compressed body, say).
+    pub(crate) fn note_response_refused(&self, response: ResponseNote<'_>, reason: &str) {
+        self.audit(
+            "response_refused",
+            json!({
+                "session": response.session_id,
+                "service": response.injection.service,
+                "method": response.method,
+                "host": response.injection.host,
+                "path": response.path,
+                "status": response.status,
+                "reason": reason,
             }),
         );
     }
