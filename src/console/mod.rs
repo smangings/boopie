@@ -254,9 +254,10 @@ impl Console {
         opts: OpenOpts,
     ) -> Result<std::sync::Arc<Self>, String> {
         check_origin(&opts.origin).map_err(|e| format!("BOOPIE_ORIGIN: {e}"))?;
-        let state_dir = crate::safe_file::open_dir(state)?;
-        crate::safe_file::require_private_dir(&state_dir)?;
-        let state_lock = lock_console(&state_dir)?;
+        let state_error = |e: String| format!("STATE_DIRECTORY: {e}");
+        let state_dir = crate::safe_file::open_dir(state).map_err(state_error)?;
+        crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
+        let state_lock = lock_console(&state_dir).map_err(state_error)?;
         for vault in &config.vaults {
             for service in &vault.services {
                 match &service.credential.source {
@@ -922,6 +923,7 @@ impl Console {
         let _ = inner.sessions.purge(now);
         drop(inner);
         self.oauth.housekeeping();
+        self.retry_oauth_save();
     }
 
     fn audit(&self, event: &str, fields: Value) {

@@ -1121,6 +1121,9 @@ fn render_oauth_app(body: &mut String, console: &Console, app: &OAuthAppView, em
                 esc(&refreshed),
                 esc(&connection.scope)
             );
+            if connection.unsaved {
+                body.push_str("<p class=\"warn\">Refresh token not saved. Check state storage before restarting. boopie will retry automatically.</p>");
+            }
             if connection.extra_scopes {
                 body.push_str("<p class=\"warn\">The provider granted additional scopes. Check permissions at the provider.</p>");
             }

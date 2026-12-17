@@ -204,8 +204,23 @@ impl TrustConfig {
     }
 }
 
-/// `host[:port]`, lowercased, with `:80` removed. `127.0.0.1` is a hostname
-/// of four numeric labels so tests can point at a local upstream.
+/// Split a service authority without treating the final colon in `[::1]` as a port.
+fn host_port(raw: &str) -> (&str, Option<&str>) {
+    match raw.rsplit_once(':') {
+        Some((name, port)) if !raw.ends_with(']') => (name, Some(port)),
+        _ => (raw, None),
+    }
+}
+
+fn loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "[::1]")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Lowercase `host[:port]` with `:80` removed. The only bracketed host
+/// accepted is the IPv6 loopback literal.
 pub fn canonical_host(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.len() > 253 || !raw.is_ascii() {
         return Err("host must be a lowercase hostname, with an optional :port".into());
@@ -213,14 +228,12 @@ pub fn canonical_host(raw: &str) -> Result<String, String> {
     if raw.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err("host must be lowercase".into());
     }
-    if !raw
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b':'))
-    {
+    let (name, port) = host_port(raw);
+    if name != "[::1]" && !valid_hostname(name) {
         return Err("host must be a lowercase hostname, with an optional :port".into());
     }
-    let (name, port) = if let Some((name, port)) = raw.rsplit_once(':') {
-        if name.is_empty() || name.contains(':') || port.is_empty() {
+    if let Some(port) = port {
+        if port.is_empty() {
             return Err("host must be a lowercase hostname, with an optional :port".into());
         }
         if !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -232,17 +245,11 @@ pub fn canonical_host(raw: &str) -> Result<String, String> {
         if port_n == 0 {
             return Err("port must be 1 to 65535".into());
         }
-        (name, if port_n == 80 { None } else { Some(port_n) })
-    } else {
-        (raw, None)
-    };
-    if !valid_hostname(name) {
-        return Err("host must be a lowercase hostname, with an optional :port".into());
+        if port_n != 80 {
+            return Ok(format!("{name}:{port_n}"));
+        }
     }
-    Ok(match port {
-        Some(p) => format!("{name}:{p}"),
-        None => name.to_string(),
-    })
+    Ok(name.to_string())
 }
 
 fn valid_hostname(name: &str) -> bool {
@@ -436,6 +443,20 @@ impl RawConfig {
                     if !app.api_hosts.contains(&service.host) {
                         return Err(format!("{field}: service host is not in {name}.api_hosts"));
                     }
+                    // Check the effective service, including all template defaults.
+                    if service.scheme != "https" && !loopback(host_port(&service.host).0) {
+                        return Err(format!("{field}: OAuth requires https except on loopback"));
+                    }
+                    let Some(header) = service.credential.header() else {
+                        return Err(format!("{field}: OAuth requires header or basic placement"));
+                    };
+                    // Host and forwarded host headers can also become part of
+                    // an echoed URL. Keep proxy-controlled headers off limits.
+                    if !super::proxy::forward_request_header(header, None) {
+                        return Err(format!(
+                            "{field}: proxy-controlled header cannot carry OAuth credentials"
+                        ));
+                    }
                 }
             }
             vaults.push(vault);
@@ -585,13 +606,8 @@ with no user, query, or fragment, at most 512 characters";
     }
     let url = reqwest::Url::parse(raw).map_err(|_| SHAPE)?;
     let host = url.host_str().ok_or(SHAPE)?;
-    let loopback = host == "localhost"
-        || host == "[::1]"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
     let scheme_ok =
-        url.scheme() == "https" || (token_endpoint && url.scheme() == "http" && loopback);
+        url.scheme() == "https" || (token_endpoint && url.scheme() == "http" && loopback(host));
     if !scheme_ok
         || !url.username().is_empty()
         || url.password().is_some()
@@ -1300,7 +1316,7 @@ mod tests {
 
         let cfg = with_app(
             r#"{"name":"mail","api_hosts":["api.example.com"],"authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie","client_secret":{"value_file":"mail.client-secret"},"client_auth":"post"}"#,
-            r#"{"placement":"query","param":"access_token","oauth":"mail"}"#,
+            r#"{"placement":"basic","user":"mail","oauth":"mail"}"#,
         )
         .expect("post client");
         assert_eq!(cfg.oauth_apps[0].client_auth, ClientAuth::Post);
@@ -1308,6 +1324,79 @@ mod tests {
             cfg.oauth_apps[0].client_secret,
             Some(Source::File("mail.client-secret".into()))
         );
+    }
+
+    #[test]
+    fn oauth_requires_secure_transport_and_never_uses_the_url_even_with_templates() {
+        let service = |host: &str, scheme: &str, template: &str, credential: &str| {
+            let mut service = serde_json::json!({"name":"s", "permission":"always", "host":host,
+                "credential":serde_json::from_str::<serde_json::Value>(credential).expect("credential")});
+            if !scheme.is_empty() {
+                service["scheme"] = scheme.into();
+            }
+            if !template.is_empty() {
+                service["template"] = template.into();
+            }
+            let config = format!(
+                r#"{{"oauth_apps":[{}],"vaults":[{{"name":"a","services":[{service}]}}]}}"#,
+                APP.replace("api.example.com", host)
+            );
+            TrustConfig::parse(config.as_bytes())
+        };
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2:8080",
+            "localhost:8080",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            service(host, "http", "", BEARER).expect("loopback");
+        }
+        for host in [
+            "api.example.com",
+            "localhost.example.com:8080",
+            "127.0.0.1.example.com",
+        ] {
+            for template in ["", "github"] {
+                let err = service(host, "http", template, BEARER).expect_err("public http");
+                assert!(err.contains("OAuth requires https"), "{err}");
+            }
+        }
+        for host in ["[::1]x", "[::1]:8080:9", "[::2]", "[::1]:0"] {
+            assert!(canonical_host(host).is_err());
+        }
+        for credential in [
+            r#"{"placement":"query","param":"access_token","oauth":"mail"}"#,
+            r#"{"placement":"path_template","template":"/bot{value}","oauth":"mail"}"#,
+        ] {
+            for template in ["", "github"] {
+                let err = service("api.example.com", "https", template, credential)
+                    .expect_err("URL placement");
+                assert!(err.contains("header or basic"), "{err}");
+            }
+        }
+        for header in [
+            "host",
+            "x-forwarded-host",
+            "x-original-url",
+            "proxy-authorization",
+        ] {
+            let credential = BEARER.replace("authorization", header);
+            let err = with_app(APP, &credential).expect_err("proxy-controlled header");
+            assert!(err.contains("proxy-controlled"), "{err}");
+        }
+        let source = r#"{"oauth":"mail"}"#;
+        let err = service("api.example.com", "", "telegram", source)
+            .expect_err("inherited path template");
+        assert!(err.contains("header or basic"), "{err}");
+        service("api.example.com", "", "github", source).expect("inherited HTTPS and header");
+        service(
+            "api.example.com",
+            "http",
+            "",
+            r#"{"placement":"query","param":"key","value_file":"token"}"#,
+        )
+        .expect("static credentials unchanged");
     }
 
     #[test]

@@ -621,7 +621,7 @@ fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
     }
 }
 
-fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
+pub(super) fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
     !is_hop(name)
         && !is_provenance(name)
         && name != "host"

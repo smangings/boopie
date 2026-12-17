@@ -21,16 +21,14 @@ const PURPOSE: &[u8] = b"boopie-oauth-grants-v1";
 #[serde(deny_unknown_fields)]
 struct Envelope {
     version: u32,
+    key_id: String,
     nonce: [u8; 12],
     ciphertext: String,
 }
 
-fn aad() -> String {
-    format!("{OAUTH_FILE}:{VERSION}")
-}
-
 pub(super) struct Store {
     dir: OwnedFd,
+    key_id: String,
     cipher: ChaCha20Poly1305,
 }
 
@@ -45,28 +43,54 @@ impl Store {
         if matches!(file, ReadFile::Missing) && !configured {
             return Ok((None, Vec::new()));
         }
-        let cipher = crate::sealed::read_key(creds)?.state_cipher(PURPOSE);
-        let store = Self { dir, cipher };
+        let key = crate::sealed::read_key(creds)?;
+        let store = Self {
+            dir,
+            key_id: key.public().key_id(),
+            cipher: key.state_cipher(PURPOSE),
+        };
         let grants = match file {
             ReadFile::Missing => Vec::new(),
             ReadFile::Skip(why) => return Err(format!("{OAUTH_FILE}: refused ({why})")),
-            ReadFile::Bytes(bytes) => store
-                .open(&bytes)
-                .ok_or_else(|| format!("{OAUTH_FILE}: damaged or wrong seal_key"))?,
+            ReadFile::Bytes(bytes) => store.open(&bytes)?,
         };
         Ok((Some(store), grants))
     }
 
-    fn open(&self, bytes: &[u8]) -> Option<Vec<StoredGrant>> {
-        let envelope: Envelope = serde_json::from_slice(bytes).ok()?;
-        if envelope.version != VERSION {
-            return None;
+    fn aad(&self) -> String {
+        format!("{OAUTH_FILE}:{VERSION}:{}", self.key_id)
+    }
+
+    fn open(&self, bytes: &[u8]) -> Result<Vec<StoredGrant>, String> {
+        let damaged = || format!("{OAUTH_FILE}: damaged");
+        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| damaged())?;
+        // This field is unauthenticated until the tag verifies. Never echo
+        // arbitrary file content in the startup diagnostic.
+        let id = &envelope.key_id;
+        if envelope.version != VERSION
+            || id.len() != 16
+            || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(damaged());
         }
-        let mut plaintext = Zeroizing::new(STANDARD.decode(envelope.ciphertext).ok()?);
+        if *id != self.key_id {
+            return Err(format!(
+                "{OAUTH_FILE}: written under another seal_key (key id {id}): load that key, or remove {OAUTH_FILE} and connect each app again"
+            ));
+        }
+        let mut plaintext = Zeroizing::new(
+            STANDARD
+                .decode(envelope.ciphertext)
+                .map_err(|_| damaged())?,
+        );
         self.cipher
-            .decrypt_in_place((&envelope.nonce).into(), aad().as_bytes(), &mut *plaintext)
-            .ok()?;
-        serde_json::from_slice(&plaintext).ok()
+            .decrypt_in_place(
+                (&envelope.nonce).into(),
+                self.aad().as_bytes(),
+                &mut *plaintext,
+            )
+            .map_err(|_| damaged())?;
+        serde_json::from_slice(&plaintext).map_err(|_| damaged())
     }
 
     pub(super) fn save(&self, grants: &[StoredGrant]) -> Result<(), String> {
@@ -82,10 +106,11 @@ impl Store {
         let mut bytes = Zeroizing::new(Vec::with_capacity(grants.len() * 24 * 1024));
         serde_json::to_writer(&mut *bytes, grants).map_err(|_| failed())?;
         self.cipher
-            .encrypt_in_place((&nonce).into(), aad().as_bytes(), &mut *bytes)
+            .encrypt_in_place((&nonce).into(), self.aad().as_bytes(), &mut *bytes)
             .map_err(|_| failed())?;
         let file = serde_json::to_vec(&Envelope {
             version: VERSION,
+            key_id: self.key_id.clone(),
             nonce,
             ciphertext: STANDARD.encode(&*bytes),
         })

@@ -566,9 +566,12 @@ value files on each request, so a replaced file is used on the next request
 when it reads that directory directly. A systemd credentials directory is a
 copy made when the unit starts, so restart the unit.
 
-**Rotate the unseal key.** Make a new key, reseal each file with the old key
-loaded, install the new key and the new files together, then restart. For
-example, with the old key loaded by systemd for one command:
+**Rotate the unseal key.** If the console uses OAuth, disconnect each app
+while the old key is loaded. The last disconnect removes `oauth.json`;
+`reseal` cannot migrate this file. Keep the old key until that step is done.
+Make a new key, reseal each credential file with the old key loaded, install
+the new key and the new files together, then restart and reconnect the apps.
+For example, with the old key loaded by systemd for one command:
 
 ```sh
 aac-broker seal-key 2> new.pub \
@@ -590,6 +593,11 @@ backup. If you would rather keep a way back, store a second copy of the
 private key offline, for example encrypted with `--with-key=host` on
 removable media, and treat that copy as the key itself. A lost public key is
 not a problem: `seal-pub` prints it from the private key.
+
+For `oauth.json`, first check the public key ID in the startup error and
+load the matching `seal_key` if available. If the key is lost, revoke the
+old grants at the providers, stop the console, remove `oauth.json` from
+`STATE_DIRECTORY`, then start with the new key and connect each app again.
 
 **Format.** One line, `boopie-sealed-v1:<key id>:<base64>`. The key ID is
 the first 8 bytes of the SHA-256 of the public key, in hex. The payload is
@@ -928,7 +936,12 @@ the upstream request. Set exactly one source:
 | `oauth` | The name of an app in `oauth_apps`. An access token minted from the refresh token boopie holds (see *OAuth apps*) |
 
 `placement` says where the value goes. It defaults to `header`, so a trust
-file written before placements existed still loads.
+file written before placements existed still loads. For `oauth`, only
+`header` and `basic` are allowed. Redirects, pagination links and error
+bodies often repeat request URLs, which could expose a token placed in the
+query or path. OAuth also refuses proxy-controlled headers such as `host`
+and `x-forwarded-host` that can end up in a redirect URL. These checks
+apply after service templates are expanded.
 
 | `placement` | Fields | The upstream request gets |
 |---|---|---|
@@ -1022,7 +1035,8 @@ operator brings their own OAuth app: register a client with the provider,
 with `<BOOPIE_ORIGIN>/oauth/{name}/callback` as its exact redirect URI
 (one per app). List the app under `oauth_apps` in the trust file and supply
 `seal_key` in `CREDENTIALS_DIRECTORY` (see *Sealed credential files*).
-A service then names the app as its credential source, with any placement:
+A service then names the app as its credential source, using `header`
+(as below) or `basic` placement:
 
 ```json
 {
@@ -1049,7 +1063,7 @@ A service then names the app as its credential source, with any placement:
 | Field | |
 |---|---|
 | `name` | 1-64 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. Services name the app by it |
-| `api_hosts` | Required list of allowed service hosts, with optional ports, using the same rules as `host`. No wildcards. Use HTTPS for the service and choose only APIs you trust not to echo credentials |
+| `api_hosts` | Required list of allowed service hosts, with optional ports, using the same rules as `host`. No wildcards. Choose only APIs you trust not to echo credential headers |
 | `authorize_url`, `token_url` | HTTPS, no user, query or fragment. Only `token_url` allows HTTP to loopback |
 | `issuer` | Optional HTTPS issuer identifier. When set, the callback must include an exactly matching `iss` (RFC 9207), including any trailing slash |
 | `revocation_url` | Optional HTTPS endpoint for revoking refresh tokens (RFC 7009). No user, query or fragment. This endpoint receives the refresh token and the same client authentication as `token_url` |
@@ -1058,6 +1072,10 @@ A service then names the app as its credential source, with any placement:
 | `client_auth` | `basic` (the default): `Authorization: Basic` of the form-encoded id and secret. `post`: both in the form body. Only with a `client_secret` |
 | `scopes` | Optional, up to 32, sent space-separated |
 | `authorize_params` | Optional, up to 16 extra parameters for the consent link, for example to ask for offline access. boopie sets `response_type`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`, and `code_challenge_method` itself, so they are refused here |
+
+An OAuth-backed service must use `scheme: "https"`. The only exception
+is `http` to loopback (`localhost`, an IPv4 loopback address or `[::1]`,
+optionally with a port). Static credentials retain their own rules.
 
 Startup fails for an unknown app, a service host outside its `api_hosts`,
 a missing `client_secret` file, or any configured app without `seal_key`,
@@ -1101,15 +1119,23 @@ directory. Do not remove the lock file while the console runs.
 `oauth.json` (mode 0600) holds all refresh tokens and connection metadata
 in one authenticated ciphertext. HKDF-SHA256 derives a dedicated key from
 `seal_key`; ChaCha20-Poly1305 uses a fresh random nonce per write and
-authenticates the file name and version. A damaged file, a wrong key, a
-symlink or loose permissions stop startup. Protect backups separately
-from the key: encryption does not prevent restoring an older valid file.
+authenticates the file name, version and `key_id` (the public key ID).
+A damaged file, a wrong key, a symlink or loose permissions stop startup.
+Protect backups separately from the key: encryption does not prevent
+restoring an older valid file.
 
 A rotated refresh token replaces the stored one. At startup the console
 drops grants for removed apps and for any changed `issuer`, `token_url` or
 `client_id`. Keep the old key available for this check even if you remove
 all apps. The last disconnect removes the file. Before replacing `seal_key`,
 disconnect the apps, then reconnect with the new key in place.
+
+If saving a rotated refresh token fails, the console keeps using the new
+token in memory and marks the app **not saved**. It sends one high-priority
+push per affected app, then retries the local write during housekeeping
+and on each OAuth access, including cache hits. Allowed requests continue.
+Fix storage before restarting: the old token on disk may no longer work.
+A successful write saves all pending rotations and clears their warnings.
 
 **Access tokens.** The access token returned at consent is kept in memory
 only. Subsequent tokens are minted on demand, after the policy (and any
@@ -1150,6 +1176,7 @@ written to the audit log, a push, a page, or an error.
 | `oauth_consent_start` | An approver made a consent link | `app`, `by` |
 | `oauth_connect` | The provider sent the approver back | `app`, `by`, `outcome` (`connected`, `refused`, or `failed`), then `scope` (known names only), `extra_scopes`, `iss_sha256` (fingerprint of the supplied issuer, even if not pinned), and `replaced` when connected, or `error` |
 | `oauth_refresh` | A refresh was attempted | `app`, `session` (ID only), `outcome` (`ok`, `refused`, or `failed`), then `rotated`, `expires_in`, `extra_scopes` (null if no scope returned), and `saved` when ok, or `error` |
+| `oauth_save` | A rotated token could not be saved, or the warning cleared | `app`, `outcome` (`unsaved`, `saved`, or `removed`); only on a state change |
 | `oauth_disconnect` | A stored token was dropped | `app`, `by` (empty when boopie dropped it), `reason`, `had_token` |
 | `oauth_revoke` | A remote revocation was attempted | `app`, `by`, `outcome` (`ok` or `failed`) |
 
@@ -1426,7 +1453,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
 | `BOOPIE_CONFIG` | Path to the trust JSON |
-| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700, no symlinks. Holds `console.lock`, `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*) |
+| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock`, `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |

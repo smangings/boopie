@@ -4,12 +4,12 @@
 //! PKCE). boopie encrypts the refresh token in `oauth.json` in the state
 //! directory, mode 0600, and never shows it. An access token is minted when a
 //! forward needs one, kept in memory until shortly before it expires, and
-//! placed like any other credential. Every use of a refresh token (a refresh,
+//! sent in a header, never in the URL. Every use of a refresh token (a refresh,
 //! or the code exchange that issues one) is audited, and no token, code,
 //! verifier, or client secret is written to the audit log, a push, a page, or
 //! an error.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -102,6 +102,8 @@ impl GrantedScopes {
 struct Grants {
     store: Option<store::Store>,
     list: Vec<StoredGrant>,
+    // Only in memory: a rotated token not yet in the encrypted snapshot.
+    unsaved: HashSet<String>,
 }
 
 struct Minted {
@@ -154,6 +156,7 @@ pub struct ConnectionView {
     pub refreshed_unix: Option<u64>,
     pub scope: String,
     pub extra_scopes: bool,
+    pub unsaved: bool,
     pub access_expires_unix: Option<u64>,
 }
 
@@ -189,9 +192,13 @@ impl OAuthState {
             }
             reason.is_none()
         });
-        let grants = Grants { store, list };
+        let grants = Grants {
+            store,
+            list,
+            unsaved: HashSet::new(),
+        };
         if !dropped.is_empty() {
-            grants.save()?;
+            grants.write_snapshot()?;
         }
         let turns = config
             .oauth_apps
@@ -246,11 +253,26 @@ impl Grants {
             .map(|grant| Zeroizing::new(grant.refresh_token.clone()))
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn write_snapshot(&self) -> Result<(), String> {
         self.store
             .as_ref()
             .ok_or("OAuth store unavailable")?
             .save(&self.list)
+    }
+
+    /// Any successful write persists all apps together. Clear warnings under
+    /// the same lock as the write, including when another app caused it.
+    fn save(&mut self, console: &Console) -> Result<(), String> {
+        self.write_snapshot()?;
+        for app in self.unsaved.drain() {
+            let outcome = if self.list.iter().any(|grant| grant.app == app) {
+                "saved"
+            } else {
+                "removed"
+            };
+            console.audit("oauth_save", json!({"app": app, "outcome": outcome}));
+        }
+        Ok(())
     }
 
     /// Stores a new consent. Returns whether it replaced an older one. On a
@@ -261,7 +283,7 @@ impl Grants {
         refresh_token: &str,
         scopes: GrantedScopes,
         by: &str,
-        now: u64,
+        console: &Console,
     ) -> Result<bool, String> {
         let at = self.list.iter().position(|grant| grant.app == app.name);
         let previous = at.map(|i| self.list.remove(i));
@@ -271,10 +293,10 @@ impl Grants {
             refresh_token: refresh_token.to_string(),
             scopes,
             connected_by: by.to_string(),
-            connected_unix: now,
+            connected_unix: unix_now(),
             refreshed_unix: None,
         });
-        match self.save() {
+        match self.save(console) {
             Ok(()) => Ok(previous.is_some()),
             Err(err) => {
                 self.list.pop();
@@ -293,12 +315,12 @@ impl Grants {
         app: &str,
         rotated: Option<&str>,
         scopes: Option<GrantedScopes>,
-        now: u64,
+        console: &Console,
     ) -> Result<(), String> {
         let Some(grant) = self.list.iter_mut().find(|grant| grant.app == app) else {
             return Ok(());
         };
-        grant.refreshed_unix = Some(now);
+        grant.refreshed_unix = Some(unix_now());
         if let Some(scopes) = scopes {
             grant.scopes = scopes;
         }
@@ -306,18 +328,30 @@ impl Grants {
             grant.refresh_token.zeroize();
             grant.refresh_token = token.to_string();
         }
-        self.save()
+        let saved = self.save(console);
+        if saved.is_err() && rotated.is_some() && self.unsaved.insert(app.to_owned()) {
+            console.audit("oauth_save", json!({"app": app, "outcome": "unsaved"}));
+            if let Some(notifier) = &console.notifier {
+                notifier.send(Push {
+                    title: "boopie: OAuth token not saved".into(),
+                    body: format!("The rotated refresh token for {app} is only in memory. Check state storage before restarting."),
+                    priority: Priority::High,
+                    click: Some(format!("{}/oauth", console.origin)),
+                });
+            }
+        }
+        saved
     }
 
     /// Returns whether a token was stored. On a failed write it is kept,
     /// unless `refused`: a token the provider refused is never sent again,
     /// so it leaves memory even when the file still holds it.
-    fn remove(&mut self, app: &str, refused: bool) -> Result<bool, String> {
+    fn remove(&mut self, app: &str, refused: bool, console: &Console) -> Result<bool, String> {
         let Some(at) = self.list.iter().position(|grant| grant.app == app) else {
             return Ok(false);
         };
         let removed = self.list.remove(at);
-        match self.save() {
+        match self.save(console) {
             Ok(()) => Ok(true),
             Err(err) => {
                 if !refused {
@@ -383,6 +417,7 @@ impl Console {
                     refreshed_unix: grant.refreshed_unix,
                     scope: grant.scopes.known.clone(),
                     extra_scopes: grant.scopes.extra,
+                    unsaved: grants.unsaved.contains(&app.name),
                     access_expires_unix: cache
                         .minted
                         .get(&app.name)
@@ -545,14 +580,14 @@ impl Console {
         let scopes = GrantedScopes::new(app, tokens.scope.as_deref());
         let scope = scopes.known.clone();
         let extra = scopes.extra;
-        let replaced =
-            match lock(&self.oauth.grants).connect(app, refresh_token, scopes, by, unix_now()) {
-                Ok(replaced) => replaced,
-                Err(_) => {
-                    failed("cannot_save");
-                    return Err(OpError::failed("The refresh token could not be saved."));
-                }
-            };
+        let replaced = match lock(&self.oauth.grants).connect(app, refresh_token, scopes, by, self)
+        {
+            Ok(replaced) => replaced,
+            Err(_) => {
+                failed("cannot_save");
+                return Err(OpError::failed("The refresh token could not be saved."));
+            }
+        };
         self.oauth.remember(&app.name, &tokens);
         self.audit(
             "oauth_connect",
@@ -583,7 +618,7 @@ impl Console {
             let mut grants = lock(&self.oauth.grants);
             let token = grants.refresh_token(name);
             grants
-                .remove(name, false)
+                .remove(name, false, self)
                 .map_err(|_| OpError::failed("The refresh token could not be removed."))?;
             token
         };
@@ -627,6 +662,15 @@ impl Console {
             .ok_or(())
     }
 
+    /// Retry locally, even on a cache hit. A storage outage must not trigger
+    /// another token exchange, a push storm or an outage for allowed calls.
+    pub(super) fn retry_oauth_save(&self) {
+        let mut grants = lock(&self.oauth.grants);
+        if !grants.unsaved.is_empty() {
+            let _ = grants.save(self);
+        }
+    }
+
     /// An access token for one forward: the one in memory while it has more
     /// than a minute left, otherwise a new one from the refresh token. The
     /// error never includes a token or the client secret.
@@ -641,6 +685,7 @@ impl Console {
             .ok_or_else(|| "no such OAuth app".to_string())?;
         let turn = self.oauth_turn(name)?;
         let _turn = turn.lock().await;
+        self.retry_oauth_save();
         {
             let cache = lock(&self.oauth.cache);
             if let Some(minted) = cache.minted.get(name)
@@ -690,7 +735,7 @@ impl Console {
                     name,
                     tokens.refresh_token.as_ref().map(|token| token.as_str()),
                     scopes,
-                    unix_now(),
+                    self,
                 );
                 if let Err(err) = &saved {
                     eprintln!("boopie oauth: {name}: {err}");
@@ -711,7 +756,7 @@ impl Console {
                 Ok(tokens.access_token.clone())
             }
             Err(TokenError::Refused(code)) if code == "invalid_grant" => {
-                let removed = lock(&self.oauth.grants).remove(name, true);
+                let removed = lock(&self.oauth.grants).remove(name, true, self);
                 if let Err(err) = &removed {
                     eprintln!("boopie oauth: {name}: {err}");
                 }

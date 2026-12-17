@@ -285,14 +285,20 @@ async fn upstream() -> u16 {
                 let matched = [ACCESS_1, ACCESS_2, ACCESS_3]
                     .iter()
                     .position(|t| auth == format!("Bearer {t}"));
-                let body = format!("mint={}\n", matched.map_or(0, |i| i + 1));
+                let mut body = format!("mint={}\n", matched.map_or(0, |i| i + 1));
+                let mut location = String::new();
                 let status = if target == "/revoked" {
                     "401 Unauthorized"
+                } else if target.contains("/echo") {
+                    let url = format!("http://{}{target}", header_value(&head, "host"));
+                    location = format!("Location: {url}\r\n");
+                    body.push_str(&url);
+                    "302 Found"
                 } else {
                     "200 OK"
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{location}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -591,6 +597,131 @@ fn check_private(text: &str) {
 }
 
 #[tokio::test]
+async fn echoed_upstream_urls_are_token_free_on_both_proxy_routes() {
+    let lab = lab().await;
+    connect(&lab).await;
+    let path = "/echo?next=2";
+    let host = format!("127.0.0.1:{}", lab.upstream);
+    let url = format!("http://{host}{path}");
+    let reverse = format!("/r/{host}{path}");
+    let request = format!(
+        "GET {reverse} HTTP/1.1\r\nHost: proxy\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        lab.token
+    );
+    for (response, expected) in [
+        (call(&lab, "GET", path).await, &url),
+        (raw(lab.proxy, request).await, &reverse),
+    ] {
+        check_private(&response);
+        assert!(!response.contains(&lab.token));
+        assert!(response.starts_with("HTTP/1.1 302 "));
+        let (headers, body) = response.split_once("\r\n\r\n").expect("response");
+        assert_eq!(header_value(headers, "location"), *expected);
+        assert_eq!(body, format!("mint=1\n{url}"));
+    }
+    assert_eq!(lab.provider.calls(), 1);
+}
+
+#[test]
+fn state_directory_error_identifies_a_symlinked_parent_without_oauth() {
+    let root = temp_dir("boopie-state-parent");
+    let link = root.join("linked");
+    std::fs::create_dir(root.join("state")).expect("state");
+    std::fs::set_permissions(root.join("state"), std::fs::Permissions::from_mode(0o700))
+        .expect("private");
+    std::os::unix::fs::symlink(&root, &link).expect("parent link");
+    let config = TrustConfig::parse(br#"{"vaults":[]}"#).expect("config");
+    let err = Console::open(
+        config,
+        &link.join("state"),
+        &root,
+        OpenOpts::new(ORIGIN, "proxy"),
+    )
+    .err()
+    .expect("symlinked parent");
+    assert!(err.starts_with("STATE_DIRECTORY:"), "{err}");
+    assert!(!root.join("state/console.lock").exists());
+}
+
+#[tokio::test]
+async fn a_failed_rotation_warns_once_and_retries_until_the_new_token_survives_restart() {
+    for recover_in_housekeeping in [false, true] {
+        let lab = lab().await;
+        connect(&lab).await;
+        lab.push.take();
+        let original = stored(&lab.state);
+        // A directory blocks the atomic temp-file write even when tests run as root.
+        let fault = lab.state.join(format!(".{OAUTH_FILE}.tmp"));
+        std::fs::create_dir(&fault).expect("block saves");
+        lab.console.expire_oauth_access("mailbox");
+        lab.provider.reply(
+            200,
+            &format!(r#"{{"access_token":"{ACCESS_2}","refresh_token":"{REFRESH_2}"}}"#),
+        );
+        for _ in 0..2 {
+            let resp = call(&lab, "GET", "/v1/inbox").await;
+            assert!(resp.starts_with("HTTP/1.1 200 ") && resp.contains("mint=2"));
+            check_private(&resp);
+            lab.console.housekeeping();
+        }
+        assert_eq!(lab.provider.calls(), 2);
+        assert_eq!(stored(&lab.state), original);
+        let pushes = lab.push.take();
+        assert_eq!(pushes.len(), 1);
+        assert!(pushes[0].title.contains("OAuth token not saved"));
+        assert!(pushes[0].body.contains("mailbox"));
+        assert_eq!(pushes[0].priority, Priority::High);
+        assert_eq!(pushes[0].click, Some(format!("{ORIGIN}/oauth")));
+        check_private(&format!("{pushes:?}"));
+        let html = page(&lab.console, "/oauth").await;
+        assert!(html.contains("not saved"));
+        check_private(&html);
+        let lines = audit_lines(&lab.state);
+        assert_eq!(events(&lines, "oauth_refresh")[0]["saved"], false);
+        let saves = events(&lines, "oauth_save");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0]["outcome"], "unsaved");
+        assert_eq!(saves[0]["app"], "mailbox");
+
+        std::fs::remove_dir(fault).expect("allow saves");
+        if recover_in_housekeeping {
+            lab.console.housekeeping();
+        } else {
+            assert!(call(&lab, "GET", "/v1/inbox").await.contains("mint=2"));
+        }
+        assert_ne!(stored(&lab.state), original);
+        check_private(&stored(&lab.state));
+        let html = page(&lab.console, "/oauth").await;
+        assert!(!html.contains("not saved"));
+        check_private(&html);
+        lab.console.housekeeping();
+        let lines = audit_lines(&lab.state);
+        let saves = events(&lines, "oauth_save");
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[1]["outcome"], "saved");
+        assert!(lab.push.take().is_empty());
+        assert_eq!(lab.provider.calls(), 2);
+        lab.proxy_task.abort();
+        let _ = lab.proxy_task.await;
+        drop(lab.console);
+        let again = open_console(
+            &lab.state,
+            &lab.creds,
+            &config_json(lab.provider.port, lab.upstream, CLIENT_ID),
+            &lab.push,
+        );
+        lab.provider
+            .reply(200, &format!(r#"{{"access_token":"{ACCESS_3}"}}"#));
+        again
+            .oauth_access("mailbox", &lab.session)
+            .await
+            .expect("refresh after restart");
+        assert!(lab.provider.last_body().contains(REFRESH_2));
+        check_private(&audit_text(&lab.state));
+    }
+}
+
+#[tokio::test]
 async fn tampering_or_replacing_the_seal_key_stops_startup() {
     let lab = lab().await;
     connect(&lab).await;
@@ -599,7 +730,10 @@ async fn tampering_or_replacing_the_seal_key_stops_startup() {
     lab.proxy_task.abort();
     let _ = lab.proxy_task.await;
     drop(lab.console);
-    let refuse = || {
+    let old_key = crate::sealed::read_key(&lab.creds).expect("original key");
+    let old_id = old_key.public().key_id();
+    let new_key = SealKey::generate();
+    let refuse = |expected: &str| {
         let config =
             TrustConfig::parse(config_json(lab.provider.port, lab.upstream, CLIENT_ID).as_bytes())
                 .expect("config");
@@ -611,11 +745,17 @@ async fn tampering_or_replacing_the_seal_key_stops_startup() {
         )
         .err()
         .expect("not authenticated");
-        assert!(err.contains("damaged or wrong seal_key"));
+        assert_eq!(err, expected);
+        for key in [&old_key, &new_key] {
+            let encoded = key.encode();
+            let (_, material) = encoded.split_once(':').expect("key format");
+            assert!(!err.contains(material));
+        }
         check_private(&err);
         check_private(&audit_text(&lab.state));
     };
     let mut file: serde_json::Value = serde_json::from_str(&original).expect("file");
+    assert_eq!(file["key_id"], old_id);
     let mut ciphertext = file["ciphertext"].as_str().expect("ciphertext").to_owned();
     ciphertext.replace_range(
         0..1,
@@ -627,10 +767,15 @@ async fn tampering_or_replacing_the_seal_key_stops_startup() {
     );
     file["ciphertext"] = json!(ciphertext);
     write_private(&lab.state, OAUTH_FILE, &file.to_string());
-    refuse();
+    refuse("oauth.json: damaged");
+    file["key_id"] = json!(REFRESH_1);
+    write_private(&lab.state, OAUTH_FILE, &file.to_string());
+    refuse("oauth.json: damaged");
     write_private(&lab.state, OAUTH_FILE, &original);
-    write_private(&lab.creds, KEY_FILE, &SealKey::generate().encode());
-    refuse();
+    write_private(&lab.creds, KEY_FILE, &new_key.encode());
+    refuse(&format!(
+        "oauth.json: written under another seal_key (key id {old_id}): load that key, or remove oauth.json and connect each app again"
+    ));
     assert_eq!(lab.provider.calls(), 1);
 }
 

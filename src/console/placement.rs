@@ -1,6 +1,8 @@
 //! Puts a credential value on the upstream request.
 //!
-//! The value ends up in the upstream URL or in one header, and nowhere else.
+//! The value ends up in the upstream URL or in one header. OAuth is limited
+//! to header and basic placement at config load: redirects and response
+//! bodies can echo an upstream URL back to the agent.
 //! The approval page, the push and the audit log are built from the client's
 //! path and [`client_query`], never from what [`place`] returns.
 
