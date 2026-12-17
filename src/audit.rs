@@ -123,14 +123,14 @@ impl Inner {
     }
 }
 
-/// What to do with one refusal line.
+/// What to do with one rate-limited audit line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Write the line as usual.
     Write,
     /// Leave it out; it is counted for the next summary.
     Suppress,
-    /// Write one summary line instead: `count` refusals, this one included,
+    /// Write one summary line instead: `count` events, this one included,
     /// between `first_unix` and `last_unix`.
     Summary {
         count: u64,
@@ -155,7 +155,7 @@ pub struct Owed<K> {
     pub last_unix: u64,
 }
 
-/// Rate limit for repeated refusal lines: per key, the first line is
+/// Rate limit for repeated audit lines: per key, the first line is
 /// written, then at most one summary line per `period` carrying how many
 /// were left out. Keys past `max_keys` share the caller's overflow key, so
 /// memory stays bounded however many keys a requester makes up.

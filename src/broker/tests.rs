@@ -736,6 +736,35 @@ async fn deny_listed_psk_name_is_refused_under_a_new_fingerprint() {
     assert_eq!(f.broker.deny_list_remove(&fp(3), EMAIL), Ok(false));
 }
 
+#[tokio::test(start_paused = true)]
+async fn listing_flood_is_summarised_without_hiding_releases() {
+    let f = fixture();
+    let sent = |who, id: &str| {
+        lock(&f.broker.inner).listings.push_back(id.to_owned());
+        f.broker.on_sent(true, &who, id);
+    };
+    for n in 0..50 {
+        sent(fp(1), &format!("listing-{n}"));
+    }
+    assert_eq!(lines_where(&f.dir, "event", "secret_list").len(), 1);
+    assert!(lines_where(&f.dir, "event", "release").is_empty());
+    sent(fp(2), "other");
+    assert_eq!(lines_where(&f.dir, "event", "secret_list").len(), 2);
+    for id in ["release-one", "release-two"] {
+        f.broker.on_sent(true, &fp(1), id);
+    }
+    assert_eq!(lines_where(&f.dir, "event", "release").len(), 2);
+    advance(THROTTLE_PERIOD).await;
+    f.broker.housekeeping();
+    f.broker.housekeeping();
+    let summaries = lines_where(&f.dir, "event", "throttled");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0]["of"], "secret_list");
+    assert_eq!(summaries[0]["why"], "secret_list");
+    assert_eq!(summaries[0]["fingerprint"], fp_grouped(&fp(1)));
+    assert_eq!(summaries[0]["count"], 49);
+}
+
 /// A looping requester can't rotate the history out: refusals are one line
 /// per (fingerprint, reason) per minute plus a summary; requests are not.
 #[tokio::test(start_paused = true)]

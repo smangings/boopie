@@ -789,11 +789,12 @@ sent a `boopie secrets` listing, which holds names only), `deny_sent`, `expire`,
 groups joined by `:`, so the log holds no 64-hex run. No credential value, PSK,
 identity key, token or environment is ever logged, pushed or shown.
 
-Refusals (`deny` lines the broker writes without anyone deciding, and
-`deny_sent`) are rate-limited per (fingerprint, reason): the first is written,
-then at most one `throttled` line a minute with `of`, `why`, `count`, `first` and
-`last`; a count still owed when a flood stops is written by the 15 s
-housekeeping. Past 64 such keys at once, refusals share one key per reason.
+Listings (`secret_list`) and refusals (`deny` lines the broker writes without
+anyone deciding, and `deny_sent`) are rate-limited per fingerprint and reason:
+the first is written, then at most one `throttled` line a minute with `of`,
+`why`, `count`, `first` and `last`. A count still owed when a flood stops is
+written by the 15 s housekeeping. Past 64 such keys at once, events share
+one key per reason.
 Requests, decisions, releases, expiries, windows, pairings and deny-list changes
 are never throttled.
 
