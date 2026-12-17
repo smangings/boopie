@@ -68,15 +68,18 @@ beforeEach(() => {
 describe("requests", () => {
   it("connects directly with environment proxying enabled", async () => {
     let hits = 0;
-    const proxy = createServer((_req, res) => { hits++; res.end("proxy"); });
+    const proxy = createServer((_req, res) => res.end("proxy"));
+    // Node may forward HTTP requests or use CONNECT. Count both without opening a tunnel.
+    proxy.on("connection", () => { hits++; });
+    proxy.on("connect", (_req, socket) => socket.destroy());
     await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
     const env = { ...process.env, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: url, http_proxy: url, NO_PROXY: "", no_proxy: "" };
     const run = (source: string) => promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], { env });
     try {
       if (process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
-        await run(`await fetch("${base}")`);
-        assert.equal(hits, 1, "control fetch did not reach the proxy");
+        await run(`await fetch("${base}").catch(() => {})`);
+        assert.ok(hits > 0, "control fetch did not reach the proxy");
         hits = 0;
       }
       await run(`import { ApprovalServiceClient } from "./src/approval.ts";
