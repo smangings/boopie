@@ -171,6 +171,7 @@ mod tests {
         let expected = [
             (
                 "anthropic",
+                Some("api.anthropic.com"),
                 header("x-api-key", ""),
                 vec![
                     ("models", "GET HEAD", "/v1/models*", Always),
@@ -186,6 +187,7 @@ mod tests {
             ),
             (
                 "github",
+                Some("api.github.com"),
                 bearer.clone(),
                 vec![
                     ("read", "GET HEAD", "*", Always),
@@ -194,6 +196,7 @@ mod tests {
             ),
             (
                 "gitlab",
+                Some("gitlab.com"),
                 header("private-token", ""),
                 vec![
                     ("read", "GET HEAD", "/api/v4/*", Always),
@@ -203,6 +206,7 @@ mod tests {
             ),
             (
                 "home-assistant",
+                None,
                 bearer.clone(),
                 vec![
                     ("read", "GET", "/api/*", Always),
@@ -211,6 +215,7 @@ mod tests {
             ),
             (
                 "openai",
+                Some("api.openai.com"),
                 bearer,
                 vec![
                     ("models", "GET HEAD", "/v1/models*", Always),
@@ -221,6 +226,7 @@ mod tests {
             ),
             (
                 "proxmox",
+                None,
                 header("authorization", "PVEAPIToken="),
                 vec![
                     ("read", "GET", "/api2/json/*", Always),
@@ -229,6 +235,7 @@ mod tests {
             ),
             (
                 "telegram",
+                Some("api.telegram.org"),
                 Placement::PathTemplate {
                     before: "/bot".into(),
                     after: String::new(),
@@ -240,24 +247,36 @@ mod tests {
             ),
         ];
         assert_eq!(expected.len(), TEMPLATES.len());
-        for (name, placement, tools) in expected {
-            // Use the published host column as the independent destination snapshot.
-            let readme = include_str!("../../../README.md");
-            let extra = if readme.contains(&format!("| `{name}` | None: set `host` |")) {
-                assert!(template(name).host.is_none(), "{name} must be self-hosted");
-                r#","host":"api.example.com""#
-            } else {
-                ""
+        let readme = include_str!("../../../README.md");
+        for (name, expected_host, placement, tools) in expected {
+            // Pin the credential destination independently of both the JSON and the docs.
+            assert_eq!(
+                template(name).host.as_deref(),
+                expected_host,
+                "{name} default host"
+            );
+            let (host, extra) = match expected_host {
+                Some(host) => {
+                    assert!(
+                        readme.contains(&format!("| `{name}` | `{host}` |")),
+                        "{name} README host"
+                    );
+                    (host, "")
+                }
+                None => {
+                    assert!(
+                        readme.contains(&format!("| `{name}` | None: set `host` |")),
+                        "{name} README host"
+                    );
+                    let err = service(name, "").expect_err(name);
+                    assert!(err.contains(".host: required"), "{name}: {err}");
+                    ("api.example.com", r#","host":"api.example.com""#)
+                }
             };
             for (permission, cap) in [("always", Always), ("approval", Approval), ("never", Never)]
             {
                 let svc = with_permission(name, permission, extra).expect(name);
-                if extra.is_empty() {
-                    assert!(
-                        readme.contains(&format!("| `{name}` | `{}` |", svc.host)),
-                        "{name} host"
-                    );
-                }
+                assert_eq!(svc.host, host, "{name} parsed host");
                 assert_eq!(svc.scheme, "https", "{name}");
                 assert_eq!(svc.credential.placement, placement, "{name}");
                 assert_eq!(svc.tools.len(), tools.len(), "{name}");
