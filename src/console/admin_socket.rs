@@ -153,6 +153,10 @@ async fn read_line(read: tokio::net::unix::OwnedReadHalf) -> Result<Vec<u8>, &'s
 /// One request, answered from the console. Exposed for tests.
 pub(crate) fn dispatch(console: &Console, request: Request, by: &str) -> Reply {
     match request {
+        Request::KillSwitch { action } => match console.kill_switch(action, None, by) {
+            Ok(status) => Reply::ok(status),
+            Err(err) => op_error(&err),
+        },
         Request::SessionsList => {
             let (open, closed) = console.sessions();
             let all: Vec<SessionInfo> = open.iter().chain(&closed).map(session_info).collect();
@@ -174,11 +178,11 @@ pub(crate) fn dispatch(console: &Console, request: Request, by: &str) -> Reply {
             }
             match console.create_session_with_token(&label, by, &vault, &services, hours) {
                 Ok((id, token)) => match console.session(&id) {
-                    Some(view) => Reply::ok(Created {
+                    Some(view) if view.open => Reply::ok(Created {
                         session: session_info(&view),
                         token: token.to_string(),
                     }),
-                    None => Reply::error(ErrorKind::Failed, "the new session is gone"),
+                    _ => Reply::error(ErrorKind::Failed, "the new session is gone"),
                 },
                 Err(err) => op_error(&err),
             }

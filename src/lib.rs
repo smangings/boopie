@@ -14,6 +14,7 @@ pub mod config_cli;
 pub mod console;
 pub mod gate;
 pub mod identities;
+mod kill_switch;
 pub mod metrics;
 pub mod permission;
 pub mod persist;

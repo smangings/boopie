@@ -81,6 +81,9 @@ impl Console {
     ) -> Result<T, Stop> {
         let found = {
             let inner = lock(&self.inner);
+            if self.require_running(&inner).is_err() {
+                return Err(super::deny_stop(403, "releases paused".into()));
+            }
             inner
                 .sessions
                 .find_token(token)

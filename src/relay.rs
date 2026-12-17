@@ -25,33 +25,52 @@ pub async fn run(
 ) {
     let mut backoff = Duration::from_secs(2);
     loop {
-        broker.new_session();
-        let connected = UserClient::connect(
-            Box::new(FileIdentity::new(identity.clone())),
-            Box::new(NoResumeStore),
-            proxy(),
-            Some(Box::new(Hook(Arc::clone(&broker)))),
-            Some(Box::new(FilePskStore::new(&psks, unix_now()))),
-        )
-        .await;
-        match connected {
-            Ok(handle) => {
-                backoff = Duration::from_secs(2);
-                broker.set_relay_up(true);
-                drive(&broker, handle).await;
-                broker.set_relay_up(false);
-                eprintln!("listener stopped; starting again");
-            }
-            Err(e) => {
-                broker.set_relay_up(false);
-                eprintln!(
-                    "relay connect failed: {}",
-                    clean_text(&scrub_hex_runs(&e.to_string()), 200)
-                );
-            }
+        if !broker.new_session() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(120));
+        // Also retire a disconnected listener's outstanding approvals during
+        // connect or backoff, not just while actively consuming requests.
+        let monitor = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !broker.relay_current() {
+                    break;
+                }
+            }
+        };
+        let listen = async {
+            let connected = UserClient::connect(
+                Box::new(FileIdentity::new(identity.clone())),
+                Box::new(NoResumeStore),
+                proxy(),
+                Some(Box::new(Hook::new(&broker))),
+                Some(Box::new(FilePskStore::new(&psks, unix_now()))),
+            )
+            .await;
+            match connected {
+                Ok(handle) => {
+                    backoff = Duration::from_secs(2);
+                    broker.set_relay_up(true);
+                    drive(&broker, handle).await;
+                    broker.set_relay_up(false);
+                    eprintln!("listener stopped; starting again");
+                }
+                Err(e) => {
+                    broker.set_relay_up(false);
+                    eprintln!(
+                        "relay connect failed: {}",
+                        clean_text(&scrub_hex_runs(&e.to_string()), 200)
+                    );
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(120));
+        };
+        tokio::select! {
+            _ = listen => {},
+            _ = monitor => broker.set_relay_up(false),
+        }
     }
 }
 

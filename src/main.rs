@@ -256,8 +256,10 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
         "origin": origin, "metrics": metrics.address(),
     });
+    let mut settings = Settings::new(origin.clone());
+    settings.control_directory = std::env::var_os("BOOPIE_CONTROL_DIRECTORY").map(Into::into);
     let broker = Broker::new(
-        Settings::new(origin.clone()),
+        settings,
         item,
         psk_names.clone(),
         &own_fp,
@@ -271,7 +273,6 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         let source = BwsSource::from_env(token)?;
         let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
         let svc = SecretService::open(&state, identities, source, notifier, &origin)?;
-        svc.set_release_gate(broker.release_gate());
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,

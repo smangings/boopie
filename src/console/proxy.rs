@@ -451,6 +451,16 @@ async fn forward(
     }
     let verb = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "method is not accepted".to_string())?;
+    if !console.fence(permit, method, path) {
+        return write_text_ref(
+            sock,
+            403,
+            "access changed before credential lookup",
+            None,
+            Decision::Denied,
+        )
+        .await;
+    }
     let credential = &injection.credential;
     let placed = console
         .credential_value(credential, session_id)
@@ -2470,6 +2480,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             "remove",
             "reload",
             "grant",
+            "pause-resume",
             "unchanged",
         ] {
             let run = placements().await;
@@ -2524,6 +2535,13 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                     "grant" => c
                         .grant(id, "operator", "hdr", None, Permission::Never)
                         .expect("revoke access"),
+                    "pause-resume" => {
+                        use crate::admin_api::SwitchAction;
+                        c.kill_switch(SwitchAction::On, None, "operator")
+                            .expect("pause");
+                        c.kill_switch(SwitchAction::Off, None, "operator")
+                            .expect("resume");
+                    }
                     "unchanged" => (),
                     _ => unreachable!(),
                 }

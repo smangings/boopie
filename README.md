@@ -2400,6 +2400,7 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or and remember |
 | `approvals deny ID` | Deny |
 | `windows list`, `windows revoke SESSION SERVICE[/TOOL]` | Open approval windows, and closing one |
+| `kill-switch on`, `kill-switch off`, `kill-switch status` | End all sessions and pause releases, resume, or check the scope and revision |
 | `reload` | Read the trust config again (see below) |
 
 Every change is made by the same console code as the admin page, with the
@@ -2417,6 +2418,68 @@ see `src/admin_api.rs`.
 | 2 | A usage error, or a request the console refused (a bad hours value, say) |
 | 3 | Not found: no session, approval, or window has that id |
 | 5 | The socket refused this user |
+
+### Emergency kill switch
+
+Use **End all sessions, close windows and pause releases** on the console
+overview (`GET /`), or use the operator socket:
+
+```sh
+boopie admin kill-switch on
+boopie admin kill-switch status
+boopie admin kill-switch off
+```
+
+`on` is immediate and destructive. It ends even expired sessions that could
+otherwise be extended, removes unclaimed tokens, closes approval windows,
+denies waiting requests and blocks new sessions and credential releases.
+That includes reverse proxy requests and OAuth; cached access tokens and
+outstanding consents are discarded, not the stored OAuth connections.
+`off` allows **new** sessions and requests only. Neither command toggles:
+repeating the same action does nothing. The overview posts `action=on` or
+`off`, `revision` and a single-use `csrf` to `POST /kill-switch`, behind the
+usual login, Origin and Fetch Metadata checks. No agent route controls it.
+
+**Check scope first.** Without `BOOPIE_CONTROL_DIRECTORY`, the switch covers
+only this console and its proxy. A separate `aac-broker` is **not** stopped.
+To include the broker item, approval windows and `boopie run` secret grants:
+
+1. Give both services the same absolute `BOOPIE_CONTROL_DIRECTORY` on a
+   local filesystem supporting directory `flock`, atomic rename and sync.
+   Use an empty, persistent, mode 0700 directory owned by their common
+   service UID, without symlinks. Keep their `STATE_DIRECTORY` paths separate
+   and private. Never mount the control directory into agents or the login gate.
+2. Start one console first to initialize the switch, then start each broker
+   with that setting. For broker-only use, run a control console with an empty
+   vault list (`{"vaults":[]}`). `status` reports `paused`, `revision` and
+   `shared`; shared means brokers **using that directory**, not proof that a
+   particular broker is connected. Verify configuration on both sides.
+3. A broker checks the revision under a shared lock at release, not just on
+   its 250 ms cleanup timer. A change tears down the old relay client and
+   requires fresh handshakes, even for a rapid pause and resume. Long-running
+   fetches from the old revision cannot release their results. Already
+   dispatched calls and credentials already handed out cannot be recalled.
+   Stop affected workloads and rotate exposed credentials separately.
+
+The console records `kill_switch` in its audit log and queues a high-priority
+push through configured console notifiers. Delivery is best effort. A failed
+append cannot undo a pause; resume requires successful cleanup and audit.
+Reload, restart and `state import` do not turn the switch off. The switch is
+not part of `state export`; importing history onto a fresh installation does
+not transfer an emergency pause.
+
+`kill-switch.json` (version, installation ID, scope, revision and paused bit)
+and `kill-switch.writer` (exclusive console lock) live in the control directory,
+or the console state directory for standalone use. Each participant pins its
+switch in `kill-switch.binding` in its own state directory. Files are private
+(mode 0600). Do not delete, edit or roll back these files. Missing, mismatched
+or unreadable switch state blocks release. If a pause reports an error, do not
+assume the broker stopped: isolate it, fix storage and permissions, retry `on`
+and check `status` before resuming. Startup retries interrupted session cleanup.
+If the control state is lost or you must change scope, stop all participants,
+keep traffic isolated, provision fresh state and control directories, pause the
+new console, restore history with `state import`, and verify the pause before
+reconnecting brokers. Preserve any separate credential and audit backups.
 
 ### Reload the trust config
 

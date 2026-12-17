@@ -169,6 +169,14 @@ pub(crate) struct Dropped {
 }
 
 impl OAuthState {
+    /// Called under the reload lock. Retire in-flight exchanges as well as
+    /// pending consent links and cached tokens, without deleting connections.
+    pub(super) fn pause(&self) {
+        lock(&self.turns).clear();
+        lock(&self.consents).clear();
+        lock(&self.cache).minted.clear();
+    }
+
     pub(crate) fn load(
         dir: OwnedFd,
         creds: &Path,
@@ -453,6 +461,7 @@ impl Console {
     /// and a PKCE challenge whose verifier never leaves boopie.
     pub fn start_oauth_consent(&self, name: &str, by: &str) -> Result<String, OpError> {
         let _reload = lock(&self.reload_lock);
+        self.require_running(&lock(&self.inner))?;
         let config = self.config();
         let app = config
             .oauth_app(name)
@@ -580,6 +589,10 @@ impl Console {
             verifier: &consent.verifier,
             redirect_uri: &redirect_uri,
         };
+        drop(
+            self.current_turn(name, &turn)
+                .map_err(|_| OpError::invalid(EXPIRED))?,
+        );
         let tokens = match token_request(self.http(), app, secret.as_deref(), grant).await {
             Ok(tokens) => tokens,
             Err(err) => {
@@ -656,7 +669,7 @@ impl Console {
         if let Some(token) = token {
             self.notify_oauth(format!("{by} disconnected {name}."));
             if let Some(url) = &app.revocation_url {
-                let outcome = if self.revoke(app, url, &token).await.is_ok() {
+                let outcome = if self.revoke(app, url, &token, &turn).await.is_ok() {
                     "ok"
                 } else {
                     "failed"
@@ -671,8 +684,16 @@ impl Console {
     }
 
     /// RFC 7009: never follow a redirect, and ignore the response body.
-    async fn revoke(&self, app: &OAuthApp, url: &str, token: &str) -> Result<(), ()> {
+    async fn revoke(
+        &self,
+        app: &OAuthApp,
+        url: &str,
+        token: &str,
+        turn: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<(), ()> {
+        drop(self.current_turn(&app.name, turn).map_err(|_| ())?);
         let secret = self.client_secret(app).await.map_err(|_| ())?;
+        drop(self.current_turn(&app.name, turn).map_err(|_| ())?);
         let mut form = Zeroizing::new(String::new());
         form_pair(&mut form, "token_type_hint", "refresh_token");
         form_pair(&mut form, "token", token);
@@ -705,6 +726,13 @@ impl Console {
     ) -> Result<Arc<Zeroizing<String>>, String> {
         let turn = self.oauth_turn(name)?;
         let _turn = turn.lock().await;
+        if lock(&self.inner)
+            .sessions
+            .get(session)
+            .is_none_or(|s| !s.is_open(unix_now()))
+        {
+            return Err("session ended".into());
+        }
         let config = self.config();
         let app = config
             .oauth_app(name)
@@ -749,6 +777,7 @@ impl Console {
                 return Err("client secret unavailable".into());
             }
         };
+        drop(self.current_turn(name, &turn)?);
         let grant = TokenGrant::Refresh(&refresh_token);
         let result = token_request(self.http(), app, secret.as_deref(), grant).await;
         let _reload = self.current_turn(name, &turn).inspect_err(|_| {
@@ -866,6 +895,8 @@ impl Console {
 
     fn oauth_turn(&self, name: &str) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
         let _reload = lock(&self.reload_lock);
+        self.require_running(&lock(&self.inner))
+            .map_err(|_| "releases paused")?;
         if self.config().oauth_app(name).is_none() {
             return Err("no such OAuth app".to_string());
         }
@@ -882,6 +913,8 @@ impl Console {
         turn: &Arc<tokio::sync::Mutex<()>>,
     ) -> Result<MutexGuard<'_, ()>, String> {
         let guard = lock(&self.reload_lock);
+        self.require_running(&lock(&self.inner))
+            .map_err(|_| "releases paused")?;
         if lock(&self.oauth.turns)
             .get(name)
             .is_some_and(|active| Arc::ptr_eq(active, turn))

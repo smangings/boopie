@@ -45,6 +45,7 @@ pub struct ConsoleHttp {
 
 pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let overview = Arc::clone(&console);
+    let switch = Arc::clone(&console);
     let sessions = Arc::clone(&console);
     let create = Arc::clone(&console);
     let new_page = Arc::clone(&console);
@@ -67,6 +68,7 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
         .get_overview(move |input, ext| overview_page(Arc::clone(&overview), input, ext))
+        .set_kill_switch(move |input, ext| set_kill_switch(Arc::clone(&switch), input, ext))
         .list_sessions(move |input, ext| sessions_page(Arc::clone(&sessions), input, ext))
         .create_session(move |input, ext| create_session(Arc::clone(&create), input, ext))
         .new_session(move |input, ext| new_session(Arc::clone(&new_page), input, ext))
@@ -202,6 +204,37 @@ async fn overview_page(
     output::GetOverviewOutput {
         body: Blob::new(render_index(&console, &approver.email)),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchForm {
+    csrf: String,
+    action: String,
+    revision: u64,
+}
+
+async fn set_kill_switch(
+    console: Arc<Console>,
+    input: input::SetKillSwitchInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::SetKillSwitchOutput, error::SetKillSwitchError> {
+    use crate::admin_api::SwitchAction;
+    let form: SwitchForm = parse_form(&approver, &input.form)?;
+    let action = match form.action.as_str() {
+        "on" => SwitchAction::On,
+        "off" => SwitchAction::Off,
+        _ => return Err(err_bad_request("Invalid switch action.").into()),
+    };
+    let binding = format!("kill-switch:{}:{}", form.action, form.revision);
+    if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        return Err(err_forbidden("Reload the overview and try again.").into());
+    }
+    console
+        .kill_switch(action, Some(form.revision), &approver.email)
+        .map_err(fail::<error::SetKillSwitchError>)?;
+    let (location, body) = redirect("/");
+    Ok(output::SetKillSwitchOutput { location, body })
 }
 
 async fn sessions_page(
@@ -835,6 +868,19 @@ fn render_index(console: &Console, email: &str) -> String {
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
+    match console.kill_switch(crate::admin_api::SwitchAction::Status, None, email) {
+        Ok(status) => {
+            let (state, action, label) = if status.paused {
+                ("Releases paused", "off", "Resume without restoring sessions")
+            } else {
+                ("Releases enabled", "on", "End all sessions, close windows and pause releases")
+            };
+            let revision = status.revision;
+            let csrf = csrf_input(console, &format!("kill-switch:{action}:{revision}"), email);
+            let _ = write!(body, r#"<section><h2>Kill switch</h2><p><strong>{state}</strong> · {} · revision {revision}</p><form method="post" action="/kill-switch">{csrf}<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="action" value="{action}"><button class="warn" type="submit">{label}</button></form></section>"#, status.scope());
+        }
+        Err(_) => body.push_str("<p class=\"warn\">Kill switch unavailable. Console releases blocked. Check storage and retry with the operator CLI.</p>"),
+    }
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");

@@ -414,6 +414,24 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Expired sessions can still be extended; end them too. Sync the directory
+    /// before the switch can be cleared, even when retrying a previous save.
+    pub(super) fn stop_all(&mut self, now: u64) -> Result<usize, String> {
+        let mut next = self.sessions.clone();
+        let mut count = 0;
+        for session in next.iter_mut().filter(|s| !s.stopped) {
+            stop(session, now)?;
+            count += 1;
+        }
+        if count != 0 {
+            self.replace_all(next)?;
+        }
+        let parent = self.path.parent().ok_or("missing state directory")?;
+        rustix::fs::fsync(crate::safe_file::open_dir(parent)?)
+            .map_err(|_| "cannot sync sessions")?;
+        Ok(count)
+    }
+
     /// Replace every session at once, as a config reload does. Saved first,
     /// so a failed write leaves the previous list.
     pub fn replace_all(&mut self, next: Vec<Session>) -> Result<(), String> {

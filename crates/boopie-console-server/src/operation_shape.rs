@@ -35,6 +35,42 @@ impl ::aws_smithy_http_server::operation::SchemaOperationShape for GetOverview {
                 }
 
 
+/// Explicit pause or resume, bound to the overview's switch revision.
+pub struct SetKillSwitch;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for SetKillSwitch {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::SetKillSwitchInput;
+                type Output = crate::output::SetKillSwitchOutput;
+                type Error = crate::error::SetKillSwitchError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for SetKillSwitch {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for SetKillSwitch {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_SET_KILL_SWITCH;
+                }
+
+
 #[allow(missing_docs)] // documentation missing in model
 pub struct ListSessions;
 

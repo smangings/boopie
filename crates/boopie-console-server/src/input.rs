@@ -63,6 +63,101 @@ impl crate::constrained::Constrained for crate::input::GetOverviewInput {
 
 #[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct SetKillSwitchInput  {
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub form: ::aws_smithy_types::Blob,
+}
+impl  SetKillSwitchInput  {
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub fn form(&self) -> &::aws_smithy_types::Blob {
+        &self.form
+    }
+}
+static SHAPE_SET_KILL_SWITCH_INPUT_MEMBER_FORM_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_SET_KILL_SWITCH_INPUT_MEMBER_FORM: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#SetKillSwitchInput$form",
+                                "com.smangings.boopie.console",
+                                "SetKillSwitchInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "form",
+                            0,
+                        )
+    .with_http_payload()
+    .with_traits(&SHAPE_SET_KILL_SWITCH_INPUT_MEMBER_FORM_TRAITS);
+static SHAPE_SET_KILL_SWITCH_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#SetKillSwitchInput", "com.smangings.boopie.console", "SetKillSwitchInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_SET_KILL_SWITCH_INPUT_MEMBER_FORM],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/kill-switch", Some(303)))
+    .with_no_body_members()
+    .with_original_name("SetKillSwitchInput");
+impl crate::input::SetKillSwitchInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_SET_KILL_SWITCH_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::SetKillSwitchInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.form;
+                                ser.write_blob(&SHAPE_SET_KILL_SWITCH_INPUT_MEMBER_FORM, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl SetKillSwitchInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::set_kill_switch_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::set_kill_switch_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.form = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for SetKillSwitchInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  SetKillSwitchInput  {
+    /// Creates a new builder-style object to manufacture [`SetKillSwitchInput`](crate::input::SetKillSwitchInput).
+    pub fn builder() -> crate::input::set_kill_switch_input::Builder  {
+        crate::input::set_kill_switch_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::SetKillSwitchInput {
+                type Unconstrained = crate::input::set_kill_switch_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct ListSessionsInput  {
 }
 static SHAPE_LIST_SESSIONS_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
@@ -2127,6 +2222,98 @@ pub mod get_overview_input {
         fn build_enforcing_all_constraints(self) -> crate::input::GetOverviewInput {
             crate::input::GetOverviewInput {
             }
+        }
+    }
+
+
+
+
+}
+/// See [`SetKillSwitchInput`](crate::input::SetKillSwitchInput).
+pub mod set_kill_switch_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `form` was not provided but it is required when building `SetKillSwitchInput`.
+        MissingForm,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingForm => write!(f, "`form` was not provided but it is required when building `SetKillSwitchInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingForm => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/form' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/form",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::SetKillSwitchInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::SetKillSwitchInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`SetKillSwitchInput`](crate::input::SetKillSwitchInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) form: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        pub fn form(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.form =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        #[allow(dead_code)]
+        pub(crate) fn set_form(mut self, input: impl ::std::convert::Into<::aws_smithy_types::Blob>) -> Self {
+            self.form = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`SetKillSwitchInput`](crate::input::SetKillSwitchInput).
+        ///
+        /// The builder fails to construct a [`SetKillSwitchInput`](crate::input::SetKillSwitchInput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::input::SetKillSwitchInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::SetKillSwitchInput , ConstraintViolation> {
+            Ok(
+                crate::input::SetKillSwitchInput {
+                    form: self.form
+                        .ok_or(ConstraintViolation::MissingForm)?
+                    ,
+                }
+            )
         }
     }
 

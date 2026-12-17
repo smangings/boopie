@@ -163,6 +163,94 @@ fn binds_boopie_socket_and_answers_the_healthcheck() {
 }
 
 #[test]
+fn kill_switch_cli_controls_a_separate_broker_and_survives_restart_and_import() {
+    use aac_broker::{broker::Broker, config::Settings, push::Recorder, secrets};
+    use ap_proxy_protocol::IdentityFingerprint;
+    use std::sync::Arc;
+    let mut lab = lab("switch");
+    let shared = temp_dir("control");
+    let admin = lab.dir.join("run/operator.sock");
+    lab.env
+        .push(("BOOPIE_ADMIN_SOCKET".into(), admin.display().to_string()));
+    lab.env.push((
+        "BOOPIE_CONTROL_DIRECTORY".into(),
+        shared.display().to_string(),
+    ));
+    let start = || {
+        let _ = std::fs::remove_file(&admin);
+        let mut server = boopie(&[], &lab.env).spawn().expect("console");
+        wait_for_socket(&admin, &mut server);
+        server
+    };
+    let invoke = |args: &[&str]| boopie(args, &lab.env).output().expect("command");
+    let switch = |action: &str| {
+        let out = invoke(&["admin", "kill-switch", action, "-o", "json"]);
+        assert_quiet(&out);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("switch report")
+    };
+    let first = start();
+    let created = invoke(&["admin", "sessions", "create", "agent", "agents", "up"]);
+    let session: serde_json::Value = serde_json::from_slice(&created.stdout).expect("session");
+    let token = session["token"].as_str().expect("token");
+    let backup = lab.dir.join("backup");
+    let file = backup.to_str().expect("path");
+    assert!(invoke(&["state", "export", "--to", file]).status.success());
+    let broker_state = temp_dir("broker-state");
+    let broker = || {
+        let mut settings = Settings::new("https://example.com");
+        settings.control_directory = Some(shared.clone());
+        let item = secrets::parse_items(format!(r#"{{"5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37":{{"label":"example","fields":{{"password":"{CREDENTIAL}"}}}}}}"#).as_bytes()).expect("item");
+        Broker::new(
+            settings,
+            item,
+            Vec::new(),
+            &IdentityFingerprint([1; 32]),
+            &broker_state,
+            Arc::new(Recorder::default()),
+        )
+        .expect("broker")
+    };
+    let b = broker();
+    assert!(b.new_session());
+    let report = switch("on");
+    assert_eq!(report["shared"], true);
+    assert_eq!(report["paused"], true);
+    assert_eq!(switch("on"), report);
+    assert!(!b.release_unless_psk_denied("agent", &mut || panic!("released")));
+    drop(b);
+    let logs = stop(first);
+    assert!(invoke(&["state", "import", file]).status.success());
+    let b = broker();
+    assert!(!b.new_session());
+    let second = start();
+    assert_eq!(switch("status"), report);
+    let denied = invoke(&["admin", "sessions", "create", "new", "agents", "up"]);
+    assert!(!denied.status.success());
+    assert_eq!(switch("off")["paused"], false);
+    assert!(b.new_session());
+    assert!(b.release_unless_psk_denied("agent", &mut || {}));
+    let sessions = invoke(&["admin", "sessions", "list", "-o", "json"]);
+    let rows: serde_json::Value = serde_json::from_slice(&sessions.stdout).expect("sessions");
+    let logs2 = stop(second);
+    assert_eq!(rows[0]["state"], "ended");
+    for out in [logs, logs2, denied, sessions] {
+        assert_quiet(&out);
+        for stream in [out.stdout, out.stderr] {
+            assert!(!String::from_utf8_lossy(&stream).contains(token));
+        }
+    }
+    for path in [
+        lab.dir.join("state/audit.log"),
+        shared.join("kill-switch.json"),
+        backup,
+    ] {
+        let text = std::fs::read_to_string(path).expect("state");
+        assert!(!text.contains(token) && !text.contains(CREDENTIAL));
+    }
+}
+
+#[test]
 fn without_a_socket_or_with_a_loose_mode_it_refuses_to_start() {
     let lab = lab("console-no-socket");
     let without: Vec<(String, String)> = lab

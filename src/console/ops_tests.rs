@@ -13,6 +13,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod grants;
+mod kill_switch;
 
 use super::*;
 use crate::admin_api::{self, ErrorKind, Request};

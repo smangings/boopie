@@ -11,8 +11,9 @@ mod admin;
 mod admin_socket;
 mod agent_routes;
 mod config;
-mod oauth;
+mod kill_switch;
 mod metrics;
+mod oauth;
 mod placement;
 mod policy;
 pub mod policy_cases;
@@ -91,6 +92,7 @@ impl OpError {
 }
 
 pub struct OpenOpts {
+    pub control_directory: Option<PathBuf>,
     pub origin: String,
     pub approval_wait: Duration,
     pub proxy_label: String,
@@ -107,6 +109,7 @@ pub struct OpenOpts {
 impl OpenOpts {
     pub fn new(origin: impl Into<String>, proxy_label: impl Into<String>) -> Self {
         Self {
+            control_directory: None,
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
@@ -168,6 +171,8 @@ struct Decided {
 }
 
 struct Inner {
+    switch: crate::kill_switch::State,
+    switch_failed: bool,
     /// Swapped together with grants and windows under this lock.
     config: Arc<TrustConfig>,
     /// Changed under the request lock whenever access can be withdrawn.
@@ -189,6 +194,7 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Console {
+    control: crate::kill_switch::Control,
     inner: Mutex<Inner>,
     reload_lock: Mutex<()>,
     #[cfg(test)]
@@ -368,10 +374,19 @@ impl Console {
             .map_err(|_| "cannot build the HTTP client".to_string())?;
         let audit = AuditFile::open(state)?;
         let mut sessions = SessionStore::load(state)?;
+        let (control, switch, cleanup) =
+            crate::kill_switch::Control::console(state, opts.control_directory.as_deref())?;
+        if cleanup {
+            sessions.stop_all(unix_now())?;
+        }
+        control.applied(&switch)?;
         let changes = sessions.reconcile(&config, None)?;
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
+            control,
             inner: Mutex::new(Inner {
+                switch,
+                switch_failed: false,
                 generation: 0,
                 sessions,
                 config: Arc::new(config),
@@ -574,8 +589,9 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<String, OpError> {
-        let (id, token) = self.new_session(label, by, vault, services, hours)?;
-        lock(&self.inner).reveals.insert(
+        let mut inner = lock(&self.inner);
+        let (id, token) = self.new_session(&mut inner, label, by, vault, services, hours)?;
+        inner.reveals.insert(
             id.clone(),
             Reveal {
                 token,
@@ -596,11 +612,12 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<(String, Zeroizing<String>), OpError> {
-        self.new_session(label, by, vault, services, hours)
+        self.new_session(&mut lock(&self.inner), label, by, vault, services, hours)
     }
 
     fn new_session(
         &self,
+        inner: &mut Inner,
         label: &str,
         by: &str,
         vault: &str,
@@ -610,8 +627,8 @@ impl Console {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
+        self.require_running(inner)?;
         let (id, token, audit) = {
-            let mut inner = lock(&self.inner);
             let (session, token) =
                 sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
                     .map_err(OpError::invalid)?;
@@ -634,6 +651,7 @@ impl Console {
     /// The session token, once, for the approver who created it.
     pub fn take_reveal(&self, id: &str, email: &str) -> Option<String> {
         let mut inner = lock(&self.inner);
+        self.require_running(&inner).ok()?;
         let reveal = inner.reveals.remove(id)?;
         if !ct_eq(reveal.email.as_bytes(), email.as_bytes())
             || reveal.issued.elapsed() >= Duration::from_secs(5 * 60)
@@ -660,6 +678,7 @@ impl Console {
         let closed = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            self.require_running(inner)?;
             let config = Arc::clone(&inner.config);
             inner
                 .sessions
@@ -743,6 +762,7 @@ impl Console {
         let (listed, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            self.require_running(inner)?;
             let config = Arc::clone(&inner.config);
             let mut listed = Vec::new();
             inner
@@ -772,6 +792,7 @@ impl Console {
         let now = unix_now();
         {
             let mut inner = lock(&self.inner);
+            self.require_running(&inner)?;
             inner
                 .sessions
                 .update(id, |session| sessions::set_hours(session, hours, now))
@@ -913,6 +934,7 @@ impl Console {
         let (mut fields, opened, remembered, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            self.require_running(inner)?;
             let mut opened = None;
             let mut remembered = None;
             let mut closed = Vec::new();
@@ -1103,6 +1125,9 @@ impl Console {
     ) -> Start {
         let now = unix_now();
         let mut inner = lock(&self.inner);
+        if self.require_running(&inner).is_err() {
+            return Start::Stop(deny_stop(403, "releases paused".into()));
+        }
         let Some(session) = inner.sessions.find_token(token).cloned() else {
             drop(inner);
             self.audit_throttled(
@@ -1284,6 +1309,9 @@ impl Console {
             standing: false,
         };
         let mut inner = lock(&self.inner);
+        if self.require_running(&inner).is_err() {
+            return Err(deny_stop(403, "releases paused".into()));
+        }
         let Some(session) = inner.sessions.get(session_id).cloned() else {
             drop(inner);
             return Err(self.refusal(
@@ -1345,7 +1373,7 @@ impl Console {
                 .sessions
                 .get(&forward.session_id)
                 .is_some_and(|session| {
-                    if !session.is_open(now) {
+                    if !session.is_open(now) || self.require_running(&inner).is_err() {
                         return false;
                     }
                     if !forward.via_window && inner.generation == forward.generation {

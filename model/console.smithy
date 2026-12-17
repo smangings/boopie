@@ -28,6 +28,7 @@ service ConsoleService {
     version: "2026-12-15"
     operations: [
         GetOverview,
+        SetKillSwitch,
         ListSessions,
         CreateSession,
         NewSession,
@@ -133,6 +134,21 @@ structure GetOverviewInput {}
 
 @output
 structure GetOverviewOutput with [HtmlPageFields] {}
+
+/// Explicit pause or resume, bound to the overview's switch revision.
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/kill-switch", code: 303)
+operation SetKillSwitch {
+    input: SetKillSwitchInput
+    output: SetKillSwitchOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure SetKillSwitchInput with [FormFields] {}
+
+@output
+structure SetKillSwitchOutput with [SeeOtherFields] {}
 
 @readonly
 @http(method: "GET", uri: "/sessions")

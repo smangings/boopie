@@ -125,6 +125,13 @@
                 crate::output::RevokeSessionGrantOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
             );
+/// Descriptor for the `com.smangings.boopie.console#SetKillSwitch` operation.
+            pub(crate) static OPERATION_SET_KILL_SWITCH: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#SetKillSwitch", "com.smangings.boopie.console", "SetKillSwitch"),
+                crate::input::SetKillSwitchInput::SCHEMA,
+                crate::output::SetKillSwitchOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
 /// Descriptor for the `com.smangings.boopie.console#SetSessionExpiry` operation.
             pub(crate) static OPERATION_SET_SESSION_EXPIRY: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#SetSessionExpiry", "com.smangings.boopie.console", "SetSessionExpiry"),

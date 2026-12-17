@@ -1660,6 +1660,56 @@ async fn in_flight_refreshes_and_first_consents_survive_only_an_unchanged_bindin
 }
 
 #[tokio::test]
+async fn kill_switch_retires_an_in_flight_refresh_and_pending_consents() {
+    use crate::admin_api::SwitchAction;
+    let lab = lab().await;
+    connect(&lab).await;
+    let console = &lab.console;
+    console.expire_oauth_access("mailbox");
+    let (_, pairs) = start_consent(console).await;
+    lab.provider
+        .reply(200, &format!(r#"{{"access_token":"{ACCESS_2}"}}"#));
+    let exchange = console.oauth_access("mailbox", &lab.session);
+    tokio::pin!(exchange);
+    tokio::select! {
+        biased;
+        _ = lab.provider.received.notified() => {}
+        _ = &mut exchange => panic!("expected a token request"),
+    }
+    console
+        .kill_switch(SwitchAction::On, None, EMAIL)
+        .expect("pause");
+    assert!(console.start_oauth_consent("mailbox", EMAIL).is_err());
+    assert!(console.oauth_access("mailbox", &lab.session).await.is_err());
+    console
+        .kill_switch(SwitchAction::Off, None, EMAIL)
+        .expect("resume");
+    assert!(exchange.await.is_err());
+    assert!(
+        console
+            .finish_oauth_consent(
+                "mailbox",
+                EMAIL,
+                None,
+                Some(param(&pairs, "state")),
+                Some(CODE),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        console.oauth_apps()[0]
+            .connection
+            .as_ref()
+            .expect("still connected")
+            .access_expires_unix
+            .is_none()
+    );
+    check_private(&audit_text(&lab.state));
+}
+
+#[tokio::test]
 async fn a_reload_that_changes_the_app_drops_its_refresh_token() {
     let lab = lab().await;
     connect(&lab).await;
@@ -1692,7 +1742,7 @@ async fn a_reload_that_changes_the_app_drops_its_refresh_token() {
     );
     let calls = lab.provider.calls();
     let err = console
-        .oauth_access("mailbox", "session")
+        .oauth_access("mailbox", &lab.session)
         .await
         .expect_err("not connected");
     assert!(err.contains("not connected"), "{err}");

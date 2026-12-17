@@ -193,6 +193,7 @@
 //!        .new_session(new_session)
 //!        .revoke_approval_window(revoke_approval_window)
 //!        .revoke_session_grant(revoke_session_grant)
+//!        .set_kill_switch(set_kill_switch)
 //!        .set_session_expiry(set_session_expiry)
 //!        .set_session_services(set_session_services)
                         //!        .build()
@@ -281,6 +282,10 @@
 //! }
 //!
 //! async fn revoke_session_grant(input: input::RevokeSessionGrantInput) -> Result<output::RevokeSessionGrantOutput, error::RevokeSessionGrantError> {
+//!     todo!()
+//! }
+//!
+//! async fn set_kill_switch(input: input::SetKillSwitchInput) -> Result<output::SetKillSwitchOutput, error::SetKillSwitchError> {
 //!     todo!()
 //! }
 //!
