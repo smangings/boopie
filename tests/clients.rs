@@ -18,20 +18,21 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aac_broker::broker::{Broker, Status};
 use aac_broker::config::Settings;
 use aac_broker::console::{Console, OpenOpts, TrustConfig};
-use aac_broker::push::{Notifier, Recorder};
+use aac_broker::push::Recorder;
 use aac_broker::{secrets, util, web};
 use aac_broker_server::server::body::{BoxBody, from_bytes};
 use aac_broker_server::server::routing::IntoMakeService;
 use ap_client::{CredentialQuery, CredentialRequestReply, IdentityFingerprint};
 use bytes::Bytes;
-use http::{HeaderValue, Request, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body_util::{BodyExt, Full};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tower::Service;
@@ -112,13 +113,24 @@ fn generated(dir: &Path, ext: &str, header: &str) -> Vec<(String, String)> {
         if !text.starts_with(header) {
             continue;
         }
-        let digest = text
-            .lines()
-            .find_map(|l| {
-                l.split_once("Inputs: sha256:")
-                    .map(|(_, d)| d.trim().to_owned())
-            })
-            .unwrap_or_default();
+        let mut lines = text.splitn(5, '\n');
+        let digest = lines
+            .nth(2)
+            .and_then(|line| line.split_once("Inputs: sha256:"))
+            .expect("input digest")
+            .1
+            .to_owned();
+        let output = lines
+            .next()
+            .and_then(|line| line.split_once("Output: sha256:"))
+            .expect("output digest")
+            .1;
+        let body = lines.next().expect("generated body");
+        assert_eq!(
+            output,
+            hex::encode(Sha256::digest(body)),
+            "edited generated client {path:?}: run scripts/regen-server"
+        );
         let stem = path
             .file_stem()
             .expect("stem")
@@ -182,6 +194,19 @@ fn write_private(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).expect("write");
 }
 
+// Kept in memory only. Never derive Debug: the token page holds a real session token.
+struct Exchange {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+    status: StatusCode,
+    reply_headers: HeaderMap,
+    reply: Bytes,
+}
+
+type Traffic = Arc<Mutex<Vec<Exchange>>>;
+
 /// A stand-in login gate: `Authorization: Bearer <token>` or a 401 page. It
 /// drops any `X-Approver-Email` the client sent and sets its own, as a real
 /// gate must.
@@ -189,16 +214,18 @@ fn write_private(path: &Path, text: &str) {
 struct Gate<S> {
     inner: S,
     expect: Arc<str>,
+    traffic: Traffic,
 }
 
 impl<S, B> Service<Request<B>> for Gate<S>
 where
-    S: Service<Request<B>, Response = Response<BoxBody>, Error = Infallible>
+    S: Service<Request<Full<Bytes>>, Response = Response<BoxBody>, Error = Infallible>
         + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
-    B: Send + 'static,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: std::fmt::Debug,
 {
     type Response = Response<BoxBody>;
     type Error = Infallible;
@@ -208,29 +235,46 @@ where
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, mut req: Request<B>) -> Self::Future {
-        let signed_in = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .is_some_and(|v| v.as_bytes() == format!("Bearer {}", self.expect).as_bytes());
-        if !signed_in {
-            return Box::pin(async {
-                let mut resp = Response::new(from_bytes(Bytes::from_static(
-                    b"<!doctype html><html><body><p>Sign in first.</p></body></html>",
-                )));
-                *resp.status_mut() = StatusCode::UNAUTHORIZED;
-                resp.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/html; charset=utf-8"),
-                );
-                Ok(resp)
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        let mut gate = self.clone();
+        Box::pin(async move {
+            let (mut parts, body) = req.into_parts();
+            let body = body.collect().await.expect("request body").to_bytes();
+            let method = parts.method.clone();
+            let uri = parts.uri.clone();
+            let headers = parts.headers.clone();
+            let signed_in = headers
+                .get(header::AUTHORIZATION)
+                .is_some_and(|v| v.as_bytes() == format!("Bearer {}", gate.expect).as_bytes());
+            let resp = if signed_in {
+                parts
+                    .headers
+                    .insert(web::APPROVER_HEADER, HeaderValue::from_static(EMAIL));
+                gate.inner
+                    .call(Request::from_parts(parts, Full::new(body.clone())))
+                    .await?
+            } else {
+                Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .body(from_bytes(Bytes::from_static(
+                        b"<!doctype html><html><body><p>Sign in first.</p></body></html>",
+                    )))
+                    .expect("401 page")
+            };
+            let (parts, reply) = resp.into_parts();
+            let reply = reply.collect().await.expect("response body").to_bytes();
+            gate.traffic.lock().expect("gate traffic").push(Exchange {
+                method,
+                uri,
+                headers,
+                body,
+                status: parts.status,
+                reply_headers: parts.headers.clone(),
+                reply: reply.clone(),
             });
-        }
-        req.headers_mut().remove(web::APPROVER_HEADER);
-        req.headers_mut()
-            .insert(web::APPROVER_HEADER, HeaderValue::from_static(EMAIL));
-        let mut inner = self.inner.clone();
-        Box::pin(async move { inner.call(req).await })
+            Ok(Response::from_parts(parts, from_bytes(reply)))
+        })
     }
 }
 
@@ -251,9 +295,13 @@ struct Pages {
     secret: String,
     state: PathBuf,
     broker_dir: PathBuf,
+    traffic: Traffic,
+    pushes: Arc<Recorder>,
 }
 
 async fn pages() -> Pages {
+    let traffic = Traffic::default();
+    let pushes = Arc::new(Recorder::default());
     let gate = util::random_hex(16);
     let expect: Arc<str> = Arc::from(gate.as_str());
 
@@ -272,12 +320,13 @@ async fn pages() -> Pages {
         vec!["mac".into()],
         &IdentityFingerprint([9; 32]),
         &broker_dir,
-        Arc::new(Recorder::default()) as Arc<dyn Notifier>,
+        pushes.clone(),
     )
     .expect("broker");
     let page = Gate {
         inner: web::router(Arc::clone(&broker)),
         expect: Arc::clone(&expect),
+        traffic: traffic.clone(),
     };
     tokio::spawn(async move {
         let _ = aac_broker_server::serve(page_listener, IntoMakeService::new(page))
@@ -295,16 +344,13 @@ async fn pages() -> Pages {
             "permission":"always"}]}]}"#,
     )
     .expect("config");
-    let console = Console::open(
-        config,
-        &state,
-        &creds,
-        OpenOpts::new(CONSOLE_ORIGIN, "127.0.0.1:9"),
-    )
-    .expect("console");
+    let mut opts = OpenOpts::new(CONSOLE_ORIGIN, "127.0.0.1:9");
+    opts.notifier = Some(pushes.clone());
+    let console = Console::open(config, &state, &creds, opts).expect("console");
     let admin = Gate {
         inner: aac_broker::console::router(Arc::clone(&console)),
         expect,
+        traffic: traffic.clone(),
     };
     tokio::spawn(async move {
         let _ = boopie_console_server::serve(console_listener, IntoMakeService::new(admin))
@@ -321,6 +367,8 @@ async fn pages() -> Pages {
         secret,
         state,
         broker_dir,
+        traffic,
+        pushes,
     }
 }
 
@@ -352,7 +400,8 @@ async fn run(program: &str, args: &[&str], dir: &str, env: Vec<(&str, String)>) 
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let dir = Path::new(ROOT).join(dir);
     let env: Vec<(String, String)> = env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-    tokio::task::spawn_blocking(move || {
+    let (canary, proxy) = listen().await;
+    let output = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&program);
         cmd.args(&args).current_dir(&dir).stdin(Stdio::null());
         for key in [
@@ -363,45 +412,108 @@ async fn run(program: &str, args: &[&str], dir: &str, env: Vec<(&str, String)>) 
             "ALL_PROXY",
             "all_proxy",
         ] {
-            cmd.env_remove(key);
+            cmd.env(key, &proxy);
         }
+        cmd.env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env("NODE_USE_ENV_PROXY", "1");
         for (key, value) in &env {
             cmd.env(key, value);
         }
         cmd.output()
             .unwrap_or_else(|e| panic!("cannot run {program} ({}); it must be on PATH", e.kind()))
-    })
-    .await
-    .expect("join")
+    });
+    tokio::select! {
+        biased;
+        _ = canary.accept() => panic!("client contacted the ambient proxy"),
+        result = output => result.expect("join"),
+    }
 }
 
 fn report(out: &Output) -> serde_json::Value {
+    // Never dump unverified child output, even if the script failed.
+    assert!(out.status.success(), "client run failed: {}", out.status);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "client run failed:\n{stdout}\n{stderr}"
-    );
-    let last = stdout.lines().last().unwrap_or_default();
-    serde_json::from_str(last).unwrap_or_else(|_| panic!("no JSON report:\n{stdout}\n{stderr}"))
+    serde_json::from_str(stdout.lines().last().unwrap_or_default()).expect("JSON report")
 }
 
-/// Nothing the clients printed holds the gate credential, the released item
-/// value, or a session token, though they print their errors, clients and
-/// pages on purpose. The one 64-hex string allowed is the token's SHA-256.
-fn assert_clean(out: &Output, p: &Pages, token_sha256: &str) {
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+fn assert_clean(out: &Output, p: &Pages, id: &str, hash: &str) {
+    let traffic = p.traffic.lock().expect("gate traffic");
+    let token_path = format!("/sessions/{id}/token");
+    let token_page = traffic
+        .iter()
+        .find(|x| {
+            x.method == Method::GET && x.uri == token_path.as_str() && x.status == StatusCode::OK
+        })
+        .expect("token response");
+    let token = std::str::from_utf8(&token_page.reply)
+        .expect("HTML")
+        .split_once("<code>")
+        .and_then(|(_, tail)| tail.split_once("</code>"))
+        .expect("token on page")
+        .0;
+    assert_eq!(token.len(), 64);
+    assert!(
+        hex::encode(Sha256::digest(token)) == hash,
+        "script read a different token"
     );
-    assert!(!text.contains(&p.gate), "the gate credential was printed");
-    assert!(!text.contains(&p.secret), "the item value was printed");
-    for word in text.split(|c: char| !c.is_ascii_hexdigit()) {
+
+    // Exact substring matches, including values adjacent to other hex digits.
+    let check_values = |surface: &str, text: &str| {
+        assert!(!text.contains(&p.gate), "gate credential in {surface}");
+        assert!(!text.contains(&p.secret), "released secret in {surface}");
         assert!(
-            word.len() != 64 || word == token_sha256,
-            "a 64-hex token was printed"
+            !text.contains("clients-credential-canary"),
+            "upstream credential in {surface}"
         );
+    };
+    let clean = |surface: &str, bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        check_values(surface, &text);
+        assert!(!text.contains(token), "session token in {surface}");
+    };
+    for x in traffic.iter() {
+        clean("URI", x.uri.to_string().as_bytes());
+        clean("request body", &x.body);
+        for (name, value) in &x.headers {
+            clean("request header name", name.as_str().as_bytes());
+            if name == header::AUTHORIZATION {
+                assert!(
+                    value.as_bytes() == format!("Bearer {}", p.gate).as_bytes(),
+                    "unexpected authorization"
+                );
+            } else {
+                clean("request header", value.as_bytes());
+            }
+        }
+        for (name, value) in &x.reply_headers {
+            clean("response header name", name.as_str().as_bytes());
+            clean("response header", value.as_bytes());
+        }
+        if std::ptr::eq(x, token_page) {
+            check_values("token page", &String::from_utf8_lossy(&x.reply));
+        } else {
+            clean("response body", &x.reply);
+        }
+    }
+    clean("stdout", &out.stdout);
+    clean("stderr", &out.stderr);
+    for dir in [&p.state, &p.broker_dir] {
+        let audit = std::fs::read(dir.join("audit.log")).expect("audit log");
+        assert!(!audit.is_empty());
+        clean("audit log", &audit);
+    }
+    let sessions = std::fs::read_to_string(p.state.join("sessions.json")).expect("sessions.json");
+    clean("sessions.json", sessions.as_bytes());
+    assert!(sessions.contains(hash), "the client read the real token");
+    let pushes = p.pushes.take();
+    assert!(!pushes.is_empty(), "no approval push recorded");
+    for push in pushes {
+        clean("push title", push.title.as_bytes());
+        clean("push body", push.body.as_bytes());
+        if let Some(click) = push.click {
+            clean("push link", click.as_bytes());
+        }
     }
 }
 
@@ -424,9 +536,7 @@ async fn check(program: &str, args: &[&str], dir: &str, p: &Pages, approve: bool
     let report = report(&out);
     let hash = report["session"]["token_sha256"]
         .as_str()
-        .expect("token hash")
-        .to_owned();
-    assert_clean(&out, p, &hash);
+        .expect("token hash");
 
     let reply = tokio::time::timeout(Duration::from_secs(5), rx)
         .await
@@ -434,9 +544,12 @@ async fn check(program: &str, args: &[&str], dir: &str, p: &Pages, approve: bool
         .expect("reply");
     assert_eq!(reply.approved, approve);
     assert_eq!(reply.credential.is_some(), approve);
-    assert_eq!(report["request"]["location"], format!("/r/{request}"));
-
+    if let Some(credential) = reply.credential {
+        assert!(credential.password.as_deref().map(|s| s.as_str()) == Some(p.secret.as_str()));
+    }
     let id = report["session"]["id"].as_str().expect("session id");
+    assert_clean(&out, p, id, hash);
+    assert_eq!(report["request"]["location"], format!("/r/{request}"));
     let view = p.console.session(id).expect("session");
     assert_eq!(view.label, "client e2e");
     assert_eq!(view.services, ["up"]);
@@ -447,14 +560,6 @@ async fn check(program: &str, args: &[&str], dir: &str, p: &Pages, approve: bool
         "the client granted the service"
     );
     assert!(view.stopped, "the client ended the session");
-    let sessions = std::fs::read_to_string(p.state.join("sessions.json")).expect("sessions.json");
-    assert!(sessions.contains(&hash), "the client read the real token");
-
-    let audit = std::fs::read_to_string(p.state.join("audit.log")).unwrap_or_default();
-    assert!(!audit.contains(&p.gate));
-    let page_audit = std::fs::read_to_string(p.broker_dir.join("audit.log")).unwrap_or_default();
-    assert!(!page_audit.contains(&p.gate));
-    assert!(!page_audit.contains(&p.secret));
 }
 
 #[tokio::test]
