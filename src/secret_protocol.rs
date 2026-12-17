@@ -319,6 +319,18 @@ pub fn decode_request(query: &CredentialQuery) -> Result<Request, &'static str> 
     }
 }
 
+/// Never let a released value redirect the proxy, replace the session or
+/// change how the approved program is found. Only targets are reserved.
+fn check_target(env: &str) -> Result<(), &'static str> {
+    if matches!(env, "HTTP_PROXY" | "http_proxy" | "BOOPIE_SESSION" | "PATH") {
+        return Err("HTTP_PROXY, http_proxy, BOOPIE_SESSION and PATH are reserved targets");
+    }
+    if !valid_env_name(env) {
+        return Err("the target must be an environment variable name");
+    }
+    Ok(())
+}
+
 /// Variables are environment variable names and are distinct. Secret names
 /// are environment variable names too, and one secret may be set as two
 /// variables.
@@ -327,11 +339,12 @@ pub fn check_mapping(list: &[Mapping]) -> Result<(), &'static str> {
         return Err("malformed secret request");
     }
     for (i, mapping) in list.iter().enumerate() {
-        if !valid_env_name(&mapping.env) || !valid_env_name(&mapping.secret) {
-            return Err("malformed secret request");
+        check_target(&mapping.env)?;
+        if !valid_env_name(&mapping.secret) {
+            return Err("the secret must be an environment variable name");
         }
         if list[..i].iter().any(|m| m.env == mapping.env) {
-            return Err("malformed secret request");
+            return Err("cannot set the same variable twice");
         }
     }
     Ok(())
@@ -376,7 +389,8 @@ pub fn credential_from_values(
 ) -> Result<CredentialData, &'static str> {
     let mut map = serde_json::Map::new();
     for (name, value) in values {
-        if !valid_env_name(name) || !acceptable(value) || map.contains_key(name) {
+        check_target(name)?;
+        if !acceptable(value) || map.contains_key(name) {
             return Err("bad secret value");
         }
         map.insert(
@@ -438,10 +452,7 @@ pub fn values_from_credential(
             names.to_vec()
         }
         None => {
-            if parsed.is_empty()
-                || parsed.len() > MAX_NAMES
-                || parsed.keys().any(|key| !valid_env_name(key))
-            {
+            if parsed.is_empty() || parsed.len() > MAX_NAMES {
                 return Err("secret names do not match");
             }
             parsed.keys().cloned().collect()
@@ -449,6 +460,7 @@ pub fn values_from_credential(
     };
     let mut out = Vec::new();
     for name in names {
+        check_target(&name)?;
         match parsed.get(&name) {
             Some(serde_json::Value::String(value)) if acceptable(value) => {
                 out.push((name, Zeroizing::new(value.clone())));
@@ -575,6 +587,21 @@ mod tests {
                 let forged = format!("{PREFIX}{}", hex::encode(wire.to_string()));
                 assert!(decode(&forged).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn reserved_targets_are_refused_even_for_forged_requests_and_bundle_replies() {
+        let query = release(Release::Secrets(vec![Mapping::same("TOKEN")]));
+        let plain = wire_of(&encode(&query).expect("encode"));
+        for key in ["HTTP_PROXY", "http_proxy", "BOOPIE_SESSION", "PATH"] {
+            let mut wire = plain.clone();
+            wire["v"] = 2.into();
+            wire["env"] = serde_json::json!([key]);
+            let raw = format!("{PREFIX}{}", hex::encode(wire.to_string()));
+            assert!(decode(&raw).is_err_and(|e| e.contains("reserved")));
+            let reply = only_password(serde_json::json!({(key): "value"}).to_string(), RELEASE_ID);
+            assert!(values_from_credential(&reply, None).is_err());
         }
     }
 

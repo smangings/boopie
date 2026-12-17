@@ -20,7 +20,7 @@ use ap_proxy_protocol::IdentityKeyPair;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::identities::{credential_hash, valid_env_name};
+use crate::identities::credential_hash;
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{self, ListQuery, Listing, Mapping, Release, SecretQuery};
 use crate::util::{clean_text, random_hex, scrub_hex_runs};
@@ -79,17 +79,13 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
                     .and_then(|s| s.to_str())
                     .ok_or("--secret needs NAME or VAR=NAME")?;
                 i += 1;
-                let mapping = parse_mapping(spec)?;
-                if secrets.iter().any(|m| m.env == mapping.env) {
-                    return Err(format!("--secret sets {} twice", mapping.env));
-                }
                 if secrets.len() >= secret_protocol::MAX_NAMES {
                     return Err(format!(
                         "at most {} --secret options",
                         secret_protocol::MAX_NAMES
                     ));
                 }
-                secrets.push(mapping);
+                secrets.push(parse_mapping(spec));
             }
             "--bundle" => {
                 let name = args
@@ -149,7 +145,10 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let release = match bundle {
         Some(name) => Some(Release::Bundle(name)),
         None if secrets.is_empty() => None,
-        None => Some(Release::Secrets(secrets)),
+        None => {
+            secret_protocol::check_mapping(&secrets).map_err(|err| format!("--secret: {err}"))?;
+            Some(Release::Secrets(secrets))
+        }
     };
     Ok(RunArgs {
         release,
@@ -159,18 +158,14 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
 }
 
 /// `NAME`, or `VAR=NAME` to set secret `NAME` as variable `VAR`.
-fn parse_mapping(spec: &str) -> Result<Mapping, String> {
-    let mapping = match spec.split_once('=') {
+fn parse_mapping(spec: &str) -> Mapping {
+    match spec.split_once('=') {
         Some((env, secret)) => Mapping {
             env: env.to_owned(),
             secret: secret.to_owned(),
         },
         None => Mapping::same(spec),
-    };
-    if !valid_env_name(&mapping.env) || !valid_env_name(&mapping.secret) {
-        return Err("--secret needs NAME or VAR=NAME, each an environment variable name".into());
     }
-    Ok(mapping)
 }
 
 pub struct Pairing {
@@ -534,7 +529,7 @@ pub fn relay_url_var() -> &'static str {
     RELAY_URL
 }
 
-/// Names the client must not put into the command's environment.
+/// Sensitive variables the client must not inherit from the parent.
 pub fn secret_env_names() -> &'static [&'static str] {
     &[
         "BWS_ACCESS_TOKEN",
@@ -720,6 +715,18 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn reserved_variables_cannot_be_secret_targets() {
+        let parse = |spec: &str| parse_run_args(&os(&["--secret", spec, "--", "tool"]), true);
+        for key in ["HTTP_PROXY", "http_proxy", "BOOPIE_SESSION", "PATH"] {
+            assert!(parse(key).is_err_and(|e| e.contains("reserved")));
+            assert!(parse(&format!("{key}=TOKEN")).is_err_and(|e| e.contains("reserved")));
+            assert!(parse(&format!("VALUE={key}")).is_ok());
+        }
+        assert!(parse("BWS_ACCESS_TOKEN").is_ok());
+        assert!(parse("AAC_TOKEN").is_ok());
     }
 
     #[test]

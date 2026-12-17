@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::permission::Permission;
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{
-    ListedBundle, ListedSecret, Listing, MAX_BUNDLES, MAX_GRANTS, MAX_NAMES, Mapping,
+    ListedBundle, ListedSecret, Listing, MAX_BUNDLES, MAX_GRANTS, MAX_NAMES, Mapping, check_mapping,
 };
 use crate::secrets::{self, NamedPsk};
 use crate::util::ct_eq;
@@ -281,31 +281,23 @@ fn parse_bundles(raw: Vec<RawBundle>, grants: &[IdentityGrant]) -> Result<Vec<Bu
                 bundle.name
             ));
         }
-        let mut members: Vec<Mapping> = Vec::new();
-        for member in bundle.secrets {
-            let member = match member {
+        let members: Vec<_> = bundle
+            .secrets
+            .into_iter()
+            .map(|member| match member {
                 RawMember::Same(name) => Mapping::same(&name),
                 RawMember::Mapped(mapping) => mapping,
-            };
-            if !valid_env_name(&member.env) || !valid_env_name(&member.secret) {
-                return Err(format!(
-                    "{FILE_VAR}: bundle {:?}: env and secret must be environment variable names",
-                    bundle.name
-                ));
-            }
+            })
+            .collect();
+        check_mapping(&members)
+            .map_err(|err| format!("{FILE_VAR}: bundle {:?}: {err}", bundle.name))?;
+        for member in &members {
             if !grants.iter().any(|g| g.secret == member.secret) {
                 return Err(format!(
                     "{FILE_VAR}: bundle {:?} names {:?}, which this identity has no grant for",
                     bundle.name, member.secret
                 ));
             }
-            if members.iter().any(|m| m.env == member.env) {
-                return Err(format!(
-                    "{FILE_VAR}: bundle {:?} sets {:?} twice",
-                    bundle.name, member.env
-                ));
-            }
-            members.push(member);
         }
         out.push(Bundle {
             name: bundle.name,
@@ -545,6 +537,16 @@ mod tests {
         let bundles: Vec<_> = listing.bundles.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(bundles, ["publish", "deploy", "careful", "loose"]);
         assert_eq!(listing.bundles[1].permission, Permission::Approval);
+    }
+
+    #[test]
+    fn a_bundle_cannot_set_reserved_variables() {
+        for env in ["HTTP_PROXY", "http_proxy", "BOOPIE_SESSION", "PATH"] {
+            let bundles = serde_json::json!([{
+                "name": "publish", "secrets": [{"env": env, "secret": "NPM_TOKEN"}]
+            }]);
+            assert!(parse_one(GRANTS, &bundles.to_string()).is_err_and(|e| e.contains("reserved")));
+        }
     }
 
     #[test]

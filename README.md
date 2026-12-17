@@ -887,9 +887,14 @@ A stolen identity credential works from another machine, and only within
 that identity's grants. `approval` still needs a phone approval.
 `always` does not.
 
-The command's environment does not include `BWS_ACCESS_TOKEN`,
-`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE`, or
-`AAC_TOKEN`.
+`HTTP_PROXY`, `http_proxy`, `BOOPIE_SESSION` and `PATH` are reserved. Neither
+`--secret` nor a bundle can set them. If a secret has one of these names,
+map it to a different variable.
+
+The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
+`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE` or
+`AAC_TOKEN` from the parent. Explicit grants can still deliver secrets as
+`BWS_ACCESS_TOKEN` or `AAC_TOKEN`.
 
 There is no Postgres secret store. A released secret is fetched from the
 secret store for that one request. Bitwarden Secrets Manager is the current
