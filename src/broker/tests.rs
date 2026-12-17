@@ -736,6 +736,43 @@ async fn deny_listed_psk_name_is_refused_under_a_new_fingerprint() {
     assert_eq!(f.broker.deny_list_remove(&fp(3), EMAIL), Ok(false));
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_denials_share_the_audit_throttle_for_pushes() {
+    let f = fixture();
+    let who = fp(4);
+    for _ in 0..20 {
+        let mut rx = ask(&f.broker, who, "mac", "no-such-item::loop");
+        assert_eq!(outcome(&mut rx), Some(false));
+        // A missing request ID is a separate refusal key for the same fingerprint.
+        let (tx, mut rx) = oneshot::channel();
+        f.broker
+            .on_request(CredentialQuery::Id(reason_id("loop")), who, tx);
+        assert_eq!(outcome(&mut rx), Some(false));
+    }
+    let pushes = f.push.take();
+    assert_eq!(
+        pushes
+            .iter()
+            .filter(|p| p.body.starts_with("Denied at once"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        pushes
+            .iter()
+            .filter(|p| p.body.contains("could not match"))
+            .count(),
+        1
+    );
+    assert_eq!(lines_where(&f.dir, "event", "deny").len(), 2);
+
+    advance(THROTTLE_PERIOD).await;
+    let mut rx = ask(&f.broker, who, "mac", "no-such-item::loop");
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert_eq!(f.push.take().len(), 1);
+    assert_eq!(lines_where(&f.dir, "event", "throttled")[0]["count"], 20);
+}
+
 /// A looping requester can't rotate the history out: refusals are one line
 /// per (fingerprint, reason) per minute plus a summary; requests are not.
 #[tokio::test(start_paused = true)]

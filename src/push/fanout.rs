@@ -2,16 +2,17 @@
 //!
 //! Each implementation has its own bounded queue and one worker, so a slow,
 //! rate-limited or failing one never holds up another, and [`Notifier::send`]
-//! never waits. A full queue drops the push with a log line. Each delivery is
+//! never waits for delivery. Prompts go ahead of other pushes. Each delivery is
 //! cut off at [`DELIVERY_TIMEOUT`]. A 429 pauses that worker for the server's
 //! `Retry-After` (at most [`MAX_RETRY_WAIT`]), then the push is tried once more.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::Notify;
 
-use super::{DELIVERY_TIMEOUT, Deliver, Failure, Notifier, Push};
+use super::{DELIVERY_TIMEOUT, Deliver, Failure, Notifier, Priority, Push};
 
 /// Pushes held for one implementation while it is busy.
 pub const QUEUE_LEN: usize = 32;
@@ -22,9 +23,82 @@ const DEFAULT_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
+// A pairing notice links to the bare origin, not a pending decision.
+// A flood of new fingerprints must not give those notices prompt rank.
+fn rank(push: &Push) -> u8 {
+    match push.priority {
+        Priority::Default => 0,
+        Priority::High => match push.click.as_deref().and_then(|url| url.split_once("://")) {
+            Some((_, rest)) if rest.contains('/') => 2,
+            _ => 1,
+        },
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    pushes: VecDeque<Push>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: Mutex<Pending>,
+    ready: Notify,
+}
+
+impl Queue {
+    /// Returns true if either the incoming push or an older one was dropped.
+    fn enqueue(&self, push: Push) -> bool {
+        let mut pending = self.pending.lock().expect("push queue");
+        let pushes = &mut pending.pushes;
+        let full = pushes.len() == QUEUE_LEN;
+        if full {
+            let incoming = rank(&push);
+            let Some(index) = pushes.iter().position(|p| rank(p) < incoming) else {
+                return true;
+            };
+            pushes.remove(index);
+        }
+        pushes.push_back(push);
+        drop(pending);
+        self.ready.notify_one();
+        full
+    }
+
+    async fn next(&self) -> Option<Push> {
+        loop {
+            {
+                let mut pending = self.pending.lock().expect("push queue");
+                // max_by_key takes the last tie: scan backwards for FIFO within a rank.
+                let pushes = &mut pending.pushes;
+                if let Some((index, _)) =
+                    pushes.iter().enumerate().rev().max_by_key(|(_, p)| rank(p))
+                {
+                    return pushes.remove(index);
+                }
+                if pending.closed {
+                    return None;
+                }
+            }
+            // One consumer: notify_one retains a permit even before this await.
+            self.ready.notified().await;
+        }
+    }
+}
+
 struct Lane {
     name: &'static str,
-    queue: mpsc::Sender<Push>,
+    queue: Arc<Queue>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        // Drain outstanding pushes, then release the worker and its credentials.
+        self.queue.pending.lock().expect("push queue").closed = true;
+        self.queue.ready.notify_one();
+    }
 }
 
 pub struct FanOut {
@@ -43,10 +117,14 @@ impl FanOut {
         let lanes = notifiers
             .into_iter()
             .map(|notifier| {
-                let (queue, rx) = mpsc::channel(QUEUE_LEN);
+                let queue = Arc::new(Queue::default());
                 let name = notifier.name();
-                tokio::spawn(work(notifier, rx, Arc::clone(&log)));
-                Lane { name, queue }
+                let worker = tokio::spawn(work(notifier, Arc::clone(&queue), Arc::clone(&log)));
+                Lane {
+                    name,
+                    queue,
+                    worker,
+                }
             })
             .collect();
         Self { lanes, log }
@@ -61,19 +139,21 @@ impl FanOut {
 impl Notifier for FanOut {
     fn send(&self, push: Push) {
         for lane in &self.lanes {
-            let why = match lane.queue.try_send(push.clone()) {
-                Ok(()) => continue,
-                Err(TrySendError::Full(_)) => "queue is full",
-                Err(TrySendError::Closed(_)) => "worker stopped",
+            let why = if lane.worker.is_finished() {
+                "worker stopped"
+            } else if lane.queue.enqueue(push.clone()) {
+                "queue is full"
+            } else {
+                continue;
             };
             (self.log)(&format!("push dropped: {} {why}", lane.name));
         }
     }
 }
 
-async fn work(notifier: Arc<dyn Deliver>, mut rx: mpsc::Receiver<Push>, log: Log) {
+async fn work(notifier: Arc<dyn Deliver>, queue: Arc<Queue>, log: Log) {
     let name = notifier.name();
-    while let Some(push) = rx.recv().await {
+    while let Some(push) = queue.next().await {
         let mut outcome = attempt(&*notifier, &push).await;
         if let Err(Failure::RateLimited(after)) = &outcome {
             let wait = after.unwrap_or(DEFAULT_RETRY_WAIT).min(MAX_RETRY_WAIT);
@@ -98,11 +178,8 @@ async fn attempt(notifier: &dyn Deliver, push: &Push) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-
     use super::super::test_server::Server;
-    use super::super::{Ntfy, Priority, Slack, SlackOptions};
+    use super::super::{Ntfy, Slack, SlackOptions};
     use super::*;
 
     fn push(n: usize) -> Push {
@@ -208,9 +285,9 @@ mod tests {
         assert_eq!(got.len(), 1);
         let sent: serde_json::Value = serde_json::from_str(&got[0].body).expect("json");
         assert!(
-            sent["text"]
+            sent["blocks"][0]["text"]["text"]
                 .as_str()
-                .expect("text")
+                .expect("header")
                 .contains("Approve mac? #1")
         );
         assert_eq!(ntfy_server.wait_for(1).await.len(), 1);
@@ -327,6 +404,62 @@ mod tests {
         assert_eq!(dropped, ["push dropped: stuck queue is full"; 2]);
         assert_eq!(fine.got().len(), QUEUE_LEN + 3);
         assert_eq!(stuck.got().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_goes_next_after_a_flood_on_a_stuck_worker() {
+        let stuck = Arc::new(Fake {
+            stuck: true,
+            ..Fake::default()
+        });
+        let lines = Arc::new(Lines::default());
+        let fan = FanOut::with_log(vec![stuck.clone()], lines.log());
+        fan.send(push(0));
+        tokio::task::yield_now().await;
+        assert_eq!(stuck.got(), [push(0).title]);
+        for n in 1..=100 {
+            fan.send(Push {
+                priority: Priority::Default,
+                ..push(n)
+            });
+        }
+        fan.send(push(101));
+        assert_eq!(
+            lines.all(),
+            vec!["push dropped: stuck queue is full"; 101 - QUEUE_LEN]
+        );
+        tokio::time::advance(DELIVERY_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        assert_eq!(stuck.got(), [push(0).title, push(101).title]);
+    }
+
+    #[tokio::test]
+    async fn eviction_uses_age_and_delivery_preserves_fifo_within_rank() {
+        let queue = Queue::default();
+        let alert = |n| Push {
+            click: None,
+            ..push(n)
+        };
+        assert!(!queue.enqueue(alert(0)));
+        assert!(!queue.enqueue(Push {
+            priority: Priority::Default,
+            ..push(1)
+        }));
+        for n in 2..QUEUE_LEN {
+            assert!(!queue.enqueue(Push {
+                click: Some("https://example.com".into()),
+                ..push(n)
+            }));
+        }
+        // The oldest lower rank is the alert, even though a default is queued too.
+        assert!(queue.enqueue(push(100)));
+        assert!(queue.enqueue(alert(101)));
+        assert!(queue.enqueue(alert(102))); // cannot replace an equal rank
+        assert_eq!(queue.next().await.unwrap().title, push(100).title);
+        for n in 2..QUEUE_LEN {
+            assert_eq!(queue.next().await.unwrap().title, push(n).title);
+        }
+        assert_eq!(queue.next().await.unwrap().title, push(101).title);
     }
 
     #[tokio::test(start_paused = true)]

@@ -3,7 +3,7 @@
 //! The webhook URL is the credential. It is never logged, pushed or shown:
 //! errors describe what is wrong with it without quoting it, and delivery
 //! failures name only the status. A message is Block Kit JSON: the title and
-//! body as escaped mrkdwn, and a link button to the page. There are no
+//! body as escaped plain text, and a link button to the page. There are no
 //! approve or deny buttons, so Slack never needs an endpoint to call back.
 
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
@@ -13,14 +13,13 @@ use super::{Deliver, Failure, Priority, Push, SlackOptions, post};
 
 /// Longest title, in characters, after escaping.
 const MAX_TITLE: usize = 150;
-/// Longest body, in characters, after escaping. With the title and marker
-/// it stays under Slack's 3000-character limit for a section.
+/// Longest body after escaping, below Slack's section limit.
 const MAX_BODY: usize = 2500;
 /// Slack's limit for a button URL.
 const MAX_LINK: usize = 3000;
 
 /// Marks a high-priority push in the channel.
-const HIGH_MARKER: &str = ":rotating_light:";
+const HIGH_MARKER: &str = "🚨 ";
 
 pub struct Slack {
     client: reqwest::Client,
@@ -68,8 +67,17 @@ impl Slack {
 /// `https://` with a host and no user info or fragment. The host is not
 /// fixed, so a deployment can use any Slack-compatible webhook.
 pub(crate) fn check_webhook_url(url: &str) -> Result<reqwest::Url, String> {
-    if !url.starts_with("https://") {
+    let Some(rest) = url.strip_prefix("https://") else {
         return Err("must start with https://".into());
+    };
+    // Reject ambiguous authorities before URL normalization can discard them.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || url.contains('\\')
+        || !url.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("must have a host and no user info, spaces or backslashes".into());
     }
     let parsed = reqwest::Url::parse(url).map_err(|_| "is not a valid URL".to_string())?;
     if parsed.host_str().is_none_or(str::is_empty) {
@@ -89,30 +97,29 @@ pub(crate) fn check_webhook_url(url: &str) -> Result<reqwest::Url, String> {
 /// disguised link. Only the `@here` this deployment opted into is markup.
 pub(crate) fn message(push: &Push, options: SlackOptions) -> Value {
     let high = push.priority == Priority::High;
-    let mut lead = String::new();
-    if high && options.here_on_high {
-        lead.push_str("<!here> ");
-    }
-    if high {
-        lead.push_str(HIGH_MARKER);
-        lead.push(' ');
-    }
-    let title = escape(&push.title, MAX_TITLE);
-    let body = escape(&push.body, MAX_BODY);
-    let shown_title = if title.is_empty() {
-        String::new()
+    let marker = if high { HIGH_MARKER } else { "" };
+    let title = if push.title.is_empty() {
+        "Boopie"
     } else {
-        format!("*{title}*")
+        &push.title
     };
-    let join = |head: &str| match (head.is_empty(), body.is_empty()) {
-        (_, true) => format!("{lead}{head}"),
-        (true, false) => format!("{lead}{body}"),
-        (false, false) => format!("{lead}{head}\n{body}"),
-    };
+    let title = escape(title, MAX_TITLE - marker.chars().count());
     let mut blocks = vec![json!({
-        "type": "section",
-        "text": {"type": "mrkdwn", "text": join(&shown_title), "verbatim": true},
+        "type": "header",
+        "text": {"type": "plain_text", "text": format!("{marker}{title}"), "emoji": false},
     })];
+    if high && options.here_on_high {
+        blocks.push(json!({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "<!here>", "verbatim": true},
+        }));
+    }
+    if !push.body.is_empty() {
+        blocks.push(json!({
+            "type": "section",
+            "text": {"type": "plain_text", "text": escape(&push.body, MAX_BODY), "emoji": false},
+        }));
+    }
     if let Some(url) = push.click.as_deref().filter(|u| link_ok(u)) {
         blocks.push(json!({
             "type": "actions",
@@ -125,8 +132,9 @@ pub(crate) fn message(push: &Push, options: SlackOptions) -> Value {
         }));
     }
     json!({
-        // Shown in notifications and wherever blocks are not.
-        "text": join(&title),
+        // The notification fallback has no plain_text type. Never put requester
+        // input there: Slack could interpret markup, names or bare URLs.
+        "text": format!("{marker}Boopie notification"),
         "blocks": blocks,
         // Slack would otherwise fetch the page to preview it.
         "unfurl_links": false,
@@ -137,8 +145,8 @@ pub(crate) fn message(push: &Push, options: SlackOptions) -> Value {
 /// The page link, as boopie builds it: `https://`, no spaces or angle
 /// brackets, within Slack's limit.
 fn link_ok(url: &str) -> bool {
-    url.starts_with("https://")
-        && url.len() <= MAX_LINK
+    url.len() <= MAX_LINK
+        && check_webhook_url(url).is_ok()
         && !url
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '|'))
@@ -155,7 +163,15 @@ fn escape(s: &str, max: usize) -> String {
             '<' => "&lt;".into(),
             '>' => "&gt;".into(),
             '\n' => "\n".into(),
-            c if c.is_control() => " ".into(),
+            // Make invisible characters and direction overrides visible.
+            '\u{00ad}'
+            | '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => "�".into(),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => " ".into(),
             c => String::from(c).into(),
         })
         .collect();
@@ -212,7 +228,7 @@ mod tests {
     }
 
     fn section(msg: &Value) -> &str {
-        msg["blocks"][0]["text"]["text"].as_str().expect("section")
+        msg["blocks"][1]["text"]["text"].as_str().expect("section")
     }
 
     fn quiet() -> SlackOptions {
@@ -228,13 +244,21 @@ mod tests {
             "see <https://evil.example.com|the docs>",
             "ping <@U0123ABCD> and <#C0123ABCD> and <!subteam^S0123>",
             "a > b & c < d",
+            "*Approved* _italic_ ~strike~ `code` @here https://example.com",
         ];
         for reason in reasons {
             let body = format!("mac requests example item.\nReason: {reason}");
             let msg = message(&push(&body, Priority::High, Some(LINK)), quiet());
             let json = serde_json::to_string(&msg).expect("json");
             assert!(!json.contains('<') && !json.contains('>'), "{json}");
-            assert_eq!(msg["blocks"][0]["text"]["verbatim"], true);
+            assert_eq!(msg["blocks"][0]["type"], "header");
+            assert_eq!(msg["blocks"][1]["type"], "section");
+            for index in [0, 1] {
+                assert_eq!(msg["blocks"][index]["text"]["type"], "plain_text");
+                assert_eq!(msg["blocks"][index]["text"]["emoji"], false);
+            }
+            assert_eq!(section(&msg), escape(&body, MAX_BODY));
+            assert_eq!(msg["text"], "🚨 Boopie notification");
         }
         let msg = message(
             &push(
@@ -246,12 +270,9 @@ mod tests {
         );
         assert_eq!(
             section(&msg),
-            "*Approve mac?*\nReason: &lt;!channel&gt; &lt;https://x|y&gt; &amp;amp;"
+            "Reason: &lt;!channel&gt; &lt;https://x|y&gt; &amp;amp;"
         );
-        assert_eq!(
-            msg["text"],
-            "Approve mac?\nReason: &lt;!channel&gt; &lt;https://x|y&gt; &amp;amp;"
-        );
+        assert_eq!(msg["text"], "Boopie notification");
     }
 
     #[test]
@@ -259,16 +280,63 @@ mod tests {
         let mut p = push("body", Priority::Default, None);
         p.title = "Approve <!everyone>?".into();
         let msg = message(&p, quiet());
-        assert_eq!(section(&msg), "*Approve &lt;!everyone&gt;?*\nbody");
+        assert_eq!(
+            msg["blocks"][0]["text"]["text"],
+            "Approve &lt;!everyone&gt;?"
+        );
+        p.title = "&".repeat(200);
+        p.priority = Priority::High;
+        let msg = message(&p, quiet());
+        let title = msg["blocks"][0]["text"]["text"].as_str().unwrap();
+        assert!(title.chars().count() <= MAX_TITLE);
+        assert!(title.ends_with("&amp;…"));
+    }
+
+    #[test]
+    fn invisible_formatting_is_visible_instead_of_reordering_text() {
+        for code in [0xad, 0x61c, 0xfeff]
+            .into_iter()
+            .chain(0x200b..=0x200f)
+            .chain(0x202a..=0x202e)
+            .chain(0x2060..=0x2064)
+            .chain(0x2066..=0x2069)
+        {
+            let c = char::from_u32(code).unwrap();
+            assert_eq!(escape(&format!("a{c}b"), 3), "a�b");
+        }
+    }
+
+    #[test]
+    fn randomized_escapes_stay_inert_and_bounded() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(42);
+        let alphabet: Vec<_> = "abc<>&|@!:*_~\u{202e}\u{2066}\u{200b}🦀".chars().collect();
+        for _ in 0..10_000 {
+            let input: String = (0..rng.gen_range(0..96))
+                .map(|_| alphabet[rng.gen_range(0..alphabet.len())])
+                .collect();
+            let limit = rng.gen_range(1..=MAX_TITLE);
+            let text = escape(&input, limit);
+            assert!(text.chars().count() <= limit);
+            assert!(!text.contains(['<', '>', '\u{202e}', '\u{2066}', '\u{200b}']));
+            for suffix in text.split('&').skip(1) {
+                assert!(
+                    suffix.starts_with("amp;")
+                        || suffix.starts_with("lt;")
+                        || suffix.starts_with("gt;")
+                );
+            }
+        }
     }
 
     #[test]
     fn the_link_is_a_button_and_nothing_else_is() {
         let msg = message(&push("body", Priority::High, Some(LINK)), quiet());
         let blocks = msg["blocks"].as_array().expect("blocks");
-        assert_eq!(blocks.len(), 2);
-        let button = &blocks[1]["elements"][0];
-        assert_eq!(blocks[1]["type"], "actions");
+        assert_eq!(blocks.len(), 3);
+        let button = &blocks[2]["elements"][0];
+        assert_eq!(blocks[2]["type"], "actions");
+        assert_eq!(blocks[2]["elements"].as_array().unwrap().len(), 1);
         assert_eq!(button["type"], "button");
         assert_eq!(button["url"], LINK);
         assert_eq!(button["text"]["text"], "Open");
@@ -277,30 +345,38 @@ mod tests {
         assert_eq!(msg["unfurl_media"], false);
 
         let msg = message(&push("body", Priority::High, None), quiet());
-        assert_eq!(msg["blocks"].as_array().expect("blocks").len(), 1);
-        for odd in ["http://aac.example.com/r/1", "https://a.example/<!here>"] {
+        assert_eq!(msg["blocks"].as_array().expect("blocks").len(), 2);
+        for odd in [
+            "http://aac.example.com/r/1",
+            "https://a.example/<!here>",
+            "https://",
+            "https://user@example.com/x",
+        ] {
             let msg = message(&push("body", Priority::High, Some(odd)), quiet());
-            assert_eq!(msg["blocks"].as_array().expect("blocks").len(), 1, "{odd}");
+            assert_eq!(msg["blocks"].as_array().expect("blocks").len(), 2, "{odd}");
         }
     }
 
     #[test]
     fn high_priority_is_marked_and_here_is_opt_in() {
-        let high = push("body", Priority::High, None);
+        let high = push("<!here> <!channel>", Priority::High, None);
         let low = push("body", Priority::Default, None);
-        assert_eq!(
-            section(&message(&high, quiet())),
-            ":rotating_light: *Approve mac?*\nbody"
-        );
-        assert_eq!(section(&message(&low, quiet())), "*Approve mac?*\nbody");
+        let msg = message(&high, quiet());
+        assert_eq!(msg["blocks"][0]["text"]["text"], "🚨 Approve mac?");
+        assert!(!msg.to_string().contains(['<', '>']));
         let loud = SlackOptions { here_on_high: true };
         let msg = message(&high, loud);
-        assert_eq!(
-            section(&msg),
-            "<!here> :rotating_light: *Approve mac?*\nbody"
+        assert_eq!(msg["blocks"][1]["text"]["type"], "mrkdwn");
+        assert_eq!(section(&msg), "<!here>");
+        assert_eq!(msg["blocks"][2]["text"]["type"], "plain_text");
+        assert!(
+            !msg.to_string()
+                .replacen("<!here>", "", 1)
+                .contains(['<', '>'])
         );
-        assert!(msg["text"].as_str().expect("text").starts_with("<!here> "));
-        assert!(!section(&message(&low, loud)).contains("<!here>"));
+        let msg = message(&low, loud);
+        assert_eq!(msg["blocks"][0]["text"]["text"], "Approve mac?");
+        assert!(!msg.to_string().contains("<!here>"));
     }
 
     #[test]
@@ -328,6 +404,8 @@ mod tests {
             "https://XXXXSECRET@hooks.example.com/services/x".to_string(),
             format!("https://hooks.example.com/services/x#{secret}"),
             format!("https:// hooks.example.com/services/{secret}"),
+            format!("https://@hooks.example.com/services/{secret}"),
+            format!("https:///hooks.example.com/services/{secret}"),
             "https://".to_string(),
             secret.to_string(),
         ];
@@ -366,7 +444,7 @@ mod tests {
                 .contains("content-type: application/json")
         );
         let sent: Value = serde_json::from_str(&seen[0].body).expect("json");
-        assert_eq!(sent["blocks"][1]["elements"][0]["url"], LINK);
+        assert_eq!(sent["blocks"][2]["elements"][0]["url"], LINK);
     }
 
     #[tokio::test]
