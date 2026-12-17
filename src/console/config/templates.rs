@@ -558,8 +558,11 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
-            assert_eq!(approval.service, "code");
-            assert_eq!(approval.path, "/repos/o/r/issues");
+            assert_eq!(approval.subject.http().expect("http").service, "code");
+            assert_eq!(
+                approval.subject.http().expect("http").path,
+                "/repos/o/r/issues"
+            );
             shown.push(page(&run.console, &format!("/approvals/{}", approval.id)).await);
             run.console
                 .decide_approval(&approval.id, "a@example.com", true)

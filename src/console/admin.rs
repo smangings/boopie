@@ -1,4 +1,5 @@
-//! Admin pages for vaults, agent sessions, and proxy approvals.
+//! Admin pages for vaults, agent sessions, and approvals: proxied calls,
+//! SSH logins, and git signatures.
 //!
 //! The HTTP service is generated from `model/console.smithy`. Requests pass
 //! through the same gate as the phone page: approver header, exact `Origin`,
@@ -26,7 +27,10 @@ use tower::Service;
 use tower::util::BoxCloneService;
 
 use super::sessions::valid_id;
-use super::{ApprovalState, ApprovalView, Console, OpError, ServiceView, SessionView, VaultView};
+use super::{
+    ApprovalState, ApprovalView, Console, OpError, Picked, ServiceView, SessionView, SshTarget,
+    Subject, VaultView,
+};
 use crate::gate::{self, Approver, esc};
 use crate::permission::Permission;
 use crate::secrets::valid_name;
@@ -254,12 +258,11 @@ async fn create_session(
         Ok(hours) => hours,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    let services = fields(&pairs, "service");
-    let (vault, services) = match chosen_services(&services) {
+    let (vault, picked) = match chosen(&fields(&pairs, "service"), &fields(&pairs, "ssh_key")) {
         Ok(chosen) => chosen,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    match console.create_session(&label, &approver.email, &vault, &services, hours) {
+    match console.create_session_with(&label, &approver.email, &vault, &picked, hours) {
         Ok(id) => {
             let (location, body) = redirect(&format!("/sessions/{id}/token"));
             Ok(output::CreateSessionOutput { location, body })
@@ -359,7 +362,14 @@ async fn save_services(
     }
     let (location, body) = after::<error::SetSessionServicesError>(
         &input.id,
-        console.set_services(&input.id, &approver.email, &fields(&pairs, "service")),
+        console.set_services(
+            &input.id,
+            &approver.email,
+            &Picked {
+                services: fields(&pairs, "service"),
+                ssh_keys: fields(&pairs, "ssh_key"),
+            },
+        ),
     )?;
     Ok(output::SetSessionServicesOutput { location, body })
 }
@@ -609,15 +619,20 @@ fn parse_permission(raw: &str) -> Option<Permission> {
     }
 }
 
-fn chosen_services(values: &[String]) -> Result<(String, Vec<String>), String> {
-    let mut vault = None;
-    let mut names = Vec::new();
-    for value in values {
-        let Some((vault_name, service)) = value.split_once('/') else {
-            return Err("unknown service".into());
+/// `vault/name` values for services and SSH keys, all from one vault.
+fn chosen(services: &[String], keys: &[String]) -> Result<(String, Picked), String> {
+    let mut vault: Option<String> = None;
+    let mut picked = Picked::default();
+    let all = services
+        .iter()
+        .map(|v| (v, false))
+        .chain(keys.iter().map(|v| (v, true)));
+    for (value, is_key) in all {
+        let Some((vault_name, name)) = value.split_once('/') else {
+            return Err("unknown service or SSH key".into());
         };
-        if !valid_name(vault_name) || !valid_name(service) {
-            return Err("unknown service".into());
+        if !valid_name(vault_name) || !valid_name(name) {
+            return Err("unknown service or SSH key".into());
         }
         match &vault {
             None => vault = Some(vault_name.to_string()),
@@ -626,13 +641,18 @@ fn chosen_services(values: &[String]) -> Result<(String, Vec<String>), String> {
             }
             Some(_) => {}
         }
-        if !names.iter().any(|name: &String| name == service) {
-            names.push(service.to_string());
+        let list = if is_key {
+            &mut picked.ssh_keys
+        } else {
+            &mut picked.services
+        };
+        if !list.iter().any(|have| have == name) {
+            list.push(name.to_string());
         }
     }
     vault
-        .map(|vault| (vault, names))
-        .ok_or_else(|| "pick at least one service".to_string())
+        .map(|vault| (vault, picked))
+        .ok_or_else(|| "pick at least one service or SSH key".to_string())
 }
 
 fn split_target(target: &str) -> Option<(String, Option<String>)> {
@@ -693,18 +713,24 @@ fn render_index(console: &Console) -> String {
     } else {
         body.push_str("<ul>");
         for approval in &waiting {
+            let (what, via) = match &approval.subject {
+                Subject::Http(call) => (
+                    format!(
+                        "{} {}",
+                        call.method,
+                        request_target(&call.host, &call.path, &call.query)
+                    ),
+                    format!(" · {}", call.service),
+                ),
+                subject @ Subject::Ssh(_) => (subject.summary(), String::new()),
+            };
             let _ = write!(
                 body,
-                "<li><a href=\"/approvals/{}\">{} {}</a> · {} · {}</li>",
+                "<li><a href=\"/approvals/{}\">{}</a> · {}{}</li>",
                 esc(&approval.id),
-                esc(&approval.method),
-                esc(&request_target(
-                    &approval.host,
-                    &approval.path,
-                    &approval.query
-                )),
+                esc(&what),
                 esc(&approval.session_label),
-                esc(&approval.service)
+                esc(&via)
             );
         }
         body.push_str("</ul>");
@@ -720,11 +746,36 @@ fn render_vault(body: &mut String, vault: &VaultView) {
     let _ = write!(body, "<h3>{}</h3>", esc(&vault.name));
     if vault.services.is_empty() {
         body.push_str("<p class=\"muted\">No services.</p>");
+    } else {
+        body.push_str("<table><tr><th>Service</th><th>Upstream</th><th>Permission</th><th>Tools and rules</th></tr>");
+        for service in &vault.services {
+            render_service_row(body, service);
+        }
+        body.push_str("</table>");
+    }
+    if vault.ssh_keys.is_empty() {
         return;
     }
-    body.push_str("<table><tr><th>Service</th><th>Upstream</th><th>Permission</th><th>Tools and rules</th></tr>");
-    for service in &vault.services {
-        render_service_row(body, service);
+    body.push_str("<table><tr><th>SSH key</th><th>Hosts</th><th>Repos</th></tr>");
+    for key in &vault.ssh_keys {
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                "<span class=\"muted\">none</span>".to_string()
+            } else {
+                items
+                    .iter()
+                    .map(|item| format!("<div>{}</div>", esc(item)))
+                    .collect()
+            }
+        };
+        let _ = write!(
+            body,
+            "<tr><td>{}<div><code>{}</code></div></td><td>{}</td><td>{}</td></tr>",
+            esc(&key.name),
+            esc(&key.fingerprint),
+            list(&key.hosts),
+            list(&key.repos)
+        );
     }
     body.push_str("</table>");
 }
@@ -776,7 +827,14 @@ fn session_table(body: &mut String, sessions: &[SessionView], open: bool) {
     }
     body.push_str("<table><tr><th>Label</th><th>Started by</th><th>Vault</th><th>Services</th><th>Ends</th></tr>");
     for session in sessions {
-        let services = session.services.join(", ");
+        let mut services = session.services.join(", ");
+        if !session.ssh_keys.is_empty() {
+            if !services.is_empty() {
+                services.push_str(" · ");
+            }
+            services.push_str("SSH: ");
+            services.push_str(&session.ssh_keys.join(", "));
+        }
         let _ = write!(
             body,
             "<tr><td><a href=\"/sessions/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -799,7 +857,7 @@ fn render_new(console: &Console, email: &str) -> String {
     body.push_str(
         "<label>Hours until it ends <input name=\"hours\" value=\"24\" required></label>",
     );
-    body.push_str("<fieldset><legend>Services</legend><p class=\"muted\">One session, one vault. A session lists services; it does not pick a looser rule than the vault's blocks.</p>");
+    body.push_str("<fieldset><legend>Services and SSH keys</legend><p class=\"muted\">One session, one vault. A session lists services and SSH keys; it does not pick a looser rule than the vault's blocks.</p>");
     for vault in console.vaults() {
         let _ = write!(body, "<p><strong>{}</strong></p>", esc(&vault.name));
         for service in vault.services {
@@ -810,6 +868,15 @@ fn render_new(console: &Console, email: &str) -> String {
                 esc(&service.name),
                 esc(&service.name),
                 esc(service.permission.label())
+            );
+        }
+        for key in vault.ssh_keys {
+            let _ = write!(
+                body,
+                "<label><input type=\"checkbox\" name=\"ssh_key\" value=\"{}/{}\"> {} <span class=\"muted\">(SSH key)</span></label>",
+                esc(&vault.name),
+                esc(&key.name),
+                esc(&key.name)
             );
         }
     }
@@ -858,6 +925,19 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
             "<label><input type=\"checkbox\" name=\"service\" value=\"{}\"{checked}> {}</label>",
             esc(&service.name),
             esc(&service.name)
+        );
+    }
+    for key in &vault.ssh_keys {
+        let checked = if view.ssh_keys.iter().any(|name| name == &key.name) {
+            " checked"
+        } else {
+            ""
+        };
+        let _ = write!(
+            body,
+            "<label><input type=\"checkbox\" name=\"ssh_key\" value=\"{}\"{checked}> {} <span class=\"muted\">(SSH key)</span></label>",
+            esc(&key.name),
+            esc(&key.name)
         );
     }
     body.push_str("<button type=\"submit\">Save services</button></form>");
@@ -985,25 +1065,78 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
 }
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
-    let mut body = String::new();
+    let mut body = String::from("<h1>Approval</h1>");
+    let label = esc(&view.session_label);
+    let unsent = match &view.subject {
+        Subject::Http(call) => {
+            let _ = write!(
+                body,
+                "<p>{label} wants <code>{} {}</code> via {}.</p>\
+<p>Body {} bytes, SHA-256 <code>{}</code>.</p>",
+                esc(&call.method),
+                esc(&request_target(&call.host, &call.path, &call.query)),
+                esc(&call.service),
+                call.body_len,
+                esc(&call.body_sha256),
+            );
+            "the request is not sent"
+        }
+        Subject::Ssh(ask) => {
+            match &ask.target {
+                SshTarget::Login {
+                    host,
+                    host_fingerprint,
+                    user,
+                } => {
+                    let _ = write!(
+                        body,
+                        "<p>{label} wants to <strong>sign in to {}</strong> as <code>{}</code> \
+with SSH key <strong>{}</strong>.</p><p>Host key <code>{}</code>, checked against the trust file.</p>",
+                        esc(host),
+                        esc(user),
+                        esc(&ask.key),
+                        esc(host_fingerprint),
+                    );
+                }
+                SshTarget::Git {
+                    repo,
+                    object,
+                    title,
+                    author,
+                } => {
+                    let _ = write!(
+                        body,
+                        "<p>{label} wants a <strong>git {} signature for {}</strong> \
+with SSH key <strong>{}</strong>.</p><p>{}: <q>{}</q> by {}.</p>\
+<p class=\"muted\">The repository is the requester's word. The {} text above is part of what is signed.</p>",
+                        esc(object),
+                        esc(repo),
+                        esc(&ask.key),
+                        esc(object),
+                        esc(title),
+                        esc(author),
+                        esc(object),
+                    );
+                }
+            }
+            let _ = write!(
+                body,
+                "<p>Key <code>{}</code>.</p>",
+                esc(&ask.key_fingerprint)
+            );
+            "nothing is signed"
+        }
+    };
     let _ = write!(
         body,
-        "<h1>Approval</h1><p>{} wants <code>{} {}</code> via {}.</p>\
-<p>Body {} bytes, SHA-256 <code>{}</code>.</p>\
-<p><a href=\"/sessions/{}\">Session</a></p>",
-        esc(&view.session_label),
-        esc(&view.method),
-        esc(&request_target(&view.host, &view.path, &view.query)),
-        esc(&view.service),
-        view.body_len,
-        esc(&view.body_sha256),
+        "<p><a href=\"/sessions/{}\">Session</a></p>",
         esc(&view.session_id)
     );
     match view.state {
         ApprovalState::Waiting => {
             let _ = write!(
                 body,
-                "<p>About {}s left. If nobody answers, the request is not sent.</p>",
+                "<p>About {}s left. If nobody answers, {unsent}.</p>",
                 view.secs_left
             );
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
@@ -1022,7 +1155,13 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
             let _ = write!(body, "<p class=\"warn\">Denied by {}.</p>", esc(&view.by));
         }
         ApprovalState::TimedOut => {
-            body.push_str("<p class=\"warn\">Timed out. The request was not sent.</p>");
+            let _ = write!(
+                body,
+                "<p class=\"warn\">Timed out, so {}.</p>",
+                unsent
+                    .replace("is not", "was not")
+                    .replace("is signed", "was signed")
+            );
         }
     }
     page("Approval", &body)
@@ -1252,5 +1391,86 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         let msg = text(refused).await;
         assert!(msg.contains("one session belongs to one vault"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_session_can_hold_only_ssh_keys_and_no_page_shows_the_private_key() {
+        let key = crate::ssh::PrivateKey::from_seed(&[21; 32]);
+        let key_text = key.to_openssh("");
+        let json = format!(
+            r#"{{"vaults":[{{"name":"ops","ssh_keys":[{{"name":"deploy","value_file":"deploy.key","public_key":"{}","hosts":[{{"name":"build","host_key":"{}","permission":"approval"}}],"repos":[{{"repo":"example.com/team/*","permission":"always"}}]}}]}}]}}"#,
+            key.public().line(""),
+            crate::ssh::PrivateKey::from_seed(&[22; 32])
+                .public()
+                .line("")
+        );
+        let state = temp_dir("boopie-admin-state");
+        let creds = temp_dir("boopie-admin-creds");
+        crate::testutil::write_private(&creds.join("deploy.key"), key_text.as_bytes());
+        let config = TrustConfig::parse(json.as_bytes()).expect("config");
+        let console = Console::open(config, &state, &creds, OpenOpts::new(ORIGIN, "127.0.0.1:9"))
+            .expect("console");
+        let fix = Fixture { console, state };
+
+        let overview = text(send(&fix.console, get("/", Some(EMAIL))).await).await;
+        assert!(overview.contains(&key.public().fingerprint()), "{overview}");
+        assert!(overview.contains("example.com/team/*"), "{overview}");
+        let html = text(send(&fix.console, get("/session/new", Some(EMAIL))).await).await;
+        assert!(
+            html.contains("name=\"ssh_key\" value=\"ops/deploy\""),
+            "{html}"
+        );
+        let csrf = csrf_for(&html, "/sessions");
+        let empty = format!("csrf={csrf}&label=agent&hours=4");
+        let refused = send(&fix.console, post("/sessions", true, true, &empty)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        let html = text(send(&fix.console, get("/session/new", Some(EMAIL))).await).await;
+        let csrf = csrf_for(&html, "/sessions");
+        let body = format!("csrf={csrf}&label=agent&hours=4&ssh_key=ops/deploy");
+        let created = send(&fix.console, post("/sessions", true, true, &body)).await;
+        assert_eq!(created.status(), StatusCode::SEE_OTHER);
+        let loc = created
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("location")
+            .to_owned();
+        let id = loc
+            .trim_start_matches("/sessions/")
+            .trim_end_matches("/token")
+            .to_owned();
+        let session = fix.console.session(&id).expect("session");
+        assert_eq!(session.ssh_keys, vec!["deploy".to_string()]);
+        assert!(session.services.is_empty());
+
+        let page =
+            text(send(&fix.console, get(&format!("/sessions/{id}"), Some(EMAIL))).await).await;
+        assert!(
+            page.contains("name=\"ssh_key\" value=\"deploy\" checked"),
+            "{page}"
+        );
+        let csrf = csrf_for(&page, &format!("/sessions/{id}/services"));
+        let cleared = format!("csrf={csrf}");
+        let saved = send(
+            &fix.console,
+            post(&format!("/sessions/{id}/services"), true, true, &cleared),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::SEE_OTHER);
+        let session = fix.console.session(&id).expect("session");
+        assert!(session.ssh_keys.is_empty());
+
+        for path in [
+            "/".to_string(),
+            "/sessions".to_string(),
+            format!("/sessions/{id}"),
+            "/session/new".to_string(),
+        ] {
+            let page = text(send(&fix.console, get(&path, Some(EMAIL))).await).await;
+            for line in key_text.lines().filter(|l| !l.starts_with("-----")) {
+                assert!(!page.contains(line), "{path} shows the private key");
+            }
+        }
     }
 }

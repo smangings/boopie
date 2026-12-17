@@ -1,0 +1,843 @@
+//! SSH logins and git signatures with keys the console holds.
+//!
+//! An SSH login, first refusal wins:
+//! 1. The session is open and lists the key.
+//! 2. The data is a public-key login for that key. git signatures go
+//!    through `boopie -Y sign`, not the agent.
+//! 3. The agent connection is bound to a host (`session-bind@openssh.com`):
+//!    the last binding is not a forwarding hop, it is for the same SSH
+//!    session as the login, the host key is ed25519, and the host's
+//!    signature over the session verifies.
+//! 4. That host key is one of the key's `hosts`, and the login user is one
+//!    the entry allows.
+//! 5. The entry's permission: never refuses, approval holds, always signs.
+//!
+//! A git signature:
+//! 1. The session is open and lists the key.
+//! 2. The namespace is `git`, and the repo is `host/path`.
+//! 3. The first of the key's `repos` that matches decides: never refuses,
+//!    approval holds, always signs. No match refuses.
+//!
+//! The private key is read (from its file, or fetched from the secret store)
+//! only to sign, after that decision and any approval. It is not cached, and
+//! nothing here writes it, the data, or the signature to the audit log.
+
+use std::path::Path;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+
+use super::config::{Permission, SshKey, TrustConfig};
+use super::sessions::Session;
+use super::{Console, HoldNow, SshAsk, SshTarget, Stop, Subject, config::Source, lock};
+use crate::agent_api::{
+    Decision, GitSignReply, GitSignRequest, MAX_GIT_PAYLOAD, SshSignReply, SshSignRequest,
+};
+use crate::git_sign::{NAMESPACE, valid_repo};
+use crate::ssh::{self, Bind, PrivateKey, PublicKey};
+use crate::util::{clean_text, unix_now};
+
+/// What an agent asked the console to sign.
+#[derive(Clone, Debug)]
+pub(crate) enum SshRequest {
+    Login {
+        key_blob: Vec<u8>,
+        data: Vec<u8>,
+        bind: Option<Bind>,
+    },
+    Git {
+        key_blob: Vec<u8>,
+        namespace: String,
+        repo: String,
+        payload: Vec<u8>,
+    },
+}
+
+impl SshRequest {
+    pub(crate) fn login_from_json(body: &[u8]) -> Result<Self, &'static str> {
+        let request: SshSignRequest = serde_json::from_slice(body)
+            .map_err(|_| "send {\"public_key\": ..., \"data\": ..., \"bind\": ...}")?;
+        let bind = match request.bind {
+            Some(bind) => Some(Bind {
+                host_key: b64(&bind.host_key, 4096)?,
+                session_id: b64(&bind.session_id, 64)?,
+                signature: b64(&bind.signature, 4096)?,
+                forwarding: bind.forwarding,
+            }),
+            None => None,
+        };
+        Ok(Self::Login {
+            key_blob: b64(&request.public_key, 1024)?,
+            data: b64(&request.data, 16 * 1024)?,
+            bind,
+        })
+    }
+
+    pub(crate) fn git_from_json(body: &[u8]) -> Result<Self, &'static str> {
+        let request: GitSignRequest = serde_json::from_slice(body).map_err(|_| {
+            "send {\"public_key\": ..., \"namespace\": \"git\", \"repo\": ..., \"payload\": ...}"
+        })?;
+        Ok(Self::Git {
+            key_blob: b64(&request.public_key, 1024)?,
+            namespace: request.namespace,
+            repo: request.repo,
+            payload: b64(&request.payload, MAX_GIT_PAYLOAD)?,
+        })
+    }
+
+    fn key_blob(&self) -> &[u8] {
+        match self {
+            Self::Login { key_blob, .. } | Self::Git { key_blob, .. } => key_blob,
+        }
+    }
+}
+
+fn b64(text: &str, max: usize) -> Result<Vec<u8>, &'static str> {
+    if text.len() > max.div_ceil(3) * 4 {
+        return Err("a field is too large");
+    }
+    STANDARD
+        .decode(text)
+        .map_err(|_| "byte fields must be standard base64")
+}
+
+/// Why the console will not sign. `status` is 400 for a request it cannot
+/// read and 403 for a policy refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub status: u16,
+    pub reason: &'static str,
+    pub message: String,
+}
+
+fn refuse(reason: &'static str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        status: 403,
+        reason,
+        message: message.into(),
+    }
+}
+
+fn bad(message: impl Into<String>) -> Refusal {
+    Refusal {
+        status: 400,
+        reason: "bad_request",
+        message: message.into(),
+    }
+}
+
+/// A request the policy allows, and what to sign for it.
+#[derive(Clone, Debug)]
+pub(crate) struct Allowed {
+    pub key: SshKey,
+    pub ask: SshAsk,
+    pub permission: Permission,
+    pub to_sign: Vec<u8>,
+    /// `Some(namespace)` for a git signature, which is returned armored.
+    pub namespace: Option<String>,
+}
+
+/// One signature to make, once the policy (and a person) allowed it.
+pub(crate) struct SignJob {
+    pub session_id: String,
+    pub request: SshRequest,
+    pub allowed: Allowed,
+}
+
+pub(crate) enum SshStart {
+    Sign(SignJob),
+    Hold(HoldNow, SignJob),
+    Stop(Stop),
+}
+
+/// Run the policy for one request. See the module docs for the order.
+pub(crate) fn decide(
+    config: &TrustConfig,
+    session: &Session,
+    now: u64,
+    request: &SshRequest,
+) -> Result<Allowed, Refusal> {
+    if !session.is_open(now) {
+        return Err(refuse("session_ended", "the session is not open"));
+    }
+    let public = PublicKey::from_blob(request.key_blob())
+        .map_err(|_| bad("public_key is not an ssh-ed25519 key"))?;
+    let key = config
+        .vault(&session.vault)
+        .and_then(|vault| vault.ssh_keys.iter().find(|k| k.public == public))
+        .filter(|key| session.ssh_keys.contains(&key.name))
+        .ok_or_else(|| {
+            refuse(
+                "key_not_in_session",
+                format!("no SSH key in this session is {}", public.fingerprint()),
+            )
+        })?;
+    match request {
+        SshRequest::Login { data, bind, .. } => decide_login(key, data, bind.as_ref()),
+        SshRequest::Git {
+            namespace,
+            repo,
+            payload,
+            ..
+        } => decide_git(key, namespace, repo, payload),
+    }
+}
+
+fn decide_login(key: &SshKey, data: &[u8], bind: Option<&Bind>) -> Result<Allowed, Refusal> {
+    if ssh::is_sshsig(data) {
+        return Err(refuse(
+            "use_git_sign",
+            "git signatures go through boopie -Y sign (gpg.ssh.program), not the agent",
+        ));
+    }
+    let login = ssh::parse_userauth(data).map_err(bad)?;
+    if login.key_blob != key.public.blob() {
+        return Err(bad("the login names another key than public_key"));
+    }
+    let bind = bind.ok_or_else(|| {
+        refuse(
+            "no_host_binding",
+            "the SSH client did not bind the agent to a host (session-bind@openssh.com, \
+OpenSSH 8.9 or later)",
+        )
+    })?;
+    if bind.forwarding {
+        return Err(refuse(
+            "forwarding_hop",
+            "the last host binding is an agent-forwarding hop, not a login",
+        ));
+    }
+    if bind.session_id != login.session_id {
+        return Err(refuse(
+            "session_mismatch",
+            "the login is for another SSH session than the host binding",
+        ));
+    }
+    let host = bind
+        .verified_host()
+        .map_err(|e| refuse("host_unverified", e))?;
+    if login.host_key.as_ref().is_some_and(|k| *k != bind.host_key) {
+        return Err(refuse(
+            "session_mismatch",
+            "the login names another host key than the host binding",
+        ));
+    }
+    let entry = key.host(&host).ok_or_else(|| {
+        refuse(
+            "host_not_allowed",
+            format!(
+                "key {} does not sign in to the host with key {}",
+                key.name,
+                host.fingerprint()
+            ),
+        )
+    })?;
+    if !entry.allows_user(&login.user) {
+        return Err(refuse(
+            "user_not_allowed",
+            format!(
+                "key {} does not sign in to {} as {}",
+                key.name, entry.name, login.user
+            ),
+        ));
+    }
+    if entry.permission == Permission::Never {
+        return Err(refuse(
+            "never",
+            format!("key {} may never sign in to {}", key.name, entry.name),
+        ));
+    }
+    Ok(Allowed {
+        key: key.clone(),
+        ask: SshAsk {
+            key: key.name.clone(),
+            key_fingerprint: key.public.fingerprint(),
+            target: SshTarget::Login {
+                host: entry.name.clone(),
+                host_fingerprint: host.fingerprint(),
+                user: login.user,
+            },
+        },
+        permission: entry.permission,
+        to_sign: data.to_vec(),
+        namespace: None,
+    })
+}
+
+fn decide_git(
+    key: &SshKey,
+    namespace: &str,
+    repo: &str,
+    payload: &[u8],
+) -> Result<Allowed, Refusal> {
+    if namespace != NAMESPACE {
+        return Err(bad(format!(
+            "boopie signs only in the {NAMESPACE} namespace"
+        )));
+    }
+    if !valid_repo(repo) {
+        return Err(bad(
+            "repo must be host/path, such as example.com/team/project",
+        ));
+    }
+    let entry = key.repo(repo).ok_or_else(|| {
+        refuse(
+            "repo_not_allowed",
+            format!("key {} does not sign for {repo}", key.name),
+        )
+    })?;
+    if entry.permission == Permission::Never {
+        return Err(refuse(
+            "never",
+            format!("key {} may never sign for {repo}", key.name),
+        ));
+    }
+    let (object, title, author) = git_summary(payload);
+    Ok(Allowed {
+        key: key.clone(),
+        ask: SshAsk {
+            key: key.name.clone(),
+            key_fingerprint: key.public.fingerprint(),
+            target: SshTarget::Git {
+                repo: repo.to_string(),
+                object,
+                title,
+                author,
+            },
+        },
+        permission: entry.permission,
+        to_sign: ssh::sshsig_signed_data(namespace, payload),
+        namespace: Some(namespace.to_string()),
+    })
+}
+
+/// What kind of object a git payload is, its first message line, and who
+/// wrote it, for the approval. Control characters are removed.
+pub(crate) fn git_summary(payload: &[u8]) -> (String, String, String) {
+    let text = String::from_utf8_lossy(payload);
+    let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
+    let mut object = "data";
+    let mut author = "";
+    for (i, line) in head.lines().enumerate() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "tree" if i == 0 => object = "commit",
+            "object" if i == 0 => object = "tag",
+            "certificate" if i == 0 => object = "push certificate",
+            "author" | "tagger" | "pusher" => {
+                author = value.find('>').map_or(value, |end| &value[..=end]);
+            }
+            _ => {}
+        }
+    }
+    let title = body
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    (
+        object.to_string(),
+        clean_text(title, 120),
+        clean_text(author, 120),
+    )
+}
+
+/// The key file, parsed and checked against the configured public key. An
+/// error names the file, never its text.
+pub(super) fn key_from_file(creds: &Path, key: &SshKey) -> Result<PrivateKey, String> {
+    let Source::File(name) = &key.source else {
+        return Err("not a key file".into());
+    };
+    let text = super::read_private_text(creds, name)?;
+    let private = PrivateKey::parse_openssh(&text).map_err(|e| format!("{name}: {e}"))?;
+    check_public(private, key).map_err(|e| format!("{name}: {e}"))
+}
+
+fn check_public(private: PrivateKey, key: &SshKey) -> Result<PrivateKey, &'static str> {
+    if private.public() == key.public {
+        Ok(private)
+    } else {
+        Err("the private key is not the one public_key names")
+    }
+}
+
+impl Console {
+    /// Run the policy for one request and queue an approval when it needs
+    /// one. Nothing is read or signed yet.
+    pub(crate) fn start_ssh(&self, token: &str, route: &str, request: SshRequest) -> SshStart {
+        let now = unix_now();
+        let inner = lock(&self.inner);
+        let Some(session) = inner.sessions.find_token(token).cloned() else {
+            drop(inner);
+            self.audit_deny(
+                "anon\tsession refused",
+                json!({"route": route, "message": "session refused"}),
+            );
+            return SshStart::Stop(Stop {
+                status: 407,
+                message: "session refused".into(),
+                retry_after: None,
+                decision: Decision::Unauthenticated,
+            });
+        };
+        let allowed = match decide(&self.config, &session, now, &request) {
+            Ok(allowed) => allowed,
+            Err(refusal) => {
+                drop(inner);
+                return SshStart::Stop(self.ssh_refused(&session.id, route, refusal));
+            }
+        };
+        let job = SignJob {
+            session_id: session.id.clone(),
+            request,
+            allowed,
+        };
+        if job.allowed.permission == Permission::Always {
+            return SshStart::Sign(job);
+        }
+        let push = format!("{} wants {}", session.label, push_text(&job.allowed.ask));
+        match self.hold(inner, &session, Subject::Ssh(job.allowed.ask.clone()), push) {
+            Ok(hold) => SshStart::Hold(hold, job),
+            Err(stop) => SshStart::Stop(stop),
+        }
+    }
+
+    /// A person approved. The policy runs again: the session may have
+    /// ended, or the key may have left it, while the request waited.
+    pub(crate) fn release_ssh(&self, job: SignJob, route: &str) -> Result<SignJob, Stop> {
+        let now = unix_now();
+        let session = lock(&self.inner).sessions.get(&job.session_id).cloned();
+        let Some(session) = session else {
+            return Err(Stop {
+                status: 403,
+                message: "session ended".into(),
+                retry_after: None,
+                decision: Decision::Denied,
+            });
+        };
+        match decide(&self.config, &session, now, &job.request) {
+            Ok(allowed) => Ok(SignJob { allowed, ..job }),
+            Err(refusal) => Err(self.ssh_refused(&session.id, route, refusal)),
+        }
+    }
+
+    /// Read the private key and sign. The reply is the signature blob for a
+    /// login, or the armored SSHSIG for git.
+    pub(crate) async fn ssh_signature(&self, job: &SignJob, approved: bool) -> Result<Value, Stop> {
+        let key = &job.allowed.key;
+        let mut fields = serde_json::Map::new();
+        fields.insert("session".into(), json!(job.session_id));
+        Subject::Ssh(job.allowed.ask.clone()).audit_fields(&mut fields);
+        let private = match self.ssh_private_key(key).await {
+            Ok(private) => private,
+            Err(error) => {
+                fields.insert("source".into(), json!(key.source_kind()));
+                fields.insert("error".into(), json!(crate::util::scrub_hex_runs(&error)));
+                self.audit("credential_unavailable", Value::Object(fields));
+                return Err(Stop {
+                    status: 502,
+                    message: "credential unavailable".into(),
+                    retry_after: None,
+                    decision: Decision::CredentialUnavailable,
+                });
+            }
+        };
+        let signature = private.sign(&job.allowed.to_sign);
+        drop(private);
+        if approved {
+            fields.insert("approved".into(), json!(true));
+        }
+        self.audit("ssh_sign", Value::Object(fields));
+        let reply = match &job.allowed.namespace {
+            None => serde_json::to_value(SshSignReply {
+                signature: STANDARD.encode(&signature),
+            }),
+            Some(namespace) => serde_json::to_value(GitSignReply {
+                signature: ssh::sshsig_armor(&key.public, namespace, &signature),
+            }),
+        };
+        reply.map_err(|_| Stop {
+            status: 502,
+            message: "cannot encode the signature".into(),
+            retry_after: None,
+            decision: Decision::UpstreamError,
+        })
+    }
+
+    async fn ssh_private_key(&self, key: &SshKey) -> Result<PrivateKey, String> {
+        match &key.source {
+            Source::File(_) => key_from_file(&self.creds, key),
+            Source::SecretStore(name) => {
+                let Some(store) = &self.secret_store else {
+                    return Err("no secret store is configured".into());
+                };
+                let value = store.fetch(name).await?;
+                let private =
+                    PrivateKey::parse_openssh(&value).map_err(|e| format!("{name}: {e}"))?;
+                drop(value);
+                check_public(private, key).map_err(|e| format!("{name}: {e}"))
+            }
+        }
+    }
+
+    fn ssh_refused(&self, session_id: &str, route: &str, refusal: Refusal) -> Stop {
+        self.audit_deny_as(
+            "ssh_deny",
+            &format!("{session_id}\t{}", refusal.reason),
+            json!({
+                "session": session_id,
+                "route": route,
+                "reason": refusal.reason,
+                "message": refusal.message,
+            }),
+        );
+        let decision = if refusal.status == 400 {
+            Decision::BadRequest
+        } else {
+            Decision::Denied
+        };
+        Stop {
+            status: refusal.status,
+            message: refusal.message,
+            retry_after: None,
+            decision,
+        }
+    }
+}
+
+/// The push for an approval: what would be signed, by which key, for whom.
+fn push_text(ask: &SshAsk) -> String {
+    match &ask.target {
+        SshTarget::Login {
+            host,
+            host_fingerprint,
+            user,
+        } => format!(
+            "to sign in to {host} ({host_fingerprint}) as {user} with SSH key {} ({})",
+            ask.key, ask.key_fingerprint
+        ),
+        SshTarget::Git {
+            repo,
+            object,
+            title,
+            author,
+        } => format!(
+            "a git {object} signature for {repo} with SSH key {} ({}): \"{title}\" by {author}",
+            ask.key, ask.key_fingerprint
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::Writer;
+
+    pub(crate) fn seed(n: u8) -> PrivateKey {
+        PrivateKey::from_seed(&[n; 32])
+    }
+
+    fn config(permission: &str) -> TrustConfig {
+        let json = format!(
+            r#"{{"vaults":[{{"name":"lab","ssh_keys":[
+                {{"name":"deploy","value_file":"deploy.key","public_key":"{}",
+                  "hosts":[{{"name":"build","host_key":"{}","users":["deploy"],"permission":"{permission}"}}],
+                  "repos":[{{"repo":"example.com/team/locked","permission":"never"}},
+                           {{"repo":"example.com/team/*","permission":"{permission}"}}]}},
+                {{"name":"spare","value_file":"spare.key","public_key":"{}",
+                  "repos":[{{"repo":"*","permission":"always"}}]}}
+            ]}}]}}"#,
+            seed(1).public().line(""),
+            seed(2).public().line(""),
+            seed(3).public().line("")
+        );
+        TrustConfig::parse(json.as_bytes()).expect("config")
+    }
+
+    fn session(keys: &[&str]) -> Session {
+        Session {
+            id: "a".repeat(32),
+            token_hash: "b".repeat(64),
+            label: "agent".into(),
+            started_by: "a@example.com".into(),
+            vault: "lab".into(),
+            services: Vec::new(),
+            ssh_keys: keys.iter().map(|k| k.to_string()).collect(),
+            grants: Vec::new(),
+            ends_unix: 2_000,
+            stopped: false,
+            closed_unix: None,
+            created_unix: 1_000,
+        }
+    }
+
+    pub(crate) fn userauth(
+        sid: &[u8],
+        user: &str,
+        key: &PublicKey,
+        host: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.string(sid)
+            .u8(50)
+            .string(user.as_bytes())
+            .string(b"ssh-connection")
+            .string(if host.is_some() {
+                b"publickey-hostbound-v00@openssh.com".as_slice()
+            } else {
+                b"publickey".as_slice()
+            })
+            .bool(true)
+            .string(b"ssh-ed25519")
+            .string(&key.blob());
+        if let Some(host) = host {
+            w.string(host);
+        }
+        w.into_bytes()
+    }
+
+    pub(crate) fn bind(host_seed: u8, sid: &[u8], forwarding: bool) -> Bind {
+        let host = seed(host_seed);
+        Bind {
+            host_key: host.public().blob(),
+            session_id: sid.to_vec(),
+            signature: host.sign(sid),
+            forwarding,
+        }
+    }
+
+    fn login(user: &str, bind: Option<Bind>) -> SshRequest {
+        SshRequest::Login {
+            key_blob: seed(1).public().blob(),
+            data: userauth(b"sid-1", user, &seed(1).public(), None),
+            bind,
+        }
+    }
+
+    fn reason(result: Result<Allowed, Refusal>) -> &'static str {
+        result.expect_err("refused").reason
+    }
+
+    #[test]
+    fn a_bound_login_to_a_listed_host_is_allowed_with_its_permission() {
+        let cfg = config("approval");
+        let allowed = decide(
+            &cfg,
+            &session(&["deploy"]),
+            1_500,
+            &login("deploy", Some(bind(2, b"sid-1", false))),
+        )
+        .expect("allowed");
+        assert_eq!(allowed.permission, Permission::Approval);
+        assert_eq!(allowed.namespace, None);
+        assert_eq!(
+            allowed.ask.target,
+            SshTarget::Login {
+                host: "build".into(),
+                host_fingerprint: seed(2).public().fingerprint(),
+                user: "deploy".into(),
+            }
+        );
+        let hostbound = SshRequest::Login {
+            key_blob: seed(1).public().blob(),
+            data: userauth(
+                b"sid-1",
+                "deploy",
+                &seed(1).public(),
+                Some(&seed(2).public().blob()),
+            ),
+            bind: Some(bind(2, b"sid-1", false)),
+        };
+        assert!(decide(&cfg, &session(&["deploy"]), 1_500, &hostbound).is_ok());
+    }
+
+    #[test]
+    fn a_login_is_refused_at_each_step() {
+        let cfg = config("always");
+        let open = session(&["deploy"]);
+        let ok_bind = || Some(bind(2, b"sid-1", false));
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &session(&["deploy"]),
+                2_000,
+                &login("deploy", ok_bind())
+            )),
+            "session_ended"
+        );
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &session(&["spare"]),
+                1_500,
+                &login("deploy", ok_bind())
+            )),
+            "key_not_in_session"
+        );
+        assert_eq!(
+            reason(decide(&cfg, &open, 1_500, &login("deploy", None))),
+            "no_host_binding"
+        );
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &open,
+                1_500,
+                &login("deploy", Some(bind(2, b"sid-1", true)))
+            )),
+            "forwarding_hop"
+        );
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &open,
+                1_500,
+                &login("deploy", Some(bind(2, b"sid-2", false)))
+            )),
+            "session_mismatch"
+        );
+        let mut forged = bind(2, b"sid-1", false);
+        forged.signature = seed(9).sign(b"sid-1");
+        assert_eq!(
+            reason(decide(&cfg, &open, 1_500, &login("deploy", Some(forged)))),
+            "host_unverified"
+        );
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &open,
+                1_500,
+                &login("deploy", Some(bind(4, b"sid-1", false)))
+            )),
+            "host_not_allowed"
+        );
+        assert_eq!(
+            reason(decide(&cfg, &open, 1_500, &login("root", ok_bind()))),
+            "user_not_allowed"
+        );
+        let wrong_host = SshRequest::Login {
+            key_blob: seed(1).public().blob(),
+            data: userauth(
+                b"sid-1",
+                "deploy",
+                &seed(1).public(),
+                Some(&seed(4).public().blob()),
+            ),
+            bind: ok_bind(),
+        };
+        assert_eq!(
+            reason(decide(&cfg, &open, 1_500, &wrong_host)),
+            "session_mismatch"
+        );
+        let sshsig = SshRequest::Login {
+            key_blob: seed(1).public().blob(),
+            data: ssh::sshsig_signed_data("git", b"x"),
+            bind: ok_bind(),
+        };
+        assert_eq!(reason(decide(&cfg, &open, 1_500, &sshsig)), "use_git_sign");
+        let other_key = SshRequest::Login {
+            key_blob: seed(1).public().blob(),
+            data: userauth(b"sid-1", "deploy", &seed(3).public(), None),
+            bind: ok_bind(),
+        };
+        let refusal = decide(&cfg, &open, 1_500, &other_key).expect_err("refused");
+        assert_eq!(refusal.status, 400);
+        assert_eq!(
+            reason(decide(
+                &config("never"),
+                &open,
+                1_500,
+                &login("deploy", ok_bind())
+            )),
+            "never"
+        );
+    }
+
+    fn git(repo: &str, namespace: &str) -> SshRequest {
+        SshRequest::Git {
+            key_blob: seed(1).public().blob(),
+            namespace: namespace.into(),
+            repo: repo.into(),
+            payload: b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Agent <agent@example.com> 1700000000 +0000\ncommitter Agent <agent@example.com> 1700000000 +0000\n\nFix the build\n\nLonger text.\n".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_git_signature_is_decided_by_the_first_matching_repo() {
+        let cfg = config("approval");
+        let open = session(&["deploy"]);
+        let allowed =
+            decide(&cfg, &open, 1_500, &git("example.com/team/project", "git")).expect("allowed");
+        assert_eq!(allowed.permission, Permission::Approval);
+        assert_eq!(allowed.namespace.as_deref(), Some("git"));
+        assert_eq!(
+            allowed.ask.target,
+            SshTarget::Git {
+                repo: "example.com/team/project".into(),
+                object: "commit".into(),
+                title: "Fix the build".into(),
+                author: "Agent <agent@example.com>".into(),
+            }
+        );
+        assert!(ssh::is_sshsig(&allowed.to_sign));
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &open,
+                1_500,
+                &git("example.com/team/locked", "git")
+            )),
+            "never"
+        );
+        assert_eq!(
+            reason(decide(
+                &cfg,
+                &open,
+                1_500,
+                &git("example.com/other/project", "git")
+            )),
+            "repo_not_allowed"
+        );
+        let refusal = decide(&cfg, &open, 1_500, &git("example.com/team/project", "file"))
+            .expect_err("namespace");
+        assert_eq!(refusal.status, 400);
+        let refusal = decide(&cfg, &open, 1_500, &git("../etc", "git")).expect_err("repo");
+        assert_eq!(refusal.status, 400);
+    }
+
+    #[test]
+    fn the_git_summary_names_the_object_and_cleans_its_text() {
+        let (object, title, author) = git_summary(
+            b"object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype commit\ntag v1\ntagger Release <r@example.com> 1700000000 +0000\n\nv1\x1b[31m red\n",
+        );
+        assert_eq!(object, "tag");
+        assert_eq!(title, "v1 [31m red");
+        assert_eq!(author, "Release <r@example.com>");
+        let (object, title, author) = git_summary(b"\xff\xfe");
+        assert_eq!(
+            (object.as_str(), title.as_str(), author.as_str()),
+            ("data", "", "")
+        );
+    }
+
+    #[test]
+    fn request_bodies_are_bounded_base64() {
+        let body = serde_json::to_vec(&SshSignRequest {
+            public_key: STANDARD.encode(seed(1).public().blob()),
+            data: STANDARD.encode(b"x"),
+            bind: None,
+        })
+        .expect("encode");
+        assert!(SshRequest::login_from_json(&body).is_ok());
+        assert!(SshRequest::login_from_json(br#"{"public_key":"!","data":""}"#).is_err());
+        assert!(SshRequest::login_from_json(br#"{"public_key":"","data":"","extra":1}"#).is_err());
+        let huge = serde_json::to_vec(&GitSignRequest {
+            public_key: String::new(),
+            namespace: "git".into(),
+            repo: "example.com/a".into(),
+            payload: STANDARD.encode(vec![0u8; MAX_GIT_PAYLOAD + 3]),
+        })
+        .expect("encode");
+        assert!(SshRequest::git_from_json(&huge).is_err());
+    }
+}

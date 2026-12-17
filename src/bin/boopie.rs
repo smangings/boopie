@@ -1,5 +1,5 @@
-//! Admin console and credential-injecting proxy, and `boopie run`.
-//! See the README.
+//! Admin console and credential-injecting proxy, `boopie run`, and the
+//! agent's commands, SSH agent, and git signer. See the README.
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -21,6 +21,10 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
+       boopie ssh-keys [-o FORMAT]
+       boopie ssh-agent --socket PATH
+       boopie ssh-agent -- <command> [args]
+       boopie -Y sign -n git -f KEY FILE
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
@@ -31,6 +35,18 @@ its services and their permissions, and what the policy would do with one
 call. check sends nothing and asks nobody. They never print the session
 token or a credential. FORMAT is json, table, tsv, or none: a table at a
 terminal, JSON when piped.
+
+ssh-keys lists the session's SSH keys and where each may sign: a login to
+a host, or git commits for a repo, with the permission for each.
+
+ssh-agent is an SSH agent whose keys stay with the console. It serves on
+PATH until stopped, or runs the command with SSH_AUTH_SOCK set and stops
+when it exits. A login is signed only for a host the key lists, matched by
+the host's own key.
+
+-Y sign is git's signing program: set gpg.ssh.program to boopie. The
+repository is BOOPIE_GIT_REPO or the origin remote. Other -Y operations
+run ssh-keygen (BOOPIE_SSH_KEYGEN).
 
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. It never fetches a secret, so the command holds no
@@ -86,7 +102,18 @@ fn main() -> ExitCode {
         }
         Some("run") => run_cmd(args, Mode::Run),
         Some("exec") => run_cmd(args, Mode::Exec),
-        Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
+        Some(name @ ("status" | "services" | "check" | "ssh-keys")) => agent_cmd(name, args),
+        Some("ssh-agent") => {
+            let args: Vec<OsString> = args.collect();
+            ExitCode::from(aac_broker::ssh_agent::main(
+                &args,
+                &AgentEnv::from_process(),
+            ))
+        }
+        Some("-Y") => {
+            let args: Vec<OsString> = std::iter::once(first.clone()).chain(args).collect();
+            ExitCode::from(aac_broker::git_sign::main(&args, &AgentEnv::from_process()))
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

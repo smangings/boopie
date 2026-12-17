@@ -477,6 +477,7 @@ mod tests {
             started_by: "a@example.com".into(),
             vault: "agents".into(),
             services: services.iter().map(|s| (*s).to_string()).collect(),
+            ssh_keys: Vec::new(),
             grants,
             ends_unix: 2_000_000,
             stopped: false,

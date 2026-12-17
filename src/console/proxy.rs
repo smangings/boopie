@@ -14,7 +14,7 @@
 //! forwarded, and a redirect is kept on this route or dropped.
 //!
 //! An origin-form request under `/.boopie/` is answered by the proxy
-//! itself (see `agent_routes`). Every refusal or error the proxy writes
+//! itself (see `agent_routes`, and `ssh` for the signing routes). Every refusal or error the proxy writes
 //! itself carries `X-Boopie-Decision`; an upstream copy of that header is
 //! dropped.
 //!
@@ -30,10 +30,11 @@ use tokio::sync::Semaphore;
 use super::config::canonical_host;
 use super::placement;
 use super::policy::Injection;
+use super::ssh::{SshRequest, SshStart};
 use super::{Console, HoldNow, Start, Stop};
 use crate::agent_api::{
-    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, ROUTE_PREFIX,
-    SESSION_ROUTE,
+    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, GIT_SIGN_ROUTE, MAX_CHECK_BODY,
+    MAX_GIT_SIGN_BODY, MAX_SSH_SIGN_BODY, ROUTE_PREFIX, SESSION_ROUTE, SSH_SIGN_ROUTE,
 };
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -182,7 +183,10 @@ async fn agent_route(
                 Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
             }
         }
-        (_, SESSION_ROUTE | CHECK_ROUTE) => {
+        ("POST", SSH_SIGN_ROUTE | GIT_SIGN_ROUTE) => {
+            ssh_route(console, sock, path, token, body).await
+        }
+        (_, SESSION_ROUTE | CHECK_ROUTE | SSH_SIGN_ROUTE | GIT_SIGN_ROUTE) => {
             write_text(
                 sock,
                 405,
@@ -193,6 +197,81 @@ async fn agent_route(
             .await
         }
         _ => write_text(sock, 404, "no such proxy route", None, Decision::NotFound).await,
+    }
+}
+
+/// `POST /.boopie/v1/ssh/sign` and `POST /.boopie/v1/git/sign`: run the
+/// key's policy, wait for a person when it says so, then sign. Nothing here
+/// connects to a service.
+async fn ssh_route(
+    console: &Console,
+    sock: TcpStream,
+    path: &str,
+    token: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    let request = if path == SSH_SIGN_ROUTE {
+        if body.len() > MAX_SSH_SIGN_BODY {
+            return write_text(
+                sock,
+                400,
+                "the request is too large",
+                None,
+                Decision::BadRequest,
+            )
+            .await;
+        }
+        SshRequest::login_from_json(body)
+    } else {
+        if body.len() > MAX_GIT_SIGN_BODY {
+            return write_text(
+                sock,
+                400,
+                "the request is too large",
+                None,
+                Decision::BadRequest,
+            )
+            .await;
+        }
+        SshRequest::git_from_json(body)
+    };
+    let request = match request {
+        Ok(request) => request,
+        Err(message) => return write_text(sock, 400, message, None, Decision::BadRequest).await,
+    };
+    let (job, approved) = match console.start_ssh(token, path, request) {
+        SshStart::Stop(stop) => return write_stop(sock, &stop, Via::Proxy).await,
+        SshStart::Sign(job) => (job, false),
+        SshStart::Hold(hold, job) => {
+            let HoldNow {
+                approval_id, rx, ..
+            } = hold;
+            match tokio::time::timeout(console.approval_wait(), rx).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    return write_text(sock, 403, "denied", None, Decision::ApprovalDenied).await;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    console.note_timeout(&approval_id);
+                    return write_text(
+                        sock,
+                        403,
+                        "approval timed out",
+                        None,
+                        Decision::ApprovalTimeout,
+                    )
+                    .await;
+                }
+            }
+            match console.release_ssh(job, path) {
+                Ok(job) => (job, true),
+                Err(stop) => return write_stop(sock, &stop, Via::Proxy).await,
+            }
+        }
+    };
+    match console.ssh_signature(&job, approved).await {
+        Ok(reply) => write_json(sock, &reply).await,
+        Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
     }
 }
 
@@ -1828,10 +1907,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let approval = found.expect("approval waiting");
-        assert_eq!(approval.query, "q=1");
-        assert_eq!(approval.body_len, 5);
+        assert_eq!(approval.subject.http().expect("http").query, "q=1");
+        assert_eq!(approval.subject.http().expect("http").body_len, 5);
         assert_eq!(
-            approval.body_sha256,
+            approval.subject.http().expect("http").body_sha256,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
         run.console
@@ -2230,9 +2309,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let proxy = run.proxy;
         let held = tokio::spawn(async move { raw(proxy, &request).await });
         let approval = waiting_approval(&run.console).await;
-        assert_eq!(approval.service, "qry");
+        assert_eq!(approval.subject.http().expect("http").service, "qry");
         assert_eq!(
-            approval.query, "q=1",
+            approval.subject.http().expect("http").query,
+            "q=1",
             "the client copy of the parameter is dropped"
         );
         let page = admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
@@ -2257,8 +2337,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let request = request_to(&run, "bot", "POST", "/sendMessage", "Content-Length: 0\r\n");
         let held = tokio::spawn(async move { raw(proxy, &request).await });
         let approval = waiting_approval(&run.console).await;
-        assert_eq!(approval.service, "bot");
-        assert_eq!(approval.path, "/sendMessage");
+        assert_eq!(approval.subject.http().expect("http").service, "bot");
+        assert_eq!(approval.subject.http().expect("http").path, "/sendMessage");
         let page = admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
         assert!(page.contains("/sendMessage"), "{page}");
         assert!(!page.contains("/bot"), "{page}");
@@ -2720,9 +2800,12 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         );
         let held = tokio::spawn(async move { raw(proxy, &request).await });
         let approval = waiting_approval(&run.console).await;
-        assert_eq!(approval.service, "up");
-        assert_eq!(approval.host, format!("127.0.0.1:{}", run.port));
-        assert_eq!(approval.path, "/v1/items");
+        assert_eq!(approval.subject.http().expect("http").service, "up");
+        assert_eq!(
+            approval.subject.http().expect("http").host,
+            format!("127.0.0.1:{}", run.port)
+        );
+        assert_eq!(approval.subject.http().expect("http").path, "/v1/items");
         run.console
             .decide_approval(&approval.id, "a@example.com", true)
             .expect("approve");
@@ -2862,7 +2945,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let proxy = run.proxy;
         let held = tokio::spawn(async move { raw(proxy, &request).await });
         let approval = waiting_approval(&run.console).await;
-        assert_eq!(approval.path, "/sendMessage");
+        assert_eq!(approval.subject.http().expect("http").path, "/sendMessage");
         let page = admin_page(&run.console, &format!("/approvals/{}", approval.id)).await;
         let index = admin_page(&run.console, "/").await;
         run.console
