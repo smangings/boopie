@@ -835,6 +835,21 @@ async fn an_identity_psk_cannot_take_the_broker_item() {
     let mut rx = ask(&f.broker, fp(1), "identity-a", &reason_id("the item"));
     assert_eq!(outcome(&mut rx), Some(false));
     assert!(f.broker.overview().windows.is_empty());
+    let mut rx = ask(
+        &f.broker,
+        fp(3),
+        crate::identities::CHANNEL_NAME,
+        &reason_id("the channel"),
+    );
+    assert_eq!(outcome(&mut rx), Some(false));
+    assert!(f.broker.overview().windows.is_empty());
+    assert!(
+        !f.broker
+            .overview()
+            .pairings
+            .iter()
+            .any(|p| p.name == crate::identities::CHANNEL_NAME)
+    );
     assert!(waiting(&f.broker).is_empty());
     let mut rx = ask(&f.broker, fp(2), "mac", &reason_id("still works"));
     assert_eq!(outcome(&mut rx), None);

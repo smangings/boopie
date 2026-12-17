@@ -193,6 +193,26 @@ pub fn write_in_dir(dir: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
+/// Exclusive `flock` on `name` in `dir`. The file is created mode 0600 when
+/// missing. The lock lasts until the returned file is dropped. `O_NOFOLLOW`
+/// means a symlink is not a lock we will take.
+pub fn lock_exclusive(dir: &OwnedFd, name: &str) -> Result<File, String> {
+    if !single_component(name) {
+        return Err("file name is not a single component".into());
+    }
+    let fd = openat(
+        dir,
+        name,
+        flags(OFlags::RDWR | OFlags::CREATE),
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|e| format!("cannot lock a file {}", io_msg(e)))?;
+    let file = File::from(fd);
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| format!("cannot lock a file {}", io_msg(e)))?;
+    Ok(file)
+}
+
 pub fn unlink_in_dir(dir: &OwnedFd, name: &str) -> Result<(), String> {
     if !single_component(name) {
         return Err("file name is not a single component".into());

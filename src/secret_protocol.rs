@@ -1,9 +1,9 @@
 //! The body of a secret request carried inside an Agent Access credential query.
 //!
-//! The identity credential itself is the PSK: it authenticates the relay
-//! session and is not copied into this payload. The payload carries the
-//! SHA-256 of that credential, the secret names, the command digest, and a
-//! nonce.
+//! The Noise channel is only transport. This payload carries the identity
+//! token's secret half (64 hex characters), the secret names, the command
+//! digest, and a nonce. The broker hashes that secret and compares the hash.
+//! Callers must not log the encoded query: it contains the secret.
 
 use std::ffi::OsStr;
 
@@ -25,7 +25,8 @@ pub struct SecretQuery {
     pub names: Vec<String>,
     pub cmd: String,
     pub nonce: String,
-    pub id_hash: String,
+    /// 64 lowercase hex characters. The secret half of the identity token.
+    pub token: String,
     /// Length-capped command line for the approver. Not a substitute for `cmd`.
     pub line: String,
 }
@@ -36,7 +37,7 @@ struct Wire {
     names: Vec<String>,
     cmd: String,
     nonce: String,
-    id_hash: String,
+    token: String,
     #[serde(default)]
     line: String,
 }
@@ -95,14 +96,20 @@ pub fn is_secret_query(query: &CredentialQuery) -> bool {
     matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX))
 }
 
+/// Correlation key for a secret query. The raw query holds the token, so the
+/// broker keeps this hash instead of the query text.
+pub fn correlation_key(raw: &str) -> String {
+    hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
 pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
     validate(query)?;
     let wire = Wire {
-        v: 1,
+        v: 2,
         names: query.names.clone(),
         cmd: query.cmd.clone(),
         nonce: query.nonce.clone(),
-        id_hash: query.id_hash.clone(),
+        token: query.token.clone(),
         line: query.line.clone(),
     };
     let bytes = serde_json::to_vec(&wire).map_err(|_| "encode")?;
@@ -121,14 +128,14 @@ pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
     }
     let bytes = hex::decode(hex_body).map_err(|_| "malformed secret request")?;
     let wire: Wire = serde_json::from_slice(&bytes).map_err(|_| "malformed secret request")?;
-    if wire.v != 1 {
+    if wire.v != 2 {
         return Err("malformed secret request");
     }
     let query = SecretQuery {
         names: wire.names,
         cmd: wire.cmd,
         nonce: wire.nonce,
-        id_hash: wire.id_hash,
+        token: wire.token,
         line: wire.line,
     };
     validate(&query)?;
@@ -153,7 +160,7 @@ fn validate(query: &SecretQuery) -> Result<(), &'static str> {
         }
         seen.push(name.clone());
     }
-    if !is_hex(&query.cmd, 64) || !is_hex(&query.nonce, 32) || !is_hex(&query.id_hash, 64) {
+    if !is_hex(&query.cmd, 64) || !is_hex(&query.nonce, 32) || !is_hex(&query.token, 64) {
         return Err("malformed secret request");
     }
     let line_len = query.line.chars().count();
@@ -250,7 +257,7 @@ mod tests {
             names: vec!["FOO".into()],
             cmd: "ab".repeat(32),
             nonce: "cd".repeat(16),
-            id_hash: "ef".repeat(32),
+            token: "ef".repeat(32),
             line: "tool --once".into(),
         };
         let encoded = encode(&query).expect("encode");

@@ -23,12 +23,14 @@ use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
 use serde::Deserialize;
+use serde_json::json;
 use tower::Service;
 use tower::util::BoxCloneService;
 
 use crate::broker::{Broker, Decision, Overview, RequestView, Status};
 use crate::gate::{self, Approver, esc, page};
-use crate::util::{hhmm_utc, parse_fp, rfc3339};
+use crate::identities::{self, IdentityGrant};
+use crate::util::{hhmm_utc, parse_fp, rfc3339, unix_now};
 
 pub use crate::gate::APPROVER_HEADER;
 #[cfg(test)]
@@ -92,7 +94,11 @@ impl Service<Request<RequestBody>> for GrantRouter {
     }
 
     fn call(&mut self, req: Request<RequestBody>) -> Self::Future {
-        if grant_action(req.uri().path()).is_some() {
+        let path = req.uri().path();
+        if path.starts_with("/identities") {
+            let broker = Arc::clone(&self.broker);
+            Box::pin(async move { Ok(handle_identity(broker, req).await) })
+        } else if grant_action(path).is_some() {
             let broker = Arc::clone(&self.broker);
             Box::pin(async move { Ok(handle_grant(broker, req).await) })
         } else {
@@ -664,6 +670,73 @@ denied from any fingerprint. Rotating the PSK is the real revoke.</p>\
             b.push_str("</table>");
         }
     }
+    if let Some(svc) = broker.secret_service() {
+        b.push_str("<h2>Identities</h2>");
+        match svc.list_identities() {
+            Ok(list) if list.is_empty() => {
+                b.push_str("<p class=\"muted\">No identities yet.</p>");
+            }
+            Ok(list) => {
+                b.push_str(
+                    "<table><tr><th>Name</th><th>Created</th><th>Expires</th><th>State</th><th>Grants</th><th></th></tr>",
+                );
+                for id in list {
+                    let grants = id
+                        .grants
+                        .iter()
+                        .map(|g| format!("{} ({})", g.secret, g.permission.label()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let expires = id
+                        .expires_unix
+                        .map(rfc3339)
+                        .unwrap_or_else(|| "—".into());
+                    let state = if id.revoked { "revoked" } else { "active" };
+                    let _ = write!(
+                        b,
+                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{state}</td><td>{}</td><td>{}{}</td></tr>",
+                        esc(&id.name),
+                        rfc3339(id.created_unix),
+                        esc(&expires),
+                        esc(&grants),
+                        identity_post_form(
+                            broker,
+                            email,
+                            "/identities/revoke",
+                            &format!("identity-revoke:{}", id.name),
+                            &id.name,
+                            "Revoke",
+                        ),
+                        identity_post_form(
+                            broker,
+                            email,
+                            "/identities/rotate",
+                            &format!("identity-rotate:{}", id.name),
+                            &id.name,
+                            "Rotate",
+                        ),
+                    );
+                }
+                b.push_str("</table>");
+            }
+            Err(_) => b.push_str("<p class=\"muted\">The identity list is unavailable.</p>"),
+        }
+        let _ = write!(
+            b,
+            "<h3>Mint an identity</h3>\
+<form method=\"post\" action=\"/identities/mint\">{csrf}\
+<p><label>Name <input name=\"name\" autocomplete=\"off\"></label></p>\
+<p><label>Secret <input name=\"secret\" autocomplete=\"off\"></label></p>\
+<p><label>Permission <select name=\"permission\">\
+<option value=\"approval\">Needs approval</option>\
+<option value=\"always\">Always allow</option>\
+<option value=\"never\">Never</option>\
+</select></label></p>\
+<p><label>Expires in days (optional) <input name=\"days\" inputmode=\"numeric\" autocomplete=\"off\"></label></p>\
+<p><button>Mint</button></p></form>",
+            csrf = csrf_input(broker, "identity-mint", email),
+        );
+    }
     let _ = write!(b, "<p class=\"muted\">Signed in as {}</p>", esc(email));
     page("aac approvals", &b)
 }
@@ -835,6 +908,309 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
         esc(email)
     );
     page("Secret grant", &b)
+}
+
+fn identity_post_form(
+    broker: &Broker,
+    email: &str,
+    action: &str,
+    binding: &str,
+    name: &str,
+    label: &str,
+) -> String {
+    format!(
+        "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"name\" value=\"{}\"><button>{label}</button></form>",
+        esc(name),
+        csrf = csrf_input(broker, binding, email),
+        action = esc(action),
+        label = esc(label),
+    )
+}
+
+#[derive(Deserialize)]
+struct MintForm {
+    csrf: String,
+    name: String,
+    secret: String,
+    permission: String,
+    #[serde(default)]
+    days: String,
+}
+
+#[derive(Deserialize)]
+struct NameForm {
+    csrf: String,
+    name: String,
+}
+
+async fn handle_identity(broker: Arc<Broker>, req: Request<RequestBody>) -> Response<BoxBody> {
+    let path = req.uri().path().to_owned();
+    let method = req.method().clone();
+    let approver = req.extensions().get::<Approver>().cloned();
+    let Some(approver) = approver else {
+        return html(
+            StatusCode::FORBIDDEN,
+            page("Forbidden", "<p>No approver.</p>"),
+        );
+    };
+    let bytes = match req.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return html(
+                StatusCode::BAD_REQUEST,
+                page("Bad request", "<p>Bad request.</p>"),
+            );
+        }
+    };
+    if let Some(id) = path.strip_prefix("/identities/token/") {
+        return reveal_token(&broker, &method, &approver, id);
+    }
+    let Some(svc) = broker.secret_service() else {
+        return html(
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>Not found.</p>"),
+        );
+    };
+    if method != Method::POST {
+        return html(
+            StatusCode::METHOD_NOT_ALLOWED,
+            page("Method", "<p>Method not allowed.</p>"),
+        );
+    }
+    if !approver.form_content_type {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page("Bad request", "<p>Bad request.</p>"),
+        );
+    }
+    match path.as_str() {
+        "/identities/mint" => mint_identity(&broker, &svc, &approver, &bytes),
+        "/identities/revoke" => change_identity(&broker, &svc, &approver, &bytes, false),
+        "/identities/rotate" => change_identity(&broker, &svc, &approver, &bytes, true),
+        _ => html(
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>Not found.</p>"),
+        ),
+    }
+}
+
+fn reveal_token(
+    broker: &Broker,
+    method: &Method,
+    approver: &Approver,
+    id: &str,
+) -> Response<BoxBody> {
+    if method != Method::GET && method != Method::HEAD {
+        return html(
+            StatusCode::METHOD_NOT_ALLOWED,
+            page("Method", "<p>Method not allowed.</p>"),
+        );
+    }
+    if !valid_id(id) {
+        return html(
+            StatusCode::NOT_FOUND,
+            page("Not found", "<p>Not found.</p>"),
+        );
+    }
+    match broker.take_identity_token(id, &approver.email) {
+        Some(token) => html(StatusCode::OK, render_reveal(&token)),
+        None => html(
+            StatusCode::NOT_FOUND,
+            page(
+                "Identity token",
+                "<h1>Identity token</h1><p>This token is not available.</p><p><a href=\"/\">All requests</a></p>",
+            ),
+        ),
+    }
+}
+
+fn render_reveal(token: &str) -> String {
+    page(
+        "Identity token",
+        &format!(
+            "<h1>Identity token</h1>\
+<p>This is the only time this token is shown. Store it somewhere you control.</p>\
+<p><code>{}</code></p>\
+<p><a href=\"/\">All requests</a></p>",
+            esc(token)
+        ),
+    )
+}
+
+fn mint_identity(
+    broker: &Broker,
+    svc: &crate::secret_grant::SecretService,
+    approver: &Approver,
+    bytes: &[u8],
+) -> Response<BoxBody> {
+    let Ok(form) = serde_urlencoded::from_bytes::<MintForm>(bytes) else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page("Bad request", "<p>Bad request.</p>"),
+        );
+    };
+    if !broker.take_csrf(&form.csrf, "identity-mint", &approver.email) {
+        return csrf_rejected();
+    }
+    if !identities::valid_env_name(form.secret.trim()) {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page(
+                "Bad request",
+                "<p>The secret name is not an environment variable name.</p>",
+            ),
+        );
+    }
+    let Ok(permission) = identities::parse_permission(form.permission.trim()) else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page("Bad request", "<p>Unknown permission.</p>"),
+        );
+    };
+    let expires = if form.days.trim().is_empty() {
+        None
+    } else {
+        let Ok(days) = form.days.trim().parse::<u64>() else {
+            return html(
+                StatusCode::BAD_REQUEST,
+                page("Bad request", "<p>Days must be a number.</p>"),
+            );
+        };
+        match identities::expiry_from_days(unix_now(), days) {
+            Ok(expires) => Some(expires),
+            Err(_) => {
+                return html(
+                    StatusCode::BAD_REQUEST,
+                    page("Bad request", "<p>Expiry must be 1 to 3650 days.</p>"),
+                );
+            }
+        }
+    };
+    let secret_name = form.secret.trim().to_owned();
+    let minted = match svc.mint(
+        form.name.trim(),
+        vec![IdentityGrant {
+            secret: secret_name.clone(),
+            permission,
+        }],
+        expires,
+        broker.fingerprint_hex(),
+    ) {
+        Ok(minted) => minted,
+        Err(err) => {
+            return html(
+                StatusCode::BAD_REQUEST,
+                page("Identity", &format!("<p>{}</p>", esc(&err))),
+            );
+        }
+    };
+    if broker
+        .audit(
+            "identity_mint",
+            json!({
+                "name": form.name.trim(),
+                "by": approver.email,
+                "expiry": expires,
+                "grants": [secret_name],
+            }),
+        )
+        .is_err()
+    {
+        let _ = svc.revoke_identity(form.name.trim());
+        return html(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            page(
+                "Identity",
+                "<p>Could not record the audit. The identity was revoked.</p>",
+            ),
+        );
+    }
+    let id = broker.keep_identity_token(&approver.email, minted.token);
+    redirect(&format!("/identities/token/{id}"))
+}
+
+fn change_identity(
+    broker: &Broker,
+    svc: &crate::secret_grant::SecretService,
+    approver: &Approver,
+    bytes: &[u8],
+    rotate: bool,
+) -> Response<BoxBody> {
+    let Ok(form) = serde_urlencoded::from_bytes::<NameForm>(bytes) else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page("Bad request", "<p>Bad request.</p>"),
+        );
+    };
+    let binding = if rotate {
+        format!("identity-rotate:{}", form.name)
+    } else {
+        format!("identity-revoke:{}", form.name)
+    };
+    if !broker.take_csrf(&form.csrf, &binding, &approver.email) {
+        return csrf_rejected();
+    }
+    if rotate {
+        let minted = match svc.rotate(form.name.trim(), broker.fingerprint_hex()) {
+            Ok(minted) => minted,
+            Err(err) => {
+                return html(
+                    StatusCode::BAD_REQUEST,
+                    page("Identity", &format!("<p>{}</p>", esc(&err))),
+                );
+            }
+        };
+        if broker
+            .audit(
+                "identity_rotate",
+                json!({"name": form.name.trim(), "by": approver.email}),
+            )
+            .is_err()
+        {
+            let _ = svc.revoke_identity(form.name.trim());
+            return html(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                page(
+                    "Identity",
+                    "<p>Could not record the audit. The identity was revoked.</p>",
+                ),
+            );
+        }
+        let id = broker.keep_identity_token(&approver.email, minted.token);
+        return redirect(&format!("/identities/token/{id}"));
+    }
+    if let Err(err) = svc.revoke_identity(form.name.trim()) {
+        return html(
+            StatusCode::BAD_REQUEST,
+            page("Identity", &format!("<p>{}</p>", esc(&err))),
+        );
+    }
+    if broker
+        .audit(
+            "identity_revoke",
+            json!({"name": form.name.trim(), "by": approver.email}),
+        )
+        .is_err()
+    {
+        return html(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            page(
+                "Identity",
+                "<p>The identity was revoked, but the audit could not be written.</p>",
+            ),
+        );
+    }
+    redirect("/")
+}
+
+fn csrf_rejected() -> Response<BoxBody> {
+    html(
+        StatusCode::FORBIDDEN,
+        page(
+            "Forbidden",
+            "<p>This form has expired or was already used. Reload the page.</p>",
+        ),
+    )
 }
 
 fn html(status: StatusCode, body: String) -> Response<BoxBody> {

@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use ap_client::{
     CredentialQuery, DefaultProxyClient, IdentityFingerprint, MemoryConnectionStore,
-    MemoryIdentityProvider, ProxyClient, Psk, PskToken, RemoteClient, RemoteClientRequest,
+    MemoryIdentityProvider, ProxyClient, RemoteClient, RemoteClientRequest,
 };
 use ap_proxy_protocol::IdentityKeyPair;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::identities::credential_hash;
+use crate::identities::{self, ParsedToken};
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{self, SecretQuery};
 use crate::util::{clean_text, random_hex, scrub_hex_runs};
@@ -34,10 +34,11 @@ pub struct ChildEnv {
     pub secrets: Vec<(String, Zeroizing<String>)>,
 }
 
-pub struct Pairing {
-    pub psk_hex: Zeroizing<String>,
+/// An identity token. The secret is presented inside the channel. The
+/// fingerprint is the only broker this client will dial.
+pub struct IdentityToken {
+    pub secret: Zeroizing<String>,
     pub fingerprint: IdentityFingerprint,
-    pub hash: String,
 }
 
 pub fn check_proxy_url(url: &str) -> Result<(), String> {
@@ -72,20 +73,13 @@ pub fn read_session(path: &Path) -> Result<Zeroizing<String>, String> {
     Ok(text)
 }
 
-pub fn read_pairing(path: &Path) -> Result<Pairing, String> {
+pub fn read_identity_token(path: &Path) -> Result<IdentityToken, String> {
     let text = read_secret_file(path, IDENTITY_FILE)?;
-    if text.len() != 129 || !PskToken::looks_like_psk_token(&text) {
-        return Err(format!("{IDENTITY_FILE} is not a pairing token"));
-    }
-    let token =
-        PskToken::parse(&text).map_err(|_| format!("{IDENTITY_FILE} is not a pairing token"))?;
-    let psk_hex = Zeroizing::new(token.psk().to_hex());
-    let fingerprint = *token.fingerprint();
-    let hash = credential_hash(&psk_hex);
-    Ok(Pairing {
-        psk_hex,
-        fingerprint,
-        hash,
+    let parsed = identities::parse_token(&text)
+        .map_err(|_| format!("{IDENTITY_FILE} is not an identity token"))?;
+    Ok(IdentityToken {
+        secret: parsed.secret,
+        fingerprint: parsed.fingerprint,
     })
 }
 
@@ -118,15 +112,19 @@ pub fn check_relay_url(url: &str) -> Result<(), String> {
 /// Ask central boopie for `names`. The returned values are only in memory.
 pub async fn fetch_secrets(
     proxy: Box<dyn ProxyClient>,
-    pairing: &Pairing,
+    token: &IdentityToken,
     names: &[String],
     cmd: &str,
     line: &str,
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
-    let psk = Psk::from_hex(&pairing.psk_hex)
-        .map_err(|_| "identity credential is not a pairing secret".to_string())?;
+    let parsed = ParsedToken {
+        secret: token.secret.clone(),
+        fingerprint: token.fingerprint,
+    };
+    // Refuse any broker other than the one pinned in the token, before dialing.
+    identities::accept_broker(&parsed, token.fingerprint).map_err(|err| err.to_string())?;
     // One credential, one client fingerprint, so the broker keeps one pairing row.
-    let identity = MemoryIdentityProvider::from_keypair(client_identity(&pairing.psk_hex)?);
+    let identity = MemoryIdentityProvider::from_keypair(client_identity(&token.secret)?);
     let store = MemoryConnectionStore::new();
     let handle = RemoteClient::connect(Box::new(identity), Box::new(store), proxy)
         .await
@@ -152,14 +150,14 @@ pub async fn fetch_secrets(
         }
     });
     client
-        .pair_with_psk(psk, pairing.fingerprint)
+        .pair_with_psk(identities::channel_psk(), token.fingerprint)
         .await
         .map_err(|e| relay_err(&e))?;
     let query = SecretQuery {
         names: names.to_vec(),
         cmd: cmd.to_owned(),
         nonce: random_hex(16),
-        id_hash: pairing.hash.clone(),
+        token: token.secret.to_string(),
         line: line.to_owned(),
     };
     let encoded = secret_protocol::encode(&query)
@@ -178,13 +176,12 @@ pub async fn fetch_secrets(
 /// Client key for this identity credential. The same secret always yields the
 /// same key, so repeated runs are one fingerprint. The seed is not the
 /// credential itself and is not written down.
-pub(crate) fn client_identity(psk_hex: &str) -> Result<IdentityKeyPair, String> {
+pub(crate) fn client_identity(secret_hex: &str) -> Result<IdentityKeyPair, String> {
     let raw = Zeroizing::new(
-        hex::decode(psk_hex)
-            .map_err(|_| "identity credential is not a pairing secret".to_string())?,
+        hex::decode(secret_hex).map_err(|_| "identity token secret is not hex".to_string())?,
     );
     if raw.len() != 32 {
-        return Err("identity credential is not a pairing secret".into());
+        return Err("identity token secret must be 32 bytes".into());
     }
     let mut hasher = Sha256::new();
     hasher.update(b"boopie-client-identity-v1");
@@ -219,10 +216,36 @@ pub fn proxy_from_env() -> Result<DefaultProxyClient, String> {
 }
 
 fn relay_err(err: &ap_client::ClientError) -> String {
+    let scrubbed = scrub_tokens(&err.to_string());
     format!(
         "the relay request failed ({})",
-        clean_text(&scrub_hex_runs(&err.to_string()), 160)
+        clean_text(&scrub_hex_runs(&scrubbed), 160)
     )
+}
+
+/// Drop `boopie_pat_` plus its 64 hex secret before any other scrubbing, so a
+/// relay error cannot keep the start of the secret.
+fn scrub_tokens(text: &str) -> String {
+    let prefix = identities::TOKEN_PREFIX;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(prefix) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + prefix.len()..];
+        let hex_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            .count();
+        if hex_len >= 64 {
+            out.push_str("[redacted]");
+            rest = &after[hex_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
@@ -381,13 +404,26 @@ mod tests {
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         assert!(read_session(&session).is_err());
 
-        let psk = ap_client::Psk::generate();
+        let secret = "ab".repeat(32);
         let fp = "ef".repeat(32);
-        let token = format!("{}_{fp}", psk.to_hex());
+        let token = crate::identities::format_token(&secret, &fp);
         let id = dir.join("identity");
         write_private(&id, &token);
-        let pairing = read_pairing(&id).expect("pairing");
-        assert_eq!(pairing.hash, credential_hash(&psk.to_hex()));
+        let parsed = read_identity_token(&id).expect("token");
+        assert_eq!(parsed.secret.as_str(), secret);
+        let wrong = ap_client::IdentityFingerprint([2; 32]);
+        let held = crate::identities::ParsedToken {
+            secret: parsed.secret.clone(),
+            fingerprint: parsed.fingerprint,
+        };
+        assert!(crate::identities::accept_broker(&held, parsed.fingerprint).is_ok());
+        assert!(crate::identities::accept_broker(&held, wrong).is_err());
+        assert_eq!(
+            scrub_tokens(&format!("leak {token} end")),
+            "leak [redacted]_efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef end"
+        );
+        std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(read_identity_token(&id).is_err());
         assert!(check_proxy_url("http://127.0.0.1:10255").is_ok());
         assert!(check_proxy_url("http://user:pass@127.0.0.1:10255").is_err());
         assert!(check_relay_url("wss://relay.example.com").is_ok());
