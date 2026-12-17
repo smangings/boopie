@@ -101,7 +101,7 @@ struct Client<'a> {
     series: &'a ServiceMetrics,
 }
 
-async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
+async fn handle(console: &Arc<Console>, stream: TcpStream) -> Result<(), String> {
     let mut sock = Client {
         stream,
         series: &console.metrics.unmatched,
@@ -340,7 +340,7 @@ struct Request {
 }
 
 async fn dispatch<'a>(
-    console: &'a Console,
+    console: &'a Arc<Console>,
     mut sock: Client<'a>,
     request: Request,
 ) -> Result<(), String> {
@@ -423,7 +423,7 @@ struct Upstream<'a> {
 }
 
 async fn forward(
-    console: &Console,
+    console: &Arc<Console>,
     sock: &mut Client<'_>,
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
@@ -512,7 +512,7 @@ async fn forward(
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
     }
-    if !console.fence(permit, method, path) {
+    let Some(alerts) = console.fence(permit, method, path) else {
         drop(builder);
         return write_text_ref(
             sock,
@@ -522,10 +522,12 @@ async fn forward(
             Decision::Denied,
         )
         .await;
-    }
-    // Time the upstream from the send until its body is read.
+    };
+    // Time the upstream from the send until its body is read. Dispatch
+    // first; the advisory report runs independently of the send result.
     let timer = sock.series.duration.timer();
-    let mut response = match builder.send().await {
+    let (sent, ()) = tokio::join!(biased; builder.send(), console.report_anomalies(alerts));
+    let mut response = match sent {
         Ok(response) => response,
         Err(_) => {
             return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
@@ -1324,6 +1326,8 @@ fn reason(status: u16) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod anomalies;
+
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1537,6 +1541,9 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         }
         let text = String::from_utf8_lossy(&buf);
         let request_line = text.lines().next().unwrap_or("");
+        if request_line.contains(" /disconnect ") {
+            return Ok(());
+        }
         if request_line.contains(" /huge ") {
             hits.fetch_add(1, Ordering::SeqCst);
             let _ = sock
@@ -2304,6 +2311,15 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     async fn placements_with(header_value: &str, collector: Option<(&str, &str)>) -> Placements {
+        configured_placements(header_value, collector, "{}", |_| {}).await
+    }
+
+    async fn configured_placements(
+        header_value: &str,
+        collector: Option<(&str, &str)>,
+        anomalies: &str,
+        configure: impl FnOnce(&mut OpenOpts),
+    ) -> Placements {
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Seen::default();
         let names = ["hdr", "qry", "bot", "basic", "gone", "bad", "plain"];
@@ -2352,7 +2368,9 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             ),
         ]
         .join(",");
-        let json = format!(r#"{{"vaults":[{{"name":"lab","services":[{services}]}}]}}"#);
+        let json = format!(
+            r#"{{"vaults":[{{"name":"lab","anomalies":{anomalies},"services":[{services}]}}]}}"#
+        );
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let state = temp_dir("boopie-placement-state");
         let creds = temp_dir("boopie-placement-creds");
@@ -2394,6 +2412,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(refused.contains("no secret store"), "{refused}");
         opts.secret_store = Some(Arc::clone(&store) as Arc<dyn SecretSource>);
         opts.config_path = Some(state.join("trust.json"));
+        std::fs::write(state.join("trust.json"), json).expect("config");
+        configure(&mut opts);
         if let Some((url, marker)) = collector {
             crate::testutil::write_private(
                 &creds.join("audit_otlp_headers"),
@@ -2472,7 +2492,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             "grant",
             "unchanged",
         ] {
-            let run = placements().await;
+            let run =
+                configured_placements(HEADER_VALUE, None, r#"{"new_host":true}"#, |_| {}).await;
             let c = &run.console;
             let id = &c.sessions().0[0].id;
             c.grant(id, "operator", "hdr", None, Permission::Approval)
@@ -2533,6 +2554,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
             assert!(!audit.contains(HEADER_VALUE));
             assert!(!audit.contains(&run.token));
+            assert_eq!(audit.contains("proxy_anomaly"), change == "unchanged");
             if change == "unchanged" {
                 assert!(reply.starts_with("HTTP/1.1 200 "));
                 assert_eq!(run.hits.load(Ordering::SeqCst), 1);

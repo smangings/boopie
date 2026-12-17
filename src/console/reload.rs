@@ -117,6 +117,9 @@ impl Console {
         }
         inner.generation += 1;
         let config = Arc::new(config);
+        inner
+            .anomalies
+            .reload(&inner.sessions, &inner.config, &config);
         inner.config = Arc::clone(&config);
         let sessions = &inner.sessions;
         let closed = inner.windows.close(|id, target, window| {

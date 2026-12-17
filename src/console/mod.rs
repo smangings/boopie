@@ -10,9 +10,10 @@
 mod admin;
 mod admin_socket;
 mod agent_routes;
+mod anomalies;
 mod config;
-mod oauth;
 mod metrics;
+mod oauth;
 mod placement;
 mod policy;
 pub mod policy_cases;
@@ -179,6 +180,7 @@ struct Inner {
     pending: HashMap<String, Pending>,
     history: Vec<Decided>,
     rates: policy::Rates,
+    anomalies: anomalies::Tracker,
     deny_log: HashMap<String, u64>,
 }
 
@@ -381,6 +383,7 @@ impl Console {
                 pending: HashMap::new(),
                 history: Vec::new(),
                 rates: policy::Rates::default(),
+                anomalies: anomalies::Tracker::default(),
                 deny_log: HashMap::new(),
             }),
             reload_lock: Mutex::new(()),
@@ -772,10 +775,14 @@ impl Console {
         let now = unix_now();
         {
             let mut inner = lock(&self.inner);
+            let expired = inner.sessions.get(id).is_some_and(|s| !s.is_open(now));
             inner
                 .sessions
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
+            if expired {
+                inner.anomalies.remove(id);
+            }
             inner.generation += 1;
         }
         self.audit(
@@ -794,6 +801,7 @@ impl Console {
                 .update(id, |session| sessions::stop(session, now))
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            inner.anomalies.remove(id);
             inner.windows.close(|session, _, _| session == id)
         };
         self.audit("session_end", json!({"id": id, "by": by}));
@@ -1337,43 +1345,55 @@ impl Console {
 
     /// Last authorization point, after credential I/O and before dispatch.
     /// Windows can expire even if housekeeping hasn't changed the generation.
-    fn fence(&self, forward: &ForwardNow, method: &str, path: &str) -> bool {
-        let allowed = {
-            let inner = lock(&self.inner);
+    /// None refuses the send. Only a permitted send advances anomaly state.
+    fn fence(
+        &self,
+        forward: &ForwardNow,
+        method: &str,
+        path: &str,
+    ) -> Option<Vec<anomalies::Alert>> {
+        {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
             let now = unix_now();
-            inner
-                .sessions
-                .get(&forward.session_id)
-                .is_some_and(|session| {
-                    if !session.is_open(now) {
-                        return false;
-                    }
-                    if !forward.via_window && inner.generation == forward.generation {
-                        return true;
-                    }
-                    let query = policy::Query {
-                        method,
-                        host: &forward.injection.host,
-                        path,
-                        now,
-                        approved: forward.approved,
-                        standing: false,
-                    };
-                    let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
-                    matches!(verdict, Verdict::Forward(current) if current == forward.injection)
-                })
-        };
-        if !allowed {
-            self.audit_throttled(
-                "proxy_deny",
-                &format!("{}\tchanged_before_send", forward.session_id),
-                json!({
-                    "session": forward.session_id, "service": forward.injection.service,
-                    "method": method, "path": path, "reason": "changed_before_send",
-                }),
-            );
+            let allowed = inner.sessions.get(&forward.session_id).filter(|session| {
+                if !session.is_open(now) {
+                    return false;
+                }
+                if !forward.via_window && inner.generation == forward.generation {
+                    return true;
+                }
+                let query = policy::Query {
+                    method,
+                    host: &forward.injection.host,
+                    path,
+                    now,
+                    approved: forward.approved,
+                    standing: false,
+                };
+                let (verdict, _, _) = decide_with_windows(inner, session, query, None);
+                matches!(verdict, Verdict::Forward(current) if current == forward.injection)
+            });
+            if let Some(session) = allowed {
+                return Some(inner.anomalies.observe(
+                    &inner.config,
+                    &session.id,
+                    &session.vault,
+                    &forward.injection.service,
+                    &forward.injection.host,
+                    now,
+                ));
+            }
         }
-        allowed
+        self.audit_throttled(
+            "proxy_deny",
+            &format!("{}\tchanged_before_send", forward.session_id),
+            json!({
+                "session": forward.session_id, "service": forward.injection.service,
+                "method": method, "path": path, "reason": "changed_before_send",
+            }),
+        );
+        None
     }
 
     /// The value for one forward: the file is read again, or the secret is
@@ -1475,6 +1495,7 @@ impl Console {
                 .deny_log
                 .retain(|_, last| now.saturating_sub(*last) < 60);
             let _ = inner.sessions.purge(now);
+            inner.anomalies.prune(&inner.sessions, now);
             let at = Instant::now();
             let sessions = &inner.sessions;
             let closed = inner.windows.close(|id, _, window| {

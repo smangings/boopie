@@ -608,11 +608,11 @@ fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
         panic!("release failed")
     };
     f.console.set_hours(&f.id, EMAIL, 1).expect("hours");
-    assert!(f.console.fence(&permit, "GET", "/v1/a"));
+    assert!(f.console.fence(&permit, "GET", "/v1/a").is_some());
     std::fs::write(&f.config_path, FULL.replace("up.token", "other.token"))
         .expect("change credential");
     f.console.reload("test").expect("reload");
-    assert!(!f.console.fence(&permit, "GET", "/v1/a"));
+    assert!(f.console.fence(&permit, "GET", "/v1/a").is_none());
 }
 
 #[test]
@@ -643,7 +643,7 @@ fn the_send_check_respects_grant_revocation_without_charging_the_last_rate_slot_
         .expect("grant");
     let permit = forwarded(start(&f, "GET", "/v1/a"));
     f.console.set_hours(&f.id, EMAIL, 1).expect("hours");
-    assert!(f.console.fence(&permit, "GET", "/v1/a"));
+    assert!(f.console.fence(&permit, "GET", "/v1/a").is_some());
     assert!(matches!(
         start(&f, "GET", "/v1/a"),
         Start::Stop(Stop { status: 429, .. })
@@ -651,7 +651,7 @@ fn the_send_check_respects_grant_revocation_without_charging_the_last_rate_slot_
     f.console
         .revoke_grant(&f.id, EMAIL, "up", Some("read"))
         .expect("revoke");
-    assert!(!f.console.fence(&permit, "GET", "/v1/a"));
+    assert!(f.console.fence(&permit, "GET", "/v1/a").is_none());
 }
 
 #[test]

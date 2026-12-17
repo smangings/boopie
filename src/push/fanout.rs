@@ -113,7 +113,7 @@ impl FanOut {
         Self::with_log(notifiers, Arc::new(|line: &str| eprintln!("{line}")))
     }
 
-    fn with_log(notifiers: Vec<Arc<dyn Deliver>>, log: Log) -> Self {
+    pub(crate) fn with_log(notifiers: Vec<Arc<dyn Deliver>>, log: Log) -> Self {
         let lanes = notifiers
             .into_iter()
             .map(|notifier| {
