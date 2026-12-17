@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 
 use super::chain::{Head, Link, Raw, Record, Step};
-use super::{AuditFile, KEEP, MAX_LINE, digest, log_name, regular};
+use super::{AuditFile, KEEP, MAX_LINE, digest};
 use crate::safe_file::{self, ReadFile};
 
 mod otlp;
@@ -166,36 +166,11 @@ fn read_batch(
     hint: Option<Position>,
     limit: usize,
 ) -> io::Result<ReadResult> {
-    // Snapshot under the mutex, but do all I/O outside it. Generation zero
-    // is the file active at startup, -1 its predecessor, etc. Unlike an inode
-    // this identity can't be reused after a long outage.
-    let (path, generation, active_size) = {
-        let inner = log.inner.lock().map_err(|_| io::ErrorKind::Other)?;
-        (inner.path.clone(), inner.generation, inner.size)
-    };
-    let mut files = Vec::new();
-    for i in (0..=KEEP).rev() {
-        let id = generation - i64::from(i);
-        if hint.is_some_and(|p| id < p.generation) {
-            continue;
-        }
-        let file = match regular(&path.with_file_name(log_name(i)), false) {
-            Err(e) if i != 0 && e.kind() == io::ErrorKind::NotFound => continue,
-            result => result,
-        };
-        files.push((id, file));
-    }
-    // If a rename raced the opens, retry on the writer's wake-up. Otherwise
-    // the descriptors pin the same records even across subsequent rotations.
-    if log
-        .inner
-        .lock()
-        .map_err(|_| io::ErrorKind::Other)?
-        .generation
-        != generation
-    {
+    // If a rename raced the opens, retry on the writer's wake-up.
+    let Some(snapshot) = log.snapshot(hint.map(|p| p.generation))? else {
         return Ok(ReadResult::Batch(Batch::default()));
-    }
+    };
+    let generation = snapshot.generation;
     let mut batch = Batch::default();
     let mut bytes = 0;
     let mut raw = Raw::default();
@@ -204,11 +179,11 @@ fn read_batch(
     let mut first = None;
     let mut mismatch = false;
     let mut checking_hint = hint.is_some();
-    for (id, file) in files {
+    for (id, file) in snapshot.files {
         let mut file = file?;
         let mut offset = hint.filter(|p| p.generation == id).map_or(0, |p| p.offset);
         let end = if id == generation {
-            active_size
+            snapshot.active_size
         } else {
             file.metadata()?.len()
         };

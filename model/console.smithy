@@ -28,6 +28,7 @@ service ConsoleService {
     version: "2026-12-15"
     operations: [
         GetOverview,
+        GetActivity,
         ListSessions,
         CreateSession,
         NewSession,
@@ -133,6 +134,36 @@ structure GetOverviewInput {}
 
 @output
 structure GetOverviewOutput with [HtmlPageFields] {}
+
+/// Recorded proxy decisions, newest first. UTC range is [since, until).
+@readonly
+@http(method: "GET", uri: "/activity")
+operation GetActivity {
+    input: GetActivityInput
+    output: GetActivityOutput
+    errors: [BadRequest, InternalError]
+}
+
+@input
+structure GetActivityInput {
+    @httpQuery("session")
+    session: String
+
+    @httpQuery("service")
+    service: String
+
+    @httpQuery("outcome")
+    outcome: String
+
+    @httpQuery("since")
+    since: String
+
+    @httpQuery("until")
+    until: String
+}
+
+@output
+structure GetActivityOutput with [HtmlPageFields] {}
 
 @readonly
 @http(method: "GET", uri: "/sessions")

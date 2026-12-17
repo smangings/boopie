@@ -6,6 +6,8 @@
 //! security headers. State changes still need a single-use CSRF token. There
 //! is no script.
 
+mod activity;
+
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -45,6 +47,7 @@ pub struct ConsoleHttp {
 
 pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let overview = Arc::clone(&console);
+    let activity = Arc::clone(&console);
     let sessions = Arc::clone(&console);
     let create = Arc::clone(&console);
     let new_page = Arc::clone(&console);
@@ -67,6 +70,9 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
         .get_overview(move |input, ext| overview_page(Arc::clone(&overview), input, ext))
+        .get_activity(move |input, ext, count| {
+            activity::show(Arc::clone(&activity), input, ext, count)
+        })
         .list_sessions(move |input, ext| sessions_page(Arc::clone(&sessions), input, ext))
         .create_session(move |input, ext| create_session(Arc::clone(&create), input, ext))
         .new_session(move |input, ext| new_session(Arc::clone(&new_page), input, ext))
@@ -817,7 +823,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
-<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/oauth\">OAuth apps</a></p>{body}</body></html>",
+<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/oauth\">OAuth apps</a> · <a href=\"/activity\">Activity</a></p>{body}</body></html>",
         esc(title)
     )
 }
@@ -1059,6 +1065,11 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         esc(&view.started_by),
         esc(&view.vault),
         esc(&rfc3339(view.ends_unix))
+    );
+    let _ = write!(
+        body,
+        "<p><a href=\"/activity?session={}\">Session activity</a></p>",
+        esc(&view.id)
     );
     if view.stopped {
         body.push_str("<p class=\"warn\">This session has ended. Its token no longer works.</p>");
@@ -1423,6 +1434,8 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
 
 #[cfg(test)]
 mod tests {
+    mod activity;
+
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::Arc;
 

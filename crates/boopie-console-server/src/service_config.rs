@@ -19,6 +19,7 @@ pub(crate) fn service_config() -> &'static ::aws_smithy_http_server::config::Ser
 ("com.smangings.boopie.console#DisconnectOauthApp".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#EndSession".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#FinishOauthConsent".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),
+("com.smangings.boopie.console#GetActivity".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),
 ("com.smangings.boopie.console#GetApproval".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),
 ("com.smangings.boopie.console#GetOverview".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),
 ("com.smangings.boopie.console#GetProxyHealth".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),

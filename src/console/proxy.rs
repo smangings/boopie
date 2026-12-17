@@ -3434,7 +3434,19 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(decision(&anonymous).as_deref(), Some("unauthenticated"));
         let audit =
             std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
-        for text in [&audit, &limited, &blocked, &anonymous] {
+        let activity = admin_page(&run.console, "/activity").await;
+        assert_eq!(activity.matches("<td>Allowed</td>").count(), 2);
+        assert_eq!(activity.matches("<td>Held for approval</td>").count(), 3);
+        assert_eq!(activity.matches("<td>Blocked</td>").count(), 3);
+        assert_eq!(activity.matches("<td>Blocked (timed out)</td>").count(), 1);
+        assert_eq!(activity.matches("<td>Rate limited</td>").count(), 1);
+        assert!(!activity.contains("/v1/") && !activity.contains("q=1"));
+        assert!(run.push.take().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit"),
+            audit
+        );
+        for text in [&audit, &limited, &blocked, &anonymous, &activity] {
             for secret in [&hex, &opaque, &token, &query_value, &credential] {
                 assert!(!text.contains(secret));
             }
