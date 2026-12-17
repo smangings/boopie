@@ -1,5 +1,7 @@
 //! `boopie run`: start a command with a session token and the proxy, and,
-//! when asked, one secret value fetched for this request.
+//! when asked, secret values fetched for this request: named with
+//! `--secret`, or a bundle with `--bundle`. `boopie secrets` lists what this
+//! identity may ask for.
 //!
 //! The secret is placed in the command's environment. It is not written to a
 //! file. The identity credential and the secret-store token are not given to
@@ -18,9 +20,9 @@ use ap_proxy_protocol::IdentityKeyPair;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::identities::credential_hash;
+use crate::identities::{credential_hash, valid_env_name};
 use crate::safe_file::{self, ReadFile};
-use crate::secret_protocol::{self, SecretQuery};
+use crate::secret_protocol::{self, ListQuery, Listing, Mapping, Release, SecretQuery};
 use crate::util::{clean_text, random_hex, scrub_hex_runs};
 
 const SESSION_FILE: &str = "BOOPIE_SESSION_FILE";
@@ -32,6 +34,143 @@ pub struct ChildEnv {
     pub proxy: Option<String>,
     pub session: Option<Zeroizing<String>>,
     pub secrets: Vec<(String, Zeroizing<String>)>,
+    /// False for `--no-inherit-env`: the command gets `PATH` and the
+    /// variables above, and nothing else from this process.
+    pub inherit_env: bool,
+}
+
+/// What `boopie run` or `boopie exec` was asked to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunArgs {
+    pub release: Option<Release>,
+    pub inherit_env: bool,
+    /// What runs: the command as given, or `[shell, "-c", string]` with
+    /// `--shell`. The command digest is taken over this.
+    pub argv: Vec<OsString>,
+}
+
+/// Parse the words after `run` or `exec`. `exec` (`allow_secrets` false)
+/// refuses `--secret` and `--bundle`. Errors are usage errors.
+pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs, String> {
+    let mut secrets: Vec<Mapping> = Vec::new();
+    let mut bundle: Option<String> = None;
+    let mut inherit_env = true;
+    let mut shell: Option<OsString> = None;
+    let mut i = 0;
+    let mut saw_dd = false;
+    while i < args.len() {
+        let Some(flag) = args[i].to_str() else {
+            return Err("options must be UTF-8".into());
+        };
+        i += 1;
+        match flag {
+            "--" => {
+                saw_dd = true;
+                break;
+            }
+            "--secret" | "--bundle" if !allow_secrets => {
+                return Err(
+                    "exec never fetches a secret; use boopie run --secret or --bundle".into(),
+                );
+            }
+            "--secret" => {
+                let spec = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--secret needs NAME or VAR=NAME")?;
+                i += 1;
+                let mapping = parse_mapping(spec)?;
+                if secrets.iter().any(|m| m.env == mapping.env) {
+                    return Err(format!("--secret sets {} twice", mapping.env));
+                }
+                if secrets.len() >= secret_protocol::MAX_NAMES {
+                    return Err(format!(
+                        "at most {} --secret options",
+                        secret_protocol::MAX_NAMES
+                    ));
+                }
+                secrets.push(mapping);
+            }
+            "--bundle" => {
+                let name = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--bundle needs a bundle name")?;
+                i += 1;
+                if bundle.is_some() {
+                    return Err("give --bundle once".into());
+                }
+                if !crate::secrets::valid_name(name) {
+                    return Err(
+                        "a bundle name is 1-64 of A-Z a-z 0-9 . _ - and starts with a letter or digit"
+                            .into(),
+                    );
+                }
+                bundle = Some(name.to_owned());
+            }
+            "--no-inherit-env" => {
+                if !inherit_env {
+                    return Err("give --no-inherit-env once".into());
+                }
+                inherit_env = false;
+            }
+            "--shell" => {
+                let sh = args
+                    .get(i)
+                    .ok_or("--shell needs a shell, such as /bin/sh")?;
+                i += 1;
+                if shell.is_some() {
+                    return Err("give --shell once".into());
+                }
+                if sh.is_empty() || sh.as_encoded_bytes().starts_with(b"-") {
+                    return Err("--shell needs a shell, such as /bin/sh".into());
+                }
+                shell = Some(sh.clone());
+            }
+            other => return Err(format!("unknown option {}", clean_text(other, 64))),
+        }
+    }
+    if !saw_dd || i >= args.len() {
+        return Err("put the command after --".into());
+    }
+    if bundle.is_some() && !secrets.is_empty() {
+        return Err("use --bundle or --secret, not both".into());
+    }
+    let rest = &args[i..];
+    let argv = match shell {
+        None => rest.to_vec(),
+        Some(sh) => {
+            let [line] = rest else {
+                return Err("with --shell, give the command as one string after --".into());
+            };
+            vec![sh, OsString::from("-c"), line.clone()]
+        }
+    };
+    let release = match bundle {
+        Some(name) => Some(Release::Bundle(name)),
+        None if secrets.is_empty() => None,
+        None => Some(Release::Secrets(secrets)),
+    };
+    Ok(RunArgs {
+        release,
+        inherit_env,
+        argv,
+    })
+}
+
+/// `NAME`, or `VAR=NAME` to set secret `NAME` as variable `VAR`.
+fn parse_mapping(spec: &str) -> Result<Mapping, String> {
+    let mapping = match spec.split_once('=') {
+        Some((env, secret)) => Mapping {
+            env: env.to_owned(),
+            secret: secret.to_owned(),
+        },
+        None => Mapping::same(spec),
+    };
+    if !valid_env_name(&mapping.env) || !valid_env_name(&mapping.secret) {
+        return Err("--secret needs NAME or VAR=NAME, each an environment variable name".into());
+    }
+    Ok(mapping)
 }
 
 pub struct Pairing {
@@ -115,14 +254,80 @@ pub fn check_relay_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Ask central boopie for `names`. The returned values are only in memory.
+/// Why a request to central boopie did not return what was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayError {
+    /// Central boopie said no: an unknown identity, no grant, `never`, a
+    /// deny-listed identity, or an approver who denied it or did not answer.
+    Denied,
+    /// Anything else: the relay, the pairing, or a reply that is not right.
+    Failed(String),
+}
+
+impl RelayError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Denied => "central boopie refused the request".into(),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
+impl From<String> for RelayError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Ask central boopie for `release`. The returned values, keyed by the
+/// variable each is set as, are only in memory.
 pub async fn fetch_secrets(
     proxy: Box<dyn ProxyClient>,
     pairing: &Pairing,
-    names: &[String],
+    release: &Release,
     cmd: &str,
     line: &str,
-) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+) -> Result<Vec<(String, Zeroizing<String>)>, RelayError> {
+    let query = SecretQuery {
+        release: release.clone(),
+        cmd: cmd.to_owned(),
+        nonce: random_hex(16),
+        id_hash: pairing.hash.clone(),
+        line: line.to_owned(),
+    };
+    let encoded = secret_protocol::encode(&query)
+        .map_err(|_| "cannot build the secret request".to_string())?;
+    let data = ask(proxy, pairing, encoded, Duration::from_secs(110)).await?;
+    let expected: Option<Vec<String>> = match release {
+        Release::Secrets(list) => Some(list.iter().map(|m| m.env.clone()).collect()),
+        Release::Bundle(_) => None,
+    };
+    secret_protocol::values_from_credential(&data, expected.as_deref())
+        .map_err(|_| RelayError::Failed("the reply was not the requested secrets".into()))
+}
+
+/// Ask central boopie which secrets and bundles this identity may request.
+/// No value is asked for or returned.
+pub async fn list_secrets(
+    proxy: Box<dyn ProxyClient>,
+    pairing: &Pairing,
+) -> Result<Listing, RelayError> {
+    let encoded = secret_protocol::encode_list(&ListQuery {
+        id_hash: pairing.hash.clone(),
+    })
+    .map_err(|_| "cannot build the listing request".to_string())?;
+    let data = ask(proxy, pairing, encoded, Duration::from_secs(30)).await?;
+    secret_protocol::listing_from_credential(&data)
+        .map_err(|_| RelayError::Failed("the reply was not a listing".into()))
+}
+
+/// Pair with central boopie over the relay and send one query.
+async fn ask(
+    proxy: Box<dyn ProxyClient>,
+    pairing: &Pairing,
+    encoded: String,
+    timeout: Duration,
+) -> Result<ap_client::CredentialData, RelayError> {
     let psk = Psk::from_hex(&pairing.psk_hex)
         .map_err(|_| "identity credential is not a pairing secret".to_string())?;
     // One credential, one client fingerprint, so the broker keeps one pairing row.
@@ -155,25 +360,19 @@ pub async fn fetch_secrets(
         .pair_with_psk(psk, pairing.fingerprint)
         .await
         .map_err(|e| relay_err(&e))?;
-    let query = SecretQuery {
-        names: names.to_vec(),
-        cmd: cmd.to_owned(),
-        nonce: random_hex(16),
-        id_hash: pairing.hash.clone(),
-        line: line.to_owned(),
-    };
-    let encoded = secret_protocol::encode(&query)
-        .map_err(|_| "cannot build the secret request".to_string())?;
-    let data = client
-        .request_credential(
-            &CredentialQuery::Id(encoded),
-            Some(Duration::from_secs(110)),
-        )
+    client
+        .request_credential(&CredentialQuery::Id(encoded), Some(timeout))
         .await
-        .map_err(|e| relay_err(&e))?;
-    secret_protocol::values_from_credential(&data, names)
-        .map_err(|_| "the reply was not the requested secrets".to_string())
+        .map_err(|e| match e {
+            ap_client::ClientError::CredentialRequestFailed(ref why) if why == DENIED => {
+                RelayError::Denied
+            }
+            other => RelayError::Failed(relay_err(&other)),
+        })
 }
+
+/// What the Agent Access SDK sends back for a reply that is not approved.
+const DENIED: &str = "Request denied";
 
 /// Client key for this identity credential. The same secret always yields the
 /// same key, so repeated runs are one fingerprint. The seed is not the
@@ -226,6 +425,13 @@ fn relay_err(err: &ap_client::ClientError) -> String {
 }
 
 pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
+    if !env.inherit_env {
+        let path = std::env::var_os("PATH");
+        cmd.env_clear();
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+    }
     for key in [
         "BWS_ACCESS_TOKEN",
         "BOOPIE_BWS_TOKEN_FILE",
@@ -363,6 +569,7 @@ mod tests {
             proxy: Some("http://127.0.0.1:10255".into()),
             session: Some(Zeroizing::new(session.clone())),
             secrets: vec![("FOO".into(), Zeroizing::new(secret.into()))],
+            inherit_env: true,
         };
         let script = "printf %s \"$FOO|$HTTP_PROXY|$http_proxy|$BOOPIE_SESSION|$BWS_ACCESS_TOKEN|$BOOPIE_IDENTITY_FILE\"";
         let cmd_env = env;
@@ -420,6 +627,7 @@ mod tests {
             proxy: None,
             session: None,
             secrets: Vec::new(),
+            inherit_env: true,
         };
         for (script, want) in [
             ("exit 0", 0u8),
@@ -456,6 +664,176 @@ mod tests {
             .identity()
             .fingerprint();
         assert_ne!(a, other);
+    }
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_secret_can_be_set_as_another_variable() {
+        let got = parse_run_args(
+            &os(&[
+                "--secret",
+                "GH_TOKEN=GITHUB_TOKEN",
+                "--secret",
+                "NPM_TOKEN",
+                "--",
+                "tool",
+            ]),
+            true,
+        )
+        .expect("parse");
+        assert_eq!(
+            got.release,
+            Some(Release::Secrets(vec![
+                Mapping {
+                    env: "GH_TOKEN".into(),
+                    secret: "GITHUB_TOKEN".into()
+                },
+                Mapping::same("NPM_TOKEN"),
+            ]))
+        );
+        assert!(got.inherit_env);
+        assert_eq!(got.argv, os(&["tool"]));
+        for bad in [
+            &["--secret", "A=B", "--secret", "A", "--", "tool"][..],
+            &["--secret", "=B", "--", "tool"],
+            &["--secret", "A=", "--", "tool"],
+            &["--secret", "A=B=C", "--", "tool"],
+            &["--secret", "1A", "--", "tool"],
+            &["--secret"],
+            &["--secret", "A", "tool"],
+            &["--secret", "A", "--"],
+            &["--bogus", "--", "tool"],
+        ] {
+            assert!(parse_run_args(&os(bad), true).is_err(), "{bad:?}");
+        }
+        // One secret may be set as two variables.
+        assert!(
+            parse_run_args(
+                &os(&["--secret", "A=X", "--secret", "B=X", "--", "t"]),
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_bundle_is_one_name_and_exec_refuses_secrets() {
+        let got = parse_run_args(&os(&["--bundle", "deploy", "--", "tool"]), true).expect("parse");
+        assert_eq!(got.release, Some(Release::Bundle("deploy".into())));
+        for bad in [
+            &["--bundle", "deploy", "--secret", "A", "--", "tool"][..],
+            &["--bundle", "a", "--bundle", "b", "--", "tool"],
+            &["--bundle", "no spaces", "--", "tool"],
+        ] {
+            assert!(parse_run_args(&os(bad), true).is_err(), "{bad:?}");
+        }
+        assert!(parse_run_args(&os(&["--secret", "A", "--", "tool"]), false).is_err());
+        assert!(parse_run_args(&os(&["--bundle", "deploy", "--", "tool"]), false).is_err());
+        let exec = parse_run_args(&os(&["--no-inherit-env", "--", "tool"]), false).expect("exec");
+        assert_eq!(exec.release, None);
+        assert!(!exec.inherit_env);
+    }
+
+    #[test]
+    fn the_digest_covers_what_the_shell_runs() {
+        let plain = parse_run_args(&os(&["--", "echo hi"]), true).expect("plain");
+        assert_eq!(plain.argv, os(&["echo hi"]));
+        let shelled =
+            parse_run_args(&os(&["--shell", "/bin/sh", "--", "echo hi"]), true).expect("shell");
+        assert_eq!(shelled.argv, os(&["/bin/sh", "-c", "echo hi"]));
+        let digest = command_line_digest(&shelled.argv).expect("digest");
+        assert_eq!(
+            digest,
+            secret_protocol::command_digest(&["/bin/sh", "-c", "echo hi"]).expect("expected")
+        );
+        assert_ne!(
+            digest,
+            command_line_digest(&plain.argv).expect("plain digest")
+        );
+        let bash = parse_run_args(&os(&["--shell", "bash", "--", "echo hi"]), true).expect("bash");
+        assert_ne!(
+            digest,
+            command_line_digest(&bash.argv).expect("bash digest")
+        );
+        for bad in [
+            &["--shell", "/bin/sh", "--", "echo", "hi"][..],
+            &["--shell", "--", "echo hi"],
+            &["--shell", "", "--", "echo hi"],
+            &["--shell", "/bin/sh", "--shell", "/bin/sh", "--", "echo hi"],
+        ] {
+            assert!(parse_run_args(&os(bad), true).is_err(), "{bad:?}");
+        }
+
+        let dir = temp_dir("run-shell");
+        let env = ChildEnv {
+            proxy: None,
+            session: None,
+            secrets: vec![("FOO".into(), Zeroizing::new("from-store".into()))],
+            inherit_env: true,
+        };
+        let shelled = parse_run_args(
+            &os(&[
+                "--shell",
+                "/bin/sh",
+                "--",
+                "printf %s \"$FOO\" | tr a-z A-Z",
+            ]),
+            true,
+        )
+        .expect("pipe");
+        let out = capture_child(&dir, &shelled.argv, &env).expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "FROM-STORE");
+    }
+
+    #[test]
+    fn no_inherit_env_keeps_only_path_and_what_boopie_sets() {
+        let dir = temp_dir("run-clean-env");
+        let session = "ab".repeat(32);
+        let env = ChildEnv {
+            proxy: Some("http://127.0.0.1:10255".into()),
+            session: Some(Zeroizing::new(session.clone())),
+            secrets: vec![("MAPPED".into(), Zeroizing::new("value".into()))],
+            inherit_env: false,
+        };
+        let mut probe = Command::new("env");
+        probe
+            .current_dir(&dir)
+            .env("PARENT_CANARY", "kept-only-when-inherited")
+            .env("BWS_ACCESS_TOKEN", "bws-token-canary");
+        prepare(&mut probe, &env);
+        let out = probe.output().expect("run env");
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        let mut keys: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+            .collect();
+        keys.sort_unstable();
+        let mut want = vec!["BOOPIE_SESSION", "HTTP_PROXY", "MAPPED", "http_proxy"];
+        if std::env::var_os("PATH").is_some() {
+            want.push("PATH");
+        }
+        want.sort_unstable();
+        assert_eq!(keys, want, "{text}");
+        assert!(text.contains(&session));
+        assert!(!text.contains("kept-only-when-inherited"));
+        assert!(!text.contains("bws-token-canary"));
+
+        // Inherited, the same parent variable is there.
+        let inherit = ChildEnv {
+            inherit_env: true,
+            ..env
+        };
+        let mut probe = Command::new("env");
+        probe
+            .current_dir(&dir)
+            .env("PARENT_CANARY", "kept-only-when-inherited");
+        prepare(&mut probe, &inherit);
+        let out = probe.output().expect("run env");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PARENT_CANARY="));
     }
 
     fn tree_contains(dir: &Path, needle: &str) -> bool {

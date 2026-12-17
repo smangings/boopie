@@ -1,5 +1,6 @@
 //! `boopie status`, `boopie services`, and `boopie check`: what an agent can
-//! learn about its own access before it makes a call.
+//! learn about its own access before it makes a call. The output of
+//! `boopie secrets`, which asks central boopie instead, is rendered here too.
 //!
 //! Each command asks the proxy's own routes (`agent_api`) with the session
 //! token and prints names, hosts, permissions, and state. It never prints the
@@ -23,6 +24,7 @@ use crate::agent_api::{
 };
 use crate::permission::Permission;
 use crate::run;
+use crate::secret_protocol::Listing;
 use crate::util::{clean_text, unix_now};
 
 /// Stable exit codes for the agent commands.
@@ -110,6 +112,36 @@ pub struct Parsed {
 /// Parse the words after `status`, `services`, or `check`. `-o` may come
 /// before or after the other arguments.
 pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
+    let (format, words) = split_output(args)?;
+    let command = match (name, words.as_slice()) {
+        ("status", []) => Command::Status,
+        ("services", []) => Command::Services { name: None },
+        ("services", [one]) => Command::Services {
+            name: Some(one.clone()),
+        },
+        ("check", [method, url]) => Command::Check {
+            method: method.to_ascii_uppercase(),
+            url: url.clone(),
+        },
+        ("status", _) => return Err("status takes no arguments".into()),
+        ("services", _) => return Err("services takes at most one service name".into()),
+        ("check", _) => return Err("check needs <METHOD> <URL>".into()),
+        _ => return Err(format!("unknown command {name}")),
+    };
+    Ok(Parsed { command, format })
+}
+
+/// For a command whose only option is `-o`, such as `secrets`.
+pub fn parse_output_only(name: &str, args: &[String]) -> Result<Option<Format>, String> {
+    let (format, words) = split_output(args)?;
+    if !words.is_empty() {
+        return Err(format!("{name} takes no arguments"));
+    }
+    Ok(format)
+}
+
+/// `-o` / `--output` and the other words, in order.
+fn split_output(args: &[String]) -> Result<(Option<Format>, Vec<String>), String> {
     let mut format = None;
     let mut words = Vec::new();
     let mut i = 0;
@@ -139,22 +171,7 @@ pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
         }
         i += 1;
     }
-    let command = match (name, words.as_slice()) {
-        ("status", []) => Command::Status,
-        ("services", []) => Command::Services { name: None },
-        ("services", [one]) => Command::Services {
-            name: Some(one.clone()),
-        },
-        ("check", [method, url]) => Command::Check {
-            method: method.to_ascii_uppercase(),
-            url: url.clone(),
-        },
-        ("status", _) => return Err("status takes no arguments".into()),
-        ("services", _) => return Err("services takes at most one service name".into()),
-        ("check", _) => return Err("check needs <METHOD> <URL>".into()),
-        _ => return Err(format!("unknown command {name}")),
-    };
-    Ok(Parsed { command, format })
+    Ok((format, words))
 }
 
 /// What a command printed, and its exit code. `stdout` and `stderr` have
@@ -823,6 +840,82 @@ fn check_rows(report: &CheckReport) -> Vec<(&'static str, String)> {
         ),
         ("message", report.message.clone()),
     ]
+}
+
+// ---- secrets ---------------------------------------------------------------
+
+/// `boopie secrets` output. Names and permissions only: a listing has no
+/// field that could hold a value.
+pub fn render_listing(listing: &Listing, format: Format) -> String {
+    match format {
+        Format::Json => json_line(listing),
+        Format::Table => listing_table(listing),
+        Format::Tsv => listing_tsv(listing),
+        Format::None => String::new(),
+    }
+}
+
+fn listing_table(listing: &Listing) -> String {
+    let mut rows = vec![vec!["SECRET".to_string(), "PERMISSION".into()]];
+    for secret in &listing.secrets {
+        rows.push(vec![
+            secret.name.clone(),
+            permission_text(secret.permission),
+        ]);
+    }
+    let mut out = grid(&rows);
+    if !listing.bundles.is_empty() {
+        let mut bundles = vec![vec![
+            "BUNDLE".to_string(),
+            "PERMISSION".into(),
+            "VARIABLE".into(),
+            "SECRET".into(),
+        ]];
+        for bundle in &listing.bundles {
+            for member in &bundle.secrets {
+                bundles.push(vec![
+                    bundle.name.clone(),
+                    permission_text(bundle.permission),
+                    member.env.clone(),
+                    member.secret.clone(),
+                ]);
+            }
+        }
+        out.push('\n');
+        out.push_str(&grid(&bundles));
+    }
+    out
+}
+
+/// One line per secret, and one per bundle member. A secret line has `-`
+/// for the bundle columns.
+fn listing_tsv(listing: &Listing) -> String {
+    let mut rows = vec![
+        ["kind", "name", "permission", "variable", "secret"]
+            .map(str::to_string)
+            .to_vec(),
+    ];
+    for secret in &listing.secrets {
+        rows.push(vec![
+            "secret".into(),
+            secret.name.clone(),
+            permission_text(secret.permission),
+            "-".into(),
+            "-".into(),
+        ]);
+    }
+    for bundle in &listing.bundles {
+        for member in &bundle.secrets {
+            rows.push(vec![
+                "bundle".into(),
+                bundle.name.clone(),
+                permission_text(bundle.permission),
+                member.env.clone(),
+                member.secret.clone(),
+            ]);
+        }
+    }
+    tsv(&rows)
 }
 
 // ---- rendering -------------------------------------------------------------

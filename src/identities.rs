@@ -5,6 +5,9 @@
 //! the credentials directory, because the relay handshake needs it on both
 //! sides, the same way `psks.json` does. A request presents the hash and the
 //! broker compares it, in constant time, with every identity.
+//!
+//! An identity may also have bundles: named sets of its granted secrets,
+//! each set as a variable, released together under one approval.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -16,6 +19,9 @@ use zeroize::Zeroizing;
 
 use crate::permission::Permission;
 use crate::safe_file::{self, ReadFile};
+use crate::secret_protocol::{
+    ListedBundle, ListedSecret, Listing, MAX_BUNDLES, MAX_GRANTS, MAX_NAMES, Mapping,
+};
 use crate::secrets::{self, NamedPsk};
 use crate::util::ct_eq;
 
@@ -24,7 +30,6 @@ pub const PSK_FILE: &str = "identity_psks.json";
 
 const MAX_FILE: u64 = 64 * 1024;
 const MAX_IDENTITIES: usize = 200;
-const MAX_GRANTS: usize = 64;
 const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,11 +38,22 @@ pub struct IdentityGrant {
     pub permission: Permission,
 }
 
+/// Secrets released together. Every member is a secret this identity has a
+/// grant for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub name: String,
+    pub secrets: Vec<Mapping>,
+    /// Can only make the bundle stricter than its members.
+    pub permission: Option<Permission>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub name: String,
     pub hash: String,
     pub grants: Vec<IdentityGrant>,
+    pub bundles: Vec<Bundle>,
 }
 
 impl Identity {
@@ -46,6 +62,46 @@ impl Identity {
             .iter()
             .find(|grant| grant.secret == secret)
             .map(|grant| grant.permission)
+    }
+
+    pub fn bundle(&self, name: &str) -> Option<&Bundle> {
+        self.bundles.iter().find(|bundle| bundle.name == name)
+    }
+
+    /// The strictest of the members' grants and the bundle's own
+    /// permission. A member with no grant makes the bundle `never`.
+    pub fn bundle_permission(&self, bundle: &Bundle) -> Permission {
+        bundle.secrets.iter().fold(
+            bundle.permission.unwrap_or(Permission::Always),
+            |acc, member| {
+                acc.stricter(self.permission(&member.secret).unwrap_or(Permission::Never))
+            },
+        )
+    }
+
+    /// What `boopie secrets` shows: names and permissions, never values.
+    /// Grants and bundles that are `never` are left out.
+    pub fn listing(&self) -> Listing {
+        let secrets = self
+            .grants
+            .iter()
+            .filter(|grant| grant.permission != Permission::Never)
+            .map(|grant| ListedSecret {
+                name: grant.secret.clone(),
+                permission: grant.permission,
+            })
+            .collect();
+        let bundles = self
+            .bundles
+            .iter()
+            .map(|bundle| ListedBundle {
+                name: bundle.name.clone(),
+                permission: self.bundle_permission(bundle),
+                secrets: bundle.secrets.clone(),
+            })
+            .filter(|bundle| bundle.permission != Permission::Never)
+            .collect();
+        Listing { secrets, bundles }
     }
 }
 
@@ -102,6 +158,26 @@ struct RawIdentity {
     name: String,
     credential_hash: String,
     grants: Vec<RawGrant>,
+    #[serde(default)]
+    bundles: Vec<RawBundle>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBundle {
+    name: String,
+    secrets: Vec<RawMember>,
+    #[serde(default)]
+    permission: Option<Permission>,
+}
+
+/// `"NAME"` sets the secret as a variable of the same name.
+/// `{"env": "VAR", "secret": "NAME"}` sets it as `VAR`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMember {
+    Same(String),
+    Mapped(Mapping),
 }
 
 #[derive(Deserialize)]
@@ -172,10 +248,69 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
                 permission: grant.permission.unwrap_or(Permission::Approval),
             });
         }
+        let bundles = parse_bundles(raw.bundles, &grants)?;
         out.push(Identity {
             name: raw.name,
             hash: raw.credential_hash,
             grants,
+            bundles,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_bundles(raw: Vec<RawBundle>, grants: &[IdentityGrant]) -> Result<Vec<Bundle>, String> {
+    if raw.len() > MAX_BUNDLES {
+        return Err(format!(
+            "{FILE_VAR}: at most {MAX_BUNDLES} bundles for one identity"
+        ));
+    }
+    let mut out: Vec<Bundle> = Vec::new();
+    for bundle in raw {
+        if !secrets::valid_name(&bundle.name) {
+            return Err(format!(
+                "{FILE_VAR}: bundle names must be 1-64 of A-Z a-z 0-9 . _ - and start with a letter or digit"
+            ));
+        }
+        if out.iter().any(|b| b.name == bundle.name) {
+            return Err(format!("{FILE_VAR}: bundle {:?} given twice", bundle.name));
+        }
+        if bundle.secrets.is_empty() || bundle.secrets.len() > MAX_NAMES {
+            return Err(format!(
+                "{FILE_VAR}: bundle {:?} must have 1 to {MAX_NAMES} secrets",
+                bundle.name
+            ));
+        }
+        let mut members: Vec<Mapping> = Vec::new();
+        for member in bundle.secrets {
+            let member = match member {
+                RawMember::Same(name) => Mapping::same(&name),
+                RawMember::Mapped(mapping) => mapping,
+            };
+            if !valid_env_name(&member.env) || !valid_env_name(&member.secret) {
+                return Err(format!(
+                    "{FILE_VAR}: bundle {:?}: env and secret must be environment variable names",
+                    bundle.name
+                ));
+            }
+            if !grants.iter().any(|g| g.secret == member.secret) {
+                return Err(format!(
+                    "{FILE_VAR}: bundle {:?} names {:?}, which this identity has no grant for",
+                    bundle.name, member.secret
+                ));
+            }
+            if members.iter().any(|m| m.env == member.env) {
+                return Err(format!(
+                    "{FILE_VAR}: bundle {:?} sets {:?} twice",
+                    bundle.name, member.env
+                ));
+            }
+            members.push(member);
+        }
+        out.push(Bundle {
+            name: bundle.name,
+            secrets: members,
+            permission: bundle.permission,
         });
     }
     Ok(out)
@@ -360,5 +495,72 @@ mod tests {
         };
         assert!(err.contains("seal_key: missing"), "{err}");
         assert!(!err.contains(&hex), "{err}");
+    }
+
+    fn parse_one(grants: &str, bundles: &str) -> Result<Identity, String> {
+        let hash = "ab".repeat(32);
+        let text = format!(
+            r#"{{"version":1,"identities":[{{"name":"ci","credential_hash":"{hash}","grants":{grants},"bundles":{bundles}}}]}}"#
+        );
+        parse_identities(text.as_bytes()).map(|mut ids| ids.remove(0))
+    }
+
+    const GRANTS: &str = r#"[{"secret":"NPM_TOKEN","permission":"always"},
+        {"secret":"DEPLOY_KEY","permission":"approval"},
+        {"secret":"OLD_KEY","permission":"never"}]"#;
+
+    #[test]
+    fn a_bundle_is_as_strict_as_its_strictest_member() {
+        let id = parse_one(
+            GRANTS,
+            r#"[{"name":"publish","secrets":["NPM_TOKEN"]},
+                {"name":"deploy","secrets":["NPM_TOKEN",{"env":"KEY","secret":"DEPLOY_KEY"}]},
+                {"name":"legacy","secrets":["NPM_TOKEN","OLD_KEY"]},
+                {"name":"careful","secrets":["NPM_TOKEN"],"permission":"approval"},
+                {"name":"loose","secrets":["DEPLOY_KEY"],"permission":"always"}]"#,
+        )
+        .expect("parse");
+        let perm = |name: &str| id.bundle_permission(id.bundle(name).expect("bundle"));
+        assert_eq!(perm("publish"), Permission::Always);
+        assert_eq!(perm("deploy"), Permission::Approval);
+        assert_eq!(perm("legacy"), Permission::Never);
+        // Its own permission can tighten a bundle, and cannot loosen one.
+        assert_eq!(perm("careful"), Permission::Approval);
+        assert_eq!(perm("loose"), Permission::Approval);
+        let deploy = id.bundle("deploy").expect("deploy");
+        assert_eq!(
+            deploy.secrets,
+            vec![
+                Mapping::same("NPM_TOKEN"),
+                Mapping {
+                    env: "KEY".into(),
+                    secret: "DEPLOY_KEY".into()
+                }
+            ]
+        );
+
+        let listing = id.listing();
+        let names: Vec<_> = listing.secrets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["NPM_TOKEN", "DEPLOY_KEY"]);
+        let bundles: Vec<_> = listing.bundles.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(bundles, ["publish", "deploy", "careful", "loose"]);
+        assert_eq!(listing.bundles[1].permission, Permission::Approval);
+    }
+
+    #[test]
+    fn a_bundle_names_only_granted_secrets_and_each_variable_once() {
+        assert!(parse_one(GRANTS, "[]").expect("none").bundles.is_empty());
+        for bad in [
+            r#"[{"name":"x","secrets":["MISSING"]}]"#,
+            r#"[{"name":"x","secrets":[]}]"#,
+            r#"[{"name":"x","secrets":["NPM_TOKEN",{"env":"NPM_TOKEN","secret":"DEPLOY_KEY"}]}]"#,
+            r#"[{"name":"x","secrets":["NPM_TOKEN"]},{"name":"x","secrets":["NPM_TOKEN"]}]"#,
+            r#"[{"name":"no spaces","secrets":["NPM_TOKEN"]}]"#,
+            r#"[{"name":"x","secrets":[{"env":"1BAD","secret":"NPM_TOKEN"}]}]"#,
+            r#"[{"name":"x","secrets":[{"env":"A","secret":"NPM_TOKEN","value":"v"}]}]"#,
+            r#"[{"name":"x","secrets":["NPM_TOKEN"],"extra":true}]"#,
+        ] {
+            assert!(parse_one(GRANTS, bad).is_err(), "{bad}");
+        }
     }
 }

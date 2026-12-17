@@ -1,9 +1,15 @@
 //! The body of a secret request carried inside an Agent Access credential query.
 //!
 //! The identity credential itself is the PSK: it authenticates the relay
-//! session and is not copied into this payload. The payload carries the
-//! SHA-256 of that credential, the secret names, the command digest, and a
-//! nonce.
+//! session and is not copied into this payload. Two requests share the
+//! channel:
+//!
+//! - A release (`boopie run --secret` or `--bundle`) carries the SHA-256 of
+//!   that credential, the secrets and the variables they are set as (or one
+//!   bundle name), the command digest, and a nonce. The reply is the values,
+//!   keyed by variable.
+//! - A listing (`boopie secrets`) carries only the credential hash. The reply
+//!   is the names and permissions this identity may ask for, and no value.
 
 use std::ffi::OsStr;
 
@@ -14,15 +20,53 @@ use zeroize::Zeroizing;
 
 use crate::bws::acceptable;
 use crate::identities::valid_env_name;
+use crate::permission::Permission;
 
 pub const PREFIX: &str = "boopie-secret:v1:";
+/// A listing request. It names no secret and no command.
+pub const LIST_PREFIX: &str = "boopie-secret-list:v1:";
 pub const MAX_NAMES: usize = 16;
+/// Bundles one identity may have.
+pub const MAX_BUNDLES: usize = 16;
+/// Grants one identity may have. A listing longer than this is refused.
+pub const MAX_GRANTS: usize = 64;
 /// Shown on the approval page. The digest still binds the real command.
 pub const MAX_COMMAND_LINE: usize = 200;
 
+const RELEASE_ID: &str = "boopie-secret";
+const LIST_ID: &str = "boopie-secret-list";
+
+/// One secret and the environment variable it is set as on the command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mapping {
+    pub env: String,
+    pub secret: String,
+}
+
+impl Mapping {
+    /// The variable has the secret's own name.
+    pub fn same(name: &str) -> Self {
+        Self {
+            env: name.to_owned(),
+            secret: name.to_owned(),
+        }
+    }
+}
+
+/// What one release asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// These secrets, set as these variables.
+    Secrets(Vec<Mapping>),
+    /// A bundle named in this identity's grants. Central boopie resolves its
+    /// members, so the client does not name them.
+    Bundle(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretQuery {
-    pub names: Vec<String>,
+    pub release: Release,
     pub cmd: String,
     pub nonce: String,
     pub id_hash: String,
@@ -30,15 +74,67 @@ pub struct SecretQuery {
     pub line: String,
 }
 
+/// Ask for this identity's grants: names and permissions, never values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListQuery {
+    pub id_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Release(SecretQuery),
+    List(ListQuery),
+}
+
+/// `names` stays required, and is empty for a bundle, so a broker that does
+/// not know bundles refuses one. `env` is sent only when a variable differs
+/// from its secret's name.
 #[derive(Serialize, Deserialize)]
 struct Wire {
     v: u32,
     names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<String>,
     cmd: String,
     nonce: String,
     id_hash: String,
     #[serde(default)]
     line: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListWire {
+    v: u32,
+    id_hash: String,
+}
+
+/// What `boopie secrets` prints: the secrets and bundles this identity may
+/// ask for. A `never` grant, and a bundle that is `never`, are left out
+/// because they cannot be requested.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listing {
+    pub secrets: Vec<ListedSecret>,
+    pub bundles: Vec<ListedBundle>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListedSecret {
+    pub name: String,
+    pub permission: Permission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListedBundle {
+    pub name: String,
+    /// The strictest of its members' permissions and its own.
+    pub permission: Permission,
+    pub secrets: Vec<Mapping>,
 }
 
 /// SHA-256 of the command line: the arguments joined by a NUL byte.
@@ -92,14 +188,33 @@ pub fn command_line(args: &[impl AsRef<OsStr>]) -> String {
 }
 
 pub fn is_secret_query(query: &CredentialQuery) -> bool {
-    matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX))
+    matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX) || id.starts_with(LIST_PREFIX))
+}
+
+/// A `boopie secrets` listing, which releases nothing.
+pub fn is_list_query(query: &CredentialQuery) -> bool {
+    matches!(query, CredentialQuery::Id(id) if id.starts_with(LIST_PREFIX))
 }
 
 pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
     validate(query)?;
+    let (names, env, bundle) = match &query.release {
+        Release::Bundle(name) => (Vec::new(), Vec::new(), Some(name.clone())),
+        Release::Secrets(list) => {
+            let names = list.iter().map(|m| m.secret.clone()).collect();
+            let env = if list.iter().all(|m| m.env == m.secret) {
+                Vec::new()
+            } else {
+                list.iter().map(|m| m.env.clone()).collect()
+            };
+            (names, env, None)
+        }
+    };
     let wire = Wire {
         v: 1,
-        names: query.names.clone(),
+        names,
+        env,
+        bundle,
         cmd: query.cmd.clone(),
         nonce: query.nonce.clone(),
         id_hash: query.id_hash.clone(),
@@ -112,20 +227,59 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
     Ok(format!("{PREFIX}{}", hex::encode(bytes)))
 }
 
-pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
-    let Some(hex_body) = raw.strip_prefix(PREFIX) else {
+pub fn encode_list(query: &ListQuery) -> Result<String, &'static str> {
+    if !is_hex(&query.id_hash, 64) {
+        return Err("encode");
+    }
+    let wire = ListWire {
+        v: 1,
+        id_hash: query.id_hash.clone(),
+    };
+    let bytes = serde_json::to_vec(&wire).map_err(|_| "encode")?;
+    Ok(format!("{LIST_PREFIX}{}", hex::encode(bytes)))
+}
+
+fn body(raw: &str, prefix: &str) -> Result<Vec<u8>, &'static str> {
+    let Some(hex_body) = raw.strip_prefix(prefix) else {
         return Err("not a secret request");
     };
     if hex_body.len() > 4096 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("malformed secret request");
     }
-    let bytes = hex::decode(hex_body).map_err(|_| "malformed secret request")?;
+    hex::decode(hex_body).map_err(|_| "malformed secret request")
+}
+
+pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
+    let bytes = body(raw, PREFIX)?;
     let wire: Wire = serde_json::from_slice(&bytes).map_err(|_| "malformed secret request")?;
     if wire.v != 1 {
         return Err("malformed secret request");
     }
+    let release = match wire.bundle {
+        Some(name) => {
+            if !wire.names.is_empty() || !wire.env.is_empty() {
+                return Err("malformed secret request");
+            }
+            Release::Bundle(name)
+        }
+        None if wire.env.is_empty() => {
+            Release::Secrets(wire.names.iter().map(|n| Mapping::same(n)).collect())
+        }
+        None => {
+            if wire.env.len() != wire.names.len() {
+                return Err("malformed secret request");
+            }
+            Release::Secrets(
+                wire.env
+                    .into_iter()
+                    .zip(wire.names)
+                    .map(|(env, secret)| Mapping { env, secret })
+                    .collect(),
+            )
+        }
+    };
     let query = SecretQuery {
-        names: wire.names,
+        release,
         cmd: wire.cmd,
         nonce: wire.nonce,
         id_hash: wire.id_hash,
@@ -135,23 +289,53 @@ pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
     Ok(query)
 }
 
-pub fn decode_query(query: &CredentialQuery) -> Result<SecretQuery, &'static str> {
+fn decode_list(raw: &str) -> Result<ListQuery, &'static str> {
+    let bytes = body(raw, LIST_PREFIX)?;
+    let wire: ListWire = serde_json::from_slice(&bytes).map_err(|_| "malformed secret request")?;
+    if wire.v != 1 || !is_hex(&wire.id_hash, 64) {
+        return Err("malformed secret request");
+    }
+    Ok(ListQuery {
+        id_hash: wire.id_hash,
+    })
+}
+
+pub fn decode_request(query: &CredentialQuery) -> Result<Request, &'static str> {
     match query {
-        CredentialQuery::Id(id) => decode(id),
+        CredentialQuery::Id(id) if id.starts_with(LIST_PREFIX) => {
+            decode_list(id).map(Request::List)
+        }
+        CredentialQuery::Id(id) => decode(id).map(Request::Release),
         _ => Err("not a secret request"),
     }
 }
 
-fn validate(query: &SecretQuery) -> Result<(), &'static str> {
-    if query.names.is_empty() || query.names.len() > MAX_NAMES {
+/// Variables are environment variable names and are distinct. Secret names
+/// are environment variable names too, and one secret may be set as two
+/// variables.
+pub fn check_mapping(list: &[Mapping]) -> Result<(), &'static str> {
+    if list.is_empty() || list.len() > MAX_NAMES {
         return Err("malformed secret request");
     }
-    let mut seen = Vec::new();
-    for name in &query.names {
-        if !valid_env_name(name) || seen.iter().any(|s: &String| s == name) {
+    for (i, mapping) in list.iter().enumerate() {
+        if !valid_env_name(&mapping.env) || !valid_env_name(&mapping.secret) {
             return Err("malformed secret request");
         }
-        seen.push(name.clone());
+        if list[..i].iter().any(|m| m.env == mapping.env) {
+            return Err("malformed secret request");
+        }
+    }
+    Ok(())
+}
+
+fn validate(query: &SecretQuery) -> Result<(), &'static str> {
+    match &query.release {
+        Release::Secrets(list) => check_mapping(list)?,
+        Release::Bundle(name) => {
+            if !crate::secrets::valid_name(name) {
+                return Err("malformed secret request");
+            }
+        }
     }
     if !is_hex(&query.cmd, 64) || !is_hex(&query.nonce, 32) || !is_hex(&query.id_hash, 64) {
         return Err("malformed secret request");
@@ -169,15 +353,15 @@ fn is_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// The only bytes sent back are the requested values, as a JSON object in
-/// `password`. Every other field stays empty so the secret-store token has
-/// nowhere to ride.
+/// The only bytes sent back are the requested values, keyed by the variable
+/// each is set as, as a JSON object in `password`. Every other field stays
+/// empty so the secret-store token has nowhere to ride.
 pub fn credential_from_values(
     values: &[(String, Zeroizing<String>)],
 ) -> Result<CredentialData, &'static str> {
     let mut map = serde_json::Map::new();
     for (name, value) in values {
-        if !valid_env_name(name) || !acceptable(value) {
+        if !valid_env_name(name) || !acceptable(value) || map.contains_key(name) {
             return Err("bad secret value");
         }
         map.insert(
@@ -186,50 +370,73 @@ pub fn credential_from_values(
         );
     }
     let json = serde_json::to_string(&map).map_err(|_| "bad secret value")?;
-    Ok(CredentialData {
+    Ok(only_password(json, RELEASE_ID))
+}
+
+fn only_password(json: String, id: &str) -> CredentialData {
+    CredentialData {
         username: None,
         password: Some(Zeroizing::new(json)),
         totp: None,
         uri: None,
         notes: None,
-        credential_id: Some("boopie-secret".into()),
+        credential_id: Some(id.into()),
         domain: None,
-    })
+    }
 }
 
-/// Accept a reply only when it is exactly the requested names and nothing else.
-pub fn values_from_credential(
-    data: &CredentialData,
-    names: &[String],
-) -> Result<Vec<(String, Zeroizing<String>)>, &'static str> {
+fn only_password_of<'a>(data: &'a CredentialData, id: &str) -> Result<&'a str, &'static str> {
     if data.username.is_some()
         || data.totp.is_some()
         || data.uri.is_some()
         || data.notes.is_some()
         || data.domain.is_some()
-        || data.credential_id.as_deref() != Some("boopie-secret")
+        || data.credential_id.as_deref() != Some(id)
     {
         return Err("unexpected credential fields");
     }
-    let Some(password) = data.password.as_ref() else {
-        return Err("missing secret values");
-    };
+    data.password
+        .as_ref()
+        .map(|p| p.as_str())
+        .ok_or("missing secret values")
+}
+
+/// Accept a reply only when it is exactly the expected variables and
+/// nothing else. For a bundle the client does not know the variables, so
+/// `expected` is `None`: any 1 to [`MAX_NAMES`] valid variable names.
+pub fn values_from_credential(
+    data: &CredentialData,
+    expected: Option<&[String]>,
+) -> Result<Vec<(String, Zeroizing<String>)>, &'static str> {
+    let password = only_password_of(data, RELEASE_ID)?;
     let parsed: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(password).map_err(|_| "bad secret values")?;
-    if parsed.len() != names.len() {
-        return Err("secret names do not match");
-    }
-    if parsed
-        .keys()
-        .any(|key| !names.iter().any(|name| name == key))
-    {
-        return Err("secret names do not match");
-    }
+    let names: Vec<String> = match expected {
+        Some(names) => {
+            if parsed.len() != names.len()
+                || parsed
+                    .keys()
+                    .any(|key| !names.iter().any(|name| name == key))
+            {
+                return Err("secret names do not match");
+            }
+            names.to_vec()
+        }
+        None => {
+            if parsed.is_empty()
+                || parsed.len() > MAX_NAMES
+                || parsed.keys().any(|key| !valid_env_name(key))
+            {
+                return Err("secret names do not match");
+            }
+            parsed.keys().cloned().collect()
+        }
+    };
     let mut out = Vec::new();
     for name in names {
-        match parsed.get(name) {
+        match parsed.get(&name) {
             Some(serde_json::Value::String(value)) if acceptable(value) => {
-                out.push((name.clone(), Zeroizing::new(value.clone())));
+                out.push((name, Zeroizing::new(value.clone())));
             }
             _ => return Err("secret names do not match"),
         }
@@ -237,33 +444,205 @@ pub fn values_from_credential(
     Ok(out)
 }
 
+pub fn credential_from_listing(listing: &Listing) -> Result<CredentialData, &'static str> {
+    check_listing(listing)?;
+    let json = serde_json::to_string(listing).map_err(|_| "bad listing")?;
+    Ok(only_password(json, LIST_ID))
+}
+
+/// A listing reply: names and permissions only. A value field, a `never`
+/// entry, or a name that is not allowed refuses the whole reply.
+pub fn listing_from_credential(data: &CredentialData) -> Result<Listing, &'static str> {
+    let password = only_password_of(data, LIST_ID)?;
+    let listing: Listing = serde_json::from_str(password).map_err(|_| "bad listing")?;
+    check_listing(&listing)?;
+    Ok(listing)
+}
+
+fn check_listing(listing: &Listing) -> Result<(), &'static str> {
+    if listing.secrets.len() > MAX_GRANTS || listing.bundles.len() > MAX_BUNDLES {
+        return Err("bad listing");
+    }
+    for (i, secret) in listing.secrets.iter().enumerate() {
+        if !valid_env_name(&secret.name)
+            || secret.permission == Permission::Never
+            || listing.secrets[..i].iter().any(|s| s.name == secret.name)
+        {
+            return Err("bad listing");
+        }
+    }
+    for (i, bundle) in listing.bundles.iter().enumerate() {
+        if !crate::secrets::valid_name(&bundle.name)
+            || bundle.permission == Permission::Never
+            || listing.bundles[..i].iter().any(|b| b.name == bundle.name)
+            || check_mapping(&bundle.secrets).is_err()
+        {
+            return Err("bad listing");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release(list: Release) -> SecretQuery {
+        SecretQuery {
+            release: list,
+            cmd: "ab".repeat(32),
+            nonce: "cd".repeat(16),
+            id_hash: "ef".repeat(32),
+            line: "tool --once".into(),
+        }
+    }
+
+    fn wire_of(encoded: &str) -> serde_json::Value {
+        let body = encoded.strip_prefix(PREFIX).expect("prefix");
+        serde_json::from_slice(&hex::decode(body).expect("hex")).expect("json")
+    }
 
     #[test]
     fn a_bad_payload_is_refused_and_extra_fields_cannot_carry_a_token() {
         assert!(decode("boopie-secret:v1:zzzz").is_err());
         assert!(decode("boopie-secret:v1:").is_err());
         assert!(!is_secret_query(&CredentialQuery::Id("other".into())));
-        let query = SecretQuery {
-            names: vec!["FOO".into()],
-            cmd: "ab".repeat(32),
-            nonce: "cd".repeat(16),
-            id_hash: "ef".repeat(32),
-            line: "tool --once".into(),
-        };
+        let query = release(Release::Secrets(vec![Mapping::same("FOO")]));
         let encoded = encode(&query).expect("encode");
         assert!(is_secret_query(&CredentialQuery::Id(encoded.clone())));
         assert_eq!(decode(&encoded).expect("decode"), query);
+        // A plain request is the same bytes an older client sends.
+        assert!(wire_of(&encoded).get("env").is_none());
+        assert!(wire_of(&encoded).get("bundle").is_none());
 
         let mut data = credential_from_values(&[("FOO".into(), Zeroizing::new("s3cret".into()))])
             .expect("credential");
-        assert!(values_from_credential(&data, &["FOO".into()]).is_ok());
+        let foo = ["FOO".to_string()];
+        assert!(values_from_credential(&data, Some(&foo)).is_ok());
         data.notes = Some("canary-token".into());
-        assert!(values_from_credential(&data, &["FOO".into()]).is_err());
+        assert!(values_from_credential(&data, Some(&foo)).is_err());
         let text = data.password.expect("password");
         assert!(!text.contains("canary-token"));
+    }
+
+    #[test]
+    fn a_mapping_names_the_variable_and_round_trips() {
+        let mapped = vec![
+            Mapping {
+                env: "GH_TOKEN".into(),
+                secret: "GITHUB_TOKEN".into(),
+            },
+            Mapping {
+                env: "GITHUB_TOKEN".into(),
+                secret: "GITHUB_TOKEN".into(),
+            },
+        ];
+        let query = release(Release::Secrets(mapped));
+        let encoded = encode(&query).expect("encode");
+        let wire = wire_of(&encoded);
+        assert_eq!(
+            wire["names"],
+            serde_json::json!(["GITHUB_TOKEN", "GITHUB_TOKEN"])
+        );
+        assert_eq!(wire["env"], serde_json::json!(["GH_TOKEN", "GITHUB_TOKEN"]));
+        assert_eq!(decode(&encoded).expect("decode"), query);
+
+        // Two secrets cannot be set as one variable.
+        let clash = release(Release::Secrets(vec![
+            Mapping {
+                env: "TOKEN".into(),
+                secret: "A".into(),
+            },
+            Mapping {
+                env: "TOKEN".into(),
+                secret: "B".into(),
+            },
+        ]));
+        assert!(encode(&clash).is_err());
+        let bad_env = release(Release::Secrets(vec![Mapping {
+            env: "1X".into(),
+            secret: "A".into(),
+        }]));
+        assert!(encode(&bad_env).is_err());
+    }
+
+    #[test]
+    fn a_bundle_request_names_no_secret_and_an_older_broker_refuses_it() {
+        let query = release(Release::Bundle("deploy".into()));
+        let encoded = encode(&query).expect("encode");
+        let wire = wire_of(&encoded);
+        assert_eq!(wire["names"], serde_json::json!([]));
+        assert_eq!(wire["bundle"], "deploy");
+        assert_eq!(decode(&encoded).expect("decode"), query);
+        assert!(encode(&release(Release::Bundle("no spaces".into()))).is_err());
+
+        // A bundle that also names secrets is not a request this side makes.
+        let mut forged = wire;
+        forged["names"] = serde_json::json!(["FOO"]);
+        let raw = format!(
+            "{PREFIX}{}",
+            hex::encode(serde_json::to_vec(&forged).expect("json"))
+        );
+        assert!(decode(&raw).is_err());
+
+        // A bundle reply has variables the client did not name.
+        let data = credential_from_values(&[
+            ("A".into(), Zeroizing::new("one".into())),
+            ("B".into(), Zeroizing::new("two".into())),
+        ])
+        .expect("credential");
+        let got = values_from_credential(&data, None).expect("bundle values");
+        assert_eq!(got.len(), 2);
+        assert!(values_from_credential(&data, Some(&["A".to_string()])).is_err());
+    }
+
+    #[test]
+    fn a_listing_carries_names_and_permissions_and_no_value() {
+        let list = ListQuery {
+            id_hash: "ef".repeat(32),
+        };
+        let encoded = encode_list(&list).expect("encode");
+        let query = CredentialQuery::Id(encoded);
+        assert!(is_secret_query(&query));
+        assert_eq!(decode_request(&query).expect("decode"), Request::List(list));
+
+        let listing = Listing {
+            secrets: vec![ListedSecret {
+                name: "NPM_TOKEN".into(),
+                permission: Permission::Always,
+            }],
+            bundles: vec![ListedBundle {
+                name: "deploy".into(),
+                permission: Permission::Approval,
+                secrets: vec![Mapping {
+                    env: "NPM_CONFIG_TOKEN".into(),
+                    secret: "NPM_TOKEN".into(),
+                }],
+            }],
+        };
+        let data = credential_from_listing(&listing).expect("credential");
+        assert_eq!(listing_from_credential(&data).expect("listing"), listing);
+        // A listing is not a release, and a release is not a listing.
+        assert!(values_from_credential(&data, None).is_err());
+        let values = credential_from_values(&[("NPM_TOKEN".into(), Zeroizing::new("v".into()))])
+            .expect("values");
+        assert!(listing_from_credential(&values).is_err());
+
+        // A field that could carry a value is refused.
+        let extra = only_password(
+            r#"{"secrets":[{"name":"A","permission":"always","value":"leak"}],"bundles":[]}"#
+                .into(),
+            LIST_ID,
+        );
+        assert!(listing_from_credential(&extra).is_err());
+        let never = Listing {
+            secrets: vec![ListedSecret {
+                name: "A".into(),
+                permission: Permission::Never,
+            }],
+            bundles: Vec::new(),
+        };
+        assert!(credential_from_listing(&never).is_err());
     }
 
     #[test]

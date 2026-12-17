@@ -677,7 +677,8 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
     let view = crate::secret_grant::GrantView {
         id: "0123456789abcdef0123456789abcdef".into(),
         identity: "identity-a".into(),
-        names: vec!["FOO".into()],
+        bundle: None,
+        secrets: vec![crate::secret_protocol::Mapping::same("FOO")],
         command_sha256: digest.clone(),
         command_line: "tool --flag <in>".into(),
         status: "pending".into(),
@@ -688,6 +689,35 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
     assert!(html.contains("tool --flag &lt;in&gt;"));
     assert!(html.contains(&digest));
     assert!(!html.contains("ababcdabcdabcdab…"));
+    assert!(!html.contains("<th>Bundle</th>"));
+}
+
+#[test]
+fn the_grant_page_shows_the_bundle_and_each_variable() {
+    use crate::secret_protocol::Mapping;
+    let f = fixture();
+    let view = crate::secret_grant::GrantView {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        identity: "identity-a".into(),
+        bundle: Some("deploy".into()),
+        secrets: vec![
+            Mapping::same("NPM_TOKEN"),
+            Mapping {
+                env: "KEY".into(),
+                secret: "DEPLOY_KEY".into(),
+            },
+        ],
+        command_sha256: "ab".repeat(32),
+        command_line: "deploy.sh".into(),
+        status: "pending".into(),
+        secs_left: 90,
+        by: String::new(),
+    };
+    let html = super::render_grant(&f.broker, &view, EMAIL);
+    assert!(html.contains("<th>Bundle</th><td><strong>deploy</strong></td>"));
+    assert!(html.contains("<code>NPM_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
+    assert!(html.contains("<code>KEY</code> from secret <code>DEPLOY_KEY</code>"));
+    assert_eq!(view.summary(), "bundle deploy: NPM_TOKEN, KEY=DEPLOY_KEY");
 }
 
 #[tokio::test]
