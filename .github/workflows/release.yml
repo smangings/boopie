@@ -4,9 +4,9 @@ name: Release
 #
 # - A pushed tag vX.Y.Z publishes the archives, a SHA256SUMS file, and a
 #   signed build provenance attestation as a GitHub release.
-# - A manual run, or a pull request that changes this file or the Cargo
-#   manifests, builds the same archives as run artifacts and publishes nothing.
+# - Manual runs and pull requests build unreleased archives and never publish.
 #
+# No caches: a tag build could restore a cache written by another branch.
 # docs/releasing.md is the maintainer runbook.
 
 permissions:
@@ -16,11 +16,8 @@ on:
   push:
     tags:
       - "v*"
+  # Always run verify so it can be required on main without pending checks.
   pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - Cargo.toml
-      - Cargo.lock
   workflow_dispatch:
 
 concurrency:
@@ -44,6 +41,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
+      label: ${{ steps.version.outputs.label }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,9 +51,9 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
 
       - name: Install native TLS build dependencies
         run: |
@@ -65,7 +63,7 @@ jobs:
       - name: Read and check the version
         id: version
         env:
-          REF_TYPE: ${{ github.ref_type }}
+          PUBLISH: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -75,7 +73,8 @@ jobs:
             echo "::error::Cargo.toml version '$version' is not semver."
             exit 1
           fi
-          if [[ "$REF_TYPE" == tag ]]; then
+          label="${GITHUB_SHA:0:12}-unreleased"
+          if [[ "$PUBLISH" == true ]]; then
             if [[ "$REF_NAME" != "v$version" ]]; then
               echo "::error::Tag $REF_NAME does not match Cargo.toml version $version. Bump the version, or tag v$version."
               exit 1
@@ -85,9 +84,16 @@ jobs:
               echo "::error::Tag $REF_NAME points at a commit that is not on main. Release only from main."
               exit 1
             fi
+            label="v$version"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "Version $version"
+
+      - name: Check dependencies
+        run: |
+          cargo install --locked cargo-deny@0.22.3
+          cargo deny --locked --workspace check advisories bans sources
 
       - name: cargo test
         run: cargo test --locked --all-targets
@@ -115,7 +121,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.verify.outputs.version }}
-      ARCHIVE: boopie-v${{ needs.verify.outputs.version }}-${{ matrix.target }}
+      ARCHIVE: boopie-${{ needs.verify.outputs.label }}-${{ matrix.target }}
       CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - name: Checkout
@@ -124,10 +130,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
 
       - name: Install native TLS build dependencies
         if: runner.os == 'Linux'
@@ -156,7 +161,8 @@ jobs:
           mkdir "$ARCHIVE"
           cp "target/$TARGET/release/aac-broker" "target/$TARGET/release/boopie" \
             scripts/aac-broker-run README.md LICENSE "$ARCHIVE/"
-          tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
+          # Do not include macOS extended-attribute sidecar files.
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
           tar -tzvf "$ARCHIVE.tar.gz"
 
       - name: Upload
@@ -169,6 +175,7 @@ jobs:
 
   publish:
     name: publish release
+    environment: release
     needs: [verify, build]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-22.04
@@ -178,14 +185,56 @@ jobs:
       id-token: write # sign the provenance attestation
       attestations: write # store the attestation
     steps:
-      - name: Download archives
+      - &download
+        name: Download archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: boopie-v*
+          pattern: boopie-${{ needs.verify.outputs.label }}-*
           path: dist
           merge-multiple: true
 
-      - name: Write SHA256SUMS
+      # Never run a downloaded binary or let an archive choose where to write.
+      - &validate
+        name: Validate archives and stage binaries for attestation
+        env:
+          LABEL: ${{ needs.verify.outputs.label }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import shutil
+          import tarfile
+          from pathlib import Path
+
+          targets = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
+                     'x86_64-apple-darwin', 'aarch64-apple-darwin')
+          archives = {f'boopie-{os.environ["LABEL"]}-{t}' for t in targets}
+          dist = Path('dist')
+          if set(dist.iterdir()) != {dist / f'{name}.tar.gz' for name in archives}:
+              raise SystemExit('Expected exactly one release archive per target')
+
+          for name in archives:
+              out = Path('binaries') / name
+              out.mkdir(parents=True)
+              binaries = {'aac-broker', 'boopie'}
+              expected = binaries | {'aac-broker-run', 'README.md', 'LICENSE'}
+              with tarfile.open(dist / f'{name}.tar.gz', 'r|gz') as archive:
+                  for entry in archive:
+                      if entry.isdir() and entry.name == name:
+                          continue
+                      filename = Path(entry.name).name
+                      if (filename not in expected or entry.name != f'{name}/{filename}'
+                              or not entry.isfile() or entry.size <= 0):
+                          raise SystemExit(f'Invalid or duplicate member in {name}')
+                      expected.remove(filename)
+                      if filename in binaries:
+                          with (out / filename).open('xb') as dest:
+                              shutil.copyfileobj(archive.extractfile(entry), dest)
+              if expected:
+                  raise SystemExit(f'Missing files in {name}: {expected}')
+          PY
+
+      - &checksums
+        name: Write SHA256SUMS
         working-directory: dist
         run: |
           set -euo pipefail
@@ -195,7 +244,11 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            binaries/*/aac-broker
+            binaries/*/boopie
 
       - name: Create the release
         env:
@@ -210,3 +263,15 @@ jobs:
           fi
           gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+
+  # Exercise the same archive checks on dry runs, without signing permissions.
+  dry-run:
+    name: check unreleased archives
+    needs: [verify, build]
+    if: github.event_name != 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - *download
+      - *validate
+      - *checksums

@@ -16,8 +16,30 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep in sync with release.yml and Dockerfile.
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
+  dependencies:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Check dependencies
+        run: |
+          cargo install --locked cargo-deny@0.22.3
+          cargo deny --locked --workspace check advisories bans sources
+
   test:
     name: cargo test
     runs-on: ubuntu-latest
@@ -29,10 +51,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        # 1.100.1 is the toolchain the container image builds with.
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: 1.100.1
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
 
       - name: Install native TLS build dependencies
         run: |
@@ -53,10 +74,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: 1.100.1
-          components: clippy
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
 
       - name: Install native TLS build dependencies
         run: |
@@ -77,9 +97,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: 1.100.1
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
 
       - name: Install native TLS build dependencies
         run: |
