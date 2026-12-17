@@ -81,7 +81,8 @@ impl Console {
     fn session_for(&self, token: &str, route: &str) -> Result<Session, Stop> {
         let found = lock(&self.inner).sessions.find_token(token).cloned();
         found.ok_or_else(|| {
-            self.audit_deny(
+            self.audit_throttled(
+                "proxy_deny",
                 "anon\tsession refused",
                 json!({"route": route, "message": "session refused"}),
             );

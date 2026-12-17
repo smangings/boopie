@@ -1296,6 +1296,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
 
     struct Running {
         console: Arc<Console>,
+        push: Arc<Recorder>,
         proxy: std::net::SocketAddr,
         hits: Arc<AtomicUsize>,
         token: String,
@@ -1432,6 +1433,8 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
         opts.approval_wait = wait;
+        let push = Arc::new(Recorder::default());
+        opts.notifier = Some(push.clone());
         let console = Console::open(config, &state, &creds, opts).expect("console");
         let id = console
             .create_session("agent", "a@example.com", "lab", &["up".into()], 2)
@@ -1447,6 +1450,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         });
         Running {
             console,
+            push,
             proxy,
             hits,
             token,
@@ -2442,6 +2446,14 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
     }
 
+    fn audited_refusals(audit: &str) -> Vec<serde_json::Value> {
+        audit
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("audit line"))
+            .filter(|line| line["event"] == "proxy_deny" || line["event"] == "proxy_rate_limited")
+            .collect()
+    }
+
     #[tokio::test]
     async fn global_and_vault_rules_refuse_before_the_service_rules() {
         let run = running_with_rules(
@@ -2460,14 +2472,32 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             )
         };
 
-        let blocked = call(&run, "GET", "/v1/export", "").await;
-        assert!(blocked.starts_with("HTTP/1.1 403 "), "{blocked}");
-        assert!(
-            blocked.contains("blocked by global rule no-exports"),
-            "{blocked}"
-        );
-        assert_eq!(decision(&blocked).as_deref(), Some("denied"));
-        shown.push(blocked);
+        let report = route(
+            &run,
+            "POST",
+            "/.boopie/v1/check",
+            Some(&run.token),
+            &check("GET", "/v1/export"),
+        )
+        .await;
+        let block: crate::agent_api::CheckReport =
+            serde_json::from_str(body(&report)).expect("check report");
+        assert_eq!(block.outcome, crate::agent_api::Outcome::Deny);
+        assert_eq!(block.rule_scope.as_deref(), Some("global"));
+        assert_eq!(block.rule.as_deref(), Some("no-exports"));
+        shown.push(report);
+        for blocked in [
+            call(&run, "GET", "/v1/export", "").await,
+            reverse(&run, "GET", "/v1/export", "").await,
+        ] {
+            assert!(blocked.starts_with("HTTP/1.1 403 "), "{blocked}");
+            assert!(
+                blocked.contains("blocked by global rule no-exports"),
+                "{blocked}"
+            );
+            assert_eq!(decision(&blocked).as_deref(), Some("denied"));
+            shown.push(blocked);
+        }
 
         // The vault's no-admin is named, not the service rule of that name.
         let admin = call(&run, "GET", "/admin/root", "").await;
@@ -2491,31 +2521,45 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(report.rule_scope.as_deref(), Some("vault"));
         assert_eq!(report.message, "vault rule hold-puts needs approval");
 
-        // The vault approval rule holds a real call until nobody answers.
-        let held = call(&run, "PUT", "/v1/items", "Content-Length: 0\r\n").await;
-        assert!(held.starts_with("HTTP/1.1 403 "), "{held}");
-        assert_eq!(decision(&held).as_deref(), Some("approval_timeout"));
-        let pushed = run
-            .console
-            .approvals()
-            .into_iter()
-            .find(|approval| approval.method == "PUT")
-            .expect("the PUT was held");
-        assert_eq!(pushed.path, "/v1/items");
-        shown.push(held);
+        // Both routes hold the PUT and neither forwards on timeout.
+        for held in [
+            call(&run, "PUT", "/v1/items", "Content-Length: 0\r\n").await,
+            reverse(&run, "PUT", "/v1/items", "Content-Length: 0\r\n").await,
+        ] {
+            assert!(held.starts_with("HTTP/1.1 403 "), "{held}");
+            assert_eq!(decision(&held).as_deref(), Some("approval_timeout"));
+            shown.push(held);
+        }
+        let pushes = run.push.take();
+        assert_eq!(pushes.len(), 2);
+        for push in pushes {
+            assert!(push.body.contains("/v1/items"));
+            shown.extend([push.title, push.body, push.click.expect("approval link")]);
+        }
+        for approval in run.console.approvals() {
+            assert_eq!(approval.path, "/v1/items");
+            shown.push(admin_page(&run.console, &format!("/approvals/{}", approval.id)).await);
+        }
 
-        for path in ["/v1/a", "/v1/b"] {
-            let ok = call(&run, "GET", path, "").await;
+        // The two routes spend the same global budget.
+        for ok in [
+            call(&run, "GET", "/v1/a", "").await,
+            reverse(&run, "GET", "/v1/b", "").await,
+        ] {
             assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
         }
-        let limited = call(&run, "GET", "/v1/c", "").await;
-        assert!(limited.starts_with("HTTP/1.1 429 "), "{limited}");
-        assert!(
-            limited.contains("rate limit reached for global rule daily (2 per day)"),
-            "{limited}"
-        );
-        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
-        shown.push(limited);
+        for limited in [
+            reverse(&run, "GET", "/v1/c", "").await,
+            call(&run, "GET", "/v1/d", "").await,
+        ] {
+            assert!(limited.starts_with("HTTP/1.1 429 "), "{limited}");
+            assert!(
+                limited.contains("rate limit reached for global rule daily (2 per day)"),
+                "{limited}"
+            );
+            assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+            shown.push(limited);
+        }
         let report = route(
             &run,
             "POST",
@@ -2524,7 +2568,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             &check("GET", "/v1/c"),
         )
         .await;
-        assert!(report.contains(r#""rule_scope":"global""#), "{report}");
+        let rate: crate::agent_api::CheckReport =
+            serde_json::from_str(body(&report)).expect("check report");
+        assert_eq!(rate.outcome, crate::agent_api::Outcome::RateLimited);
+        assert_eq!(rate.rule_scope.as_deref(), Some("global"));
+        assert_eq!(rate.rule.as_deref(), Some("daily"));
         shown.push(report);
         assert_eq!(run.hits.load(Ordering::SeqCst), 2);
 
@@ -2534,22 +2582,83 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(index.contains("daily (2 per day)"), "{index}");
         assert!(index.contains("hold-puts (needs approval)"), "{index}");
         shown.push(index);
-        shown.push(
-            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log"),
-        );
-        assert!(
-            shown
-                .last()
-                .is_some_and(|audit| audit.contains("blocked by global rule no-exports")),
-            "the refusal is in the audit log"
-        );
-        for text in &shown {
-            assert!(
-                !text.contains("file-token"),
-                "the credential was shown: {text}"
-            );
-            assert!(!text.contains(&run.token), "the token was shown: {text}");
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        assert!(audit.contains("blocked by global rule no-exports"));
+        let refusals = audited_refusals(&audit);
+        assert_eq!(refusals.len(), 3, "one refusal per session and rule");
+        for (line, (event, scope, rule)) in refusals.iter().zip([
+            ("proxy_deny", "global", "no-exports"),
+            ("proxy_deny", "vault", "no-admin"),
+            ("proxy_rate_limited", "global", "daily"),
+        ]) {
+            assert_eq!(line["session"], run.id);
+            assert_eq!(line["event"], event);
+            assert_eq!(line["rule_scope"], scope);
+            assert_eq!(line["rule"], rule);
         }
+        shown.push(audit);
+        for text in &shown {
+            assert!(!text.contains("file-token"), "the credential was shown");
+            assert!(!text.contains(&run.token), "the token was shown");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_cannot_bypass_a_newly_spent_limit() {
+        let mut run = running_with_rules(
+            Duration::from_secs(3),
+            r#"[{"name":"slow","path":"/v1/*","action":"rate_limit","max_requests":1,"window_secs":86400}]"#,
+            r#"[{"name":"hold-puts","methods":["PUT"],"path":"*","action":"approval"}]"#,
+        ).await;
+        let (held, ()) = tokio::join!(
+            reverse(&run, "PUT", "/v1/items", "Content-Length: 0\r\n"),
+            async {
+                let approval = waiting_approval(&run.console).await;
+                let ok = call(&run, "GET", "/v1/a", "").await;
+                assert!(ok.starts_with("HTTP/1.1 200 "));
+                run.console
+                    .decide_approval(&approval.id, "operator", true)
+                    .expect("approve");
+            }
+        );
+        assert_eq!(decision(&held).as_deref(), Some("rate_limited"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+
+        // The service's identically named rule gets a separate audit entry.
+        let ok = call(&run, "GET", "/slow/a", "").await;
+        assert!(ok.starts_with("HTTP/1.1 200 "));
+        let limited = call(&run, "GET", "/slow/b", "").await;
+        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+
+        // Sessions share the budget, not the audit throttle.
+        let second = run
+            .console
+            .create_session("other", "operator", "lab", &["up".into()], 2)
+            .expect("session");
+        let first_token = run.token;
+        run.token = run.console.take_reveal(&second, "operator").expect("token");
+        let other = reverse(&run, "GET", "/slow/c?private=not-for-audit", "").await;
+        assert_eq!(decision(&other).as_deref(), Some("rate_limited"));
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        for text in [&held, &limited, &other, &audit] {
+            for secret in ["file-token", &first_token, &run.token, "not-for-audit"] {
+                assert!(!text.contains(secret), "a refusal included sensitive data");
+            }
+        }
+        let limits = audited_refusals(&audit);
+        assert_eq!(limits.len(), 3);
+        assert!(
+            limits
+                .iter()
+                .all(|line| line["event"] == "proxy_rate_limited")
+        );
+        assert_eq!(limits[2]["session"], second);
+        assert_eq!(limits[0]["rule_scope"], "global");
+        assert_eq!(limits[0]["method"], "PUT");
+        assert_eq!(limits[1]["rule_scope"], "service");
+        assert!(limits.iter().all(|line| line["rule"] == "slow"));
     }
 
     #[tokio::test]

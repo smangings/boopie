@@ -63,7 +63,7 @@ struct Hit {
     count: u64,
 }
 
-pub(crate) struct MatchedRate<'a> {
+struct MatchedRate<'a> {
     name: &'a str,
     scope: RuleScope,
     /// Which counter: the rule's scope and where it is written.
@@ -73,7 +73,7 @@ pub(crate) struct MatchedRate<'a> {
 }
 
 impl Rates {
-    pub(crate) fn over_limit(&self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
+    fn over_limit(&self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
         for rule in rules {
             if let Some(hit) = self.hits.get(&rule.key) {
                 let window = now / rule.window_secs.max(1);
@@ -87,7 +87,7 @@ impl Rates {
 
     /// Count this forward against every matching rate rule. `Some` means the
     /// request that crossed the limit is itself refused.
-    pub(crate) fn commit(&mut self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
+    fn commit(&mut self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
         let mut blocked = None;
         for rule in rules {
             let window = now / rule.window_secs.max(1);
@@ -149,6 +149,7 @@ pub fn window_name(secs: u64) -> &'static str {
 }
 
 /// One proxy call, as the policy engine sees it.
+#[derive(Clone, Copy)]
 pub(crate) struct Query<'a> {
     pub method: &'a str,
     pub host: &'a str,
@@ -159,13 +160,23 @@ pub(crate) struct Query<'a> {
     pub approved: bool,
 }
 
-pub(crate) fn evaluate(
+/// The proxy calls this under the session lock, both on arrival and after
+/// approval. A hold never spends a rate budget. `check` calls `decide` alone.
+pub(crate) fn decide_and_count(
     config: &TrustConfig,
     session: &Session,
     query: Query<'_>,
-    rates: &Rates,
-) -> Verdict {
-    decide(config, session, query, rates).0
+    rates: &mut Rates,
+) -> (Verdict, Why) {
+    let mut rules = Vec::new();
+    let (verdict, why) = decide_inner(config, session, query, rates, &mut rules);
+    if matches!(verdict, Verdict::Forward(_))
+        && let Some(limit) = rates.commit(&rules, query.now)
+    {
+        let why = why.at(4, "rate_limit").rule(limit.scope, &limit.rule);
+        return (Verdict::RateLimited(limit), why);
+    }
+    (verdict, why)
 }
 
 /// Which step of the order above decided a call, and what it matched.
@@ -201,14 +212,25 @@ impl Why {
     }
 }
 
-/// [`evaluate`], plus the step that decided. `boopie check` reads the
-/// second half; the proxy uses only the verdict. One body, so the two
-/// cannot disagree.
+/// One read-only decision for the proxy and `boopie check`. Both the
+/// check report and the audit log name the rule from this decision.
 pub(crate) fn decide(
     config: &TrustConfig,
     session: &Session,
     query: Query<'_>,
     rates: &Rates,
+) -> (Verdict, Why) {
+    decide_inner(config, session, query, rates, &mut Vec::new())
+}
+
+/// Keep the matches from step 4 so a forward can charge exactly those rules
+/// without a second pass over all three sets of path globs under the lock.
+fn decide_inner<'a>(
+    config: &'a TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: &Rates,
+    rate_rules: &mut Vec<MatchedRate<'a>>,
 ) -> (Verdict, Why) {
     let Query {
         method,
@@ -278,8 +300,8 @@ pub(crate) fn decide(
         );
     }
 
-    let rate_rules = matched_rates(&vault.name, &service.name, &matched);
-    if let Some(limit) = rates.over_limit(&rate_rules, now) {
+    *rate_rules = matched_rates(&vault.name, &service.name, &matched);
+    if let Some(limit) = rates.over_limit(rate_rules, now) {
         let why = why.at(4, "rate_limit").rule(limit.scope, &limit.rule);
         return (Verdict::RateLimited(limit), why);
     }
@@ -330,27 +352,6 @@ pub(crate) fn decide(
         return (Verdict::Hold(injection), why);
     }
     (Verdict::Forward(injection), why)
-}
-
-/// Rate rules that matched this request, for [`Rates::commit`] after a forward.
-pub(crate) fn rate_rules<'a>(
-    config: &'a TrustConfig,
-    session: &Session,
-    method: &str,
-    host: &str,
-    path: &str,
-) -> Vec<MatchedRate<'a>> {
-    let Some(vault) = config.vault(&session.vault) else {
-        return Vec::new();
-    };
-    let Ok(host) = super::config::canonical_host(host) else {
-        return Vec::new();
-    };
-    let Some(service) = vault.services.iter().find(|s| s.host == host) else {
-        return Vec::new();
-    };
-    let matched = matched_rules(config, vault, service, method, path);
-    matched_rates(&vault.name, &service.name, &matched)
 }
 
 /// A rule that matched one call, and the scope it was written in.
@@ -531,6 +532,33 @@ mod tests {
         }
     }
 
+    fn rate_rules<'a>(
+        config: &'a TrustConfig,
+        session: &Session,
+        method: &str,
+        host: &str,
+        path: &str,
+    ) -> Vec<MatchedRate<'a>> {
+        let mut rules = Vec::new();
+        decide_inner(
+            config,
+            session,
+            to(host, method, path),
+            &Rates::default(),
+            &mut rules,
+        );
+        rules
+    }
+
+    fn evaluate(
+        config: &TrustConfig,
+        session: &Session,
+        query: Query<'_>,
+        rates: &Rates,
+    ) -> Verdict {
+        decide(config, session, query, rates).0
+    }
+
     fn eval(session: &Session, method: &str, path: &str, rates: &Rates, approved: bool) -> Verdict {
         evaluate(
             &example(),
@@ -634,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_is_per_vault_and_blocks_before_approval() {
+    fn rate_limit_is_shared_by_sessions_and_blocks_before_approval() {
         let cfg = example();
         let session = open_session(&["example-api"], vec![]);
         let mut rates = Rates::default();
@@ -910,6 +938,37 @@ mod tests {
     }
 
     #[test]
+    fn approval_does_not_bypass_blocks_or_a_never_grant() {
+        let mut cfg = layered();
+        let mut session = in_vault("agents", &["example-api"], vec![]);
+        let mut rates = Rates::default();
+        let approved = |path| Query {
+            approved: true,
+            ..to(API, "GET", path)
+        };
+        for (path, scope) in [
+            ("/v1/export", RuleScope::Global),
+            ("/billing/x", RuleScope::Vault),
+            ("/billing/x", RuleScope::Service),
+        ] {
+            if scope == RuleScope::Service {
+                cfg.vaults[0].rules.clear();
+            }
+            let (verdict, why) = decide_and_count(&cfg, &session, approved(path), &mut rates);
+            assert!(matches!(verdict, Verdict::Deny { .. }));
+            assert_eq!((why.step, why.scope), (2, Some(scope)));
+        }
+        session.grants.push(Grant {
+            service: "example-api".into(),
+            tool: None,
+            permission: Permission::Never,
+        });
+        let (verdict, why) = decide_and_count(&cfg, &session, approved("/v1/items"), &mut rates);
+        assert!(matches!(verdict, Verdict::Deny { .. }));
+        assert_eq!(why.reason, "grant_never");
+    }
+
+    #[test]
     fn global_and_vault_approval_rules_hold_before_a_service_allow() {
         let cfg = layered();
         let rates = Rates::default();
@@ -955,13 +1014,11 @@ mod tests {
     fn forward(cfg: &TrustConfig, rates: &mut Rates, session: &Session, host: &str, path: &str) {
         assert!(
             matches!(
-                evaluate(cfg, session, to(host, "GET", path), rates),
+                decide_and_count(cfg, session, to(host, "GET", path), rates).0,
                 Verdict::Forward(_)
             ),
             "{host}{path}"
         );
-        let rules = rate_rules(cfg, session, "GET", host, path);
-        assert!(rates.commit(&rules, 1_500_000).is_none(), "{host}{path}");
     }
 
     fn limited_by(
@@ -971,7 +1028,17 @@ mod tests {
         host: &str,
         path: &str,
     ) -> Option<(RuleScope, String)> {
-        let (verdict, why) = decide(cfg, session, to(host, "GET", path), rates);
+        let query = to(host, "GET", path);
+        let (verdict, why) = decide(cfg, session, query, rates);
+        let approved = Query {
+            approved: true,
+            ..query
+        };
+        assert_eq!(
+            evaluate(cfg, session, approved, rates),
+            verdict,
+            "approval does not change a rate decision"
+        );
         match verdict {
             Verdict::RateLimited(limit) => {
                 assert_eq!((why.step, why.reason), (4, "rate_limit"));

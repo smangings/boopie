@@ -393,6 +393,14 @@ impl RawConfig {
 /// One scope's rules. Names are unique within the scope; the same name may
 /// be used in another scope, and is a different rule there.
 fn parse_rules(raw: Vec<RawRule>, label: &str, scope: RuleScope) -> Result<Vec<Rule>, String> {
+    // A request can scan three lists while holding the session lock.
+    const MAX_RULES: usize = 256;
+    if raw.len() > MAX_RULES {
+        return Err(format!(
+            "{label}: at most {MAX_RULES} {} rules are allowed",
+            scope.as_str()
+        ));
+    }
     let mut names = HashSet::new();
     let mut rules = Vec::with_capacity(raw.len());
     for (i, rule) in raw.into_iter().enumerate() {
@@ -910,6 +918,35 @@ mod tests {
             err.starts_with("vaults[0].rules[1]: rule name x is used twice"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn each_rule_list_has_its_own_limit() {
+        use serde_json::json;
+
+        let rule = |n| json!({"name": format!("rule-{n}"), "path": "*", "action": "block"});
+        let rules: Vec<_> = (0..256).map(rule).collect();
+        let config = json!({"rules": rules, "vaults": [{
+            "name": "a", "rules": rules, "services": [{
+                "name": "s", "template": "github", "permission": "always",
+                "credential": {"value_file": "tok"}, "rules": rules
+            }]
+        }]});
+        TrustConfig::parse(config.to_string().as_bytes()).expect("256 per list");
+        for (scope, path) in [
+            ("global", "/rules"),
+            ("vault", "/vaults/0/rules"),
+            ("service", "/vaults/0/services/0/rules"),
+        ] {
+            let mut too_many = config.clone();
+            too_many
+                .pointer_mut(path)
+                .and_then(serde_json::Value::as_array_mut)
+                .expect("rules array")
+                .push(rule(256));
+            let err = TrustConfig::parse(too_many.to_string().as_bytes()).expect_err(scope);
+            assert!(err.contains(&format!("at most 256 {scope} rules")), "{err}");
+        }
     }
 
     #[test]
