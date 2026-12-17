@@ -72,9 +72,14 @@ fn dns_name(host: &str) -> &str {
     host.strip_suffix(":443").unwrap_or(host)
 }
 
-/// The same strict framing at the command adapter and the console. Never
-/// pass an unparsed request line or client-supplied headers to another hop.
-fn parse_connect(bytes: &[u8]) -> Result<(String, &str), &'static str> {
+enum Hop {
+    Adapter,
+    Console,
+}
+
+/// Only the loopback adapter accepts legacy HTTP/1.0 CONNECT without Host.
+/// It rebuilds the request from the validated target, never from Host.
+fn parse_connect(bytes: &[u8], hop: Hop) -> Result<(String, Option<&str>), &'static str> {
     const BAD: &str = "expected a bodyless CONNECT host:443 with matching Host";
     if bytes.len() > MAX_HEAD || header_end(bytes) != Some(bytes.len()) {
         return Err(BAD);
@@ -83,10 +88,14 @@ fn parse_connect(bytes: &[u8]) -> Result<(String, &str), &'static str> {
     let mut req = httparse::Request::new(&mut fields);
     if req.parse(bytes) != Ok(httparse::Status::Complete(bytes.len()))
         || req.method != Some("CONNECT")
-        || req.version != Some(1)
     {
         return Err(BAD);
     }
+    let host_required = match (hop, req.version) {
+        (Hop::Adapter, Some(0)) => false,
+        (_, Some(1)) => true,
+        _ => return Err(BAD),
+    };
     let name = req
         .path
         .and_then(|s| s.strip_suffix(":443"))
@@ -118,19 +127,30 @@ fn parse_connect(bytes: &[u8]) -> Result<(String, &str), &'static str> {
             _ => {}
         }
     }
-    if !host.is_some_and(|h| h.eq_ignore_ascii_case(&name)) {
-        return Err(BAD);
+    match host {
+        Some(h) if !h.eq_ignore_ascii_case(&name) => Err(BAD),
+        None if host_required => Err(BAD),
+        _ => Ok((name, auth)),
     }
-    Ok((name, auth.ok_or("session token required")?))
+}
+
+pub(crate) enum AdapterError {
+    Malformed,
+    Unauthenticated,
 }
 
 pub(crate) async fn adapter_request(
     stream: &mut tokio::net::TcpStream,
     expected: &[u8],
-) -> Option<String> {
-    let bytes = super::read_headers(stream).await.ok()?;
-    let (name, auth) = parse_connect(&bytes).ok()?;
-    crate::util::ct_eq(auth.as_bytes(), expected).then_some(name)
+) -> Result<String, AdapterError> {
+    let bytes = super::read_headers(stream)
+        .await
+        .map_err(|_| AdapterError::Malformed)?;
+    let (name, auth) = parse_connect(&bytes, Hop::Adapter).map_err(|_| AdapterError::Malformed)?;
+    if !auth.is_some_and(|auth| crate::util::ct_eq(auth.as_bytes(), expected)) {
+        return Err(AdapterError::Unauthenticated);
+    }
+    Ok(name)
 }
 
 pub(super) async fn accept<'a>(
@@ -139,7 +159,8 @@ pub(super) async fn accept<'a>(
     mut sock: Client<'a>,
     buf: &[u8],
 ) -> Result<Option<(Client<'a>, Binding)>, String> {
-    let request = parse_connect(buf).and_then(|(name, auth)| {
+    let request = parse_connect(buf, Hop::Console).and_then(|(name, auth)| {
+        let auth = auth.ok_or("session token required")?;
         let token = session_token(&[("proxy-authorization".into(), auth.into())], Via::Proxy)?;
         super::reject_token_in_url(&name, &token)?;
         Ok((name, token))

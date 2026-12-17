@@ -54,8 +54,11 @@ impl Lab {
         .expect("open");
         let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
         let dir = temp_dir("https-upstream");
-        let ca =
-            Authority::open(&crate::safe_file::open_dir(&dir).expect("dir")).expect("upstream CA");
+        let state_dir = crate::safe_file::open_dir(&dir).expect("dir");
+        // Sign after restart and verify against the originally distributed PEM.
+        drop(Authority::open(&state_dir).expect("upstream CA"));
+        let pem = std::fs::read(dir.join("proxy-ca.pem")).expect("pem");
+        let ca = Authority::open(&state_dir).expect("reopen upstream CA");
         let tls = TlsAcceptor::from(ca.leaf(HOST).expect("leaf"));
         let mut http = reqwest::Client::builder()
             .no_proxy()
@@ -63,7 +66,6 @@ impl Lab {
             .timeout(std::time::Duration::from_secs(5))
             .resolve(HOST, upstream.local_addr().expect("addr"));
         if trusted {
-            let pem = std::fs::read(dir.join("proxy-ca.pem")).expect("pem");
             http = http.add_root_certificate(reqwest::Certificate::from_pem(&pem).expect("root"));
         }
         Arc::get_mut(&mut console).expect("unique").http = http.build().expect("HTTP");
@@ -218,6 +220,15 @@ async fn connect_requires_one_live_bearer_and_an_included_https_service() {
         let reply = super::tests::raw(lab.proxy, &head).await;
         assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")));
         assert!(!reply.contains(&lab.token));
+    }
+    for (version, host) in [
+        ("1.0", ""),
+        ("1.0", "Host: api.example.com:443\r\n"),
+        ("1.1", ""),
+    ] {
+        let head = format!("CONNECT {HOST}:443 HTTP/{version}\r\n{host}{good}\r\n");
+        let reply = super::tests::raw(lab.proxy, &head).await;
+        assert!(reply.starts_with("HTTP/1.1 400 "));
     }
     let audit = std::fs::read_to_string(lab.state.join("audit.log")).expect("audit");
     assert!(audit.contains("CONNECT") && !audit.contains(&lab.token));

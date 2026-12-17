@@ -1956,12 +1956,22 @@ Off by default. For tools that use an HTTPS URL and support an HTTP proxy:
 `run` and `exec` set `HTTPS_PROXY` and `https_proxy` to an authenticated
 loopback adapter that exits with the command. Ordinary clients send Basic
 proxy auth from the URL. The password is random per command, **not** the
-session token. Keep the URL private. The adapter only connects to
-`BOOPIE_PROXY_URL`, replacing Basic with `Proxy-Authorization: Bearer <session>`
-on `CONNECT`. The command still has `BOOPIE_SESSION` for the existing HTTP
-flow. **Protect the console hop**: the bearer travels before TLS starts.
+session token. Keep the URL private. Only the loopback adapter accepts
+HTTP/1.0 `CONNECT` without `Host` (as sent by older Python clients). If
+present, `Host` must match; HTTP/1.1 always requires it. Malformed requests
+get 400 and missing or invalid credentials get 407. The adapter connects
+only to `BOOPIE_PROXY_URL`, sending a fresh HTTP/1.1 `CONNECT` with a matching
+`Host` and `Proxy-Authorization: Bearer <session>`. The command still has
+`BOOPIE_SESSION` for the existing HTTP flow. **Protect the console hop**:
+the bearer travels before TLS starts.
 
-Both commands remove `NO_PROXY` and `no_proxy` and set `SSL_CERT_FILE`,
+A secrets-only `run` with neither proxy nor session ignores
+`BOOPIE_PROXY_CA_FILE` and leaves environment inheritance unchanged. With a
+proxy and session, a configured but unreadable or invalid bundle prevents
+the command from starting; there is no direct fallback.
+
+With interception enabled, both commands remove `NO_PROXY` and `no_proxy`
+and set `SSL_CERT_FILE`,
 `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE` to the
 bundle, even with `--no-inherit-env`. Some tools replace their default roots;
 others add to them. Clients that ignore these variables or pin certificates

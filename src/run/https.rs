@@ -17,7 +17,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 use zeroize::Zeroizing;
 
 use super::ChildEnv;
-use crate::console::proxy::adapter_request;
+use crate::console::proxy::{AdapterError, adapter_request};
 use crate::util::random_hex;
 
 const CA_FILE: &str = "BOOPIE_PROXY_CA_FILE";
@@ -32,6 +32,10 @@ struct Adapter {
 /// The runtime and all its sockets live only until the child exits. There
 /// is no unauthenticated fallback when the bundle or listener is unavailable.
 pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtime>, &'static str> {
+    // A secrets-only run has no proxy hop, even if the parent has a CA set.
+    if env.proxy.is_none() && env.session.is_none() {
+        return Ok(None);
+    }
     let Some(path) = std::env::var_os(CA_FILE) else {
         return Ok(None);
     };
@@ -124,8 +128,19 @@ async fn serve(listener: TcpListener, adapter: Arc<Adapter>) {
 
 async fn relay(mut client: TcpStream, adapter: &Adapter) -> std::io::Result<()> {
     let auth = adapter_request(&mut client, adapter.auth.as_bytes());
-    let Ok(Some(name)) = timeout(SETUP_TIMEOUT, auth).await else {
-        return client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"boopie\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    let name = match timeout(SETUP_TIMEOUT, auth).await {
+        Ok(Ok(name)) => name,
+        Ok(Err(AdapterError::Malformed)) => {
+            return client
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+        Ok(Err(AdapterError::Unauthenticated)) => {
+            return client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"boopie\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+        Err(_) => return Ok(()),
     };
     let mut console = timeout(SETUP_TIMEOUT, TcpStream::connect(&adapter.console)).await??;
     let request = Zeroizing::new(format!(
@@ -143,8 +158,7 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    #[tokio::test]
-    async fn adapter_requires_its_own_credential_before_opening_the_console_hop() {
+    async fn fixture() -> (TcpListener, std::net::SocketAddr, Arc<Adapter>) {
         let console = TcpListener::bind("127.0.0.1:0").await.expect("console");
         let local = TcpListener::bind("127.0.0.1:0").await.expect("local");
         let addr = local.local_addr().expect("addr");
@@ -154,15 +168,77 @@ mod tests {
             auth: Zeroizing::new(format!("Basic {}", random_hex(32))),
         });
         tokio::spawn(serve(local, adapter.clone()));
-        for header in ["", "Proxy-Authorization: Basic wrong\r\n"] {
-            let mut stream = TcpStream::connect(addr).await.expect("connect");
+        (console, addr, adapter)
+    }
+
+    async fn request(addr: std::net::SocketAddr, head: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(head.as_bytes()).await.expect("write");
+        stream.shutdown().await.expect("finish request");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.expect("reply");
+        reply
+    }
+
+    #[tokio::test]
+    async fn legacy_connect_is_rebuilt_for_the_console() {
+        let (console, addr, adapter) = fixture().await;
+        for host in ["", "Host: api.example.com\r\n"] {
             let head = format!(
-                "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\n{header}\r\n"
+                "CONNECT API.example.com:443 HTTP/1.0\r\n{host}Proxy-Authorization: {}\r\nX-Extra: ignored\r\n\r\n",
+                adapter.auth.as_str()
             );
-            stream.write_all(head.as_bytes()).await.expect("write");
-            let mut reply = String::new();
-            stream.read_to_string(&mut reply).await.expect("reply");
-            assert!(reply.starts_with("HTTP/1.1 407 "));
+            let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
+            let upstream = async {
+                let (mut stream, _) = console.accept().await.expect("console connection");
+                let mut sent = String::new();
+                stream.read_to_string(&mut sent).await.expect("CONNECT");
+                let expected = format!(
+                    "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+                    adapter.token.as_str()
+                );
+                assert!(sent == expected, "unexpected console request");
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response");
+            };
+            let (reply, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(request(addr, &head), upstream)
+            })
+            .await
+            .expect("adapter relay");
+            assert!(reply == response);
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_rejects_bad_framing_and_credentials_before_connecting() {
+        let (console, addr, adapter) = fixture().await;
+        let good = format!("Proxy-Authorization: {}\r\n", adapter.auth.as_str());
+        let host = "Host: api.example.com:443\r\n";
+        for (version, headers, status) in [
+            ("1.1", host.to_owned(), 407),
+            ("1.0", String::new(), 407),
+            ("1.0", "Proxy-Authorization: Basic wrong\r\n".into(), 407),
+            (
+                "1.1",
+                format!("{host}Proxy-Authorization: Basic wrong\r\n"),
+                407,
+            ),
+            ("1.1", good.clone(), 400),
+            ("1.0", format!("{good}Host: other.example.com\r\n"), 400),
+            ("1.0", format!("{good}{host}{host}"), 400),
+            ("1.0", good.repeat(2), 400),
+            ("1.0", format!("{good}Content-Length: 1\r\n"), 400),
+            ("1.0", format!("{good}Transfer-Encoding: chunked\r\n"), 400),
+        ] {
+            let head = format!("CONNECT api.example.com:443 HTTP/{version}\r\n{headers}\r\n");
+            let reply = timeout(Duration::from_secs(3), request(addr, &head))
+                .await
+                .expect("adapter response");
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert_eq!(reply.contains("Proxy-Authenticate:"), status == 407);
             assert!(
                 !reply.contains(adapter.token.as_str()) && !reply.contains(adapter.auth.as_str())
             );
@@ -172,5 +248,46 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn missing_ca_only_blocks_a_proxied_child() {
+        use crate::run::run_child;
+        use std::process::ExitCode;
+
+        // Isolate the environment from other tests without mutating it in-process.
+        if std::env::var_os("TEST_MISSING_CA").is_none() {
+            let filter = "run::https::tests::missing_ca_only_blocks_a_proxied_child";
+            let out = Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", filter])
+                .env_clear()
+                .env("TEST_MISSING_CA", "1")
+                .env(
+                    CA_FILE,
+                    crate::testutil::temp_dir("client-ca").join("missing.pem"),
+                )
+                .output()
+                .expect("run child tests");
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(filter));
+            return;
+        }
+        let mut env = ChildEnv {
+            proxy: None,
+            session: None,
+            secrets: vec![("RELEASED".into(), Zeroizing::new("dummy".into()))],
+            inherit_env: true,
+        };
+        let check = r#"test "$RELEASED" = dummy && test -z "${HTTPS_PROXY+x}${https_proxy+x}${SSL_CERT_FILE+x}${CURL_CA_BUNDLE+x}${NODE_EXTRA_CA_CERTS+x}${REQUESTS_CA_BUNDLE+x}""#;
+        assert_eq!(
+            run_child(&["/bin/sh".into(), "-c".into(), check.into()], &env),
+            ExitCode::SUCCESS
+        );
+        let forbidden = ["/bin/sh".into(), "-c".into(), "exit 99".into()];
+        env.proxy = Some("http://127.0.0.1:9".into());
+        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        env.session = Some(Zeroizing::new(random_hex(32)));
+        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        env.proxy = None;
+        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
     }
 }
