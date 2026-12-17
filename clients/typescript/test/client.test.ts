@@ -5,10 +5,11 @@ import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { inspect, promisify } from "node:util";
 
+import * as approval from "../generated/approval/dist-cjs/index.js";
+import * as consoleSdk from "../generated/console/dist-cjs/index.js";
 import { ApprovalServiceClient, BadRequest, Forbidden, NotFound } from "../src/approval.ts";
 import { ConsoleServiceClient } from "../src/console.ts";
 import { Payload, ServiceError, TransportError } from "../src/index.ts";
-import { ClientBase, type Operation } from "../src/runtime.ts";
 
 // Generated per run; stands in for a login-gate credential.
 const GATE = `gate-${Math.random().toString(16).slice(2)}`;
@@ -66,6 +67,19 @@ beforeEach(() => {
 });
 
 describe("requests", () => {
+  it("exposes every generated command through a page adapter", () => {
+    for (const [sdk, adapter] of [
+      [approval, client()], [consoleSdk, new ConsoleServiceClient({ endpoint: base })],
+    ] as const) {
+      const commands = Object.keys(sdk).filter((key) => key.endsWith("Command") && key !== "$Command");
+      assert.ok(commands.length > 0);
+      for (const command of commands) {
+        const method = command[0]!.toLowerCase() + command.slice(1, -"Command".length);
+        assert.equal(typeof Reflect.get(adapter, method), "function", command);
+      }
+    }
+  });
+
   it("connects directly with environment proxying enabled", async () => {
     let hits = 0;
     const proxy = createServer((_req, res) => res.end("proxy"));
@@ -162,7 +176,7 @@ describe("requests", () => {
 
   it("checks required members before sending", async () => {
     const c = client();
-    await assert.rejects(c.getRequest({ id: "" }), TypeError);
+    for (const id of ["", ".", ".."]) await assert.rejects(c.getRequest({ id }), TypeError);
     await assert.rejects(c.approveRequest({ id: "x" } as never), /form is required/);
     assert.equal(seen.length, 0);
   });
@@ -360,46 +374,27 @@ describe("secrets stay out of output", () => {
   });
 });
 
-describe("bindings the models do not use yet", () => {
-  const GetThing: Operation = {
-    name: "GetThing",
-    method: "GET",
-    path: ["/things/", { label: "id", greedy: false }, "/", { label: "rest", greedy: true }],
-    query: [["fixed", "1"], ["flag", ""]],
-    code: 200,
-    input: [
-      { kind: "query", member: "q", name: "q", required: false },
-      { kind: "header", member: "trace", name: "X-Trace", required: false },
-    ],
-    output: [
-      { kind: "header", member: "etag", name: "ETag", required: false },
-      { kind: "payload", member: "text", required: true },
-    ],
-    errors: [],
-  };
+describe("generated OAuth bindings", () => {
+  it("distinguishes a POST returning a page from a GET returning a validated 303", async () => {
+    const admin = new ConsoleServiceClient({ endpoint: base });
+    reply = html(303, "", { location: "/oauth" });
+    await assert.rejects(admin.connectOauthApp({ id: "app", form: {} }), ServiceError);
+    const consent = await admin.finishOauthConsent({ name: "app", code: GATE });
+    assert.equal(consent.location, "/oauth");
+    assert.ok(!printed(consent).includes(GATE));
+    assert.equal(seen.length, 2);
+  });
 
-  class Things extends ClientBase {
-    getThing(input: object): Promise<{ etag?: string; text: Payload }> {
-      return this.send(GetThing, input);
-    }
-  }
-
-  it("sends query and header members and a greedy label, and reads an optional header", async () => {
-    reply = (res) => {
-      res.writeHead(200, { etag: '"v1"', "content-type": "text/plain" });
-      res.end("hello");
-    };
-    const things = new Things({ endpoint: `${base}/base` });
-    const out = await things.getThing({ id: "a b", rest: "x/y z", q: "1&2", trace: "t-1" });
-    assert.equal(seen[0]!.url, "/base/things/a%20b/x/y%20z?fixed=1&flag&q=1%262");
-    assert.equal(seen[0]!.headers["x-trace"], "t-1");
-    assert.equal(out.etag, '"v1"');
-    assert.equal(out.text.text(), "hello");
-
-    reply = (res) => res.end("no etag");
-    const bare = await things.getThing({ id: "a", rest: "b" });
-    assert.equal(bare.etag, undefined);
-    assert.ok(!seen[1]!.url.includes("q="));
+  it("encodes consent parameters and never prints them or retries a failure", async () => {
+    const admin = new ConsoleServiceClient({ endpoint: `${base}/base` });
+    reply = html(500, `<p>${GATE}</p>`);
+    await assert.rejects(admin.finishOauthConsent({ name: "app", state: "a&b", code: GATE }), (err: unknown) => {
+      assert.ok(err instanceof ServiceError);
+      assert.ok(!printed(err).includes(GATE));
+      return true;
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.url, `/base/oauth/app/callback?code=${GATE}&state=a%26b`);
   });
 });
 

@@ -1,21 +1,27 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "boopie-client"
 version = "0.1.0"
 description = "Python clients for the boopie phone page and admin page, generated from the Smithy models"
-license = { text = "MIT" }
-requires-python = ">=3.9"
-dependencies = []
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "smithy-core==0.15.1",
+    "smithy-http==0.12.0",
+    "smithy-json==0.9.0",
+    "smithy-aws-core==0.18.0",
+    "aws-sdk-signers==0.6.1",
+]
 classifiers = [
     # Publishing is not decided yet; PyPI rejects uploads with this classifier.
     "Private :: Do Not Upload",
 ]
 
-[tool.setuptools]
-packages = ["boopie_client"]
+[tool.setuptools.packages.find]
+include = ["boopie_*"]
 
 [tool.setuptools.package-data]
 boopie_client = ["py.typed"]

@@ -48,9 +48,9 @@ This repository holds:
 | `Cargo.toml`, `src/`, `tests/` | `aac-broker`, the listener and its approval page, and `boopie`, the management console and injecting proxy (MIT; Rust `>= 1.94.1`, on `ap-client` 0.11.0 and `smithy-rs`) |
 | `model/approval.smithy`, `model/console.smithy`, `smithy-build.json` | Smithy models and codegen config. The console is a second service so it can have its own `/` and `/healthz`. |
 | `crates/aac-broker-server/`, `crates/boopie-console-server/` | Committed `smithy-rs` generated server SDK crates (`Apache-2.0`) |
-| `scripts/regen-server` | Regenerates both crates and the client SDKs with Smithy CLI 1.74.1, and refreshes `Cargo.lock` |
-| `clients/typescript/`, `clients/python/` | TypeScript and Python clients for the phone page and the admin page (MIT; no runtime dependencies). See *Client SDKs*. |
-| `scripts/clientgen` | Writes the clients' service modules from the Smithy models. `smithy build` runs it. |
+| `scripts/regen-server` | Regenerates both server crates with Smithy CLI 1.74.1, runs `scripts/regen-clients` and refreshes `Cargo.lock` |
+| `clients/typescript/`, `clients/python/` | Official Smithy SDKs and page adapters for the phone page and the admin page. See *Client SDKs*. |
+| `scripts/regen-clients`, `clients/smithy-build.json` | Run the pinned TypeScript and Python generators for both services, independently of server generation. |
 | `examples/trust.json` | A documented trust-model example for `boopie`. The host and token name are fake. |
 | `src/console/config/templates/` | Built-in service templates for common APIs (see *Service templates*). No deployment details. |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
@@ -270,17 +270,16 @@ The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
 check phase can run them directly. The tests of `install.sh` also need `curl`
 and OpenSSL 3, and the tests of the Helm chart need `helm` (`HELM` names
 another binary). Each of those tests is skipped, with a note on stderr, when
-its tool is missing; CI has all three. Smithy CLI 1.74.1 and `python3` are
-needed only when regenerating `crates/aac-broker-server/`,
-`crates/boopie-console-server/` and the client SDKs after changing
-`model/approval.smithy`, `model/console.smithy`, `smithy-build.json`, or
-`scripts/clientgen`:
+its tool is missing; CI has all three. After changing the models or the server
+config in `smithy-build.json`, regenerate `crates/aac-broker-server/`,
+`crates/boopie-console-server/` and the client SDKs. This needs Smithy CLI
+1.74.1, `rustfmt` and the client prerequisites under *Client SDKs*:
 
 ```sh
 scripts/regen-server
 ```
 
-`cargo test` fails if the committed clients are older than those inputs. The
+`cargo test` checks the SDK sources and their generation inputs offline. The
 client tests are separate; see *Client SDKs*.
 
 ## How to run it
@@ -2607,11 +2606,13 @@ internet.
 
 `clients/typescript/` (package `boopie-client`) and `clients/python/` (package
 `boopie-client`, module `boopie_client`) are clients for the two pages: the
-phone page (`ApprovalService`) and the admin page (`ConsoleService`). Each has
-one method per Smithy operation, typed inputs and outputs, and one error class
-per modeled error. Neither has a runtime dependency: TypeScript uses
-`node:http` and `node:https` (Node 22.18 or newer), Python uses `urllib` (3.9 or newer).
-Neither is published yet; both packages are marked private.
+phone page (`ApprovalService`) and the admin page (`ConsoleService`). Both use
+the official Smithy clients and runtimes. Use Node 22.18+ (CI uses Node 24)
+and Python 3.12+. Neither package is published; both are marked private.
+
+Use the page adapters below, not the underlying generated clients directly.
+The raw clients expect REST JSON, not a login gate, and their default transports,
+model printing and debug logs do not provide the protections described here.
 
 They are for operator scripts: create or end an agent session, move its end
 time, grant a service, approve or deny a request. They talk to the pages the
@@ -2674,8 +2675,9 @@ page.approve_request(
   To use a proxy or custom TLS settings, pass a trusted `agent` for the endpoint
   protocol (TypeScript) or a trusted `opener` that never follows redirects
   (Python). Use HTTPS to protect the gate credential in transit.
-- Redirects are never followed. A form POST returns a `303`'s `location` only
-  for a single root-relative path matching a GET route of the same service,
+- Each operation makes one attempt. Redirects are never followed. An operation
+  modeled to return `303` accepts a single root-relative `location` only
+  if it matches a GET page (status `200`) of the same service,
   optionally under the endpoint's path prefix. For example, `/sessions/abc/token`
   is valid for the admin page. Absolute URLs, `//`, dot segments, escapes,
   queries, fragments and missing or duplicate locations raise `ServiceError`.
@@ -2708,34 +2710,41 @@ page.approve_request(
 
 **Generated from the models**
 
-`smithy-build.json` has a `clients` projection. Its two `run` plugins call
-`scripts/clientgen` with the projected model, and `scripts/regen-server` copies
-the output over the files that start with `Code generated by scripts/clientgen`:
-`clients/typescript/src/{approval,console}.ts` and
-`clients/python/boopie_client/{approval,console}.py`. The runtime that sends the
-requests (`runtime.ts`, `_runtime.py`) is hand-written. `--form-payload` names
-the blob payloads sent as `application/x-www-form-urlencoded`; the models leave
-`FormBody` without a `@mediaType` on purpose.
+Run `scripts/regen-clients` for the SDKs alone. It needs Bash, `curl`, `tar`,
+`sha256sum`, a JDK (CI uses 21) and Python 3.12+ with `venv` and pip. It uses
+`build/client-tools/` for verified downloads, classes and an isolated environment.
+`clients/smithy-build.json` runs two official plugins per service against `model/`:
 
-`scripts/clientgen` supports the HTTP bindings these models use: string
-`@httpLabel` (greedy too), `@httpQuery` and `@httpHeader` members, and a blob
-or string `@httpPayload`. A JSON body, streaming, auth traits or a host prefix
-stop the build with an error, so a model change cannot produce a client that
-sends the wrong request. Each generated file records a SHA-256 of
-`smithy-build.json`, `scripts/clientgen` and the model sources, plus a separate
-hash of the generated body. `cargo test` (`tests/clients.rs`) checks both for
-stale inputs and accidental edits. These hashes are not signatures.
+- `typescript-codegen` with the AWS protocol plugin, both **0.56.0**, writes
+  the sources and package metadata under `clients/typescript/generated/`.
+- `python-client-codegen` from **smithy-python 0.7.0**, pinned to commit
+  `78977cb039abb38e051254054e61c8144c69f4b2`, writes `clients/python/boopie_approval/`
+  and `clients/python/boopie_console/`. The plugin isn't on Maven Central, so
+  the script compiles the upstream core module directly, without patches.
 
-The official Smithy generators were not used: smithy-python is not published to
-Maven Central and needs JDK 17 and pandoc to build, and the generated clients of
-both would read the gate's HTML error pages as unknown errors.
+The client CLI and Java dependencies are pinned in `clients/codegen.sha256`
+(Smithy 1.75.1, separate from the Rust toolchain). `clients/codegen.txt` pins
+Pandoc via `pypandoc-binary` and Ruff for the Python plugin. Don't edit the
+outputs. `clients/generated.sha256` covers the models, tooling and generated
+files. Rust tests verify it and CI regenerates and checks for a clean diff.
+
+The generated clients handle paths, queries, payloads and response bindings.
+The adapters in `clients/typescript/src/` and `clients/python/boopie_client/`
+encode forms, apply the gate headers, enforce direct bounded transport and map
+HTML errors. They check the actual response before presenting a valid `303` as
+a success to the REST JSON decoder. They also hide sensitive output and keep
+SDK debug logging off for these calls. When adding a new operation, check its
+page semantics and bind its generated command in the TypeScript adapter.
 
 **Tests**
 
 ```sh
-(cd clients/typescript && npm ci --ignore-scripts && npm run check && npm test)
-(cd clients/python && python3 -m unittest discover -s tests)
-cargo test --locked --test clients -- --ignored   # needs node and python3
+(cd clients/typescript && npm ci --ignore-scripts && npm run check && npm run build && npm test)
+python3 -m venv build/client-tests
+source build/client-tests/bin/activate
+python3 -m pip install ./clients/python
+(cd clients/python && python3 -B -m unittest discover -s tests)
+cargo test --locked --test clients -- --ignored   # same shell, after building the SDKs
 ```
 
 The last one serves the real phone page and admin page on loopback behind a
