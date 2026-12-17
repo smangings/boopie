@@ -230,8 +230,9 @@ files into the Caddy container.
 
 Check the broker. `relay connected: no` means the process is up and the relay
 is not; the broker keeps retrying. `yes` means the relay connection is held.
-The image health check treats either as healthy, so a relay outage does not
-restart the process and drop approvals that are still waiting.
+The image health check tolerates either relay state but requires `audit
+writable: yes`. If the last local write failed, check disk space and file
+permissions; the next write retries automatically.
 
 ```sh
 docker compose exec aac-broker healthcheck.sh
@@ -239,7 +240,25 @@ docker compose exec aac-broker healthcheck.sh
 
 Open `https://<AAC_BROKER_HOST>/`. The browser asks for the basic-auth user.
 A request that does not go through that login gets no `X-Approver-Email` and
-is refused. `/healthz` stays open and only reports the relay.
+is refused. `/healthz` stays open and reports relay and local audit status.
+
+## Optional audit sinks
+
+Uncomment either or both destinations under `aac-broker.environment` in
+`compose.yaml`. For a private syslog CA, mount a readable PEM and set
+`AAC_BROKER_AUDIT_SYSLOG_CA` to its path inside the container. For OTLP
+put any authorization headers in `./secrets/audit_otlp_headers` (or its
+`.sealed` form), never in the URL or environment. Recreate the broker to
+pick up changes. Use a separate, access-controlled collector: it receives
+the same sensitive metadata as the local log.
+
+Run `docker compose exec --user aac-broker aac-broker aac-broker audit-verify`
+to check the retained files. Compare the final sequence and head hash with
+an independent copy at the same sequence. Keep `audit.lock` and the
+`audit-ship-*.json` cursors in the private state volume. Restoring an older
+volume can fork the chain; preserve both histories and check the collector
+before resuming. See *Audit verification and shipping* in the README for
+export format, outage events and retention limits.
 
 ## Login gate
 

@@ -59,6 +59,10 @@ empty_dir() {
 }
 
 case ${1:-} in
+audit-verify)
+	export STATE_DIRECTORY="${STATE_DIRECTORY:-/var/lib/aac-broker}"
+	drop "$@"
+	;;
 init-identity|healthcheck|--version|seal-key|seal-pub|seal|reseal)
 	drop "$@"
 	;;
@@ -172,6 +176,17 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 				fi
 			done
 		fi
+		# Optional audit credentials. Refuse unsafe inputs rather than
+		# silently switching the collector to unauthenticated requests.
+		for name in audit_otlp_headers audit_otlp_headers.sealed; do
+			if [ -L "$cred/$name" ] || { [ -e "$cred/$name" ] && [ ! -f "$cred/$name" ]; }; then
+				printf 'aac-broker: refusing unsafe audit credential\n' >&2
+				exit 1
+			fi
+			if [ -f "$cred/$name" ]; then
+				copy_in "$cred/$name" "$name"
+			fi
+		done
 		# Optional. Present only when central boopie releases named secrets.
 		for name in identity_psks.json identity_psks.json.sealed bws_token bws_token.sealed; do
 			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then

@@ -183,7 +183,7 @@ async fn healthz(broker: Arc<Broker>, _input: input::GetHealthInput) -> output::
         "relay connected: no\n"
     };
     output::GetHealthOutput {
-        body: Blob::new(body),
+        body: Blob::new(format!("{body}{}", broker.audit_health())),
     }
 }
 

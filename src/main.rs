@@ -21,8 +21,9 @@ use serde_json::json;
 
 const USAGE: &str = "\
 usage: aac-broker                 serve
+       aac-broker audit-verify [DIR|-]  verify retained audit files or stdin
        aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
-       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)
+       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (HTTP 200, audit writable)
        aac-broker seal-key        new unseal key: private key on stdout, public key on stderr
        aac-broker seal-pub        public key of the private key on stdin
        aac-broker seal --to PUBLIC NAME
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
         .as_slice()
     {
         [] => serve(),
+        ["audit-verify", ..] => aac_broker::audit::verify_command(std::env::args_os().skip(2)),
         ["init-identity"] => init_identity(),
         ["healthcheck"] => healthcheck(),
         [name, rest @ ..] if aac_broker::sealed::is_command(name) => {
@@ -234,7 +236,9 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let own_fp = identity.identity().fingerprint();
     let psk_names: Vec<String> = psks.iter().map(|p| p.name.clone()).collect();
     let item_label = item.label.clone();
+    let sinks = aac_broker::audit::Sinks::broker(&creds)?;
     let start = json!({
+        "sinks": sinks.names(),
         "fingerprint": fp_grouped(&own_fp), "item_id": item.id, "item_label": item.label,
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
         "origin": origin, "metrics": metrics.address(),
@@ -260,6 +264,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     // After the state directory is known-good, and before `start` is audited,
     // so a failure to bind does not record a broker that never listened.
     let listener = open_listener(inherited)?;
+    broker.start_audit_sinks(sinks)?;
     broker.audit("start", start)?;
     eprintln!(
         "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}, metrics {:?}",

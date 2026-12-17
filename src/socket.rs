@@ -129,7 +129,7 @@ pub fn require_dir(name: &str, value: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// `GET /healthz` over the unix socket. Success is HTTP 200, including when
+/// `GET /healthz` over the unix socket. Require HTTP 200 and a writable log, even when
 /// the body says the relay is down: restarting would not bring the relay back,
 /// and it would drop approvals that are still waiting.
 pub fn check_health(value: &str) -> Result<(), String> {
@@ -149,28 +149,31 @@ pub fn check_health_for(var: &str, value: &str) -> Result<(), String> {
         .set_write_timeout(Some(timeout))
         .map_err(|e| format!("cannot time out the health check write ({})", e.kind()))?;
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .map_err(|e| format!("cannot write the health check ({})", e.kind()))?;
-    let mut buf = [0u8; 512];
-    let mut n = 0;
-    while n < buf.len() {
-        match stream.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => {
-                n += k;
-                if buf[..n].windows(2).any(|w| w == b"\r\n") {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("cannot read the health check ({})", e.kind())),
-        }
+    // HTTP/1.0 with close avoids chunk framing. The status line alone
+    // isn't sufficient: a failed audit write makes the broker unhealthy.
+    let mut response = Vec::new();
+    stream
+        .take(8193)
+        .read_to_end(&mut response)
+        .map_err(|e| format!("cannot read the health check ({})", e.kind()))?;
+    if !http_status_ok(&response) {
+        return Err("health check did not return HTTP 200".into());
     }
-    if http_status_ok(&buf[..n]) {
-        Ok(())
-    } else {
-        Err("health check did not return HTTP 200".into())
+    let body = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| &response[at + 4..]);
+    if response.len() > 8192
+        || !body.is_some_and(|b| {
+            b.split(|&c| c == b'\n')
+                .any(|l| l == b"audit writable: yes")
+        })
+    {
+        return Err("health check did not confirm a writable audit log".into());
     }
+    Ok(())
 }
 
 fn http_status_ok(buf: &[u8]) -> bool {
@@ -348,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn healthcheck_reads_the_status_line() {
+    fn healthcheck_reads_the_status_and_audit_state() {
         let dir = crate::testutil::temp_dir("health");
         let path = dir.join("web.sock");
         let listener = UnixListener::bind(&path).expect("bind");
@@ -357,7 +360,7 @@ mod tests {
             let mut buf = [0u8; 256];
             let _ = stream.read(&mut buf);
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nrelay connected: no\n")
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\nrelay connected: no\naudit writable: yes\n")
                 .expect("write");
         });
         check_health(path.to_str().expect("utf-8"))

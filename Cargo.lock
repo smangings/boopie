@@ -35,6 +35,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2",
  "tokio",
+ "tokio-native-tls",
  "tower 0.5.3",
  "x25519-dalek",
  "zeroize",

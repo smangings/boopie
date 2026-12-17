@@ -314,8 +314,9 @@ The image sets `CREDENTIALS_DIRECTORY`, `STATE_DIRECTORY` and
 `AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC` and, to use your own relay,
 `AAC_BROKER_RELAY_URL`.
 
-The entrypoint copies broker credentials to `/run/aac-broker-private`
-only when that path is a tmpfs. It empties the directory first, then
+The entrypoint copies the four required files and optional broker credentials
+(including `metrics_token` when enabled, and `audit_otlp_headers`) to
+`/run/aac-broker-private` only on tmpfs. It empties the directory first, then
 installs each file mode 0400, owned by uid 65532. The mount at
 `/credentials` is not modified. The copy lives in that tmpfs, so it is not
 a file on disk, and it is gone when the container stops. `compose.yaml`
@@ -343,10 +344,9 @@ inject `X-Approver-Email` from the session and replace any copy a client sends.
 This compose file's gate is Caddy: basic auth, group id 1000, and the socket
 volume. [docs/self-hosting.md](docs/self-hosting.md) is the walkthrough.
 Do not publish the socket as a TCP port. `/healthz` may stay open for
-monitoring; it only says whether the relay is connected. The image health
-check treats any HTTP 200 as healthy, including `relay connected: no`, so a
-relay outage does not restart the process and drop approvals that are still
-waiting.
+monitoring. The image runs `aac-broker healthcheck` on `AAC_BROKER_SOCKET`.
+It requires HTTP 200 and `audit writable: yes` (exit 0); `audit writable: no`
+or a failed probe gives exit 1. Relay downtime alone is not unhealthy.
 
 A new identity. The key is stdout and the fingerprint is stderr. Do not pass
 `-t`: stdout must not be a terminal, or the broker refuses to print the key.
@@ -473,8 +473,8 @@ Don't set `RuntimeDirectory=`: stopping the service would delete the socket.
 
 **Reverse proxy:** serve the socket at `AAC_BROKER_ORIGIN` behind a login gate.
 The gate must inject `X-Approver-Email` from its session and strip any copy a
-client sends. `/healthz` may be left open for monitoring; it only says whether
-the relay is connected.
+client sends. `/healthz` may be left open for monitoring; it reports relay
+connectivity and local audit writability.
 
 **Relay (optional):** run `ap-proxy` with `BIND_ADDR=127.0.0.1:<port>`. It has
 no TLS, so serve it through your proxy as `wss://` and point both
@@ -531,7 +531,9 @@ not contain `..`, and must not be symlinks.
 | `AAC_BROKER_SOCKET_MODE` | Optional octal mode for a socket this process binds, from 600 to 666, no execute bit. Default 660. Ignored when a socket is inherited. The proxy must use `AAC_BROKER_SOCKET_GID` rather than a mode that lets other users connect. |
 | `AAC_BROKER_SOCKET_GID` | Optional. Read by the container entrypoint, not by the binary: the proxy's numeric group id. The socket directory becomes setgid to that group. |
 | `AAC_BROKER_SEAL_KEY_FILE` | Optional. Read by the container entrypoint, not by the binary: an absolute path to the unseal key, copied into the private tmpfs as `seal_key`. |
-| `$CREDENTIALS_DIRECTORY` | One directory with the four files below. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
+| `$CREDENTIALS_DIRECTORY` | One directory with the four required files and any optional credentials below. The image mounts this at `/credentials`. |
+| `AAC_BROKER_AUDIT_SYSLOG`, `AAC_BROKER_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
+| `AAC_BROKER_AUDIT_OTLP_URL` | Optional HTTPS logs endpoint. See *Audit verification and shipping*. |
 | `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
 | `AAC_BROKER_NTFY_URL` | Required. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
@@ -563,6 +565,15 @@ characters; field names are any of `username`, `password`, `totp`, `uri`,
 
 The raw ntfy access token, one line (a trailing newline is fine), 1-256 visible
 ASCII characters. Sent as `Authorization: Bearer <token>`.
+
+#### `audit_otlp_headers` (optional, both binaries)
+
+Collector authorization for OTLP only, read at startup. One to eight distinct
+`Name: value` lines, visible ASCII, LF separators, optional final LF, at most
+4096 bytes total. For example `Authorization: Bearer <collector token>`.
+No blank lines, CR, folded values, host or framing overrides. Give the service
+user a private regular file (mode 0400 or 0600), or use
+`audit_otlp_headers.sealed` and `seal_key`. Do not use it as a service credential.
 
 #### `identity`
 
@@ -899,7 +910,7 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 
 | Route | |
 |---|---|
-| `GET /healthz` | `relay connected: yes` or `no`. The only route without `X-Approver-Email`. |
+| `GET /healthz` | `relay connected: yes` or `no`, then `audit writable: yes` or `no`. The only route without `X-Approver-Email`. |
 | `GET /` | Relay state, requests of the last hour, open windows, pairings, deny-list. |
 | `GET /r/<id>` | One request: requester, fingerprint, item, reason, status, buttons. |
 | `POST /r/<id>/approve` | `csrf`, `mode=once` or `mode=window` with `minutes`. |
@@ -934,15 +945,17 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | File | Holds |
 |---|---|
 | `audit.log` | JSON lines, below |
+| `audit.lock` | Exclusive writer lock for this directory (also used by the console) |
+| `audit-ship-syslog.json`, `audit-ship-otlp.json` | Per-sink cursor (`seq` and `hash`), only for configured sinks |
 | `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `deny-list.json` | Deny-listed fingerprints and PSK names, when and by whom |
 | `pairings.json` | Paired fingerprints with their PSK name, first and last seen. The newest 256 rows are kept. |
 
-A missing file starts empty; a damaged one stops the broker rather than, say,
-emptying the deny-list.
+A missing replay cache, deny-list or pairings file starts empty. Damage to
+one of those stops the broker rather than, say, emptying the deny-list.
 
-Each audit line has `ts` (UTC), `unix`, `event` and the event's fields: `start`,
+Each audit line has `ts` (UTC), `unix`, `seq`, `prev`, `event` and the event's fields: `start`,
 `stop`, `relay_up`, `relay_down`, `pairing`, `request`, `approve`, `deny`,
 `auto_release`, `release` (the SDK sent the item), `secret_list` (the SDK
 sent a `boopie secrets` listing, which holds names only), `deny_sent`, `expire`,
@@ -964,15 +977,92 @@ Requests, decisions, releases, expiries, windows, pairings and deny-list changes
 are never throttled.
 
 The log rotates by size: `audit.log` and `audit.log.1` to `.10`, 16 MiB each,
-176 MiB in all. A request that is asked, approved and released writes about
-0.9 KB (a 200-character reason makes it 1 KB), so at 300 requests a day the log
-holds about 600 days. A requester looping on refused requests adds at most one
-line a minute per reason. The most one requester can write is about 10 MB a day,
-mostly `request` and `expire` lines (16 waiting at a time, 100 s each); even
-then the log still holds the last 18 days or so, and every one of those requests
-is pushed at high priority. A requester that mints a new fingerprint for each
-request also writes one `pairing` line per fingerprint, which is not throttled;
-how fast that goes depends on how fast the relay delivers handshakes.
+176 MiB in all. At about 1.2 KB per approved request, 300 requests a day
+fit for over a year. Refusal throttling does not cover a new `pairing` per
+fingerprint or `request` and `expire` lines; a flood shortens retention.
+
+### Audit verification and shipping
+
+The broker and console each need their **own state directory**. Each writer
+holds `audit.lock` and increments `seq` across rotation and restart. `prev`
+is SHA-256 of the preceding line's exact bytes **excluding LF**, encoded
+as unpadded base64url. The first `chain_start` has `seq` 1 and `why`:
+`new` links to the hash of empty input, `upgrade` to the last parseable
+legacy line, `unlinked` reports a lost chain and fails verification. Only
+an `upgrade` can follow a legacy prefix. That prefix includes malformed
+old lines in the `legacy` count; earlier history is not protected.
+
+Recovery adds a missing final LF. After a chained record, the verifier
+holds up to eight non-record lines. Only a correctly linked
+`chain_resume` listing their exact SHA-256 digests in order (`torn`) can
+account for them. An inserted fragment before an ordinary record fails.
+The collector receives the resume record but never the fragments.
+
+`chain_resume.why` distinguishes `torn_tail` on restart, `write_error` on
+retry (including an empty `torn` list if nothing landed), and `foreign` for
+unexpected appends. `failed` counts failed writes. If the file shrinks,
+`shrunk` records the loss against the in-memory head and verification fails.
+Excessive damage produces `chain_start` with `why: unlinked`.
+
+```sh
+aac-broker audit-verify [DIR|-]
+boopie audit-verify [DIR|-]
+```
+
+With no argument these read `$STATE_DIRECTORY`, oldest retained file first.
+`-` reads one stream of raw records from stdin. The check takes no lock,
+never prints line contents, and reports files, line count, sequence range,
+head hash and counts (`legacy`, `torn`, `failed`, `unvouched_tail`). Exit 0
+means the chained records are internally consistent, 1 a break or no
+verifiable chain, 2 usage or I/O error. A `foreign` resume or an unvouched
+trailing fragment produces a warning on stderr, not a failure. Investigate
+these warnings: trailing bytes are not part of the verified head. If a write
+or rotation races a live check, repeat on a stable snapshot.
+
+**An intact local chain does not authenticate the history.** The oldest
+retained line is the trust root. Someone able to rewrite state can recompute
+hashes, edit the last line or truncate the log. Compare the head and sequence
+with an independently retained checkpoint or a protected collector export
+ending at the same sequence. Separate streams by installation and binary;
+extract the syslog MSG or OTLP `body.stringValue` without reformatting JSON,
+remove only byte-identical retries, and check in order with `audit-verify -`.
+Different records at one sequence can indicate a rewrite or a restored backup.
+
+Shipping is off by default. Set either or both destinations using the
+`AAC_BROKER_` or `BOOPIE_` prefix for the respective process:
+
+| Suffix | Destination |
+|---|---|
+| `AUDIT_SYSLOG` | `unix:/absolute/path` for a trusted local datagram socket, or `tls://example.com:6514` for certificate-verified TLS. RFC 5424 messages, octet-counted over TLS. No UDP or cleartext TCP. |
+| `AUDIT_SYSLOG_CA` | Optional PEM root certificate path, only for TLS syslog. |
+| `AUDIT_OTLP_URL` | Full OTLP/HTTP JSON endpoint, e.g. `https://example.com/v1/logs`. HTTPS only, no redirects, userinfo, query or fragment. Use `audit_otlp_headers` for credentials, never the URL. |
+
+Invalid settings stop startup. `start.sinks` lists kinds only. A collector
+sees all local audit metadata, including requester and approver identities,
+reasons, services, hosts and paths. Protect access and retention accordingly.
+Shipping never gates approvals or releases; the local write still does where
+required. If an append fails, `/healthz` reports `audit writable: no`.
+Check disk space and permissions. The writer reopens and retries recovery
+on the next write without a restart. A successful write restores `yes`;
+changes are logged to stderr. This flag does not measure collector health.
+Each sink tails the files in batches of up
+to 100 records or 1 MiB of raw JSON. A new cursor starts at this process's
+first record, not the existing backlog. Cursors are per kind, **not** per URL:
+changing destinations can send pending records to the new collector.
+
+On failure the worker records `sink_down` once per outage and retries with
+1–60 s backoff. `sink_up` reports recovery and remaining lag. A mismatched
+cursor produces `sink_cursor_reset` with `cursor_seq` and `why` (`missing`
+or `hash mismatch`) and replay from the oldest retained record. `seq` always
+identifies the event itself. If unsent records rotate away, `sink_gap` reports
+the missing range. For a broken link inside the queue, the sink sends the
+valid prefix, then records `sink_break` locally with `sink`, `after`, `why`
+and up to eight `skipped` digests before sending the breaking record as-is.
+Subsequent records continue to ship. Investigate any such event.
+Retries can duplicate records. OTLP advances on successful acceptance;
+syslog advances on transport write, not a storage acknowledgement. Check for
+gaps at the collector as well. A long outage, an oversized record for a
+collector, or a backup restore can leave gaps that local state cannot repair.
 
 ## Run a command
 
@@ -2068,7 +2158,7 @@ approvals, open approval windows), the list of agent sessions, a new session,
 a session (services, grants, approval windows, end time, end session), the
 one-time token, an approval, and the OAuth apps with their consent link and
 callback (see *OAuth apps*). `GET /healthz` needs no approver. It says
-`proxy: yes` or `proxy: no`.
+`proxy: yes` or `proxy: no`, then `audit writable: yes` or `audit writable: no`.
 
 The approval page has **Approve once**, **Approve for N minutes**, **Approve
 and remember**, and **Deny** (see *Trust model*). The two that cover later
@@ -2239,6 +2329,8 @@ them it does not start. A trust file with no `secret` does not read either.
 | `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock`, `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
+| `BOOPIE_AUDIT_SYSLOG`, `BOOPIE_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
+| `BOOPIE_AUDIT_OTLP_URL` | Optional HTTPS logs endpoint. See *Audit verification and shipping*. |
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
 | `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd. When set, `BOOPIE_SOCKET` is ignored |

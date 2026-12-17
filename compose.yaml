@@ -22,6 +22,10 @@ services:
       # Optional: add a private ./secrets/metrics_token and scrape from
       # the same network namespace. Do not publish the metrics port.
       # AAC_BROKER_METRICS_BIND: "127.0.0.1:9465"
+      # Optional audit sinks. Keep authorization in audit_otlp_headers.
+      # AAC_BROKER_AUDIT_SYSLOG: "tls://example.com:6514"
+      # AAC_BROKER_AUDIT_SYSLOG_CA: /credentials/collector-ca.pem
+      # AAC_BROKER_AUDIT_OTLP_URL: "https://example.com/v1/logs"
       # Caddy below is in this group, so it can open the 0660 socket.
       AAC_BROKER_SOCKET_GID: "1000"
       # Sealed credential files (<name>.sealed in ./secrets) need the unseal

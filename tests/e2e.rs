@@ -193,7 +193,11 @@ fn broker_metrics_bind_is_audited_but_bearers_never_reach_logs() {
     let address = (0..500).find_map(|_| {
         std::thread::sleep(Duration::from_millis(10));
         let text = std::fs::read_to_string(&log).ok()?;
-        let start: serde_json::Value = serde_json::from_str(text.lines().next()?).ok()?;
+        // The first record starts the audit chain; find the start entry.
+        let start = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|record| record["event"] == "start")?;
         start["metrics"].as_str()?.parse::<SocketAddr>().ok()
     });
     let scrape = |bearer: &str| -> std::io::Result<String> {

@@ -190,7 +190,7 @@ async fn healthz(
         "proxy: no\n"
     };
     output::GetProxyHealthOutput {
-        body: Blob::new(body),
+        body: Blob::new(format!("{body}{}", console.audit.health())),
     }
 }
 
@@ -1531,7 +1531,18 @@ mod tests {
         let fix = sample();
         let health = send(&fix.console, get("/healthz", None)).await;
         assert_eq!(health.status(), StatusCode::OK);
-        assert!(text(health).await.contains("proxy:"));
+        let body = text(health).await;
+        assert!(body.contains("proxy:") && body.contains("audit writable: yes"));
+        fix.console.audit.fail_next_append(0);
+        for expected in ["no", "yes"] {
+            fix.console.audit("request", serde_json::json!({}));
+            let health = send(&fix.console, get("/healthz", None)).await;
+            assert!(
+                text(health)
+                    .await
+                    .contains(&format!("audit writable: {expected}"))
+            );
+        }
         let page = send(&fix.console, get("/", None)).await;
         assert_eq!(page.status(), StatusCode::FORBIDDEN);
         let headers = send(&fix.console, get("/", Some(EMAIL))).await;

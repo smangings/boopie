@@ -158,11 +158,20 @@ async fn missing_approver_email_is_refused_everywhere_but_healthz() {
             .map(|v| v.as_bytes()),
         Some(TEXT_CT.as_bytes())
     );
-    assert_eq!(text(resp).await, "relay connected: no\n");
+    assert_eq!(
+        text(resp).await,
+        "relay connected: no\naudit writable: yes\n"
+    );
+    f.broker.fail_next_audit();
+    assert!(f.broker.audit("request", serde_json::json!({})).is_err());
+    assert_eq!(
+        text(send(&f, get("/healthz", None)).await).await,
+        "relay connected: no\naudit writable: no\n"
+    );
     f.broker.set_relay_up(true);
     assert_eq!(
         text(send(&f, get("/healthz", None)).await).await,
-        "relay connected: yes\n"
+        "relay connected: yes\naudit writable: yes\n"
     );
 }
 

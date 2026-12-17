@@ -94,6 +94,7 @@ pub struct OpenOpts {
     pub approval_wait: Duration,
     pub proxy_label: String,
     pub metrics_bind: Option<std::net::SocketAddr>,
+    pub audit_sinks: crate::audit::Sinks,
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
@@ -109,6 +110,7 @@ impl OpenOpts {
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
             metrics_bind: None,
+            audit_sinks: Default::default(),
             notifier: None,
             secret_store: None,
             config_path: None,
@@ -196,7 +198,7 @@ pub struct Console {
     approval_wait: Duration,
     proxy_label: String,
     http: reqwest::Client,
-    audit: AuditFile,
+    audit: std::sync::Arc<AuditFile>,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     oauth: oauth::OAuthState,
@@ -392,13 +394,15 @@ impl Console {
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
             http,
-            audit,
+            audit: std::sync::Arc::new(audit),
             _state_lock: state_lock,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
             oauth,
             proxy_up: AtomicBool::new(false),
         };
+        let sinks = opts.audit_sinks.names();
+        opts.audit_sinks.start(&console.audit)?;
         for (id, pruned) in changes {
             for (event, grants) in [
                 ("grant_revoke", pruned.grants),
@@ -415,10 +419,15 @@ impl Console {
                 }
             }
         }
-        console.audit(
+        console.audit.write(
             "start",
-            json!({"origin": console.origin, "proxy": console.proxy_label, "metrics": opts.metrics_bind}),
-        );
+            json!({
+                "origin": console.origin,
+                "proxy": console.proxy_label,
+                "metrics": opts.metrics_bind,
+                "sinks": sinks,
+            }),
+        )?;
         for dropped in dropped {
             console.audit(
                 "oauth_disconnect",
@@ -1499,9 +1508,8 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        if let Err(e) = self.audit.write(event, fields) {
-            eprintln!("boopie audit: {e}");
-        }
+        // A failed append is retried and reported by the writer itself.
+        let _ = self.audit.write(event, fields);
     }
 
     fn refusal(

@@ -133,7 +133,9 @@ async fn only_the_dedicated_socket_and_a_single_bearer_can_scrape() {
     assert_eq!(response.status(), 404);
     let log = std::fs::read_to_string(state.join(crate::audit::AUDIT_FILE)).expect("audit");
     assert!(log.contains(&addr.to_string()));
-    assert_eq!(log.lines().count(), 1);
+    // The chain's first record, then the start entry.
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.lines().next().is_some_and(|l| l.contains("\"chain_start\"")));
     for text in [ok, unauthorized, log] {
         for value in [&token, &bad, &hex::encode(Sha256::digest(token.as_bytes()))] {
             assert!(!text.contains(value));

@@ -23,6 +23,7 @@ use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
+       boopie audit-verify [DIR|-]  verify retained audit files or stdin
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
@@ -126,6 +127,7 @@ fn main() -> ExitCode {
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("admin") => admin_cmd(args),
+        Some("audit-verify") => aac_broker::audit::verify_command(args),
         Some("run") => run_cmd(args, Mode::Run),
         Some("update") => update_cmd(args),
         Some("healthcheck") => {
@@ -632,6 +634,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let mut opts = OpenOpts::new(origin, bind.to_string());
     opts.config_path = Some(config_path.clone());
     opts.metrics_bind = metrics.address();
+    opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
     match (
         std::env::var("BOOPIE_NTFY_URL"),
         std::env::var("BOOPIE_NTFY_TOPIC"),

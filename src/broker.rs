@@ -264,7 +264,7 @@ pub struct Broker {
     item: Item,
     psk_names: Vec<String>,
     own_fp: String,
-    audit: AuditFile,
+    audit: Arc<AuditFile>,
     push: Arc<dyn Notifier>,
     relay_up: AtomicBool,
     inner: Mutex<Inner>,
@@ -405,7 +405,7 @@ impl Broker {
         };
         Ok(Arc::new(Self {
             metrics: metrics::Metrics::new(),
-            audit: AuditFile::open(state_dir)?,
+            audit: Arc::new(AuditFile::open(state_dir)?),
             settings,
             item,
             psk_names,
@@ -482,12 +482,21 @@ impl Broker {
         format!("{}/r/{id}", self.settings.origin)
     }
 
+    pub fn start_audit_sinks(&self, sinks: crate::audit::Sinks) -> Result<(), String> {
+        sinks.start(&self.audit)
+    }
+
     pub fn audit(&self, event: &str, fields: serde_json::Value) -> Result<(), String> {
-        let r = self.audit.write(event, fields);
-        if let Err(e) = &r {
-            eprintln!("{e}");
-        }
-        r
+        self.audit.write(event, fields)
+    }
+
+    pub(crate) fn audit_health(&self) -> &'static str {
+        self.audit.health()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_audit(&self) {
+        self.audit.fail_next_append(5);
     }
 
     pub fn relay_up(&self) -> bool {
