@@ -54,7 +54,8 @@ async fn lab() -> Lab {
     let creds = temp_dir("agent-cli-creds");
     write_private(&creds.join("up.token"), CREDENTIAL);
     let json = format!(
-        r#"{{"vaults":[{{"name":"lab","services":[
+        r#"{{"rules":[{{"name":"no-private","path":"/private/*","action":"block"}}],
+          "vaults":[{{"name":"lab","services":[
             {{"name":"up","host":"127.0.0.1:{port}","scheme":"http",
               "credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},
               "permission":"approval",
@@ -369,6 +370,27 @@ async fn check_exit_codes_follow_the_outcome() {
     let blocked = ran(&lab.env, check_cmd(&lab, "GET", "/admin/x"), Format::Table).await;
     assert!(blocked.stdout.contains("no-admin"), "{}", blocked.stdout);
     assert!(blocked.stdout.contains("block_rule"), "{}", blocked.stdout);
+    let global = ran(&lab.env, check_cmd(&lab, "GET", "/private/x"), Format::Json).await;
+    assert_eq!(global.code, exit::DENIED);
+    let report: CheckReport = serde_json::from_str(&global.stdout).expect("report");
+    assert_eq!(report.step, 2);
+    assert_eq!(report.rule.as_deref(), Some("no-private"));
+    assert_eq!(report.rule_scope.as_deref(), Some("global"));
+    assert_eq!(report.message, "blocked by global rule no-private");
+    let global = ran(
+        &lab.env,
+        check_cmd(&lab, "GET", "/private/x"),
+        Format::Table,
+    )
+    .await;
+    assert!(
+        global
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("RULE SCOPE") && line.ends_with("global")),
+        "{}",
+        global.stdout
+    );
     let tsv = ran(&lab.env, check_cmd(&lab, "GET", "/admin/x"), Format::Tsv).await;
     assert!(
         tsv.stdout.starts_with("outcome\tmethod\thost\tpath\t"),

@@ -886,19 +886,67 @@ template (see *Service templates*). Tools narrow
 that by method and a path glob (`*` matches across slashes). If a service has
 tools and none match, the configured permission is never, unless an allow
 rule matches.
-Rules on a service are checked in this order:
+
+Rules can be written in three places. Each place takes the same rule fields:
+`name`, `methods` (omitted or `["*"]` for any), `path`, `action`, and, for a
+rate limit, `max_requests` and `window_secs`.
+
+| Where | The rule covers |
+|---|---|
+| `rules` at the top of the file | Every service in every vault |
+| `rules` on a vault | Every service in that vault |
+| `rules` on a service | That service |
+
+`action` is `block`, `approval`, `rate_limit`, or `allow`. Only a service's
+rules may use `allow`. A global or vault `allow` stops startup, so a rule
+above a service can only make a call stricter. A name is used once among the
+rules in one place. The same name in another place is a different rule, with
+its own counter.
+
+```json
+{
+  "rules": [
+    {"name": "deletes-need-approval", "methods": ["DELETE"], "path": "*", "action": "approval"}
+  ],
+  "vaults": [
+    {
+      "name": "agents",
+      "rules": [
+        {"name": "calls-per-hour", "path": "*", "action": "rate_limit", "max_requests": 1000, "window_secs": 3600}
+      ],
+      "services": []
+    }
+  ]
+}
+```
+
+A call is checked in this order. The first step that decides wins:
 
 1. The session is open, the vault has the host, and the session lists the service.
 2. A block rule denies. A grant cannot override it.
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
-   The counter is the vault's, one per rule, shared by every session. A window
-   is 60, 3600, or 86400 seconds.
+   A window is 60, 3600, or 86400 seconds.
 5. A session grant of approval holds the request.
 6. An approval rule holds it, even when a grant says always.
-7. An allow rule forwards, even when the service permission is approval.
+7. A service's allow rule forwards, even when the service permission is approval.
 8. Otherwise the effective permission decides: never denies, approval holds,
    always forwards.
+
+Steps 2, 4, and 6 check the global rules first, then the vault's, then the
+service's, and name the first rule that matches. A message names a global
+rule as `global rule NAME` and a vault rule as `vault rule NAME`, for example
+`blocked by global rule no-exports` or `rate limit reached for vault rule
+calls-per-hour (1000 per hour)`. A service rule keeps its bare name.
+
+A forwarded call counts against every rate limit that matches it, in every
+place. Each rate rule has one counter, shared by every session it covers. A
+global rule's counter spans every vault. A vault rule's counter covers that
+vault. A service rule's counter covers that one service, so two services with
+a rule of the same name count apart.
+
+The admin page lists the global rules, and each vault's rules above its
+services.
 
 Approval waits up to 3 minutes, then the request is not sent. A person
 approving does not ask again for that same call. Block, never, and the rate
@@ -1147,7 +1195,7 @@ token.
 | Route | Answer |
 |---|---|
 | `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, and its `services`. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). A session that is not open lists no services |
-| `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `tools`, `permission`, `retry_after`, and a `message` |
+| `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `rule_scope` (`global`, `vault`, or `service`: where that rule is written), `tools`, `permission`, `retry_after`, and a `message` |
 
 A listed `permission` is the session's: a session grant replaces the
 configured value, and a grant for the whole service covers each tool without
@@ -1195,7 +1243,7 @@ boopie check <METHOD> <URL>
   `boopie services NAME` lists one, and exits 3 when the session does not
   have it. `*` in the methods column means any method.
 - `boopie check GET http://api.example.com/v1/items` prints the outcome and
-  the step, reason, and rule that decided it. It sends nothing to the service
+  the step, reason, rule, and rule scope that decided it. It sends nothing to the service
   and creates no approval. The method may be lower case. The URL is the one
   the agent would send to the proxy, so it is `http://` even for a service
   whose scheme is `https`.

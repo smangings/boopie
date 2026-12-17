@@ -1404,18 +1404,30 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
     }
 
     async fn running(wait: Duration) -> Running {
-        running_with(wait, |creds| write_secret(creds, "up.token", "file-token")).await
+        running_with_rules(wait, "[]", "[]").await
+    }
+
+    async fn running_with_rules(wait: Duration, global: &str, vault: &str) -> Running {
+        running_with(wait, global, vault, |creds| {
+            write_secret(creds, "up.token", "file-token")
+        })
+        .await
     }
 
     /// `setup` puts `up.token` (or `up.token.sealed`) in the credentials directory.
-    async fn running_with(wait: Duration, setup: impl FnOnce(&std::path::Path)) -> Running {
+    async fn running_with(
+        wait: Duration,
+        global: &str,
+        vault: &str,
+        setup: impl FnOnce(&std::path::Path),
+    ) -> Running {
         let hits = Arc::new(AtomicUsize::new(0));
         let port = spawn_upstream(Arc::clone(&hits)).await;
         let state = temp_dir("boopie-proxy-state");
         let creds = temp_dir("boopie-proxy-creds");
         setup(&creds);
         let json = format!(
-            r#"{{"vaults":[{{"name":"lab","services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},"permission":"always","rules":[{{"name":"no-admin","path":"/admin/*","action":"block"}},{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}},{{"name":"slow","methods":["GET"],"path":"/slow/*","action":"rate_limit","max_requests":1,"window_secs":86400}}]}}]}}]}}"#
+            r#"{{"rules":{global},"vaults":[{{"name":"lab","rules":{vault},"services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},"permission":"always","rules":[{{"name":"no-admin","path":"/admin/*","action":"block"}},{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}},{{"name":"slow","methods":["GET"],"path":"/slow/*","action":"rate_limit","max_requests":1,"window_secs":86400}}]}}]}}]}}"#
         );
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
@@ -1500,7 +1512,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         assert!(refused.contains("seal_key: missing"), "{refused}");
         assert!(!refused.contains(&value), "{refused}");
 
-        let run = running_with(Duration::from_secs(3), |creds| {
+        let run = running_with(Duration::from_secs(3), "[]", "[]", |creds| {
             seal_file(creds, &key, "up.token", value.as_bytes());
         })
         .await;
@@ -2428,6 +2440,116 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert_eq!(report.state, crate::agent_api::SessionState::Ended);
         assert!(report.services.is_empty());
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn global_and_vault_rules_refuse_before_the_service_rules() {
+        let run = running_with_rules(
+            Duration::from_millis(200),
+            r#"[{"name":"no-exports","path":"/v1/export*","action":"block"},
+                {"name":"daily","methods":["GET"],"path":"/v1/*","action":"rate_limit","max_requests":2,"window_secs":86400}]"#,
+            r#"[{"name":"hold-puts","methods":["PUT"],"path":"*","action":"approval"},
+                {"name":"no-admin","path":"/admin/*","action":"block"}]"#,
+        )
+        .await;
+        let mut shown = Vec::new();
+        let check = |method: &str, path: &str| {
+            format!(
+                r#"{{"method":"{method}","url":"http://127.0.0.1:{}{path}"}}"#,
+                run.port
+            )
+        };
+
+        let blocked = call(&run, "GET", "/v1/export", "").await;
+        assert!(blocked.starts_with("HTTP/1.1 403 "), "{blocked}");
+        assert!(
+            blocked.contains("blocked by global rule no-exports"),
+            "{blocked}"
+        );
+        assert_eq!(decision(&blocked).as_deref(), Some("denied"));
+        shown.push(blocked);
+
+        // The vault's no-admin is named, not the service rule of that name.
+        let admin = call(&run, "GET", "/admin/root", "").await;
+        assert!(admin.contains("blocked by vault rule no-admin"), "{admin}");
+        shown.push(admin);
+
+        let report = route(
+            &run,
+            "POST",
+            "/.boopie/v1/check",
+            Some(&run.token),
+            &check("PUT", "/v1/items"),
+        )
+        .await;
+        shown.push(report.clone());
+        let report: crate::agent_api::CheckReport =
+            serde_json::from_str(body(&report)).expect("check report");
+        assert_eq!(report.outcome, crate::agent_api::Outcome::Approval);
+        assert_eq!((report.step, report.reason.as_str()), (6, "approval_rule"));
+        assert_eq!(report.rule.as_deref(), Some("hold-puts"));
+        assert_eq!(report.rule_scope.as_deref(), Some("vault"));
+        assert_eq!(report.message, "vault rule hold-puts needs approval");
+
+        // The vault approval rule holds a real call until nobody answers.
+        let held = call(&run, "PUT", "/v1/items", "Content-Length: 0\r\n").await;
+        assert!(held.starts_with("HTTP/1.1 403 "), "{held}");
+        assert_eq!(decision(&held).as_deref(), Some("approval_timeout"));
+        let pushed = run
+            .console
+            .approvals()
+            .into_iter()
+            .find(|approval| approval.method == "PUT")
+            .expect("the PUT was held");
+        assert_eq!(pushed.path, "/v1/items");
+        shown.push(held);
+
+        for path in ["/v1/a", "/v1/b"] {
+            let ok = call(&run, "GET", path, "").await;
+            assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
+        }
+        let limited = call(&run, "GET", "/v1/c", "").await;
+        assert!(limited.starts_with("HTTP/1.1 429 "), "{limited}");
+        assert!(
+            limited.contains("rate limit reached for global rule daily (2 per day)"),
+            "{limited}"
+        );
+        assert_eq!(decision(&limited).as_deref(), Some("rate_limited"));
+        shown.push(limited);
+        let report = route(
+            &run,
+            "POST",
+            "/.boopie/v1/check",
+            Some(&run.token),
+            &check("GET", "/v1/c"),
+        )
+        .await;
+        assert!(report.contains(r#""rule_scope":"global""#), "{report}");
+        shown.push(report);
+        assert_eq!(run.hits.load(Ordering::SeqCst), 2);
+
+        let index = admin_page(&run.console, "/").await;
+        assert!(index.contains("Rules for every vault"), "{index}");
+        assert!(index.contains("no-exports (block)"), "{index}");
+        assert!(index.contains("daily (2 per day)"), "{index}");
+        assert!(index.contains("hold-puts (needs approval)"), "{index}");
+        shown.push(index);
+        shown.push(
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log"),
+        );
+        assert!(
+            shown
+                .last()
+                .is_some_and(|audit| audit.contains("blocked by global rule no-exports")),
+            "the refusal is in the audit log"
+        );
+        for text in &shown {
+            assert!(
+                !text.contains("file-token"),
+                "the credential was shown: {text}"
+            );
+            assert!(!text.contains(&run.token), "the token was shown: {text}");
+        }
     }
 
     #[tokio::test]

@@ -674,6 +674,11 @@ fn render_index(console: &Console) -> String {
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
+    let global = console.global_rules();
+    if !global.is_empty() {
+        body.push_str("<h2>Rules for every vault</h2>");
+        rule_list(&mut body, &global);
+    }
     body.push_str("<h2>Vaults</h2>");
     let vaults = console.vaults();
     if vaults.is_empty() {
@@ -716,8 +721,20 @@ fn render_index(console: &Console) -> String {
     page("boopie", &body)
 }
 
+fn rule_list(body: &mut String, rules: &[String]) {
+    body.push_str("<ul>");
+    for rule in rules {
+        let _ = write!(body, "<li>{}</li>", esc(rule));
+    }
+    body.push_str("</ul>");
+}
+
 fn render_vault(body: &mut String, vault: &VaultView) {
     let _ = write!(body, "<h3>{}</h3>", esc(&vault.name));
+    if !vault.rules.is_empty() {
+        body.push_str("<p>Rules for every service in this vault:</p>");
+        rule_list(body, &vault.rules);
+    }
     if vault.services.is_empty() {
         body.push_str("<p class=\"muted\">No services.</p>");
         return;

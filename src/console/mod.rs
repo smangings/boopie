@@ -191,6 +191,8 @@ pub struct ServiceView {
 pub struct VaultView {
     pub name: String,
     pub services: Vec<ServiceView>,
+    /// The vault's own rules, as labels: name and action.
+    pub rules: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +329,11 @@ impl Console {
 
     pub fn vaults(&self) -> Vec<VaultView> {
         self.config.vaults.iter().map(vault_view).collect()
+    }
+
+    /// The trust file's top-level rules, as labels: name and action.
+    pub fn global_rules(&self) -> Vec<String> {
+        self.config.rules.iter().map(rule_label).collect()
     }
 
     pub fn sessions(&self) -> (Vec<SessionView>, Vec<SessionView>) {
@@ -917,7 +924,7 @@ fn commit_rate(
     now: u64,
 ) -> Option<RateDeny> {
     let rules = policy::rate_rules(config, session, method, host, path);
-    inner.rates.commit(&session.vault, &rules, now)
+    inner.rates.commit(&rules, now)
 }
 
 fn body_sha256(body: &[u8]) -> String {
@@ -930,7 +937,7 @@ fn rate_stop(limit: RateDeny) -> Stop {
         status: 429,
         message: format!(
             "rate limit reached for {} ({} per {})",
-            limit.rule,
+            limit.scope.label(&limit.rule),
             limit.max_requests,
             policy::window_name(limit.window_secs)
         ),
@@ -1022,6 +1029,7 @@ fn vault_view(vault: &config::Vault) -> VaultView {
     VaultView {
         name: vault.name.clone(),
         services: vault.services.iter().map(service_view).collect(),
+        rules: vault.rules.iter().map(rule_label).collect(),
     }
 }
 
