@@ -349,7 +349,7 @@ structure ConnectOauthAppOutput with [HtmlPageFields] {}
 /// changes state: it redeems a single-use state bound to the approver who
 /// started the consent, so a forged link does nothing.
 @suppress(["HttpMethodSemantics", "HttpResponseCodeSemantics"])
-@http(method: "GET", uri: "/oauth/callback", code: 303)
+@http(method: "GET", uri: "/oauth/{name}/callback", code: 303)
 operation FinishOauthConsent {
     input: FinishOauthConsentInput
     output: FinishOauthConsentOutput
@@ -358,6 +358,13 @@ operation FinishOauthConsent {
 
 @input
 structure FinishOauthConsentInput {
+    @required
+    @httpLabel
+    name: String
+
+    @httpQuery("iss")
+    iss: String
+
     @httpQuery("state")
     state: String
 

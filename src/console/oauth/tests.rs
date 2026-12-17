@@ -18,6 +18,7 @@ use super::*;
 use crate::console::{Console, OpenOpts, TrustConfig, router, serve_proxy};
 use crate::gate::APPROVER_HEADER;
 use crate::push::{Notifier, Recorder};
+use crate::sealed::{KEY_FILE, SealKey};
 use crate::testutil::temp_dir;
 
 const ORIGIN: &str = "https://boopie.example.com";
@@ -140,21 +141,23 @@ fn basic_client_auth_form_encodes_the_id_and_secret() {
     form_pair(
         &mut form,
         "redirect_uri",
-        "https://boopie.example.com/oauth/callback",
+        "https://boopie.example.com/oauth/mailbox/callback",
     );
     form_pair(&mut form, "code", "a+b/c");
     assert_eq!(
         form,
-        "redirect_uri=https%3A%2F%2Fboopie.example.com%2Foauth%2Fcallback&code=a%2Bb%2Fc"
+        "redirect_uri=https%3A%2F%2Fboopie.example.com%2Foauth%2Fmailbox%2Fcallback&code=a%2Bb%2Fc"
     );
     assert_eq!(clean_code("access_denied"), "access_denied");
     assert_eq!(clean_code("Access Denied"), "unknown");
     assert_eq!(clean_code(""), "unknown");
+    assert_eq!(clean_code("reflected_secret"), "unknown");
 }
 
 // ---- a fake provider and upstream ----
 
 struct Seen {
+    request_line: String,
     authorization: String,
     content_type: String,
     body: String,
@@ -241,6 +244,7 @@ async fn provider() -> Provider {
             tokio::spawn(async move {
                 let (head, body) = read_request(&mut sock).await;
                 served.seen.lock().expect("seen").push(Seen {
+                    request_line: head.lines().next().unwrap_or_default().to_owned(),
                     authorization: header_value(&head, "authorization"),
                     content_type: header_value(&head, "content-type"),
                     body: String::from_utf8_lossy(&body).into_owned(),
@@ -277,12 +281,18 @@ async fn upstream() -> u16 {
                     .and_then(|line| line.split(' ').nth(1))
                     .unwrap_or("")
                     .to_string();
-                let body = format!(
-                    "auth={}\ntarget={target}\n",
-                    header_value(&head, "authorization")
-                );
+                let auth = header_value(&head, "authorization");
+                let matched = [ACCESS_1, ACCESS_2, ACCESS_3]
+                    .iter()
+                    .position(|t| auth == format!("Bearer {t}"));
+                let body = format!("mint={}\n", matched.map_or(0, |i| i + 1));
+                let status = if target == "/revoked" {
+                    "401 Unauthorized"
+                } else {
+                    "200 OK"
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -296,6 +306,7 @@ async fn upstream() -> u16 {
 
 struct Lab {
     console: Arc<Console>,
+    proxy_task: tokio::task::JoinHandle<()>,
     proxy: SocketAddr,
     token: String,
     session: String,
@@ -320,13 +331,22 @@ fn write_private(dir: &Path, name: &str, value: &str) {
 
 fn config_json(token_port: u16, upstream: u16, client_id: &str) -> String {
     format!(
-        r#"{{"oauth_apps":[{{"name":"mailbox","authorize_url":"https://auth.example.com/authorize","token_url":"http://127.0.0.1:{token_port}/token","client_id":"{client_id}","client_secret":{{"value_file":"mailbox.client-secret"}},"scopes":["mail.read","offline_access"],"authorize_params":{{"access_type":"offline"}}}}],
-"vaults":[{{"name":"lab","services":[{{"name":"mail","host":"127.0.0.1:{upstream}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","oauth":"mailbox"}},"permission":"always","rules":[{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}}]}}]}}]}}"#
+        r#"{{"oauth_apps":[{{"name":"mailbox","api_hosts":["127.0.0.1:{upstream}"],"authorize_url":"https://auth.example.com/authorize","token_url":"http://127.0.0.1:{token_port}/token","client_id":"{client_id}","client_secret":{{"value_file":"mailbox.client-secret"}},"scopes":["mail.read","offline_access"],"authorize_params":{{"access_type":"offline"}}}}],
+"vaults":[{{"name":"lab","services":[{{"name":"mail","host":"127.0.0.1:{upstream}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","oauth":"mailbox"}},"permission":"always","tools":[{{"name":"forbidden","methods":["GET"],"path":"/never","permission":"never"}},{{"name":"requests","methods":["GET","POST"],"path":"/*","permission":"always"}}],"rules":[{{"name":"blocked","path":"/blocked","action":"block"}},{{"name":"limited","path":"/limited","action":"rate_limit","max_requests":1,"window_secs":86400}},{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}}]}}]}}]}}"#
     )
 }
 
 fn open_console(state: &Path, creds: &Path, json: &str, push: &Arc<Recorder>) -> Arc<Console> {
     let config = TrustConfig::parse(json.as_bytes()).expect("config");
+    open_config(state, creds, config, push)
+}
+
+fn open_config(
+    state: &Path,
+    creds: &Path,
+    config: TrustConfig,
+    push: &Arc<Recorder>,
+) -> Arc<Console> {
     let mut opts = OpenOpts::new(ORIGIN, "127.0.0.1:9");
     opts.approval_wait = Duration::from_secs(3);
     opts.notifier = Some(Arc::clone(push) as Arc<dyn Notifier>);
@@ -334,18 +354,21 @@ fn open_console(state: &Path, creds: &Path, json: &str, push: &Arc<Recorder>) ->
 }
 
 async fn lab() -> Lab {
+    lab_with(|_| {}).await
+}
+
+async fn lab_with(configure: impl FnOnce(&mut TrustConfig)) -> Lab {
     let provider = provider().await;
     let upstream = upstream().await;
     let state = temp_dir("boopie-oauth-state");
     let creds = temp_dir("boopie-oauth-creds");
     write_private(&creds, "mailbox.client-secret", CLIENT_SECRET);
     let push = Arc::new(Recorder::default());
-    let console = open_console(
-        &state,
-        &creds,
-        &config_json(provider.port, upstream, CLIENT_ID),
-        &push,
-    );
+    write_private(&creds, KEY_FILE, &SealKey::generate().encode());
+    let mut config = TrustConfig::parse(config_json(provider.port, upstream, CLIENT_ID).as_bytes())
+        .expect("config");
+    configure(&mut config);
+    let console = open_config(&state, &creds, config, &push);
     let session = console
         .create_session("agent", EMAIL, "lab", &["mail".into()], 2)
         .expect("session");
@@ -353,8 +376,9 @@ async fn lab() -> Lab {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy");
     let proxy = listener.local_addr().expect("proxy addr");
     let background = Arc::clone(&console);
-    tokio::spawn(async move { serve_proxy(background, listener).await });
+    let proxy_task = tokio::spawn(async move { serve_proxy(background, listener).await });
     Lab {
+        proxy_task,
         console,
         proxy,
         token,
@@ -479,7 +503,11 @@ async fn callback(
     query: &str,
     email: &str,
 ) -> (StatusCode, HeaderMap, String) {
-    send(console, get(&format!("/oauth/callback?{query}"), email)).await
+    send(
+        console,
+        get(&format!("/oauth/mailbox/callback?{query}"), email),
+    )
+    .await
 }
 
 /// Consent all the way: the provider issues `ACCESS_1` and `REFRESH_1`.
@@ -548,6 +576,216 @@ async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
 
 // ---- end to end ----
 
+fn check_private(text: &str) {
+    for secret in [
+        CLIENT_SECRET,
+        ACCESS_1,
+        ACCESS_2,
+        ACCESS_3,
+        REFRESH_1,
+        REFRESH_2,
+        CODE,
+    ] {
+        assert!(!text.contains(secret), "unexpected credential exposure");
+    }
+}
+
+#[tokio::test]
+async fn tampering_or_replacing_the_seal_key_stops_startup() {
+    let lab = lab().await;
+    connect(&lab).await;
+    let original = stored(&lab.state);
+    check_private(&original);
+    lab.proxy_task.abort();
+    let _ = lab.proxy_task.await;
+    drop(lab.console);
+    let refuse = || {
+        let config =
+            TrustConfig::parse(config_json(lab.provider.port, lab.upstream, CLIENT_ID).as_bytes())
+                .expect("config");
+        let err = Console::open(
+            config,
+            &lab.state,
+            &lab.creds,
+            OpenOpts::new(ORIGIN, "proxy"),
+        )
+        .err()
+        .expect("not authenticated");
+        assert!(err.contains("damaged or wrong seal_key"));
+        check_private(&err);
+        check_private(&audit_text(&lab.state));
+    };
+    let mut file: serde_json::Value = serde_json::from_str(&original).expect("file");
+    let mut ciphertext = file["ciphertext"].as_str().expect("ciphertext").to_owned();
+    ciphertext.replace_range(
+        0..1,
+        if ciphertext.starts_with('A') {
+            "B"
+        } else {
+            "A"
+        },
+    );
+    file["ciphertext"] = json!(ciphertext);
+    write_private(&lab.state, OAUTH_FILE, &file.to_string());
+    refuse();
+    write_private(&lab.state, OAUTH_FILE, &original);
+    write_private(&lab.creds, KEY_FILE, &SealKey::generate().encode());
+    refuse();
+    assert_eq!(lab.provider.calls(), 1);
+}
+
+#[tokio::test]
+async fn callback_requires_the_right_app_issuer_and_get() {
+    let lab = lab_with(|config| {
+        config.oauth_apps[0].issuer = Some("https://auth.example.com".into());
+        let mut other = config.oauth_apps[0].clone();
+        other.name = "other".into();
+        config.oauth_apps.push(other);
+    })
+    .await;
+    for (app, issuer) in [
+        ("other", "&iss=https://auth.example.com"),
+        ("mailbox", ""),
+        ("mailbox", "&iss=https://auth.example.com/"),
+        ("mailbox", "&iss=refresh-token-one"),
+    ] {
+        let (_, pairs) = start_consent(&lab.console).await;
+        let state = param(&pairs, "state");
+        let (status, _, body) = send(
+            &lab.console,
+            get(
+                &format!("/oauth/{app}/callback?state={state}&code={CODE}{issuer}"),
+                EMAIL,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        check_private(&body);
+    }
+    let (_, pairs) = start_consent(&lab.console).await;
+    let query = format!(
+        "state={}&code={CODE}&iss=https://auth.example.com",
+        param(&pairs, "state")
+    );
+    let mut request = get(&format!("/oauth/mailbox/callback?{query}"), EMAIL);
+    *request.method_mut() = http::Method::HEAD;
+    let (status, _, body) = send(&lab.console, request).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(body.is_empty());
+    assert_eq!(lab.provider.calls(), 0);
+    lab.provider.reply(200, &format!(r#"{{"access_token":"{ACCESS_1}","refresh_token":"{REFRESH_1}","scope":"mail.read mail.send {REFRESH_1}"}}"#));
+    assert_eq!(
+        callback(&lab.console, &query, EMAIL).await.0,
+        StatusCode::SEE_OTHER
+    );
+    let html = page(&lab.console, "/oauth").await;
+    assert!(html.contains("granted additional scopes"));
+    assert_eq!(
+        events(&audit_lines(&lab.state), "oauth_connect")
+            .last()
+            .expect("connect")["extra_scopes"],
+        true
+    );
+    check_private(&html);
+    check_private(&audit_text(&lab.state));
+    check_private(&format!("{:?}", lab.push.take()));
+}
+
+#[tokio::test]
+async fn denied_limited_and_unanswered_calls_do_not_refresh() {
+    let lab = lab().await;
+    connect(&lab).await;
+    assert!(
+        call(&lab, "GET", "/limited")
+            .await
+            .starts_with("HTTP/1.1 200 ")
+    );
+    lab.console.expire_oauth_access("mailbox");
+    for (method, path, status) in [
+        ("GET", "/blocked", 403),
+        ("GET", "/never", 403),
+        ("GET", "/limited", 429),
+        ("POST", "/v1/write", 403),
+    ] {
+        let resp = call(&lab, method, path).await;
+        assert!(
+            resp.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{path}: {resp}"
+        );
+        if method == "POST" {
+            assert_eq!(decision(&resp), "approval_timeout");
+        }
+        assert_eq!(lab.provider.calls(), 1, "{path} tried to refresh");
+        check_private(&resp);
+    }
+    assert!(events(&audit_lines(&lab.state), "oauth_refresh").is_empty());
+}
+
+#[tokio::test]
+async fn unauthorized_evicts_only_the_mint_that_was_sent_and_never_replays() {
+    let lab = lab().await;
+    connect(&lab).await;
+    let old = lab
+        .console
+        .oauth_access("mailbox", &lab.session)
+        .await
+        .expect("mint");
+    let resp = call(&lab, "GET", "/revoked").await;
+    assert!(resp.starts_with("HTTP/1.1 401 "));
+    assert_eq!(lab.provider.calls(), 1);
+    lab.provider
+        .reply(200, &format!(r#"{{"access_token":"{ACCESS_1}"}}"#));
+    assert!(call(&lab, "GET", "/v1/inbox").await.contains("mint=1"));
+    assert_eq!(lab.provider.calls(), 2);
+    lab.console.reject_oauth_access("mailbox", &old);
+    assert!(call(&lab, "GET", "/v1/inbox").await.contains("mint=1"));
+    assert_eq!(lab.provider.calls(), 2);
+}
+
+#[tokio::test]
+async fn revocation_is_authenticated_best_effort_and_never_echoes_the_response() {
+    for (status, outcome) in [(200, "ok"), (503, "failed")] {
+        let lab = lab_with(|config| {
+            // Substitute a loopback test endpoint after HTTPS validation.
+            let app = &mut config.oauth_apps[0];
+            app.revocation_url = Some(app.token_url.replace("/token", "/revoke"));
+        })
+        .await;
+        connect(&lab).await;
+        lab.provider
+            .reply(status, &format!("{REFRESH_1} {CLIENT_SECRET}"));
+        lab.console
+            .disconnect_oauth("mailbox", EMAIL)
+            .await
+            .expect("disconnect");
+        assert!(!lab.state.join(OAUTH_FILE).exists());
+        let form: Vec<(String, String)> =
+            serde_urlencoded::from_str(&lab.provider.last_body()).expect("form");
+        assert_eq!(param(&form, "token"), REFRESH_1);
+        assert_eq!(param(&form, "token_type_hint"), "refresh_token");
+        assert_eq!(
+            lab.provider.seen.lock().expect("seen")[1].request_line,
+            "POST /revoke HTTP/1.1"
+        );
+        assert!(
+            lab.provider.seen.lock().expect("seen")[1]
+                .authorization
+                .starts_with("Basic ")
+        );
+        let resp = call(&lab, "GET", "/v1/inbox").await;
+        assert_eq!(decision(&resp), "credential_unavailable");
+        assert_eq!(lab.provider.calls(), 2);
+        assert_eq!(
+            events(&audit_lines(&lab.state), "oauth_revoke")[0]["outcome"],
+            outcome
+        );
+        check_private(&resp);
+        check_private(&audit_text(&lab.state));
+        check_private(&format!("{:?}", lab.push.take()));
+        check_private(&page(&lab.console, "/oauth").await);
+    }
+}
+
 #[tokio::test]
 async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     let lab = lab().await;
@@ -562,7 +800,7 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     let html = page(&lab.console, "/oauth").await;
     assert!(html.contains("Not connected."), "{html}");
     assert!(
-        html.contains("https://boopie.example.com/oauth/callback"),
+        html.contains("https://boopie.example.com/oauth/mailbox/callback"),
         "the redirect URI to register is shown: {html}"
     );
     assert!(html.contains("lab/mail"), "{html}");
@@ -574,7 +812,7 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     assert_eq!(param(&pairs, "client_id"), CLIENT_ID);
     assert_eq!(
         param(&pairs, "redirect_uri"),
-        "https://boopie.example.com/oauth/callback"
+        "https://boopie.example.com/oauth/mailbox/callback"
     );
     assert_eq!(param(&pairs, "scope"), "mail.read offline_access");
     assert_eq!(param(&pairs, "code_challenge_method"), "S256");
@@ -618,7 +856,7 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
         assert_eq!(param(&form, "code"), CODE);
         assert_eq!(
             param(&form, "redirect_uri"),
-            "https://boopie.example.com/oauth/callback"
+            "https://boopie.example.com/oauth/mailbox/callback"
         );
         assert!(
             !exchange.body.contains("client_secret"),
@@ -632,8 +870,9 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     };
 
     let file = stored(&lab.state);
-    assert!(file.contains(REFRESH_1), "{file}");
-    for needle in [ACCESS_1, CODE, CLIENT_SECRET, verifier.as_str()] {
+    assert!(file.contains("ciphertext"));
+    let first_file = file.clone();
+    for needle in [REFRESH_1, ACCESS_1, CODE, CLIENT_SECRET, verifier.as_str()] {
         assert!(!file.contains(needle), "{needle} was stored");
     }
     let mode = std::fs::metadata(lab.state.join(OAUTH_FILE))
@@ -659,18 +898,20 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
 
     let first = call(&lab, "GET", "/v1/inbox").await;
     assert!(first.starts_with("HTTP/1.1 200 "), "{first}");
-    assert!(
-        first.contains(&format!("auth=Bearer {ACCESS_1}\n")),
-        "{first}"
-    );
+    assert!(first.contains("mint=1\n"), "{first}");
     assert!(!first.contains("client-supplied"), "{first}");
+    shown.push(first);
     assert_eq!(
         lab.provider.calls(),
         1,
         "the consent's access token is used"
     );
 
-    lab.console.expire_oauth_access("mailbox");
+    // One minute of the original hour remains: real cache lookup must
+    // refresh early, without waiting for expiry or a 401.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3540)).await;
+    tokio::time::resume();
     lab.provider.reply(
         200,
         &format!(
@@ -685,10 +926,8 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     }
     for task in tasks {
         let resp = task.await.expect("task");
-        assert!(
-            resp.contains(&format!("auth=Bearer {ACCESS_2}\n")),
-            "{resp}"
-        );
+        assert!(resp.contains("mint=2\n"), "{resp}");
+        shown.push(resp);
     }
     assert_eq!(lab.provider.calls(), 2, "one refresh for four forwards");
     let refresh: Vec<(String, String)> =
@@ -696,10 +935,11 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     assert_eq!(param(&refresh, "grant_type"), "refresh_token");
     assert_eq!(param(&refresh, "refresh_token"), REFRESH_1);
     let file = stored(&lab.state);
-    assert!(
-        file.contains(REFRESH_2) && !file.contains(REFRESH_1),
-        "{file}"
-    );
+    assert!(!file.contains(REFRESH_2) && !file.contains(REFRESH_1));
+    let nonce = |file: &str| {
+        serde_json::from_str::<serde_json::Value>(file).expect("envelope")["nonce"].clone()
+    };
+    assert_ne!(nonce(&first_file), nonce(&file));
     assert!(!file.contains(ACCESS_2), "{file}");
 
     let request = call_request(&lab, "POST", "/v1/send");
@@ -713,10 +953,8 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
         .decide_approval(&approval.id, EMAIL, true)
         .expect("approve");
     let sent = held.await.expect("task");
-    assert!(
-        sent.contains(&format!("auth=Bearer {ACCESS_2}\n")),
-        "{sent}"
-    );
+    assert!(sent.contains("mint=2\n"), "{sent}");
+    shown.push(sent);
 
     let session = raw(
         lab.proxy,
@@ -741,11 +979,11 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     assert!(refused.starts_with("HTTP/1.1 502 "), "{refused}");
     assert_eq!(decision(&refused), "credential_unavailable");
     shown.push(refused);
-    let file = stored(&lab.state);
     assert!(
-        !file.contains(REFRESH_2),
-        "a refused token is dropped: {file}"
+        lab.provider.last_body().contains(REFRESH_2),
+        "rotated token used"
     );
+    assert!(!lab.state.join(OAUTH_FILE).exists());
     let html = page(&lab.console, "/oauth").await;
     assert!(html.contains("refused the refresh token"), "{html}");
     shown.push(html);
@@ -755,8 +993,9 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     shown.push(after);
 
     let pushes = lab.push.take();
-    assert_eq!(pushes.len(), 2, "the approval and the lost consent");
-    let lost = &pushes[1];
+    assert_eq!(pushes.len(), 3, "connect, approval and lost consent");
+    assert!(pushes[0].body.contains(EMAIL) && pushes[0].body.contains("mailbox"));
+    let lost = &pushes[2];
     assert_eq!(lost.title, "boopie: OAuth consent needed");
     assert_eq!(lost.priority, crate::push::Priority::High);
     assert_eq!(
@@ -776,8 +1015,14 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     assert_eq!(connects[0]["outcome"], "connected");
     assert_eq!(connects[0]["by"], EMAIL);
     assert_eq!(connects[0]["scope"], "mail.read offline_access");
+    assert_eq!(connects[0]["extra_scopes"], false);
+    assert_eq!(
+        connects[0]["iss_sha256"],
+        hex::encode(Sha256::digest(b"https://auth.example.com"))
+    );
     let refreshes = events(&lines, "oauth_refresh");
     assert_eq!(refreshes.len(), 2, "{lines:?}");
+    assert!(refreshes.iter().all(|line| line["session"] == lab.session));
     assert_eq!(refreshes[0]["outcome"], "ok");
     assert_eq!(refreshes[0]["rotated"], true);
     assert_eq!(refreshes[0]["expires_in"], 1800);
@@ -794,6 +1039,7 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
     assert!(unavailable.iter().all(|line| line["source"] == "oauth"));
     shown.push(audit_text(&lab.state));
 
+    let seal_key = std::fs::read_to_string(lab.creds.join(KEY_FILE)).expect("key");
     let basic =
         base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
     for needle in [
@@ -805,6 +1051,8 @@ async fn consent_mints_refreshes_and_rotates_and_no_token_leaks() {
         REFRESH_1,
         REFRESH_2,
         basic.as_str(),
+        seal_key.trim(),
+        lab.token.as_str(),
     ] {
         for text in &shown {
             assert!(!text.contains(needle), "{needle} was shown: {text}");
@@ -923,14 +1171,16 @@ async fn a_failed_refresh_waits_before_it_asks_again() {
     let lab = lab().await;
     connect(&lab).await;
     lab.console.expire_oauth_access("mailbox");
+    let before = stored(&lab.state);
     lab.provider.reply(503, &format!("{REFRESH_1} unavailable"));
     let first = call(&lab, "GET", "/v1/inbox").await;
     assert!(first.starts_with("HTTP/1.1 502 "), "{first}");
     let second = call(&lab, "GET", "/v1/inbox").await;
     assert!(second.starts_with("HTTP/1.1 502 "), "{second}");
     assert_eq!(lab.provider.calls(), 2, "the consent, then one refresh");
-    assert!(
-        stored(&lab.state).contains(REFRESH_1),
+    assert_eq!(
+        stored(&lab.state),
+        before,
         "an outage does not drop the token"
     );
     let lines = audit_lines(&lab.state);
@@ -941,7 +1191,7 @@ async fn a_failed_refresh_waits_before_it_asks_again() {
     let audit = audit_text(&lab.state);
     assert!(!audit.contains(REFRESH_1), "{audit}");
     assert!(
-        lab.push.take().is_empty(),
+        lab.push.take().len() == 1,
         "an outage is not a lost consent"
     );
 }
@@ -951,6 +1201,7 @@ async fn disconnect_forgets_the_refresh_token() {
     let lab = lab().await;
     connect(&lab).await;
     let html = page(&lab.console, "/oauth").await;
+    let (_, pending) = start_consent(&lab.console).await;
     let csrf = csrf_for(&html, "/oauth/mailbox/disconnect");
     let (status, _, _) = send(&lab.console, post("/oauth/mailbox/disconnect", "csrf=nope")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -964,7 +1215,16 @@ async fn disconnect_forgets_the_refresh_token() {
         headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
         Some("/oauth")
     );
-    assert!(!stored(&lab.state).contains(REFRESH_1));
+    assert!(!lab.state.join(OAUTH_FILE).exists());
+    let pushes = lab.push.take();
+    assert_eq!(pushes.len(), 2);
+    assert!(pushes[1].body.contains(EMAIL) && pushes[1].body.contains("disconnected mailbox"));
+    check_private(&format!("{pushes:?}"));
+    let query = format!("state={}&code={CODE}", param(&pending, "state"));
+    assert_eq!(
+        callback(&lab.console, &query, EMAIL).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let resp = call(&lab, "GET", "/v1/inbox").await;
     assert!(
         resp.starts_with("HTTP/1.1 502 "),
@@ -994,6 +1254,20 @@ async fn a_stored_token_survives_a_restart_and_is_dropped_when_its_app_changes()
     let up = lab.upstream;
     let port = lab.provider.port;
 
+    let config = TrustConfig::parse(config_json(port, up, CLIENT_ID).as_bytes()).expect("config");
+    let err = Console::open(
+        config,
+        &lab.state,
+        &lab.creds,
+        OpenOpts::new(ORIGIN, "proxy"),
+    )
+    .err()
+    .expect("second console");
+    assert!(err.contains("console.lock"));
+    check_private(&err);
+    lab.proxy_task.abort();
+    let _ = lab.proxy_task.await;
+    drop(lab.console);
     let again = open_console(
         &lab.state,
         &lab.creds,
@@ -1001,7 +1275,7 @@ async fn a_stored_token_survives_a_restart_and_is_dropped_when_its_app_changes()
         &lab.push,
     );
     assert!(
-        stored(&lab.state).contains(REFRESH_1),
+        again.oauth_apps()[0].connection.is_some(),
         "kept across a restart"
     );
     let session = again
@@ -1011,7 +1285,7 @@ async fn a_stored_token_survives_a_restart_and_is_dropped_when_its_app_changes()
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy");
     let proxy = listener.local_addr().expect("addr");
     let background = Arc::clone(&again);
-    tokio::spawn(async move { serve_proxy(background, listener).await });
+    let task = tokio::spawn(async move { serve_proxy(background, listener).await });
     lab.provider.reply(
         200,
         &format!(r#"{{"access_token":"{ACCESS_3}","expires_in":600}}"#),
@@ -1024,22 +1298,22 @@ async fn a_stored_token_survives_a_restart_and_is_dropped_when_its_app_changes()
     )
     .await;
     assert!(
-        resp.contains(&format!("auth=Bearer {ACCESS_3}\n")),
+        resp.contains("mint=3\n"),
         "a restart refreshes on first use: {resp}"
     );
-    assert!(
-        stored(&lab.state).contains(REFRESH_1),
-        "no rotation keeps the stored token"
-    );
+    assert!(lab.provider.last_body().contains(REFRESH_1));
+    task.abort();
+    let _ = task.await;
+    drop(again);
 
-    let _changed = open_console(
+    let changed = open_console(
         &lab.state,
         &lab.creds,
         &config_json(port, up, "another-client"),
         &lab.push,
     );
     assert!(
-        !stored(&lab.state).contains(REFRESH_1),
+        changed.oauth_apps()[0].connection.is_none() && !lab.state.join(OAUTH_FILE).exists(),
         "a token is not sent to a client it was not issued to"
     );
     let lines = audit_lines(&lab.state);
@@ -1047,8 +1321,12 @@ async fn a_stored_token_survives_a_restart_and_is_dropped_when_its_app_changes()
     assert_eq!(disconnects.len(), 1);
     assert_eq!(
         disconnects[0]["reason"],
-        "the app's token URL or client id changed"
+        "the app's issuer, token URL or client id changed"
     );
+    let pushes = lab.push.take();
+    assert_eq!(pushes.len(), 2);
+    assert!(pushes[1].body.contains(EMAIL) && pushes[1].body.contains("Dropped mailbox"));
+    check_private(&format!("{pushes:?}"));
     assert!(!audit_text(&lab.state).contains(REFRESH_1));
 }
 
@@ -1059,6 +1337,11 @@ async fn a_damaged_or_open_token_file_stops_startup() {
     write_private(&creds, "mailbox.client-secret", CLIENT_SECRET);
     let json = config_json(9, 9, CLIENT_ID);
     let config = || TrustConfig::parse(json.as_bytes()).expect("config");
+    let err = Console::open(config(), &state, &creds, OpenOpts::new(ORIGIN, "proxy"))
+        .err()
+        .expect("missing key");
+    assert!(err.contains("seal_key: missing"));
+    write_private(&creds, KEY_FILE, &SealKey::generate().encode());
     write_private(&state, OAUTH_FILE, "{\"version\":1,\"grants\":[{}]}");
     let err = Console::open(
         config(),
@@ -1083,8 +1366,14 @@ async fn a_damaged_or_open_token_file_stops_startup() {
     )
     .err()
     .expect("open to others");
-    assert!(err.contains("readable by group or others"), "{err}");
+    assert!(err.contains("refused (mode)"), "{err}");
 
+    std::fs::remove_file(state.join(OAUTH_FILE)).expect("remove");
+    std::os::unix::fs::symlink(creds.join(KEY_FILE), state.join(OAUTH_FILE)).expect("symlink");
+    let err = Console::open(config(), &state, &creds, OpenOpts::new(ORIGIN, "proxy"))
+        .err()
+        .expect("symlink refused");
+    assert!(err.contains("oauth.json: refused"));
     let missing = temp_dir("boopie-oauth-no-secret");
     let err = Console::open(
         config(),
@@ -1110,6 +1399,9 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         name: "mailbox".into(),
         authorize_url: "https://auth.example.com/authorize".into(),
         token_url: token_url.clone(),
+        issuer: None,
+        api_hosts: vec!["api.example.com".into()],
+        revocation_url: None,
         client_id: CLIENT_ID.into(),
         client_secret: None,
         client_auth,

@@ -1603,7 +1603,7 @@ static SHAPE_FINISH_OAUTH_CONSENT_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'st
                             ::aws_smithy_schema::ShapeType::Structure,
                             &[&SHAPE_FINISH_OAUTH_CONSENT_OUTPUT_MEMBER_LOCATION, &SHAPE_FINISH_OAUTH_CONSENT_OUTPUT_MEMBER_BODY],
                         )
-    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/oauth/callback", Some(303)))
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/oauth/{name}/callback", Some(303)))
     .with_original_name("FinishOauthConsentOutput");
 impl crate::output::FinishOauthConsentOutput {
                 /// The schema for this shape.

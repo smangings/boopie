@@ -134,6 +134,9 @@ pub struct OAuthApp {
     pub name: String,
     pub authorize_url: String,
     pub token_url: String,
+    pub issuer: Option<String>,
+    pub revocation_url: Option<String>,
+    pub api_hosts: Vec<String>,
     pub client_id: String,
     pub client_secret: Option<Source>,
     pub client_auth: ClientAuth,
@@ -304,6 +307,9 @@ struct RawOAuthApp {
     name: String,
     authorize_url: String,
     token_url: String,
+    issuer: Option<String>,
+    revocation_url: Option<String>,
+    api_hosts: Vec<String>,
     client_id: String,
     #[serde(default)]
     client_secret: Option<RawSecretSource>,
@@ -421,12 +427,15 @@ impl RawConfig {
             }
             let vault = vault.into_vault(&label)?;
             for (j, service) in vault.services.iter().enumerate() {
-                if let Source::OAuth(app) = &service.credential.source
-                    && !app_names.contains(app)
-                {
-                    return Err(format!(
-                        "{label}.services[{j}].credential.oauth: no OAuth app is named {app}"
-                    ));
+                if let Source::OAuth(name) = &service.credential.source {
+                    let field = format!("{label}.services[{j}].credential.oauth");
+                    let app = oauth_apps
+                        .iter()
+                        .find(|app| app.name == *name)
+                        .ok_or_else(|| format!("{field}: no OAuth app is named {name}"))?;
+                    if !app.api_hosts.contains(&service.host) {
+                        return Err(format!("{field}: service host is not in {name}.api_hosts"));
+                    }
                 }
             }
             vaults.push(vault);
@@ -453,10 +462,31 @@ impl RawOAuthApp {
                 "{label}.name: must be 1-64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
             ));
         }
-        let authorize_url =
-            oauth_url(&self.authorize_url).map_err(|e| format!("{label}.authorize_url: {e}"))?;
+        let authorize_url = oauth_url(&self.authorize_url, false)
+            .map_err(|e| format!("{label}.authorize_url: {e}"))?;
         let token_url =
-            oauth_url(&self.token_url).map_err(|e| format!("{label}.token_url: {e}"))?;
+            oauth_url(&self.token_url, true).map_err(|e| format!("{label}.token_url: {e}"))?;
+        if let Some(issuer) = &self.issuer {
+            // Preserve the exact RFC 9207 comparison string.
+            oauth_url(issuer, false).map_err(|e| format!("{label}.issuer: {e}"))?;
+        }
+        let revocation_url = self
+            .revocation_url
+            .as_deref()
+            .map(|url| oauth_url(url, false))
+            .transpose()
+            .map_err(|e| format!("{label}.revocation_url: {e}"))?;
+        if self.api_hosts.is_empty() {
+            return Err(format!(
+                "{label}.api_hosts: must list at least one API host"
+            ));
+        }
+        let api_hosts = self
+            .api_hosts
+            .iter()
+            .map(|host| canonical_host(host))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{label}.api_hosts: {e}"))?;
         if self.client_id.is_empty()
             || self.client_id.len() > 256
             || !self.client_id.bytes().all(|b| (0x21..=0x7e).contains(&b))
@@ -533,6 +563,9 @@ impl RawOAuthApp {
             name: self.name,
             authorize_url,
             token_url,
+            issuer: self.issuer,
+            revocation_url,
+            api_hosts,
             client_id: self.client_id,
             client_secret,
             client_auth,
@@ -544,10 +577,10 @@ impl RawOAuthApp {
 
 /// `https://host[:port]/path`, or `http://` to a loopback address for a
 /// provider on the same host. No user, query, or fragment.
-fn oauth_url(raw: &str) -> Result<String, &'static str> {
-    const SHAPE: &str = "must be an https:// URL (http:// only to a loopback address), \
+fn oauth_url(raw: &str, token_endpoint: bool) -> Result<String, &'static str> {
+    const SHAPE: &str = "must be an https:// URL (only token_url allows loopback http://), \
 with no user, query, or fragment, at most 512 characters";
-    if raw.len() > 512 || !raw.is_ascii() {
+    if raw.len() > 512 || !raw.bytes().all(|b| b.is_ascii_graphic()) || raw.contains('\\') {
         return Err(SHAPE);
     }
     let url = reqwest::Url::parse(raw).map_err(|_| SHAPE)?;
@@ -557,7 +590,8 @@ with no user, query, or fragment, at most 512 characters";
         || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback());
-    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    let scheme_ok =
+        url.scheme() == "https" || (token_endpoint && url.scheme() == "http" && loopback);
     if !scheme_ok
         || !url.username().is_empty()
         || url.password().is_some()
@@ -1222,7 +1256,7 @@ mod tests {
         TrustConfig::parse(json.as_bytes())
     }
 
-    const APP: &str = r#"{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie"}"#;
+    const APP: &str = r#"{"name":"mail","api_hosts":["api.example.com"],"authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie"}"#;
     const BEARER: &str = r#"{"header":"authorization","prefix":"Bearer ","oauth":"mail"}"#;
 
     #[test]
@@ -1240,7 +1274,7 @@ mod tests {
         assert!(!cfg.uses_secret_store());
 
         let cfg = with_app(
-            r#"{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"http://127.0.0.1:8080/token","client_id":"boopie","client_secret":{"secret":"MAIL_CLIENT_SECRET"},"scopes":["mail.read","offline_access","mail.read"],"authorize_params":{"prompt":"consent","access_type":"offline"}}"#,
+            r#"{"name":"mail","api_hosts":["api.example.com"],"authorize_url":"https://auth.example.com/authorize","token_url":"http://127.0.0.1:8080/token","client_id":"boopie","client_secret":{"secret":"MAIL_CLIENT_SECRET"},"scopes":["mail.read","offline_access","mail.read"],"authorize_params":{"prompt":"consent","access_type":"offline"}}"#,
             BEARER,
         )
         .expect("confidential client");
@@ -1265,7 +1299,7 @@ mod tests {
         );
 
         let cfg = with_app(
-            r#"{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie","client_secret":{"value_file":"mail.client-secret"},"client_auth":"post"}"#,
+            r#"{"name":"mail","api_hosts":["api.example.com"],"authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie","client_secret":{"value_file":"mail.client-secret"},"client_auth":"post"}"#,
             r#"{"placement":"query","param":"access_token","oauth":"mail"}"#,
         )
         .expect("post client");
@@ -1280,10 +1314,39 @@ mod tests {
     fn oauth_app_fields_are_checked_when_the_config_loads() {
         let app = |field: &str| {
             format!(
-                r#"{{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie"{field}}}"#
+                r#"{{"name":"mail","api_hosts":["api.example.com"],"authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie"{field}}}"#
             )
         };
+        assert!(
+            with_app(&APP.replace("api.example.com", "other.example.com"), BEARER)
+                .expect_err("unlisted service host")
+                .contains("api_hosts")
+        );
+        assert!(
+            with_app(
+                &APP.replace(r#""api_hosts":["api.example.com"],"#, ""),
+                BEARER
+            )
+            .is_err()
+        );
         let cases = [
+            (
+                APP.replace(
+                    "https://auth.example.com/authorize",
+                    "http://127.0.0.1/authorize",
+                ),
+                "authorize_url",
+            ),
+            (app(r#", "issuer":"https://auth.example.com/?x""#), "issuer"),
+            (
+                app(r#", "revocation_url":"http://127.0.0.1/revoke""#),
+                "revocation_url",
+            ),
+            (
+                app(r#", "client_secret":{"value_file":"seal_key"}"#),
+                "client_secret.value_file",
+            ),
+            (APP.replace("api.example.com", "*.example.com"), "api_hosts"),
             (
                 APP.replace(
                     "https://auth.example.com/token",

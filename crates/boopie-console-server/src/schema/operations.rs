@@ -46,7 +46,7 @@
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#FinishOauthConsent", "com.smangings.boopie.console", "FinishOauthConsent"),
                 crate::input::FinishOauthConsentInput::SCHEMA,
                 crate::output::FinishOauthConsentOutput::SCHEMA,
-                &[crate::error::BadRequest::SCHEMA, crate::error::InternalError::SCHEMA],
+                &[crate::error::BadRequest::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::ValidationException::SCHEMA],
             );
 /// Descriptor for the `com.smangings.boopie.console#GetApproval` operation.
             pub(crate) static OPERATION_GET_APPROVAL: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(

@@ -2145,6 +2145,8 @@ pub enum FinishOauthConsentError {
     BadRequest(crate::error::BadRequest),
     #[allow(missing_docs)] // documentation missing in model
     InternalError(crate::error::InternalError),
+    #[allow(missing_docs)] // documentation missing in model
+    ValidationException(crate::error::ValidationException),
 }
 impl ::std::fmt::Display for FinishOauthConsentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2153,6 +2155,9 @@ impl ::std::fmt::Display for FinishOauthConsentError {
             _inner.fmt(f)
             ,
             FinishOauthConsentError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+            FinishOauthConsentError::ValidationException(_inner) =>
             _inner.fmt(f)
             ,
         }
@@ -2167,6 +2172,10 @@ impl FinishOauthConsentError {
     pub fn is_internal_error(&self) -> bool {
         matches!(&self, FinishOauthConsentError::InternalError(_))
     }
+    /// Returns `true` if the error kind is `FinishOauthConsentError::ValidationException`.
+    pub fn is_validation_exception(&self) -> bool {
+        matches!(&self, FinishOauthConsentError::ValidationException(_))
+    }
     /// Returns the error name string by matching the correct variant.
     pub fn name(&self) -> &'static str {
         match &self {
@@ -2174,6 +2183,9 @@ impl FinishOauthConsentError {
             _inner.name()
             ,
             FinishOauthConsentError::InternalError(_inner) =>
+            _inner.name()
+            ,
+            FinishOauthConsentError::ValidationException(_inner) =>
             _inner.name()
             ,
         }
@@ -2188,6 +2200,9 @@ impl ::std::error::Error for FinishOauthConsentError {
             FinishOauthConsentError::InternalError(_inner) =>
             Some(_inner)
             ,
+            FinishOauthConsentError::ValidationException(_inner) =>
+            Some(_inner)
+            ,
         }
     }
 }
@@ -2200,6 +2215,9 @@ impl ::aws_smithy_schema::serde::SerializableStruct for FinishOauthConsentError 
             FinishOauthConsentError::InternalError(_inner) =>
             ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
             ,
+            FinishOauthConsentError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
         }
     }
     fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
@@ -2208,6 +2226,9 @@ impl ::aws_smithy_schema::serde::SerializableStruct for FinishOauthConsentError 
             ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
             ,
             FinishOauthConsentError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            FinishOauthConsentError::ValidationException(_inner) =>
             ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
             ,
         }
@@ -2220,6 +2241,9 @@ impl ::aws_smithy_http_server::schema::HttpModeledError for FinishOauthConsentEr
             ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
             ,
             FinishOauthConsentError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            FinishOauthConsentError::ValidationException(_inner) =>
             ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
             ,
         }
@@ -2249,6 +2273,11 @@ impl ::std::convert::From<crate::error::BadRequest> for crate::error::FinishOaut
 impl ::std::convert::From<crate::error::InternalError> for crate::error::FinishOauthConsentError {
     fn from(variant: crate::error::InternalError) -> crate::error::FinishOauthConsentError {
         Self::InternalError(variant)
+    }
+}
+impl ::std::convert::From<crate::error::ValidationException> for crate::error::FinishOauthConsentError {
+    fn from(variant: crate::error::ValidationException) -> crate::error::FinishOauthConsentError {
+        Self::ValidationException(variant)
     }
 }
 

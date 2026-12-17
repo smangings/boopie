@@ -575,7 +575,9 @@ async fn finish_oauth(
 ) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
     console
         .finish_oauth_consent(
+            &input.name,
             &approver.email,
+            input.iss.as_deref(),
             input.state.as_deref(),
             input.code.as_deref(),
             input.error.as_deref(),
@@ -1071,12 +1073,7 @@ fn render_token(console: &Console, id: &str, token: Option<&str>) -> String {
 
 fn render_oauth(console: &Console, email: &str) -> String {
     let mut body = String::from("<h1>OAuth apps</h1>");
-    let _ = write!(
-        body,
-        "<p>Register this redirect URI with each provider: <code>{}</code></p>\
-<p class=\"muted\">Consent once here. boopie keeps the refresh token, mints access tokens when a service call needs one, and never shows either.</p>",
-        esc(&console.oauth_redirect_uri())
-    );
+    body.push_str("<p class=\"muted\">Consent once here. boopie keeps the refresh token, mints access tokens when a service call needs one, and never shows either.</p>");
     let apps = console.oauth_apps();
     if apps.is_empty() {
         body.push_str("<p class=\"muted\">No OAuth apps in the trust config.</p>");
@@ -1106,6 +1103,11 @@ fn render_oauth_app(body: &mut String, console: &Console, app: &OAuthAppView, em
         esc(&scopes),
         esc(&used_by)
     );
+    let _ = write!(
+        body,
+        "<p>Register this redirect URI: <code>{}</code></p>",
+        esc(&console.oauth_redirect_uri(&app.name))
+    );
     let connect_label = match &app.connection {
         Some(connection) => {
             let refreshed = connection
@@ -1119,6 +1121,9 @@ fn render_oauth_app(body: &mut String, console: &Console, app: &OAuthAppView, em
                 esc(&refreshed),
                 esc(&connection.scope)
             );
+            if connection.extra_scopes {
+                body.push_str("<p class=\"warn\">The provider granted additional scopes. Check permissions at the provider.</p>");
+            }
             if let Some(expires) = connection.access_expires_unix {
                 let _ = write!(
                     body,
@@ -1151,7 +1156,7 @@ fn render_oauth_app(body: &mut String, console: &Console, app: &OAuthAppView, em
         let _ = write!(
             body,
             "<form method=\"post\" action=\"/oauth/{}/disconnect\">{}<button type=\"submit\">Disconnect</button></form>\
-<p class=\"muted\">Disconnect forgets the refresh token here. Revoke it at the provider too.</p>",
+<p class=\"muted\">Disconnect forgets the refresh token here and requests revocation if configured. Verify revocation at the provider.</p>",
             esc(&app.name),
             csrf_input(console, &format!("oauth:{}:disconnect", app.name), email)
         );

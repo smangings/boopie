@@ -163,6 +163,7 @@ pub struct Console {
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     oauth: oauth::OAuthState,
+    _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
 }
 
@@ -253,7 +254,9 @@ impl Console {
         opts: OpenOpts,
     ) -> Result<std::sync::Arc<Self>, String> {
         check_origin(&opts.origin).map_err(|e| format!("BOOPIE_ORIGIN: {e}"))?;
-        check_private_dir(state)?;
+        let state_dir = crate::safe_file::open_dir(state)?;
+        crate::safe_file::require_private_dir(&state_dir)?;
+        let state_lock = lock_console(&state_dir)?;
         for vault in &config.vaults {
             for service in &vault.services {
                 match &service.credential.source {
@@ -284,7 +287,6 @@ impl Console {
                 _ => {}
             }
         }
-        let (oauth, dropped) = oauth::OAuthState::load(state, &config)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -292,9 +294,12 @@ impl Console {
             .no_proxy()
             .build()
             .map_err(|_| "cannot build the HTTP client".to_string())?;
+        let sessions = SessionStore::load(state, &config)?;
+        let audit = AuditFile::open(state)?;
+        let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
             inner: Mutex::new(Inner {
-                sessions: SessionStore::load(state, &config)?,
+                sessions,
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
@@ -308,7 +313,8 @@ impl Console {
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
             http,
-            audit: AuditFile::open(state)?,
+            audit,
+            _state_lock: state_lock,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
             oauth,
@@ -323,6 +329,10 @@ impl Console {
                 "oauth_disconnect",
                 json!({"app": dropped.app, "by": "", "reason": dropped.reason, "had_token": true}),
             );
+            console.notify_oauth(format!(
+                "Dropped {} (connected by {}): {}.",
+                dropped.app, dropped.by, dropped.reason
+            ));
         }
         Ok(std::sync::Arc::new(console))
     }
@@ -864,8 +874,9 @@ impl Console {
     pub(crate) async fn credential_value(
         &self,
         credential: &Credential,
-    ) -> Result<Zeroizing<String>, String> {
-        match &credential.source {
+        session: &str,
+    ) -> Result<std::sync::Arc<Zeroizing<String>>, String> {
+        let value = match &credential.source {
             Source::File(name) => read_credential(&self.creds, name),
             Source::SecretStore(name) => {
                 let Some(store) = &self.secret_store else {
@@ -874,8 +885,9 @@ impl Console {
                 let value = store.fetch(name).await?;
                 placement::check_value(value).map_err(str::to_string)
             }
-            Source::OAuth(app) => self.oauth_access(app).await,
-        }
+            Source::OAuth(app) => return self.oauth_access(app, session).await,
+        }?;
+        Ok(std::sync::Arc::new(value))
     }
 
     /// The forward was allowed, and nothing was sent: the value could not be
@@ -1094,19 +1106,27 @@ fn permission_name(permission: Permission) -> &'static str {
     }
 }
 
-fn check_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("state directory: cannot stat ({})", e.kind()))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "state directory must not be readable by others (mode {:o}, want 0700)",
-            mode & 0o777
-        ));
+/// Keep the descriptor alive until the last console user has gone away.
+fn lock_console(dir: &std::os::fd::OwnedFd) -> Result<std::os::fd::OwnedFd, String> {
+    use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, openat};
+    let file = openat(
+        dir,
+        "console.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|_| "cannot open console.lock")?;
+    let stat = fstat(&file).map_err(|_| "cannot stat console.lock")?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file()
+        || stat.st_nlink != 1
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o077 != 0
+    {
+        return Err("console.lock must be a private regular file".into());
     }
-    Ok(())
+    flock(&file, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| "cannot lock console.lock: is another console using this state directory?")?;
+    Ok(file)
 }
 
 /// Optional ntfy pushes for approval requests. The token is the credential

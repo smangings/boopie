@@ -2,6 +2,7 @@
   "oauth_apps": [
     {
       "name": "example-mail",
+      "api_hosts": ["mail.example.com"],
       "authorize_url": "https://auth.example.com/oauth2/authorize",
       "token_url": "https://auth.example.com/oauth2/token",
       "client_id": "boopie-example",

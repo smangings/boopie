@@ -1623,6 +1623,10 @@ impl crate::constrained::Constrained for crate::input::ConnectOauthAppInput {
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct FinishOauthConsentInput  {
     #[allow(missing_docs)] // documentation missing in model
+    pub name: ::std::string::String,
+    #[allow(missing_docs)] // documentation missing in model
+    pub iss: ::std::option::Option<::std::string::String>,
+    #[allow(missing_docs)] // documentation missing in model
     pub state: ::std::option::Option<::std::string::String>,
     #[allow(missing_docs)] // documentation missing in model
     pub code: ::std::option::Option<::std::string::String>,
@@ -1630,6 +1634,14 @@ pub struct FinishOauthConsentInput  {
     pub error: ::std::option::Option<::std::string::String>,
 }
 impl  FinishOauthConsentInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn name(&self) -> &str {
+        use std::ops::Deref; self.name.deref()
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn iss(&self) -> ::std::option::Option<&str> {
+        self.iss.as_deref()
+    }
     #[allow(missing_docs)] // documentation missing in model
     pub fn state(&self) -> ::std::option::Option<&str> {
         self.state.as_deref()
@@ -1643,6 +1655,35 @@ impl  FinishOauthConsentInput  {
         self.error.as_deref()
     }
 }
+static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_NAME_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_NAME: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#FinishOauthConsentInput$name",
+                                "com.smangings.boopie.console",
+                                "FinishOauthConsentInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "name",
+                            0,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_NAME_TRAITS);
+static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ISS: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#FinishOauthConsentInput$iss",
+                                "com.smangings.boopie.console",
+                                "FinishOauthConsentInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "iss",
+                            1,
+                        )
+    .with_http_query("iss");
 static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_STATE: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
                             ::aws_smithy_schema::ShapeId::from_parts(
                                 "com.smangings.boopie.console#FinishOauthConsentInput$state",
@@ -1651,7 +1692,7 @@ static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_STATE: ::aws_smithy_schema::Schem
                             ),
                             ::aws_smithy_schema::ShapeType::String,
                             "state",
-                            0,
+                            2,
                         )
     .with_http_query("state");
 static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_CODE: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
@@ -1662,7 +1703,7 @@ static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_CODE: ::aws_smithy_schema::Schema
                             ),
                             ::aws_smithy_schema::ShapeType::String,
                             "code",
-                            1,
+                            3,
                         )
     .with_http_query("code");
 static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ERROR: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
@@ -1673,15 +1714,15 @@ static SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ERROR: ::aws_smithy_schema::Schem
                             ),
                             ::aws_smithy_schema::ShapeType::String,
                             "error",
-                            2,
+                            4,
                         )
     .with_http_query("error");
 static SHAPE_FINISH_OAUTH_CONSENT_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
                             ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#FinishOauthConsentInput", "com.smangings.boopie.console", "FinishOauthConsentInput"),
                             ::aws_smithy_schema::ShapeType::Structure,
-                            &[&SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_STATE, &SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_CODE, &SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ERROR],
+                            &[&SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_NAME, &SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ISS, &SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_STATE, &SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_CODE, &SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ERROR],
                         )
-    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/oauth/callback", Some(303)))
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/oauth/{name}/callback", Some(303)))
     .with_no_body_members()
     .with_original_name("FinishOauthConsentInput");
 impl crate::input::FinishOauthConsentInput {
@@ -1695,7 +1736,14 @@ impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::FinishOaut
 
                 #[allow(unused_variables, clippy::diverging_sub_expression)]
                 fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
-                    if let Some(ref val) = self.state {
+                    {
+                                let val = &self.name;
+                                ser.write_string(&SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_NAME, val)?;
+                            }
+if let Some(ref val) = self.iss {
+                                ser.write_string(&SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_ISS, val)?;
+                            }
+if let Some(ref val) = self.state {
                                 ser.write_string(&SHAPE_FINISH_OAUTH_CONSENT_INPUT_MEMBER_STATE, val)?;
                             }
 if let Some(ref val) = self.code {
@@ -1710,28 +1758,34 @@ if let Some(ref val) = self.error {
 impl FinishOauthConsentInput {
                 /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
                 ///
-                /// Returns the shape.
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
                 #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
                 pub(crate) fn deserialize_schema(
                     deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
-                ) -> ::std::result::Result<crate::input::FinishOauthConsentInput, ::aws_smithy_schema::serde::SerdeError> {
+                ) -> ::std::result::Result<crate::input::finish_oauth_consent_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
                     let mut builder = crate::input::finish_oauth_consent_input::Builder::default();
                     deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
                         match member.member_index() {
-                            Some(0) => { if deser.is_null() { deser.read_null()?; builder.state = None; } else { builder.state = Some(deser.read_string(member)?); } }
-Some(1) => { if deser.is_null() { deser.read_null()?; builder.code = None; } else { builder.code = Some(deser.read_string(member)?); } }
-Some(2) => { if deser.is_null() { deser.read_null()?; builder.error = None; } else { builder.error = Some(deser.read_string(member)?); } }
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.name = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?; builder.iss = None; } else { builder.iss = Some(deser.read_string(member)?); } }
+Some(2) => { if deser.is_null() { deser.read_null()?; builder.state = None; } else { builder.state = Some(deser.read_string(member)?); } }
+Some(3) => { if deser.is_null() { deser.read_null()?; builder.code = None; } else { builder.code = Some(deser.read_string(member)?); } }
+Some(4) => { if deser.is_null() { deser.read_null()?; builder.error = None; } else { builder.error = Some(deser.read_string(member)?); } }
                             _ => {}
                         }
                         Ok(())
                     })?;
-                    Ok(builder.build())
+                    Ok(builder)
                 }
             }
 impl ::aws_smithy_http_server::schema::DeserializableShape for FinishOauthConsentInput {
                 fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
                     let value = Self::deserialize_schema(deserializer)?;
-                    Ok(value)
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
                 }
             }
 impl  FinishOauthConsentInput  {
@@ -3352,19 +3406,89 @@ pub mod connect_oauth_app_input {
 /// See [`FinishOauthConsentInput`](crate::input::FinishOauthConsentInput).
 pub mod finish_oauth_consent_input {
 
-    impl ::std::convert::From<Builder > for crate::input::FinishOauthConsentInput  {
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `name` was not provided but it is required when building `FinishOauthConsentInput`.
+        MissingName,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingName => write!(f, "`name` was not provided but it is required when building `FinishOauthConsentInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingName => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/name' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/name",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::FinishOauthConsentInput> {
                     fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::FinishOauthConsentInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
                         builder.build()
                     }
                 }
     /// A builder for [`FinishOauthConsentInput`](crate::input::FinishOauthConsentInput).
     #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
     pub struct Builder {
+        pub(crate) name: ::std::option::Option<::std::string::String>,
+        pub(crate) iss: ::std::option::Option<::std::string::String>,
         pub(crate) state: ::std::option::Option<::std::string::String>,
         pub(crate) code: ::std::option::Option<::std::string::String>,
         pub(crate) error: ::std::option::Option<::std::string::String>,
     }
     impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn name(mut self, input: ::std::string::String) -> Self {
+            self.name =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_name(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.name = Some(input.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn iss(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
+            self.iss =
+                input
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_iss(mut self, input: Option<impl ::std::convert::Into<::std::string::String>>) -> Self {
+            self.iss = input.map(|v| v.into());
+                            self
+        }
         #[allow(missing_docs)] // documentation missing in model
         pub fn state(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
             self.state =
@@ -3402,18 +3526,28 @@ pub mod finish_oauth_consent_input {
                             self
         }
         /// Consumes the builder and constructs a [`FinishOauthConsentInput`](crate::input::FinishOauthConsentInput).
-        pub fn build(self) -> crate::input::FinishOauthConsentInput {
+        ///
+        /// The builder fails to construct a [`FinishOauthConsentInput`](crate::input::FinishOauthConsentInput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::input::FinishOauthConsentInput , ConstraintViolation> {
                         self.build_enforcing_all_constraints()
                     }
-        fn build_enforcing_all_constraints(self) -> crate::input::FinishOauthConsentInput {
-            crate::input::FinishOauthConsentInput {
-                state: self.state
-                ,
-                code: self.code
-                ,
-                error: self.error
-                ,
-            }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::FinishOauthConsentInput , ConstraintViolation> {
+            Ok(
+                crate::input::FinishOauthConsentInput {
+                    name: self.name
+                        .ok_or(ConstraintViolation::MissingName)?
+                    ,
+                    iss: self.iss
+                    ,
+                    state: self.state
+                    ,
+                    code: self.code
+                    ,
+                    error: self.error
+                    ,
+                }
+            )
         }
     }
 
