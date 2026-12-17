@@ -10,6 +10,7 @@ pub mod audit;
 pub mod broker;
 pub mod bws;
 pub mod config;
+pub mod config_cli;
 pub mod console;
 pub mod gate;
 pub mod identities;

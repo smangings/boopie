@@ -14,6 +14,7 @@ mod config;
 mod oauth;
 mod placement;
 mod policy;
+pub mod policy_cases;
 mod proxy;
 mod reload;
 mod scrub;

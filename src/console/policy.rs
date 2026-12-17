@@ -94,9 +94,9 @@ impl Rates {
         None
     }
 
-    /// Count this forward against every matching rate rule. `Some` means the
-    /// request that crossed the limit is itself refused.
-    fn commit(&mut self, rules: &[MatchedRate<'_>], now: u64) -> Option<RateDeny> {
+    /// Count forwards in this window against every matching rate rule. The
+    /// proxy commits one and refuses it on `Some`; policy tests seed a batch.
+    fn commit(&mut self, rules: &[MatchedRate<'_>], now: u64, count: u64) -> Option<RateDeny> {
         let mut blocked = None;
         for rule in rules {
             let window = now / rule.window_secs.max(1);
@@ -110,7 +110,7 @@ impl Rates {
                 hit.window_secs = rule.window_secs;
                 hit.count = 0;
             }
-            hit.count = hit.count.saturating_add(1);
+            hit.count = hit.count.saturating_add(count);
             if hit.count > rule.max_requests && blocked.is_none() {
                 blocked = Some(rate_deny(rule, now));
             }
@@ -184,7 +184,7 @@ pub(crate) fn decide_and_count(
     let mut rules = Vec::new();
     let (verdict, why) = decide_inner(config, session, query, Some(rates), &mut rules);
     if matches!(verdict, Verdict::Forward(_))
-        && let Some(limit) = rates.commit(&rules, query.now)
+        && let Some(limit) = rates.commit(&rules, query.now, 1)
     {
         let why = why.at(4, "rate_limit").rule(limit.scope, &limit.rule);
         return (Verdict::RateLimited(limit), why);
@@ -203,7 +203,7 @@ pub(crate) fn commit(
 ) -> Option<RateDeny> {
     let mut rules = Vec::new();
     decide_inner(config, session, query, None, &mut rules);
-    rates.commit(&rules, query.now)
+    rates.commit(&rules, query.now, 1)
 }
 
 /// The verdict alone, with rates read but not counted.
@@ -410,6 +410,34 @@ fn decide_inner<'a>(
         return (Verdict::Hold(injection), why);
     }
     (Verdict::Forward(injection), why)
+}
+
+/// Seed one isolated policy case using the same matching and counters as
+/// a live forward, without replaying each previous request.
+pub(super) fn seed_rates(
+    config: &TrustConfig,
+    session: &Session,
+    method: &str,
+    host: &str,
+    path: &str,
+    now: u64,
+    count: u64,
+) -> Rates {
+    let mut rates = Rates::default();
+    if count > 0 {
+        let query = Query {
+            method,
+            host,
+            path,
+            now,
+            approved: false,
+            standing: false,
+        };
+        let mut rules = Vec::new();
+        decide_inner(config, session, query, None, &mut rules);
+        let _ = rates.commit(&rules, now, count);
+    }
+    rates
 }
 
 /// What one standing approval covers: a service and one of its tools, or
@@ -806,7 +834,7 @@ mod tests {
         let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
         let now = 1_500_000;
         for _ in 0..30 {
-            assert!(rates.commit(&rules, now).is_none());
+            assert!(rates.commit(&rules, now, 1).is_none());
         }
         assert!(matches!(
             evaluate(&cfg, &session, at("POST", "/v1/items", now), &rates),
@@ -948,7 +976,7 @@ mod tests {
         let mut spent = Rates::default();
         let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
         for _ in 0..30 {
-            assert!(spent.commit(&rules, 1_500_000).is_none());
+            assert!(spent.commit(&rules, 1_500_000, 1).is_none());
         }
         let w = why(&cfg, &session, "POST", "/v1/items", &spent);
         assert_eq!((w.step, w.reason), (4, "rate_limit"));
@@ -1233,7 +1261,7 @@ mod tests {
             );
         }
         let rules = rate_rules(&cfg, &agents, "GET", API, "/v1/shared/c");
-        let limit = rates.commit(&rules, 1_500_000).expect("over the limit");
+        let limit = rates.commit(&rules, 1_500_000, 1).expect("over the limit");
         assert_eq!((limit.scope, limit.max_requests), (RuleScope::Global, 2));
         // The service's own counter for the same name is apart, and not spent.
         assert_eq!(limited_by(&cfg, &rates, &agents, API, "/v1/items"), None);

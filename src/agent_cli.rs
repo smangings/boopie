@@ -25,7 +25,7 @@ use crate::agent_api::{
 use crate::permission::Permission;
 use crate::run;
 use crate::secret_protocol::Listing;
-use crate::util::{clean_text, unix_now};
+use crate::util::{clean_text, is_display_control, unix_now};
 
 /// Stable exit codes for the agent commands.
 pub mod exit {
@@ -922,8 +922,24 @@ fn listing_tsv(listing: &Listing) -> String {
 // ---- rendering -------------------------------------------------------------
 
 pub(crate) fn json_line<T: Serialize>(value: &T) -> String {
-    let mut out = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
-    out.push('\n');
+    let mut json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
+    json.push('\n');
+    // serde_json escapes C0 controls in strings. Keep the pretty printer's
+    // newlines but escape the remaining display controls losslessly.
+    let escape = |c| c != '\n' && is_display_control(c);
+    if !json.contains(escape) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if escape(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
     out
 }
 

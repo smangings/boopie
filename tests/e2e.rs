@@ -1219,3 +1219,183 @@ mod sealing {
         assert!(!resp.contains(VALUE), "the value reached the agent");
     }
 }
+
+// ---- boopie config: the trust file and policy cases, as the real binary ----
+
+mod config_commands {
+    use std::process::{Output, Stdio};
+
+    use super::temp_dir;
+
+    const CANARY: &str = "e2e-config-credential-canary";
+
+    fn example(name: &str) -> String {
+        format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// The binary with no deployment around it: no credentials directory,
+    /// no state directory, no proxy. `extra` is set on top.
+    fn boopie(args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_boopie"));
+        cmd.args(args).stdin(Stdio::null());
+        for key in [
+            "BOOPIE_CONFIG",
+            "CREDENTIALS_DIRECTORY",
+            "STATE_DIRECTORY",
+            "BOOPIE_PROXY_URL",
+            "BOOPIE_SESSION_FILE",
+            "BOOPIE_SESSION",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run boopie")
+    }
+
+    fn json(out: &Output) -> serde_json::Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "not JSON: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    #[test]
+    fn excessive_grant_work_and_reports_exit_one_without_partial_output() {
+        use serde_json::json;
+        let dir = temp_dir("config-limits");
+        let trust = dir.join("trust.json");
+        let suite = dir.join("suite.json");
+        let tools: Vec<_> = (0..900)
+            .map(|i| json!({"name":format!("t{i}"),"path":"*","permission":"always"}))
+            .collect();
+        let config = json!({"vaults":[{"name":"v","services":[{
+            "name":"s","host":"example.com","scheme":"https","permission":"always",
+            "credential":{"header":"x","value_file":"t"},"tools":tools
+        }]}]});
+        std::fs::write(&trust, config.to_string()).expect("trust");
+        let grants: Vec<_> = tools
+            .iter()
+            .map(|t| json!({"service":"s","tool":t["name"],"permission":"always"}))
+            .collect();
+        let call = json!({"method":"GET","url":"http://example.com/","expect":"allow"});
+        for (grants, term) in [(grants, "grant matching"), (vec![], "matched tool names")] {
+            let cases =
+                json!({"session":{"vault":"v","grants":grants},"cases":vec![call.clone();4000]});
+            std::fs::write(&suite, cases.to_string()).expect("cases");
+            let out = boopie(
+                &[
+                    "config",
+                    "test",
+                    "--config",
+                    &trust.to_string_lossy(),
+                    &suite.to_string_lossy(),
+                ],
+                &[],
+            );
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err.lines().count(), 1);
+            assert!(
+                err.contains(term) && err.contains("split the file"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_and_test_the_examples_without_a_deployment() {
+        let trust = example("trust.json");
+        let cases = example("policy-tests.json");
+        let mut outputs = Vec::new();
+
+        let checked = boopie(&["config", "check", "--config", &trust], &[]);
+        assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+        assert_eq!(json(&checked)["vaults"][0]["name"], "agents");
+        outputs.push(checked);
+
+        let tested = boopie(
+            &["config", "test", "--require-coverage", &cases, "-o", "json"],
+            &[("BOOPIE_CONFIG", &trust)],
+        );
+        assert_eq!(tested.status.code(), Some(0), "{tested:?}");
+        let report = json(&tested);
+        assert_eq!(report["total"], 20);
+        assert_eq!(report["uncovered"], serde_json::json!([]));
+        assert_eq!(report["failed"], 0);
+        outputs.push(tested);
+
+        let dir = temp_dir("e2e-config");
+        std::fs::write(dir.join("example-api.token"), CANARY).expect("canary");
+        let creds = dir.to_string_lossy().into_owned();
+        let failing = dir.join("cases.json");
+        std::fs::write(
+            &failing,
+            r#"{"session":{"vault":"agents"},"cases":[
+                {"method":"DELETE","url":"http://api.example.com/v1/items","expect":"allow"}
+            ]}"#,
+        )
+        .expect("cases");
+        let failed = boopie(
+            &[
+                "config",
+                "test",
+                "--config",
+                &trust,
+                &failing.to_string_lossy(),
+                "-o",
+                "table",
+            ],
+            &[
+                ("CREDENTIALS_DIRECTORY", &creds),
+                ("BOOPIE_SESSION", CANARY),
+            ],
+        );
+        assert_eq!(failed.status.code(), Some(4), "{failed:?}");
+        let text = String::from_utf8_lossy(&failed.stdout).into_owned();
+        assert!(text.contains("want allow, got approval"), "{text}");
+        outputs.push(failed);
+
+        std::fs::write(
+            &failing,
+            r#"{"session":{"vault":"agents"},"cases":[
+                {"method":"get","url":"http://api.example.com/v1/items","expect":"allow"}
+            ]}"#,
+        )
+        .expect("lowercase case");
+        let lowercase = boopie(
+            &[
+                "config",
+                "test",
+                "--config",
+                &trust,
+                &failing.to_string_lossy(),
+            ],
+            &[],
+        );
+        assert_eq!(lowercase.status.code(), Some(1));
+        assert!(lowercase.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&lowercase.stderr).contains("cases[0].method:"));
+        outputs.push(lowercase);
+
+        let usage = boopie(&["config", "check"], &[]);
+        assert_eq!(usage.status.code(), Some(2));
+        outputs.push(usage);
+        let invalid = boopie(&["config", "check", "--config", &cases], &[]);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown field"));
+        outputs.push(invalid);
+
+        for out in &outputs {
+            for stream in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(CANARY), "a credential value was printed");
+            }
+        }
+    }
+}

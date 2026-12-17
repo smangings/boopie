@@ -244,7 +244,7 @@ fn validate_loaded(sessions: &[Session]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), String> {
+pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), String> {
     if session.label.is_empty() || session.started_by.is_empty() || session.ends_unix == 0 {
         return Err(format!(
             "{SESSION_FILE}: session {} is incomplete",
