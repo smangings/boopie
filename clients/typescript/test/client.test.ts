@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { execFile } from "node:child_process";
+import { Agent, createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { inspect } from "node:util";
+import { inspect, promisify } from "node:util";
 
 import { ApprovalServiceClient, BadRequest, Forbidden, NotFound } from "../src/approval.ts";
 import { ConsoleServiceClient } from "../src/console.ts";
@@ -47,7 +48,7 @@ function client(options: Partial<ConstructorParameters<typeof ApprovalServiceCli
 
 /** Everything a careless caller might print about an error. */
 function printed(err: unknown): string {
-  return [String(err), inspect(err), JSON.stringify(err), (err as Error).stack ?? ""].join("\n");
+  return [String(err), inspect(err), inspect(err, { showHidden: true }), JSON.stringify(err), (err as Error).stack ?? ""].join("\n");
 }
 
 before(async () => {
@@ -65,6 +66,28 @@ beforeEach(() => {
 });
 
 describe("requests", () => {
+  it("connects directly with environment proxying enabled", async () => {
+    let hits = 0;
+    const proxy = createServer((_req, res) => { hits++; res.end("proxy"); });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const env = { ...process.env, NODE_USE_ENV_PROXY: "1", HTTP_PROXY: url, http_proxy: url, NO_PROXY: "", no_proxy: "" };
+    const run = (source: string) => promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], { env });
+    try {
+      if (process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) {
+        await run(`await fetch("${base}")`);
+        assert.equal(hits, 1, "control fetch did not reach the proxy");
+        hits = 0;
+      }
+      await run(`import { ApprovalServiceClient } from "./src/approval.ts";
+        await new ApprovalServiceClient({ endpoint: "${base}", headers: { authorization: "Bearer canary" } }).getIndex()`);
+      assert.equal(hits, 0);
+      assert.equal(seen.at(-1)?.headers.authorization, "Bearer canary");
+    } finally {
+      proxy.close();
+    }
+  });
+
   it("sends a GET with the label encoded, the gate headers and no Origin", async () => {
     reply = html(200, "<!doctype html><p>request</p>");
     const out = await client().getRequest({ id: "a b/c?d#e!'()*" });
@@ -148,7 +171,7 @@ describe("responses", () => {
       );
     assert.ok(err instanceof ServiceError);
     assert.equal(err.status, 302);
-    assert.match(err.message, /unexpected redirect; a login gate may want a sign-in/);
+    assert.equal(err.message, "GetIndex failed: unexpected redirect (HTTP 302)");
     assert.equal(seen.length, 1, "the redirect was not followed");
   });
 
@@ -159,7 +182,8 @@ describe("responses", () => {
       assert.equal(err.name, "NotFound");
       assert.equal(err.status, 404);
       assert.equal(err.operation, "GetRequest");
-      assert.equal(err.serverMessage, "Unknown & gone.");
+      assert.equal(err.message, "GetRequest failed: NotFound (HTTP 404)");
+      assert.equal(err.serverMessage(), "Unknown & gone.");
       return true;
     });
   });
@@ -171,7 +195,7 @@ describe("responses", () => {
     };
     await assert.rejects(client().approveRequest({ id: "x", form: {} }), (err: unknown) => {
       assert.ok(err instanceof Forbidden);
-      assert.equal(err.serverMessage, "typed");
+      assert.equal(err.serverMessage(), "typed");
       return true;
     });
   });
@@ -193,35 +217,52 @@ describe("responses", () => {
     reply = html(400, `<p>${"x".repeat(300)}\u0007\n</p>`);
     await assert.rejects(client().approveRequest({ id: "x", form: {} }), (err: unknown) => {
       assert.ok(err instanceof BadRequest);
-      assert.equal(err.serverMessage.length, 200);
-      assert.ok(!/[\u0000-\u001f]/.test(err.serverMessage));
+      assert.equal(err.serverMessage().length, 200);
+      assert.ok(!/[\u0000-\u001f]/.test(err.serverMessage()));
       return true;
     });
   });
 
-  it("fails when a required output header is missing", async () => {
-    reply = html(303, "");
-    await assert.rejects(client().denyListAdd({ form: {} }), (err: unknown) => {
-      assert.ok(err instanceof TransportError);
-      assert.match(err.message, /no Location header/);
-      return true;
-    });
+  it("only accepts a single root-relative 303 to a modeled GET of this service", async () => {
+    const admin = new ConsoleServiceClient({ endpoint: `${base}/gate` });
+    const post = () => admin.endSession({ id: "abc", form: {} });
+    for (const location of [undefined, "https://login.example.com/", `${base}/`, "//login.example.com/",
+      "/oauth2/start?rd=%2F", "/elsewhere", "/r/x", `/login/${GATE}`, "/sessions/", "/sessions/..",
+      "/sessions/%2e", "/sessions/a\\b", "/sessions/a#x", "/sessions/a\tb", "/sessions/é",
+      "/sessions/" + "x".repeat(2048), ["/", "/login"]]) {
+      reply = (res) => {
+        if (location) res.setHeader("location", location);
+        res.writeHead(303).end();
+      };
+      await assert.rejects(post(), (err: unknown) => {
+        assert.ok(err instanceof ServiceError);
+        assert.equal(err.message, "EndSession failed: unexpected redirect (HTTP 303)");
+        assert.ok(!printed(err).includes(GATE));
+        return true;
+      });
+    }
+    for (const location of ["/", "/sessions/abc/token", "/gate/sessions/abc", `/sessions/${GATE}`]) {
+      reply = html(303, "", { location });
+      const out = await post();
+      assert.equal(out.location, location);
+      assert.ok(!printed(out).includes(GATE));
+    }
   });
 
   it("refuses a response over the limit", async () => {
-    reply = html(200, "x".repeat(2048));
-    await assert.rejects(client({ maxResponseBytes: 1024 }).getIndex(), /larger than 1024 bytes/);
+    reply = html(200, "x".repeat(2048), { "content-length": "2048" });
+    await assert.rejects(client({ maxResponseBytes: 1024 }).getIndex(), /response too large/);
     reply = (res) => {
       res.writeHead(200, { "content-type": "text/plain" });
       res.write("x".repeat(800));
       res.end("x".repeat(800));
     };
-    await assert.rejects(client({ maxResponseBytes: 1024 }).getIndex(), TransportError);
+    await assert.rejects(client({ maxResponseBytes: 1024 }).getIndex(), /response too large/);
   });
 
   it("times out", async () => {
-    reply = (res) => setTimeout(() => res.end(), 500);
-    await assert.rejects(client({ timeoutMs: 50 }).getIndex(), /timed out after 50 ms/);
+    reply = (res) => { res.write("partial"); setTimeout(() => res.end(), 500); };
+    await assert.rejects(client({ timeoutMs: 50 }).getIndex(), /timed out/);
   });
 
   it("reports a refused connection as a TransportError", async () => {
@@ -231,6 +272,7 @@ describe("responses", () => {
     await new Promise<void>((resolve) => closed.close(() => resolve()));
     await assert.rejects(client({ endpoint: `http://127.0.0.1:${port}` }).getIndex(), (err: unknown) => {
       assert.ok(err instanceof TransportError);
+      assert.equal(err.code, "ECONNREFUSED");
       assert.ok(!printed(err).includes(GATE));
       return true;
     });
@@ -238,6 +280,45 @@ describe("responses", () => {
 });
 
 describe("secrets stay out of output", () => {
+  it("discards agent errors, invalid header values and abort reasons", async () => {
+    const agent = new Agent();
+    agent.createConnection = () => { throw Object.assign(new Error(GATE), { code: GATE }); };
+    for (const [call, code] of [
+      [() => client({ agent }).getIndex(), "REQUEST_FAILED"],
+      [() => client({ headers: { authorization: `${GATE}\ninvalid` } }).getIndex(), "REQUEST_FAILED"],
+      [() => client().getIndex({}, { signal: AbortSignal.abort(new Error(GATE)) }), "ABORT_ERR"],
+    ] as const) {
+      await assert.rejects(call(), (err: unknown) => {
+        assert.ok(err instanceof TransportError);
+        assert.equal(err.code, code);
+        assert.equal(err.cause, undefined);
+        assert.ok(!printed(err).includes(GATE));
+        return true;
+      });
+    }
+  });
+
+  it("only exposes reflected text on explicit access", async () => {
+    for (const [type, body] of [
+      ["text/html", `<p>${GATE}</p>`], ["text/html", `<title>${GATE}</title>`],
+      ["application/json", JSON.stringify({ message: GATE })], ["text/plain", GATE],
+    ] as const) {
+      reply = html(401, body, { "content-type": type });
+      await assert.rejects(client().getIndex(), (err: unknown) => {
+        assert.ok(err instanceof ServiceError);
+        assert.equal(err.serverMessage(), GATE);
+        assert.ok(!printed(err).includes(GATE));
+        return true;
+      });
+    }
+    for (const type of [`TEXT/PLAIN; charset=iso-8859-1; extra=${GATE}`, `text/${GATE}; charset=iso-8859-1`]) {
+      reply = (res) => res.writeHead(200, { "content-type": type }).end(Buffer.from([0xe9]));
+      const out = await client().getIndex();
+      assert.equal(out.body.text(), "é");
+      assert.ok(!printed(out.body).includes(GATE));
+    }
+  });
+
   it("never prints the gate credential or the form", async () => {
     const c = client();
     for (const shown of [inspect(c), JSON.stringify(c), String(c), inspect(c, { showHidden: true, depth: 5 })]) {
@@ -248,7 +329,7 @@ describe("secrets stay out of output", () => {
     assert.ok(err instanceof Forbidden);
     assert.ok(!printed(err).includes(GATE));
     assert.ok(!printed(err).includes(CSRF));
-    assert.equal(err.serverMessage, "Refused.");
+    assert.equal(err.serverMessage(), "Refused.");
   });
 
   it("prints a page as its type and size, never its content", async () => {
@@ -258,7 +339,7 @@ describe("secrets stay out of output", () => {
     for (const shown of [inspect(out), JSON.stringify(out), String(out.body), `${out.body}`, inspect(out, { showHidden: true })]) {
       assert.ok(!shown.includes(token), shown);
     }
-    assert.match(String(out.body), /^\[Payload text\/html; charset=utf-8, \d+ bytes\]$/);
+    assert.match(String(out.body), /^\[Payload text\/html, \d+ bytes\]$/);
     assert.ok(out.body.text().includes(token));
   });
 

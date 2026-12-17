@@ -1354,8 +1354,8 @@ internet.
 `boopie-client`, module `boopie_client`) are clients for the two pages: the
 phone page (`ApprovalService`) and the admin page (`ConsoleService`). Each has
 one method per Smithy operation, typed inputs and outputs, and one error class
-per modeled error. Neither has a runtime dependency: TypeScript uses the
-platform's `fetch` (Node 22.18 or newer), Python uses `urllib` (3.9 or newer).
+per modeled error. Neither has a runtime dependency: TypeScript uses
+`node:http` and `node:https` (Node 22.18 or newer), Python uses `urllib` (3.9 or newer).
 Neither is published yet; both packages are marked private.
 
 They are for operator scripts: create or end an agent session, move its end
@@ -1414,25 +1414,42 @@ page.approve_request(
   return the hidden fields of the first form posting to `action` whose hidden
   fields include `match`; merge your own fields over them. Fetch the page again
   for the next post. A repeated field, such as `service`, takes a list.
-- Redirects are never followed. A form POST resolves with the `303`'s
-  `location`. Any other status raises: a modeled error (`NotFound`,
-  `Forbidden`, `BadRequest`, `InternalError`, matched by status because the
-  gate replaces error bodies with a page), or a plain `ServiceError` for a
-  status the operation doesn't model, such as a gate's `401` or a sign-in
-  redirect. A failed connection, a timeout (30 s by default), a body over
-  1 MiB, or a missing `Location` raises `TransportError`.
-- Python ignores `HTTP_PROXY` and the like unless you pass your own `opener`.
+- Both clients connect directly by default, ignoring `HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY` and their lowercase forms, even with `NODE_USE_ENV_PROXY=1`.
+  To use a proxy or custom TLS settings, pass a trusted `agent` for the endpoint
+  protocol (TypeScript) or a trusted `opener` that never follows redirects
+  (Python). Use HTTPS to protect the gate credential in transit.
+- Redirects are never followed. A form POST returns a `303`'s `location` only
+  for a single root-relative path matching a GET route of the same service,
+  optionally under the endpoint's path prefix. For example, `/sessions/abc/token`
+  is valid for the admin page. Absolute URLs, `//`, dot segments, escapes,
+  queries, fragments and missing or duplicate locations raise `ServiceError`.
+  A login gate must use a distinct sign-in route, not a modeled page.
+- Other unexpected statuses raise a modeled error (`NotFound`, `Forbidden`,
+  `BadRequest`, `InternalError`) or a plain `ServiceError` for an unmodeled
+  status such as a gate's `401`.
+- `TransportError` reports a fixed category and `code`, never the underlying
+  exception: timeout (`ETIMEDOUT`), cancellation (`ABORT_ERR`, TypeScript),
+  connection refused/reset (`ECONNREFUSED`/`ECONNRESET`), host not found
+  (`ENOTFOUND`), TLS verification failure (`TLS_ERROR`), malformed reply
+  (`INVALID_RESPONSE`), oversized body (`RESPONSE_TOO_LARGE`) or other failure
+  (`REQUEST_FAILED`). Defaults are 30 seconds (`timeoutMs` in TypeScript,
+  `timeout` in seconds per socket operation in Python) and 1 MiB
+  (`maxResponseBytes` / `max_response_bytes`).
 
 **What stays out of output**
 
-- The `headers` you pass are never in an error, and a client prints as its
-  endpoint.
-- A page body is a `Payload`. It prints as its content type and size; only
-  `text()` or `bytes()` return the content. Logging the token page's result
-  does not print the session token.
-- An error carries the operation, the status and the server's message, capped
-  at 200 characters. Not the request body (with its `csrf`), not the request
-  headers, not the page.
+- Clients print their endpoint, not their headers. Errors don't print request
+  headers or bodies, abort reasons or raw transport errors.
+- A `Payload` prints only its size and a known media type without parameters.
+  Only `text()` or `bytes()` return the content. Don't log the token page's
+  contents or the hidden form fields. Response headers such as `location` are
+  accessible by name but omitted from Python `repr` and non-enumerable in
+  TypeScript (including JSON and object spread).
+- A `ServiceError` prints the operation, error name or `unexpected redirect`,
+  and HTTP status. `serverMessage()` / `server_message()` explicitly return
+  up to 200 characters of **untrusted** response text. It may echo credentials
+  or form fields; don't log it.
 
 **Generated from the models**
 
@@ -1450,8 +1467,9 @@ the blob payloads sent as `application/x-www-form-urlencoded`; the models leave
 or string `@httpPayload`. A JSON body, streaming, auth traits or a host prefix
 stop the build with an error, so a model change cannot produce a client that
 sends the wrong request. Each generated file records a SHA-256 of
-`smithy-build.json`, `scripts/clientgen` and the model sources, and
-`cargo test` (`tests/clients.rs`) checks it.
+`smithy-build.json`, `scripts/clientgen` and the model sources, plus a separate
+hash of the generated body. `cargo test` (`tests/clients.rs`) checks both for
+stale inputs and accidental edits. These hashes are not signatures.
 
 The official Smithy generators were not used: smithy-python is not published to
 Maven Central and needs JDK 17 and pandoc to build, and the generated clients of
@@ -1469,9 +1487,11 @@ The last one serves the real phone page and admin page on loopback behind a
 stand-in login gate and runs `clients/typescript/test/e2e.ts` and
 `clients/python/tests/e2e.py` against them: create, grant, move and end a
 session, read its token page, approve or deny a waiting request, and hit the
-modeled errors. It then checks that nothing either client printed holds the
-gate credential, the session token or the released value, and that neither
-audit log holds the gate credential. CI runs all three.
+modeled errors. A test proxy must receive no connections. The gate captures
+traffic in memory so the test can check the exact token, gate credential and
+released value against requests, responses, printed output, pushes, both audit
+logs and stored sessions. Only the authorization header and the one-time token
+page may carry their respective credentials. CI runs all three.
 
 ## License
 

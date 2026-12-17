@@ -18,8 +18,8 @@ with an error, so a model change can't produce a client that sends the wrong
 request.
 
 Every generated file records a SHA-256 of its inputs (smithy-build.json, the
-model sources, and this script). `cargo test` recomputes it, so a model change
-without a regeneration fails the build.
+model sources, and this script) and of the generated body. `cargo test`
+checks both, catching stale clients and accidental edits.
 
 Usage: clientgen typescript|python [--form-payload SHAPE_ID ...] [--root DIR]
 """
@@ -154,6 +154,7 @@ class Operation:
         self.shape_id = shape_id
         self.name = local_name(shape_id)
         self.method = ""
+        self.route = ""
         self.path = []  # str | ("label", member, greedy)
         self.query = []  # (key, value) literals from the URI
         self.code = 200
@@ -176,6 +177,14 @@ class Service:
         self.errors = {}
 
     @property
+    def get_routes(self):
+        # Each label matches one segment. Keep route data literal, not executable regex.
+        return [
+            [None if segment.startswith("{") else segment for segment in op.route.split("/")[1:]]
+            for op in self.operations if op.method == "GET"
+        ]
+
+    @property
     def module(self):
         base = self.name[: -len("Service")] if self.name.endswith("Service") else self.name
         return snake(base)
@@ -189,6 +198,7 @@ def parse_uri(op, uri, label_members):
     if not uri.startswith("/"):
         raise GenError(f"{op.shape_id}: URI {uri!r} must start with /")
     path, _, query = uri.partition("?")
+    op.route = path
     parts = []
     seen = set()
     for segment in re.split(r"(\{[^}]*\})", path):
@@ -542,6 +552,7 @@ def ts_operation(op):
         f"  path: [{', '.join(parts)}],",
         f"  query: [{query}],",
         f"  code: {op.code},",
+        *(["  redirectRoutes: GET_ROUTES,"] if 300 <= op.code < 400 else []),
         f"  input: {block(inputs)},",
         f"  output: {block(outputs)},",
         f"  errors: [{', '.join(e.name for e in op.errors)}],",
@@ -559,6 +570,12 @@ def ts_type_imports(service):
             if m.binding == "payload":
                 names.add("Payload")
     return sorted(names)
+
+
+def module_text(lines, comment):
+    body = "\n".join(lines[3:])
+    output = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return "\n".join([*lines[:3], f"{comment} Output: sha256:{output}", body])
 
 
 def ts_module(service, digest):
@@ -583,6 +600,8 @@ def ts_module(service, digest):
             "}",
             "",
         ]
+    if any(300 <= op.code < 400 for op in service.operations):
+        out += [f"const GET_ROUTES = {ts_str(service.get_routes)} as const;", ""]
     for op in service.operations:
         out += ts_struct(op.input_name, op.inputs, "input")
         out.append("")
@@ -619,7 +638,7 @@ def ts_module(service, digest):
             "  }",
         ]
     out += ["}", ""]
-    return "\n".join(out)
+    return module_text(out, "//")
 
 
 # ---- Python ----
@@ -703,6 +722,7 @@ def py_operation(op):
         f"    path={py_tuple(parts)},",
         f"    query={query},",
         f"    code={op.code},",
+        *(["    redirect_routes=_GET_ROUTES,"] if 300 <= op.code < 400 else []),
         f"    inputs={block(inputs)},",
         f"    outputs={block(outputs)},",
         f"    errors={errors},",
@@ -753,7 +773,7 @@ def py_module(service, digest):
         "",
         "from __future__ import annotations",
         "",
-        "from dataclasses import dataclass",
+        "from dataclasses import dataclass, field",
     ]
     typing_names, runtime_names = py_imports(service)
     if typing_names:
@@ -776,6 +796,9 @@ def py_module(service, digest):
             "",
             "",
         ]
+    if any(300 <= op.code < 400 for op in service.operations):
+        routes = tuple(tuple(route) for route in service.get_routes)
+        out += [f"_GET_ROUTES = {routes!r}", ""]
     variables = {}
     for op in service.operations:
         out.append("@dataclass(frozen=True)")
@@ -787,7 +810,8 @@ def py_module(service, digest):
             kind = py_member_type(m, "output")
             if not m.required:
                 kind = f"Optional[{kind}]"
-            out.append(f"    {py_ident(m.name)}: {kind}")
+            suffix = " = field(repr=False)" if m.binding == "header" else ""
+            out.append(f"    {py_ident(m.name)}: {kind}{suffix}")
             if m.doc:
                 out += py_doc(m.doc, "    ")
         out += ["", ""]
@@ -838,7 +862,7 @@ def py_module(service, digest):
             f"{op.output_name}, timeout)"
         )
     out.append("")
-    return "\n".join(out)
+    return module_text(out, "#")
 
 
 # ---- main ----

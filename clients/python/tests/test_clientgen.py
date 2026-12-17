@@ -96,6 +96,7 @@ class Accepts(unittest.TestCase):
         get, put = svc.operations
         self.assertEqual(get.path, ["/things/", ("label", "id", False), "/", ("label", "rest", True)])
         self.assertEqual(get.query, [("fixed", "1"), ("flag", "")])
+        self.assertEqual(svc.get_routes, [["things", None, None]])
         self.assertEqual([e.name for e in get.errors], ["Missing", "Oops"])
         self.assertEqual(svc.errors[NS + "Oops"].status, 500)
         self.assertEqual((put.code, put.inputs[0].content_type), (204, "application/x-thing"))
@@ -137,7 +138,7 @@ class Accepts(unittest.TestCase):
         client = module.ThingServiceClient("https://things.example.com", opener=FakeOpener(missing))
         with self.assertRaises(module.Missing) as ctx:
             client.get_thing(id="a", rest="b")
-        self.assertEqual(ctx.exception.server_message, "gone")
+        self.assertEqual(ctx.exception.server_message(), "gone")
 
         def empty(request):
             seen.append(request)

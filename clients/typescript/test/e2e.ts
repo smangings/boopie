@@ -56,7 +56,7 @@ const anonymous = new ConsoleServiceClient({ endpoint: env("BOOPIE_E2E_CONSOLE")
 const unsigned = await rejects(anonymous.getOverview(), ServiceError);
 assert.equal(unsigned.status, 401);
 assert.equal(unsigned.name, "ServiceError");
-assert.equal(unsigned.serverMessage, "Sign in first.");
+assert.equal(unsigned.serverMessage(), "Sign in first.");
 
 const health = await admin.getProxyHealth();
 assert.equal(health.body.text(), "proxy: no\n");
@@ -113,7 +113,7 @@ const crossSite = new ConsoleServiceClient({
 const beforeEnd = await admin.getSession({ id });
 const endFields = formFields(beforeEnd.body, `/sessions/${id}/end`);
 const refused = await rejects(crossSite.endSession({ id, form: endFields }), Forbidden);
-assert.equal(refused.serverMessage, "Cross-origin request refused.");
+assert.equal(refused.serverMessage(), "Cross-origin request refused.");
 
 const ended = await admin.endSession({ id, form: endFields });
 assert.equal(ended.location, `/sessions/${id}`);

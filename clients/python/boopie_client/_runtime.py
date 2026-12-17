@@ -16,15 +16,16 @@ What it guarantees:
 - A response body is a ``Payload``. Its ``repr`` and ``str`` are its type and
   size; only ``text()`` or ``bytes()`` give the content, so logging a response
   never prints a page that holds a session token.
-- An error message is the server's short message, capped at 200 characters.
-  Request bodies, request headers and response pages are not included.
+- Errors print fixed messages. Only ``server_message()`` returns untrusted text.
 - Proxy variables (``HTTP_PROXY`` and the like) are ignored unless you pass
   your own ``opener``.
 """
 
 from __future__ import annotations
 
+import errno
 import html
+import http.client
 import json
 import math
 import re
@@ -121,6 +122,7 @@ class Operation:
     inputs: Tuple[Union[QueryIn, HeaderIn, PayloadIn], ...]
     outputs: Tuple[Union[HeaderOut, PayloadOut], ...]
     errors: Tuple[Type["ServiceError"], ...]
+    redirect_routes: Tuple[Tuple[Optional[str], ...], ...] = ()
 
 
 # ---- results and errors ----
@@ -129,11 +131,15 @@ class Operation:
 class Payload:
     """A response body. ``repr`` and ``str`` show its type and size, never its content."""
 
-    __slots__ = ("_data", "content_type")
+    __slots__ = ("_data", "_charset", "content_type")
 
     def __init__(self, data: bytes, content_type: str) -> None:
         self._data = bytes(data)
-        self.content_type = content_type
+        self._charset = _charset(content_type)
+        # Even a syntactically valid subtype can contain a reflected secret.
+        media = content_type.partition(";")[0].strip().lower()
+        allowed = ("text/html", "text/plain", "application/json", "application/octet-stream")
+        self.content_type = media if media in allowed else ""
 
     @property
     def size(self) -> int:
@@ -148,7 +154,7 @@ class Payload:
 
     def text(self) -> str:
         """The body decoded with its charset, UTF-8 by default."""
-        return _decode(self._data, self.content_type)
+        return _decode(self._data, self._charset)
 
     def __repr__(self) -> str:
         return f"<Payload {self.content_type or '(no content type)'}, {self.size} bytes>"
@@ -171,34 +177,55 @@ class ServiceError(Exception):
     401, raises a plain ``ServiceError``.
     """
 
+    __slots__ = ("_server_message",)
     shape_id = ""
     error_name = "ServiceError"
     http_status = 0
     fault = "client"
 
     def __init__(self, operation: str, status: int, server_message: str) -> None:
-        super().__init__(f"{operation} failed with HTTP {status}: {server_message}")
+        reason = "unexpected redirect" if 300 <= status < 400 else self.error_name
+        super().__init__(f"{operation} failed: {reason} (HTTP {status})")
         self.operation = operation
         self.status = status
-        #: The server's message, at most 200 characters.
-        self.server_message = server_message
+        self._server_message = server_message
         self.fault = "server" if status >= 500 else "client"
+
+    def server_message(self) -> str:
+        """Untrusted server text, up to 200 characters. Can contain credentials; do not log."""
+        return self._server_message
+
+
+_FAILURES = {
+    "ETIMEDOUT": "timed out",
+    "ECONNREFUSED": "connection refused",
+    "ENOTFOUND": "host not found",
+    "ECONNRESET": "connection reset",
+    "TLS_ERROR": "TLS verification failed",
+    "INVALID_RESPONSE": "malformed response",
+    "RESPONSE_TOO_LARGE": "response too large",
+    "REQUEST_FAILED": "request failed",
+}
 
 
 class TransportError(Exception):
     """No usable response: the connection failed, timed out, or the reply was malformed or too large."""
 
-    def __init__(self, operation: str, reason: str) -> None:
-        super().__init__(f"{operation}: {reason}")
+    def __init__(self, operation: str, code: str) -> None:
+        super().__init__(f"{operation}: {_FAILURES[code]}")
         self.operation = operation
+        self.code = code
 
 
 # ---- the client ----
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+    # Don't even parse the target as a URL; validate the raw header ourselves.
+    def http_error_302(self, req, fp, code, msg, headers):
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def default_opener(context: Optional[ssl.SSLContext] = None) -> urllib.request.OpenerDirector:
@@ -278,9 +305,12 @@ class ClientBase:
         timeout: Optional[float] = None,
     ) -> Any:
         url = self._url(op, values)
-        headers: Dict[str, str] = {}
-        for key, value in self._user_headers().items():
-            headers[key.lower()] = value
+        try:
+            headers = {key.lower(): value for key, value in self._user_headers().items()}
+        except Exception:
+            headers = None
+        if headers is None:
+            raise TransportError(op.name, "REQUEST_FAILED")
         body: Optional[bytes] = None
         for binding in op.inputs:
             value = values.get(binding.member)
@@ -299,8 +329,9 @@ class ClientBase:
         headers.setdefault("user-agent", f"boopie-client-python/{VERSION}")
 
         wait = self._timeout if timeout is None else _positive(timeout, "timeout")
-        request = urllib.request.Request(url, data=body, headers=headers, method=op.method)
+        failure = None
         try:
+            request = urllib.request.Request(url, data=body, headers=headers, method=op.method)
             try:
                 response = self._opener.open(request, timeout=wait)
             except urllib.error.HTTPError as err:
@@ -308,32 +339,31 @@ class ClientBase:
             with response:
                 status = response.status if hasattr(response, "status") else response.code
                 reply_headers = response.headers
-                data = _read(op, response, self._max_response_bytes)
-        except TransportError:
-            raise
-        except (socket.timeout, TimeoutError):
-            raise TransportError(op.name, f"timed out after {wait:g} s") from None
-        except urllib.error.URLError as err:
-            reason = err.reason
-            if isinstance(reason, (socket.timeout, TimeoutError)):
-                raise TransportError(op.name, f"timed out after {wait:g} s") from None
-            raise TransportError(op.name, f"request failed ({_reason(reason)})") from None
-        except (OSError, ValueError) as err:
-            raise TransportError(op.name, f"request failed ({_reason(err)})") from None
+                data = _read(response, self._max_response_bytes)
+        except Exception as err:
+            failure = _failure(err)
+        # Outside except: even __context__ must not retain a transport exception.
+        if failure:
+            raise TransportError(op.name, failure)
+        if not isinstance(status, int) or not 100 <= status <= 599:
+            raise TransportError(op.name, "INVALID_RESPONSE")
 
         content_type = reply_headers.get("content-type", "")
-        if status != op.code:
+        if status != op.code or (
+            300 <= status < 400
+            and not _valid_location(op, self._base_path, _header_values(reply_headers, "Location"))
+        ):
             raise _to_error(op, status, reply_headers, content_type, data)
         out: Dict[str, Any] = {}
         for binding in op.outputs:
             if isinstance(binding, HeaderOut):
-                value = reply_headers.get(binding.name)
-                if value is None:
-                    if binding.required:
-                        raise TransportError(op.name, f"the response has no {binding.name} header")
+                values_out = _header_values(reply_headers, binding.name)
+                if not values_out and not binding.required:
                     out[binding.member] = None
                     continue
-                out[binding.member] = value
+                if len(values_out) != 1 or not re.fullmatch(r"[ -~]{0,2048}", values_out[0]):
+                    raise TransportError(op.name, "INVALID_RESPONSE")
+                out[binding.member] = values_out[0]
             else:
                 out[binding.member] = Payload(data, content_type)
         return output(**out)
@@ -482,22 +512,70 @@ def _encode_payload(op: Operation, binding: PayloadIn, value: Any) -> bytes:
     return _str(op, binding.member, value).encode("utf-8")
 
 
-def _read(op: Operation, response: Any, limit: int) -> bytes:
+class _TooLarge(Exception):
+    pass
+
+
+def _read(response: Any, limit: int) -> bytes:
     declared = response.headers.get("content-length")
-    if declared and declared.strip().isdigit() and int(declared) > limit:
-        raise TransportError(op.name, f"the response is larger than {limit} bytes")
+    if declared is not None:
+        if not re.fullmatch(r"[0-9]+", declared.strip()):
+            raise http.client.HTTPException()
+        if int(declared) > limit:
+            raise _TooLarge()
     data = response.read(limit + 1)
     if len(data) > limit:
-        raise TransportError(op.name, f"the response is larger than {limit} bytes")
+        raise _TooLarge()
+    if declared is not None and len(data) != int(declared):
+        raise http.client.HTTPException()
     return data
 
 
-def _reason(err: object) -> str:
-    if isinstance(err, OSError) and err.strerror:
-        return err.strerror
-    if isinstance(err, str):
-        return err[:MAX_MESSAGE]
-    return type(err).__name__
+def _failure(err: object) -> str:
+    if isinstance(err, urllib.error.URLError):
+        err = err.reason
+    if isinstance(err, _TooLarge):
+        return "RESPONSE_TOO_LARGE"
+    if isinstance(err, http.client.HTTPException):
+        return "INVALID_RESPONSE"
+    if isinstance(err, (socket.timeout, TimeoutError)):
+        return "ETIMEDOUT"
+    if isinstance(err, socket.gaierror):
+        return "ENOTFOUND"
+    if isinstance(err, ssl.SSLCertVerificationError):
+        return "TLS_ERROR"
+    if isinstance(err, OSError):
+        if err.errno == errno.ECONNREFUSED:
+            return "ECONNREFUSED"
+        if err.errno == errno.ECONNRESET:
+            return "ECONNRESET"
+    return "REQUEST_FAILED"
+
+
+def _header_values(headers: Any, name: str) -> List[str]:
+    if hasattr(headers, "get_all"):
+        return headers.get_all(name, [])
+    return [v for k, v in headers.items() if k.lower() == name.lower()]
+
+
+def _valid_location(op: Operation, base: str, values: List[str]) -> bool:
+    if len(values) != 1 or not re.fullmatch(r"/[a-zA-Z0-9._~/-]{0,2047}", values[0]):
+        return False
+    path = values[0]
+    if "//" in path or any(s in (".", "..") for s in path.split("/")):
+        return False
+
+    def matches(candidate: str) -> bool:
+        parts = candidate[1:].split("/")
+        return any(
+            len(route) == len(parts) and all(
+                bool(part) if segment is None else part == segment
+                for segment, part in zip(route, parts)
+            )
+            for route in op.redirect_routes
+        )
+
+    return matches(path) or (bool(base) and path.startswith(base + "/") and matches(path[len(base):]))
 
 
 def _to_error(
@@ -514,10 +592,8 @@ def _to_error(
             cls = by_status[0]
     message = _server_message(content_type, data)
     if 300 <= status < 400:
-        message = "unexpected redirect; a login gate may want a sign-in" + (
-            f" ({message})" if message else ""
-        )
-    return (cls or ServiceError)(op.name, status, message or "no message")
+        return ServiceError(op.name, status, message)
+    return (cls or ServiceError)(op.name, status, message)
 
 
 _PARA = re.compile(r"<p(?:\s[^>]*)?>(.*?)</p>", re.IGNORECASE | re.DOTALL)
@@ -529,13 +605,13 @@ _SPACE = re.compile(r"[\x00-\x1f\x7f\s]+")
 
 def _server_message(content_type: str, data: bytes) -> str:
     """The server's short message: ``message`` of a JSON body, or the first paragraph of a page."""
-    text = _decode(data[: 64 * 1024], content_type)
+    text = _decode(data[: 64 * 1024], _charset(content_type))
     lowered = content_type.lower()
     message = ""
     if "json" in lowered or text.lstrip().startswith("{"):
         try:
             parsed = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, dict):
             value = parsed.get("message", parsed.get("Message"))
@@ -555,10 +631,14 @@ def _server_message(content_type: str, data: bytes) -> str:
 _CHARSET = re.compile(r"charset\s*=\s*\"?([^\";\s]+)", re.IGNORECASE)
 
 
-def _decode(data: bytes, content_type: str) -> str:
+def _charset(content_type: str) -> str:
     found = _CHARSET.search(content_type)
-    charset = found.group(1) if found else "utf-8"
-    try:
-        return data.decode(charset, errors="replace")
-    except LookupError:
-        return data.decode("utf-8", errors="replace")
+    charset = found.group(1).lower() if found else "utf-8"
+    # Never invoke arbitrary codecs named by an untrusted header.
+    if charset in ("utf-8", "utf8", "us-ascii", "iso-8859-1", "latin-1", "windows-1252"):
+        return charset
+    return "utf-8"
+
+
+def _decode(data: bytes, charset: str) -> str:
+    return data.decode(charset, errors="replace")

@@ -1,14 +1,20 @@
+import errno
+import http.client
 import http.server
 import json
+import os
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
 import traceback
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -34,7 +40,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(length).decode()
         Fake.seen.append(
-            {"method": self.command, "path": self.path, "headers": dict(self.headers.items()), "body": body}
+            {"method": self.command, "path": self.path, "headers": dict(self.headers.items()),
+             "body": body, "server": self.server}
         )
         status, headers, payload = Fake.reply(self) if Fake.reply else (200, {}, b"")
         try:
@@ -62,7 +69,8 @@ def html(status, body, **headers):
 
 def printed(err):
     return "\n".join(
-        [str(err), repr(err), "".join(traceback.format_exception(type(err), err, err.__traceback__))]
+        [str(err), repr(err), repr(err.args), repr(vars(err)),
+         "".join(traceback.format_exception(type(err), err, err.__traceback__))]
     )
 
 
@@ -160,7 +168,7 @@ class Responses(Base):
         with self.assertRaises(ServiceError) as ctx:
             self.client().get_index()
         self.assertEqual(ctx.exception.status, 302)
-        self.assertIn("unexpected redirect; a login gate may want a sign-in", str(ctx.exception))
+        self.assertEqual(str(ctx.exception), "GetIndex failed: unexpected redirect (HTTP 302)")
         self.assertEqual(len(Fake.seen), 1, "the redirect was not followed")
 
     def test_modeled_error_by_status_with_the_page_message(self):
@@ -168,7 +176,8 @@ class Responses(Base):
         with self.assertRaises(NotFound) as ctx:
             self.client().get_request(id="x")
         err = ctx.exception
-        self.assertEqual((err.status, err.operation, err.server_message), (404, "GetRequest", "Unknown & gone."))
+        self.assertEqual(str(err), "GetRequest failed: NotFound (HTTP 404)")
+        self.assertEqual((err.status, err.operation, err.server_message()), (404, "GetRequest", "Unknown & gone."))
 
     def test_error_type_header_wins_and_json_message(self):
         def reply(_handler):
@@ -181,7 +190,7 @@ class Responses(Base):
         Fake.reply = reply
         with self.assertRaises(Forbidden) as ctx:
             self.client().approve_request(id="x", form={})
-        self.assertEqual(ctx.exception.server_message, "typed")
+        self.assertEqual(ctx.exception.server_message(), "typed")
 
     def test_unclaimed_status_is_a_plain_service_error(self):
         Fake.reply = html(401, "<p>Sign in first.</p>")
@@ -198,17 +207,31 @@ class Responses(Base):
         Fake.reply = html(400, "<p>" + "x" * 300 + "\x07\n</p>")
         with self.assertRaises(BadRequest) as ctx:
             self.client().approve_request(id="x", form={})
-        self.assertEqual(len(ctx.exception.server_message), 200)
-        self.assertNotIn("\x07", ctx.exception.server_message)
+        self.assertEqual(len(ctx.exception.server_message()), 200)
+        self.assertNotIn("\x07", ctx.exception.server_message())
 
-    def test_missing_required_header(self):
-        Fake.reply = html(303, "")
-        with self.assertRaisesRegex(TransportError, "no Location header"):
-            self.client().deny_list_add(form={})
+    def test_only_root_relative_redirects_to_this_services_get_routes(self):
+        admin = ConsoleServiceClient(self.base + "/gate")
+        for location in (
+            None, "https://login.example.com/", self.base + "/", "//login.example.com/",
+            "/oauth2/start?rd=%2F", "/elsewhere", "/r/x", f"/login/{GATE}", "/sessions/",
+            "/sessions/..", "/sessions/%2e", "/sessions/a\\b", "/sessions/a#x", "/sessions/a\tb",
+            "/sessions/é", "/sessions/" + "x" * 2048, "/\r\nLocation: /login",
+        ):
+            Fake.reply = html(303, "", location=location) if location else html(303, "")
+            with self.assertRaises(ServiceError) as ctx:
+                admin.end_session(id="abc", form={})
+            self.assertEqual(str(ctx.exception), "EndSession failed: unexpected redirect (HTTP 303)")
+            self.assertNotIn(GATE, printed(ctx.exception))
+        for location in ("/", "/sessions/abc/token", "/gate/sessions/abc", f"/sessions/{GATE}"):
+            Fake.reply = html(303, "", location=location)
+            out = admin.end_session(id="abc", form={})
+            self.assertEqual(out.location, location)
+            self.assertNotIn(GATE, repr(out))
 
     def test_response_over_the_limit(self):
         Fake.reply = html(200, "x" * 2048)
-        with self.assertRaisesRegex(TransportError, "larger than 1024 bytes"):
+        with self.assertRaisesRegex(TransportError, "response too large"):
             self.client(max_response_bytes=1024).get_index()
 
     def test_timeout(self):
@@ -230,23 +253,77 @@ class Responses(Base):
         self.assertIsNone(ctx.exception.__cause__)
 
     def test_proxy_variables_are_ignored(self):
-        import os
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake) as proxy:
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            url = f"http://127.0.0.1:{proxy.server_address[1]}"
+            try:
+                subprocess.run(
+                    [sys.executable, "-B", "-c", """
+import sys, urllib.request
+from boopie_client.approval import ApprovalServiceClient
+urllib.request.urlopen(sys.argv[1] + "/").close()
+ApprovalServiceClient(sys.argv[1], headers={"Authorization": "Bearer canary"}).get_index()
+""", self.base],
+                    cwd=Path(__file__).resolve().parent.parent, check=True, timeout=10,
+                    env=dict(os.environ, HTTP_PROXY=url, http_proxy=url, NO_PROXY="", no_proxy=""),
+                )
+            finally:
+                proxy.shutdown()
+        # Control request reached the proxy; the SDK went directly to the page.
+        self.assertEqual([s["server"] for s in Fake.seen], [proxy, self.server])
+        self.assertEqual(Fake.seen[-1]["headers"]["Authorization"], "Bearer canary")
 
-        Fake.reply = html(200, "ok")
-        saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy")}
-        os.environ["HTTP_PROXY"] = os.environ["http_proxy"] = "http://127.0.0.1:9"
-        try:
-            self.client().get_index()
-        finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-        self.assertEqual(len(Fake.seen), 1)
+    def test_incomplete_read_is_a_malformed_response(self):
+        opener = MagicMock()
+        response = opener.open.return_value
+        response.status, response.headers = 200, {}
+        response.read.side_effect = http.client.IncompleteRead(GATE.encode())
+        with self.assertRaisesRegex(TransportError, "malformed response") as ctx:
+            self.client(opener=opener).get_index()
+        self.assertEqual(ctx.exception.code, "INVALID_RESPONSE")
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertNotIn(GATE, printed(ctx.exception))
 
 
 class Secrets(Base):
+    def test_transport_errors_drop_exception_text_and_context(self):
+        for cause, code in (
+            (OSError(errno.ECONNREFUSED, GATE), "ECONNREFUSED"),
+            (urllib.error.URLError(GATE), "REQUEST_FAILED"),
+            (http.client.BadStatusLine(GATE), "INVALID_RESPONSE"),
+            (RuntimeError(GATE), "REQUEST_FAILED"),
+        ):
+            opener = MagicMock()
+            opener.open.side_effect = cause
+            try:
+                self.client(opener=opener).get_index()
+            except TransportError as err:
+                self.assertEqual(err.code, code)
+                self.assertIsNone(err.__cause__)
+                self.assertIsNone(err.__context__)
+                self.assertNotIn(GATE, printed(err))
+            else:
+                self.fail("expected a transport error")
+
+    def test_reflections_require_explicit_access(self):
+        for media, body in (
+            ("text/html", f"<p>{GATE}</p>"), ("text/html", f"<title>{GATE}</title>"),
+            ("application/json", json.dumps({"message": GATE})), ("text/plain", GATE),
+        ):
+            Fake.reply = html(401, body, content_type=media)
+            try:
+                self.client().get_index()
+            except ServiceError as err:
+                self.assertEqual(err.server_message(), GATE)
+                self.assertNotIn(GATE, printed(err))
+            else:
+                self.fail("expected a service error")
+        for media in (f"TEXT/PLAIN; charset=iso-8859-1; extra={GATE}", f"text/{GATE}; charset=iso-8859-1"):
+            Fake.reply = lambda _: (200, {"content-type": media}, b"\xe9")
+            out = self.client().get_index()
+            self.assertEqual(out.body.text(), "é")
+            self.assertNotIn(GATE, repr(out))
+
     def test_gate_credential_and_form_never_printed(self):
         client = self.client()
         self.assertNotIn(GATE, repr(client))
@@ -257,7 +334,7 @@ class Secrets(Base):
         self.assertNotIn(GATE, printed(ctx.exception))
         self.assertNotIn(CSRF, printed(ctx.exception))
         self.assertIsNone(ctx.exception.__cause__)
-        self.assertEqual(ctx.exception.server_message, "Refused.")
+        self.assertEqual(ctx.exception.server_message(), "Refused.")
 
     def test_a_page_prints_as_type_and_size(self):
         token = "ab" * 32
@@ -265,7 +342,7 @@ class Secrets(Base):
         out = ConsoleServiceClient(self.base).get_session_token(id="0" * 32)
         for shown in (repr(out), str(out), repr(out.body), str(out.body), f"{out.body}"):
             self.assertNotIn(token, shown)
-        self.assertRegex(str(out.body), r"^<Payload text/html; charset=utf-8, \d+ bytes>$")
+        self.assertRegex(str(out.body), r"^<Payload text/html, \d+ bytes>$")
         self.assertIn(token, out.body.text())
 
     def test_credential_in_endpoint_refused(self):

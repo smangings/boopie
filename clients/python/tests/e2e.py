@@ -59,7 +59,7 @@ show("client:", admin)
 anonymous = ConsoleServiceClient(env("BOOPIE_E2E_CONSOLE"))
 unsigned = raises(ServiceError, anonymous.get_overview)
 assert unsigned.status == 401 and type(unsigned) is ServiceError
-assert unsigned.server_message == "Sign in first."
+assert unsigned.server_message() == "Sign in first."
 
 assert admin.get_proxy_health().body.text() == "proxy: no\n"
 
@@ -114,7 +114,7 @@ cross_site = ConsoleServiceClient(
 page = admin.get_session(id=session)
 end_fields = form_fields(page.body, f"/sessions/{session}/end")
 refused = raises(Forbidden, cross_site.end_session, id=session, form=end_fields)
-assert refused.server_message == "Cross-origin request refused."
+assert refused.server_message() == "Cross-origin request refused."
 
 ended = admin.end_session(id=session, form=end_fields)
 assert ended.location == f"/sessions/{session}"
