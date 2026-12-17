@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Print exactly the files to pass to gh release create. The workflow has
+# already verified the signature; never add an asset by a second glob.
+set -euo pipefail
+export LC_ALL=C
+dist=${1:?usage: release-assets DIST}
+fail() { echo "release-assets: $1" >&2; exit 1; }
+
+names=$(awk '
+    !/^[0-9a-f]+  [A-Za-z0-9][A-Za-z0-9_.-]*$/ || length($1) != 64 ||
+    $2 == "SHA256SUMS" || $2 == "SHA256SUMS.sig" || seen[$2]++ { exit 1 }
+    { print $2 }
+    END { if (!NR) exit 1 }
+' "$dist/SHA256SUMS") || fail 'invalid or duplicate entry in SHA256SUMS'
+assets=("$dist/SHA256SUMS" "$dist/SHA256SUMS.sig")
+while IFS= read -r name; do assets+=("$dist/$name"); done <<< "$names"
+for file in "${assets[@]}"; do
+    [[ -f $file && ! -L $file ]] || fail 'missing or non-regular asset'
+done
+# Every expected path exists and is distinct. Count hidden files too.
+shopt -s dotglob
+files=("$dist"/*)
+[[ ${#files[@]} == "${#assets[@]}" ]] || fail 'unlisted file in distribution'
+printf '%s\n' "${assets[@]}"

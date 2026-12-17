@@ -102,7 +102,7 @@ jobs:
           persist-credentials: false
 
       - name: shellcheck
-        run: shellcheck install.sh scripts/release-keygen
+        run: shellcheck install.sh scripts/release-keygen scripts/release-assets
 
       - name: helm lint
         run: helm lint --strict deploy/helm/boopie -f deploy/helm/boopie/ci/test-values.yaml

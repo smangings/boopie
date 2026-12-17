@@ -252,8 +252,10 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$TAG" dist/*.tar.gz dist/aac-broker-v* dist/boopie-v* \
-            dist/SHA256SUMS dist/SHA256SUMS.sig \
+          list=$(scripts/release-assets dist)
+          mapfile -t assets <<< "$list"
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          gh release create "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" "${flags[@]}"
 
   image:
