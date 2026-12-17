@@ -882,15 +882,9 @@ impl Console {
     }
 
     /// The service's response held the injected value or a known token
-    /// format. Record counts and checked field names only. Fields dropped
-    /// for a match in the name are counted but never named.
-    pub(crate) fn note_scrubbed(
-        &self,
-        response: ResponseNote<'_>,
-        found: &scrub::Redactions,
-        headers: &[String],
-        dropped_headers: usize,
-    ) {
+    /// format. Only allowlisted field names come through; other changed
+    /// fields and fields dropped for a matching name are counted separately.
+    pub(crate) fn note_scrubbed(&self, response: ResponseNote<'_>, found: &scrub::Redactions) {
         self.audit(
             "response_scrubbed",
             json!({
@@ -901,8 +895,9 @@ impl Console {
                 "path": response.path,
                 "status": response.status,
                 "redacted": found.counts(),
-                "headers": headers,
-                "dropped_headers": dropped_headers,
+                "headers": found.headers,
+                "other_headers": found.other_headers,
+                "dropped_headers": found.dropped_headers,
             }),
         );
     }

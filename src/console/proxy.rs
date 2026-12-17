@@ -602,21 +602,18 @@ async fn forward(
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut found = scrub::Redactions::default();
-        let mut scrubbed_headers = Vec::new();
-        let mut dropped_headers = 0;
         out_headers.retain_mut(|(name, value)| {
             // Never forward or record a name containing a match. Dropping
             // the field also removes its value, so count the drop once.
             if scrubber.drop_header(name, &mut found) {
                 name.zeroize();
                 value.zeroize();
-                dropped_headers += 1;
                 return false;
             }
             if let Some(clean) = scrubber.scrub(value.as_bytes(), &mut found) {
                 value.zeroize();
                 *value = String::from_utf8(clean).expect("ASCII response header");
-                scrubbed_headers.push(name.clone());
+                found.changed_header(name);
             }
             true
         });
@@ -626,14 +623,14 @@ async fn forward(
             // A digest of the upstream body does not match the copy sent on.
             out_headers.retain(|(name, _)| !body_digest(name));
         }
-        (out_headers, bytes, found, scrubbed_headers, dropped_headers)
+        (out_headers, bytes, found)
     })
     .await;
-    let Ok((mut out_headers, bytes, found, scrubbed_headers, dropped_headers)) = result else {
+    let Ok((mut out_headers, bytes, found)) = result else {
         return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError).await;
     };
     if found.total() > 0 {
-        console.note_scrubbed(note, &found, &scrubbed_headers, dropped_headers);
+        console.note_scrubbed(note, &found);
         out_headers.push((REDACTED_HEADER.to_string(), found.total().to_string()));
     }
     let reason = status.canonical_reason().unwrap_or("OK");
@@ -1532,6 +1529,18 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
             );
             return sock.write_all(resp.as_bytes()).await;
         }
+        if target == "/html" {
+            let first = key.as_bytes()[0];
+            let rest = &key[1..];
+            let numeric = format!("&#{first}{rest}");
+            let named = key.replace('_', "&lowbar;").replace('.', "&period;");
+            let body = format!("<{numeric}> <%26%23{first}{rest}> <{named}>");
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nx-{numeric}: {key}\r\nx-custom: {numeric}\r\nlocation: /{named}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
         if target == "/partial" {
             let path = key.replacen('s', "%73", 1);
             let body = key.replacen('s', r"\u0073", 1).replacen('o', "&#111;", 1);
@@ -2131,6 +2140,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     /// and `bad` one whose value cannot go in a header. `plain` turns off
     /// the token formats in its responses.
     async fn placements() -> Placements {
+        placements_with_header(HEADER_VALUE).await
+    }
+
+    async fn placements_with_header(header_value: &str) -> Placements {
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Seen::default();
         let names = ["hdr", "qry", "bot", "basic", "gone", "bad", "plain"];
@@ -2193,7 +2206,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         );
         let store = Arc::new(FakeStore {
             values: [
-                ("HDR_KEY", HEADER_VALUE),
+                ("HDR_KEY", header_value),
                 ("QRY_KEY", QUERY_VALUE),
                 ("BOT_TOKEN", PATH_VALUE),
                 ("BAD", BAD_VALUE),
@@ -2449,6 +2462,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         for (service, target) in [
             ("hdr", "/v1/items"),
             ("hdr", "/field-token"),
+            ("hdr", "/html"),
             ("hdr", "/partial"),
             ("basic", "/v1/report"),
             ("gone", "/v1/items"),
@@ -2624,7 +2638,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             hdr["redacted"],
             serde_json::json!({"value": 2, "github_token": 1, "private_key": 1})
         );
-        assert_eq!(hdr["headers"], serde_json::json!(["x-echo-key"]));
+        assert_eq!(hdr["headers"], serde_json::json!([]));
+        assert_eq!(hdr["other_headers"], 1);
+        assert_eq!(lines[1]["headers"], serde_json::json!(["location"]));
+        assert_eq!(lines[1]["other_headers"], 0);
+        assert!(!audit.contains("x-echo-key"));
         let plain = &lines[4];
         assert_eq!(plain["service"], "plain");
         assert_eq!(plain["redacted"], serde_json::json!({"value": 2}));
@@ -2637,6 +2655,15 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             "{audit}"
         );
         assert!(!audit.contains("[redacted]"), "{audit}");
+    }
+
+    fn last_scrub_event(audit: &str) -> serde_json::Value {
+        audit
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str(line).expect("audit JSON"))
+            .find(|row: &serde_json::Value| row["event"] == "response_scrubbed")
+            .expect("scrub event")
     }
 
     #[tokio::test]
@@ -2658,14 +2685,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                     assert!(!shown.contains(&synthetic_github_token().to_lowercase()));
                     assert!(!shown.contains(&run.token));
                 }
-                let row: serde_json::Value = audit
-                    .lines()
-                    .rev()
-                    .map(|line| serde_json::from_str(line).expect("audit JSON"))
-                    .find(|row: &serde_json::Value| row["event"] == "response_scrubbed")
-                    .expect("header drop audited");
+                let row = last_scrub_event(&audit);
                 assert_eq!(row["path"], path);
                 assert_eq!(row["dropped_headers"], 1);
+                assert_eq!(row["other_headers"], 0);
                 assert_eq!(row["headers"], serde_json::json!([]));
                 let kind = if path == "/field-token" {
                     "github_token"
@@ -2673,6 +2696,32 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                     "value"
                 };
                 assert_eq!(row["redacted"][kind], 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn html_echoes_are_removed_and_only_standard_names_are_audited_on_both_routes() {
+        for key in [format!("abcdefgh{}", 1234), format!("abc_def.{}", 12345)] {
+            let run = placements_with_header(&key).await;
+            for route in [request_to, reverse_request] {
+                let resp = raw(run.proxy, &route(&run, "hdr", "GET", "/html", "")).await;
+                assert!(resp.starts_with("HTTP/1.1 400 "));
+                assert!(resp.ends_with("\r\n\r\n<[redacted]> <[redacted]> <[redacted]>"));
+                assert_eq!(header_of(&resp, "x-custom").as_deref(), Some("[redacted]"));
+                assert_eq!(header_of(&resp, REDACTED_HEADER).as_deref(), Some("6"));
+                let audit = audit_text(&run);
+                for shown in [&resp, &audit, &admin_page(&run.console, "/").await] {
+                    for form in [&key, &run.token, "&#97", "%26%2397", "&lowbar;", "&period;"] {
+                        assert!(!shown.contains(form));
+                    }
+                }
+                assert!(!audit.contains("x-custom"));
+                let row = last_scrub_event(&audit);
+                assert_eq!(row["headers"], serde_json::json!(["location"]));
+                assert_eq!(row["other_headers"], 1);
+                assert_eq!(row["dropped_headers"], 1);
+                assert_eq!(row["redacted"]["value"], 6);
             }
         }
     }

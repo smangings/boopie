@@ -91,9 +91,15 @@ pub(crate) fn pattern_names() -> Vec<&'static str> {
     PATTERNS.iter().map(|(name, _)| *name).collect()
 }
 
-/// How many matches were replaced, by kind: [`VALUE`] or a format's name.
+/// Audit metadata only. Neither matched text nor an upstream-provided
+/// string can be stored as a header name here.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Redactions(BTreeMap<&'static str, usize>);
+pub(crate) struct Redactions {
+    counts: BTreeMap<&'static str, usize>,
+    pub(super) headers: Vec<&'static str>,
+    pub(super) other_headers: usize,
+    pub(super) dropped_headers: usize,
+}
 
 impl Redactions {
     fn count(&mut self, kind: u8) {
@@ -102,15 +108,32 @@ impl Redactions {
         } else {
             PATTERNS[kind as usize - 1].0
         };
-        *self.0.entry(label).or_default() += 1;
+        *self.counts.entry(label).or_default() += 1;
+    }
+
+    /// Only log constants, even if an unfamiliar encoding passed the name scan.
+    pub fn changed_header(&mut self, name: &str) {
+        use http::header;
+        static AUDIT_NAMES: &[header::HeaderName] = &[
+            header::LOCATION,
+            header::CONTENT_LOCATION,
+            header::LINK,
+            header::REFRESH,
+            header::WWW_AUTHENTICATE,
+        ];
+        if let Some(known) = AUDIT_NAMES.iter().find(|h| h.as_str() == name) {
+            self.headers.push(known.as_str());
+        } else {
+            self.other_headers += 1;
+        }
     }
 
     pub fn total(&self) -> usize {
-        self.0.values().sum()
+        self.counts.values().sum()
     }
 
     pub fn counts(&self) -> &BTreeMap<&'static str, usize> {
-        &self.0
+        &self.counts
     }
 }
 
@@ -135,7 +158,7 @@ struct Hits {
 impl Hits {
     fn record(&mut self, mut range: Range<usize>, kind: u8) {
         for offsets in self.offsets.iter().rev() {
-            range = offsets.source(range.start)..offsets.source(range.end);
+            range = offsets.original(range);
         }
         if self.marks.is_empty() {
             self.marks.resize(self.len, Mark::Clear);
@@ -262,6 +285,7 @@ impl Scrubber {
             .min();
         if let Some(k) = kind {
             found.count(k);
+            found.dropped_headers += 1;
         }
         kind.is_some()
     }
@@ -327,21 +351,24 @@ impl Scrubber {
     }
 }
 
-/// Hide the edge characters that contain only a few bits of the value.
-/// Skip the whole run after a hit: rescanning it for every occurrence in
-/// a repetitive blob would make the expansion quadratic.
+/// Cover mixed edge bits without swallowing an unrelated alphanumeric run.
+/// Advance by the needle, not the margin: another copy can start in it.
 fn base64_runs(text: &[u8], needle: &[u8], hits: &mut Hits) {
     let digit = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_');
-    let finder = memchr::memmem::Finder::new(needle);
-    let mut cursor = 0;
-    while let Some(relative) = finder.find(&text[cursor..]) {
-        let mut start = cursor + relative;
-        let mut end = start + needle.len();
-        while start > cursor && digit(text[start - 1]) {
-            start -= 1;
-        }
-        while end < text.len() && digit(text[end]) {
-            end += 1;
+    let reverse = memchr::memmem::FinderRev::new(needle);
+    for at in memchr::memmem::find_iter(text, needle) {
+        // find_iter skips overlapping copies. The last such copy covers
+        // all their tails. These windows span at most twice the input.
+        let window = &text[at..text.len().min(at + 2 * needle.len() - 1)];
+        let mut start = at;
+        let mut end = at + reverse.rfind(window).unwrap_or(0) + needle.len();
+        for _ in 0..4 {
+            if start > 0 && digit(text[start - 1]) {
+                start -= 1;
+            }
+            if end < text.len() && digit(text[end]) {
+                end += 1;
+            }
         }
         for _ in 0..2 {
             if text.get(end) == Some(&b'=') {
@@ -349,7 +376,6 @@ fn base64_runs(text: &[u8], needle: &[u8], hits: &mut Hits) {
             }
         }
         hits.record(start..end, 0);
-        cursor = end;
     }
 }
 
@@ -523,6 +549,9 @@ mod tests {
         let s = Scrubber::new(&header(), "abcdefgh1234", false);
         for echo in [
             "%61bcdefgh1234",
+            "&#97bcdefgh1234",
+            "%26%2397bcdefgh1234",
+            r"\u{61}bcdefgh1234",
             r"\u0061bcdefgh1234",
             r"%61b\u0063d&#101;f\x67h123&#x34;",
             "%2561bcdefgh1234",
@@ -533,6 +562,16 @@ mod tests {
             assert_eq!(out, "%41[redacted]&quot;[redacted]%42");
             assert_eq!(found.total(), 2);
         }
+        let joined = Scrubber::new(&header(), "abcd_fjkl", false);
+        assert_eq!(
+            scrub(&joined, "<abcd&lowbar;%26fjlig;kl>").0,
+            "<[redacted]>"
+        );
+        let named = Scrubber::new(&header(), "abc_def.12345", false);
+        assert_eq!(
+            scrub(&named, "<abc&lowbar;def&period;12345>").0,
+            "<[redacted]>"
+        );
         let mixed = Scrubber::new(&header(), "a/b:c+d&e", false);
         assert_eq!(scrub(&mixed, r"a%2fb%3Ac\x2bd&amp;e").0, REDACTED);
         let unchanged = r"%25252561bcdefgh1234 &#x110; %QQ \u12 &amp; \/ %20";
@@ -540,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_values_and_entire_base64_runs_are_removed() {
+    fn wide_values_and_padded_base64_are_removed() {
         let value = "a>?Bcdefgh1234";
         let s = Scrubber::new(&header(), value, false);
         for bytes in [u16::to_le_bytes, u16::to_be_bytes] {
@@ -556,7 +595,7 @@ mod tests {
                 base64::engine::general_purpose::STANDARD,
                 base64::engine::general_purpose::URL_SAFE,
             ] {
-                let blob = engine.encode(format!("{}{value}suffix", "x".repeat(n)));
+                let blob = engine.encode(format!("{}{value}", "x".repeat(n)));
                 assert_eq!(
                     scrub(&s, &format!("before:{blob},after")).0,
                     "before:[redacted],after"
@@ -567,6 +606,30 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn base64_edges_are_hidden_without_losing_distant_text() {
+        let value = "abcdefgh1234";
+        let s = Scrubber::new(&header(), value, false);
+        for n in 0usize..3 {
+            let before = "x".repeat(1536 + n);
+            let after = "y".repeat(3072 - before.len() - value.len());
+            let blob = STANDARD_NO_PAD.encode(format!("{before}{value}{after}"));
+            assert_eq!(blob.len(), 4096);
+            let first_bit = before.len() * 8;
+            let last_bit = first_bit + value.len() * 8 - 1;
+            let (out, found) = scrub(&s, &blob);
+            assert_eq!(found.total(), 1);
+            let (left, right) = out.split_once(REDACTED).expect("base64 match");
+            assert!(blob.starts_with(left) && blob.ends_with(right));
+            assert!((first_bit.div_ceil(6) - 4..=first_bit / 6).contains(&left.len()));
+            assert!(
+                (last_bit / 6 + 1..=(last_bit + 1) / 6 + 4).contains(&(blob.len() - right.len()))
+            );
+        }
+        let encoded = STANDARD_NO_PAD.encode(value);
+        assert_eq!(scrub(&s, &format!("{encoded}x{encoded}")).0, REDACTED);
     }
 
     #[test]
@@ -597,6 +660,8 @@ mod tests {
             b"%41".repeat(MIB / 3),
             br"\u0041".repeat(MIB / 6),
             b"&#65;".repeat(MIB / 5),
+            vec![b'&'; MIB],
+            [b"&#".as_slice(), &vec![b'0'; MIB - 4], b"97"].concat(),
             b"%2541".repeat(MIB / 5),
         ];
         let start = Instant::now();
