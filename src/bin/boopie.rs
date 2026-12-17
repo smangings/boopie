@@ -13,17 +13,19 @@ use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
 use aac_broker::identities::valid_env_name;
 use aac_broker::run::{self, ChildEnv};
+use aac_broker::socket;
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
-usage: boopie                 serve the console and proxy (started by systemd)
+usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
+       boopie healthcheck     GET /healthz on BOOPIE_SOCKET (exit 0 on HTTP 200)
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -85,6 +87,13 @@ fn main() -> ExitCode {
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("run") => run_cmd(args, Mode::Run),
+        Some("healthcheck") => {
+            if args.next().is_some() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            healthcheck()
+        }
         Some("exec") => run_cmd(args, Mode::Exec),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
         _ => {
@@ -117,6 +126,24 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
     let ran = agent_cli::run_command(&AgentEnv::from_process(), &parsed.command, format);
     ExitCode::from(agent_cli::emit(&ran))
+}
+
+/// `GET /healthz` on the admin socket, for a container probe.
+fn healthcheck() -> ExitCode {
+    let path = match std::env::var(SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => path,
+        _ => {
+            eprintln!("boopie: {SOCKET_VAR} is not set");
+            return ExitCode::from(2);
+        }
+    };
+    match socket::check_health_for(SOCKET_VAR, &path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,13 +307,22 @@ fn serve() -> ExitCode {
     }
 }
 
+/// The admin socket to bind when no supervisor passes one in, and its mode.
+const SOCKET_VAR: &str = "BOOPIE_SOCKET";
+const SOCKET_MODE_VAR: &str = "BOOPIE_SOCKET_MODE";
+
+/// The socket from systemd, or else the unix socket `BOOPIE_SOCKET` names.
+/// Never a TCP port.
 fn take_socket() -> Result<UnixListener, String> {
     let mut fds = listenfd::ListenFd::from_env();
-    if fds.len() != 1 {
-        return Err(format!(
-            "expected exactly one socket from systemd (LISTEN_FDS), got {}; boopie never opens its own admin socket",
-            fds.len()
-        ));
+    match fds.len() {
+        0 => return bind_socket(),
+        1 => {}
+        n => {
+            return Err(format!(
+                "expected one socket from systemd (LISTEN_FDS), got {n}"
+            ));
+        }
     }
     let listener = match fds.take_unix_listener(0) {
         Ok(Some(listener)) => listener,
@@ -301,6 +337,24 @@ fn take_socket() -> Result<UnixListener, String> {
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
+    Ok(listener)
+}
+
+fn bind_socket() -> Result<UnixListener, String> {
+    let path = std::env::var(SOCKET_VAR).map_err(|_| {
+        format!(
+            "no socket from systemd (LISTEN_FDS) and {SOCKET_VAR} is not set; boopie never opens a TCP admin port"
+        )
+    })?;
+    let mode = socket::parse_mode_for(
+        SOCKET_MODE_VAR,
+        std::env::var(SOCKET_MODE_VAR).ok().as_deref(),
+    )?;
+    let listener = socket::bind_socket_for(SOCKET_VAR, SOCKET_MODE_VAR, &path, mode)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
+    eprintln!("boopie: listening on {path}");
     Ok(listener)
 }
 
