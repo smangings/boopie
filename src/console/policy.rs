@@ -322,6 +322,25 @@ pub(crate) fn decide(
     (Verdict::Forward(injection), why)
 }
 
+/// Seed one isolated policy case using the same matching and counters as
+/// a live forward, without replaying each previous request.
+pub(super) fn seed_rates(
+    config: &TrustConfig,
+    session: &Session,
+    method: &str,
+    host: &str,
+    path: &str,
+    now: u64,
+    count: u64,
+) -> Rates {
+    let mut rates = Rates::default();
+    if count > 0 {
+        let rules = rate_rules(config, session, method, host, path);
+        let _ = rates.commit(&session.vault, &rules, now, count);
+    }
+    rates
+}
+
 /// Rate rules that matched this request, for [`Rates::commit`] after a forward.
 pub(crate) fn rate_rules<'a>(
     config: &'a TrustConfig,

@@ -70,9 +70,21 @@ fn a_case_lists_each_way_it_missed() {
 }
 
 #[test]
-fn a_lower_case_method_and_a_query_are_read_as_the_proxy_reads_them() {
+fn a_lower_case_method_is_rejected_as_on_the_wire() {
+    let cases = one_case(
+        r#"{"method":"post","url":"http://api.example.com/v1/items","expect":"approval"}"#,
+    );
+    let err = run_cases(&example(), cases.as_bytes()).expect_err("lowercase method");
+    assert!(
+        err.starts_with("cases[0].method:") && err.contains("upper case"),
+        "{err}"
+    );
+}
+
+#[test]
+fn queries_and_paths_are_read_as_the_proxy_reads_them() {
     let case = run_one(
-        r#"{"method":"post","url":"http://api.example.com/v1/items?draft=1","expect":"approval"}"#,
+        r#"{"method":"POST","url":"http://api.example.com/v1/items?draft=1","expect":"approval"}"#,
     );
     assert!(case.pass, "{case:#?}");
     assert_eq!(case.got.method, "POST");
@@ -118,6 +130,41 @@ fn sent_before_spends_the_vaults_rate_rules() {
         run(5, "http://api.example.com/other").outcome,
         Outcome::Allow
     );
+}
+
+#[test]
+fn matcher_estimate_counts_patterns_by_service_and_canonical_path() {
+    let config = example();
+    let input = one_case(
+        r#"
+        {"method":"GET","url":"http://api.example.com:80/%61?q=ignored","expect":"deny"},
+        {"method":"POST","url":"http://api.example.com/abc","approved":true,"expect":"deny"},
+        {"method":"GET","url":"http://other.example.com/abc","expect":"deny"}
+    "#,
+    );
+    let cases = parse_cases(&config, input.as_bytes()).expect("cases");
+    // Two /v1/* tools, /admin/* and /v1/* rules. The last host has no service.
+    let weight = (5 + 5) + 2 * (8 + 5);
+    assert_eq!(matcher_steps(&config, &cases), weight * (3 + 2 * 5));
+}
+
+#[test]
+fn a_large_ordinary_suite_fits_the_budget() {
+    let case = r#"{"method":"GET","url":"http://api.example.com/v1/items","expect":"allow"}"#;
+    let cases = one_case(&vec![case; 2_000].join(","));
+    let report = run_cases(&example(), cases.as_bytes()).expect("ordinary suite");
+    assert_eq!(report.passed, 2_000);
+}
+
+#[test]
+fn a_step_one_refusal_does_not_cover_the_service() {
+    let input = one_case(
+        r#"{"session":{"vault":"agents","services":["example-api"]},
+        "method":"GET","url":"http://reports.example.com/","expect":"deny","reason":"service_not_in_session"}"#,
+    );
+    let report = run_cases(&example(), input.as_bytes()).expect("case");
+    assert_eq!(report.passed, 1);
+    assert!(report.uncovered.contains("agents/example-reports"));
 }
 
 #[test]
@@ -259,6 +306,26 @@ fn a_case_that_cannot_run_fails_the_file_with_its_location() {
         (
             one_case(r#"{"method":"GET","url":"/v1/items","expect":"allow"}"#),
             "cases[0].url:",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"reason":""}}"#)),
+            "cases[0].reason:",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"reason":"Never"}}"#)),
+            "cases[0].reason:",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"reason":"{}"}}"#, "a".repeat(65))),
+            "cases[0].reason:",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"rule":"-invalid"}}"#)),
+            "cases[0].rule:",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"rule":"no\u202e-admin"}}"#)),
+            "cases[0].rule:",
         ),
         (
             one_case(&format!(r#"{{{call},"sent_before":1000001}}"#)),

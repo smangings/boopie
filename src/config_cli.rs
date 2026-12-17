@@ -170,25 +170,6 @@ fn fail(code: u8, message: &str) -> (u8, String, String) {
     )
 }
 
-/// JSON already escapes ASCII controls below 0x20. Escape the remaining
-/// terminal controls and line separators without changing the decoded data.
-fn report_json(value: &impl Serialize) -> String {
-    let json = json_line(value);
-    let unsafe_char = |c| matches!(c, '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}');
-    if !json.contains(unsafe_char) {
-        return json;
-    }
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        if unsafe_char(c) {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn shown(path: &str) -> String {
     clean_text(path, 200)
 }
@@ -226,7 +207,7 @@ fn check(path: &str, format: Format) -> (u8, String, String) {
     };
     let summary = policy_cases::summarize(&config);
     let stdout = match format {
-        Format::Json => report_json(&CheckOutput {
+        Format::Json => json_line(&CheckOutput {
             config: path,
             summary: &summary,
         }),
@@ -365,7 +346,7 @@ fn test(path: &str, cases: &str, format: Format, require_coverage: bool) -> (u8,
         exit::CASE_FAILED
     };
     let stdout = match format {
-        Format::Json => report_json(&TestOutput {
+        Format::Json => json_line(&TestOutput {
             config: path,
             cases_file: cases,
             report: &report,

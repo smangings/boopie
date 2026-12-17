@@ -23,7 +23,7 @@ use crate::agent_api::{
 };
 use crate::permission::Permission;
 use crate::run;
-use crate::util::{clean_text, unix_now};
+use crate::util::{clean_text, is_display_control, unix_now};
 
 /// Stable exit codes for the agent commands.
 pub mod exit {
@@ -828,8 +828,22 @@ fn check_rows(report: &CheckReport) -> Vec<(&'static str, String)> {
 // ---- rendering -------------------------------------------------------------
 
 pub(crate) fn json_line<T: Serialize>(value: &T) -> String {
-    let mut out = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
-    out.push('\n');
+    let mut json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
+    json.push('\n');
+    // serde_json escapes C0 controls in strings. Keep the pretty printer's
+    // newlines but escape the remaining display controls losslessly.
+    let escape = |c| c != '\n' && is_display_control(c);
+    if !json.contains(escape) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if escape(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
     out
 }
 

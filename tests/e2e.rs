@@ -981,6 +981,28 @@ mod config_commands {
         assert!(text.contains("want allow, got approval"), "{text}");
         outputs.push(failed);
 
+        std::fs::write(
+            &failing,
+            r#"{"session":{"vault":"agents"},"cases":[
+                {"method":"get","url":"http://api.example.com/v1/items","expect":"allow"}
+            ]}"#,
+        )
+        .expect("lowercase case");
+        let lowercase = boopie(
+            &[
+                "config",
+                "test",
+                "--config",
+                &trust,
+                &failing.to_string_lossy(),
+            ],
+            &[],
+        );
+        assert_eq!(lowercase.status.code(), Some(1));
+        assert!(lowercase.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&lowercase.stderr).contains("cases[0].method:"));
+        outputs.push(lowercase);
+
         let usage = boopie(&["config", "check"], &[]);
         assert_eq!(usage.status.code(), Some(2));
         outputs.push(usage);

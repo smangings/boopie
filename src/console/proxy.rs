@@ -2458,6 +2458,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(run.console.approvals().is_empty());
         let output = serde_json::to_string(&report).expect("report");
         assert!(!output.contains(&run.token) && !output.contains("file-token"));
+        // The wire method is case-sensitive; operator tests must not fix it up.
+        let lowercase = call(&run, "get", "/slow/a", "").await;
+        assert!(lowercase.starts_with("HTTP/1.1 400 "));
+        assert_eq!(decision(&lowercase).as_deref(), Some("bad_request"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
         for case in report.cases {
             let before = run.hits.load(Ordering::SeqCst);
             let got = case.got;

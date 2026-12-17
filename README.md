@@ -1291,12 +1291,12 @@ them:
 
 | Case field | |
 |---|---|
-| `name` | Optional. Shown in the output; `cases[N]` when it is left out |
-| `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`. Lower case is accepted |
+| `name` | Optional. Defaults to `cases[N]`. No control characters, line separators or invisible direction and formatting marks |
+| `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`. Uppercase only, as on the proxy request line |
 | `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is accepted and, as in the proxy, not matched |
 | `expect` | `allow`, `approval`, `deny`, or `rate_limited`, the outcomes of `boopie check` |
-| `reason` | Optional. The `reason` that must decide it, from the table under *Agent routes* |
-| `rule` | Optional. The rule that must decide it |
+| `reason` | Optional. The `reason` that must decide it, from the table under *Agent routes*. 1–64 lowercase ASCII letters or underscores |
+| `rule` | Optional. The rule that must decide it. As in the trust file, use 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit |
 | `sent_before` | Optional, 0 to 1000000. How many calls that match the same rate rules were already forwarded in the current window. The default is 0, and no counter is spent |
 | `approved` | Optional boolean, default `false`. Set `true` to simulate the proxy's recheck after approval. Block rules, grants of `never` and spent rate limits still apply |
 | `session` | Optional. The session to decide the call in. It replaces the file's `session`; the two are not merged |
@@ -1321,9 +1321,18 @@ service and tool, or a method or URL the proxy would refuse
 the cases file cannot be read or is not valid. A case that runs and gets
 another outcome, reason, or rule fails with exit code 4.
 
+Before deciding any case, `test` rejects a suite estimated to exceed
+500,000,000 matcher steps (exit 1). For each case, multiply the normalized
+path length in bytes plus one by the total pattern bytes for its service.
+Count tool patterns once and rule patterns twice (rate seeding and policy),
+regardless of method. Double the estimate for `approved: true`. If the sum
+is too large, split the cases into smaller files. This limits path matching,
+not total CPU or memory use. Run untrusted suites in a resource-limited CI job.
+
 `test` lists uncovered services (`vault/service`), tools (`vault/service/tool/name`)
-and rules (`vault/service/rule/name`). A service or tool counts when it appears
-in a case's `got.service` or `got.tools`; a rule must decide a case (`got.rule`).
+and rules (`vault/service/service-rule/name`). A service counts only if the
+case gets past the session check (step 1). A tool must appear in `got.tools`;
+a rule must decide a case (`got.rule`).
 For a rate rule, include a case that exhausts it. This measures what the policy
 reported, not whether every path or outcome was tested. `--require-coverage`
 makes any gap fail the run even if all individual cases passed.

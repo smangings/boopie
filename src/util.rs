@@ -45,15 +45,29 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Controls, line separators and invisible formatting that can change how
+/// surrounding text is displayed (including bidirectional overrides).
+pub(crate) fn is_display_control(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 /// Untrusted text made safe for one line of a push, the page or the audit log:
-/// control characters become spaces, whitespace runs collapse, and the result
+/// display controls become spaces, whitespace runs collapse, and the result
 /// is cut to `max_chars`.
 pub fn clean_text(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     let mut last_space = true;
     for c in s.chars() {
-        let c = if c.is_control() || c.is_whitespace() {
+        let c = if is_display_control(c) || c.is_whitespace() {
             ' '
         } else {
             c
@@ -163,6 +177,17 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_797_033_600), "2026-12-12T00:00:00Z");
         assert_eq!(rfc3339(1_797_033_600 + 3_723), "2026-12-12T01:02:03Z");
+    }
+
+    #[test]
+    fn clean_text_replaces_invisible_formatting_and_bidi_controls() {
+        for ch in [
+            '\u{061c}', '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+            '\u{feff}',
+        ] {
+            assert_eq!(clean_text(&format!("a{ch}b"), 10), "a b");
+        }
+        assert_eq!(clean_text("a\u{202e} \u{2066}b", 10), "a b");
     }
 
     #[test]

@@ -8,22 +8,24 @@
 //! socket, or holds a session token: a case's session is made up for the
 //! case, and has none.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
 use super::config::{Permission, Source, TrustConfig};
-use super::policy::{self, Query, Rates};
+use super::policy::{self, Query};
 use super::sessions::{Grant, Session, check_session_shape};
 use super::{agent_routes, proxy};
 use crate::agent_api::{CheckReport, Outcome};
-use crate::util::clean_text;
+use crate::secrets::valid_name;
+use crate::util::{clean_text, is_display_control};
 
 /// Largest cases file read.
 pub const MAX_CASES_FILE: usize = 1024 * 1024;
 const MAX_CASES: usize = 10_000;
 const MAX_SENT_BEFORE: u64 = 1_000_000;
+const MAX_MATCHER_STEPS: u64 = 500_000_000;
 /// Every case is decided at this moment, 2026-01-01T00:00:00Z. It starts a
 /// minute, an hour and a day, so each rate window is whole and the output
 /// does not change from run to run.
@@ -163,7 +165,7 @@ fn uncovered(config: &TrustConfig, cases: &[CaseResult]) -> BTreeSet<String> {
                 gaps.insert(format!("{key}/tool/{}", tool.name));
             }
             for rule in &service.rules {
-                gaps.insert(format!("{key}/rule/{}", rule.name));
+                gaps.insert(format!("{key}/service-rule/{}", rule.name));
             }
             gaps.insert(key);
         }
@@ -172,14 +174,18 @@ fn uncovered(config: &TrustConfig, cases: &[CaseResult]) -> BTreeSet<String> {
         if gaps.is_empty() {
             break;
         }
-        if let Some(service) = &case.got.service {
+        // Step 1 may name a service the session cannot access. No policy
+        // for that service has run yet.
+        if case.got.step > 1
+            && let Some(service) = &case.got.service
+        {
             let key = format!("{}/{service}", case.vault);
             gaps.remove(&key);
             for tool in &case.got.tools {
                 gaps.remove(&format!("{key}/tool/{tool}"));
             }
             if let Some(rule) = &case.got.rule {
-                gaps.remove(&format!("{key}/rule/{rule}"));
+                gaps.remove(&format!("{key}/service-rule/{rule}"));
             }
         }
     }
@@ -251,6 +257,12 @@ struct Case {
 /// fails the whole file with its location, before any case is decided.
 pub fn run_cases(config: &TrustConfig, bytes: &[u8]) -> Result<CasesReport, String> {
     let cases = parse_cases(config, bytes)?;
+    let steps = matcher_steps(config, &cases);
+    if steps > MAX_MATCHER_STEPS {
+        return Err(format!(
+            "cases file: needs about {steps} matcher steps, the limit is {MAX_MATCHER_STEPS}; split it into smaller files"
+        ));
+    }
     let results: Vec<CaseResult> = cases
         .into_iter()
         .enumerate()
@@ -264,6 +276,32 @@ pub fn run_cases(config: &TrustConfig, bytes: &[u8]) -> Result<CasesReport, Stri
         uncovered: uncovered(config, &results),
         cases: results,
     })
+}
+
+/// Bound the full suite before matching anything. The glob matcher visits
+/// one row of path.len() + 1 cells per pattern byte. Charge every pattern
+/// regardless of method or early refusal, two rule passes (seeding and
+/// decision), and a second pass for approved cases. Both inputs are bounded.
+fn matcher_steps(config: &TrustConfig, cases: &[Case]) -> u64 {
+    let mut weights = HashMap::new();
+    for vault in &config.vaults {
+        for service in &vault.services {
+            let tools: u64 = service.tools.iter().map(|t| t.path.len() as u64).sum();
+            let rules: u64 = service.rules.iter().map(|r| r.path.len() as u64).sum();
+            weights.insert(
+                (vault.name.as_str(), service.host.as_str()),
+                tools + 2 * rules,
+            );
+        }
+    }
+    cases
+        .iter()
+        .map(|case| {
+            let key = (case.session.vault.as_str(), case.host.as_str());
+            let weight = weights.get(&key).copied().unwrap_or(0);
+            (case.path.len() as u64 + 1) * weight * if case.approved { 2 } else { 1 }
+        })
+        .sum()
 }
 
 fn parse_cases(config: &TrustConfig, bytes: &[u8]) -> Result<Vec<Case>, String> {
@@ -293,10 +331,25 @@ fn parse_cases(config: &TrustConfig, bytes: &[u8]) -> Result<Vec<Case>, String> 
                 ));
             }
         };
-        let method = case.method.to_ascii_uppercase();
+        if case
+            .name
+            .as_deref()
+            .is_some_and(|s| s.chars().any(is_display_control))
+        {
+            return Err(format!("{label}.name: display controls are not accepted"));
+        }
+        if case.reason.as_deref().is_some_and(|s| {
+            !(1..=64).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        }) {
+            return Err(format!("{label}.reason: must be 1-64 of a-z or _"));
+        }
+        if case.rule.as_deref().is_some_and(|s| !valid_name(s)) {
+            return Err(format!("{label}.rule: must be a valid rule name"));
+        }
+        let method = case.method;
         if !proxy::proxy_method(&method) {
             return Err(format!(
-                "{label}.method: must be GET, HEAD, POST, PUT, PATCH, DELETE, or OPTIONS"
+                "{label}.method: must be one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, in upper case as the proxy reads it"
             ));
         }
         let (host, path) =
@@ -427,11 +480,7 @@ fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
         approved,
         want,
     } = case;
-    let mut rates = Rates::default();
-    if sent_before > 0 {
-        let rules = policy::rate_rules(config, &session, &method, &host, &path);
-        let _ = rates.commit(&session.vault, &rules, NOW, sent_before);
-    }
+    let rates = policy::seed_rates(config, &session, &method, &host, &path, NOW, sent_before);
     let (verdict, why) = policy::decide(
         config,
         &session,
