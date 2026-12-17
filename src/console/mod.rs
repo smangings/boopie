@@ -208,6 +208,7 @@ pub struct Console {
     _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
     proxy_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    reporter: std::sync::OnceLock<anomalies::Reporter>,
     /// Set when the console serves metrics, so no service may send its token.
     metrics_on: bool,
     metrics: metrics::Metrics,
@@ -393,6 +394,7 @@ impl Console {
             metrics,
             metrics_on: opts.metrics_bind.is_some(),
             proxy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(metrics::PROXY_LIMIT)),
+            reporter: std::sync::OnceLock::new(),
             creds: creds.to_path_buf(),
             origin: opts.origin,
             approval_wait: opts.approval_wait,
@@ -1517,11 +1519,18 @@ impl Console {
                 }),
             );
         }
+        if let Some(reporter) = self.reporter.get() {
+            reporter.check_closed(&self.audit);
+        }
         self.oauth.housekeeping();
         self.retry_oauth_save();
     }
 
-    fn audit(&self, event: &str, mut fields: Value) {
+    fn audit(&self, event: &str, fields: Value) {
+        let _ = Self::write_audit(&self.audit, event, fields);
+    }
+
+    fn write_audit(audit: &AuditFile, event: &str, mut fields: Value) -> Result<(), String> {
         // All console events pass this boundary, including anonymous refusals.
         if let Some(path) = fields.get("path").and_then(Value::as_str) {
             let safe = redact_url_text(path);
@@ -1531,7 +1540,7 @@ impl Console {
             }
         }
         // A failed append is retried and reported by the writer itself.
-        let _ = self.audit.write(event, fields);
+        audit.write(event, fields)
     }
 
     fn refusal(

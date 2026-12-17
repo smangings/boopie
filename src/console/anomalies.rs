@@ -2,10 +2,14 @@
 //! persisted nor shared with policy rate limits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::audit::AuditFile;
 
 use super::config::{Anomalies, Hours, TrustConfig};
 use super::sessions::SessionStore;
@@ -151,49 +155,137 @@ impl Tracker {
     }
 }
 
-impl Console {
-    // Run alongside the upstream send, never between the fence and dispatch.
-    // Joining the task keeps outstanding reports bounded by the proxy slots.
-    pub(super) async fn report_anomalies(self: &Arc<Self>, alerts: Vec<Alert>) {
-        if alerts.is_empty() {
-            return;
-        }
-        let console = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || {
-            for Alert {
-                session,
-                vault,
-                service,
-                reason,
-            } in alerts
-            {
-                let (code, message) = match reason {
-                    Reason::NewHost => ("new_host", "First use of a destination".to_owned()),
-                    Reason::Volume(limit) => (
-                        "volume_spike",
-                        format!("More than {limit} calls in 60 seconds"),
-                    ),
-                    Reason::OffHours => ("off_hours", "Activity during off-hours".to_owned()),
-                };
-                if let Some(notifier) = &console.notifier {
-                    notifier.send(Push {
-                        title: "boopie: unusual activity".into(),
-                        body: format!(
-                            "{message}: session {session}, vault {vault}, service {service}"
-                        ),
-                        priority: Priority::Default,
-                        click: None,
-                    });
-                }
-                let mut fields = json!({
-                    "session": session, "vault": vault, "service": service, "reason": code,
+// At most three detections per batch. The console owns the only sender;
+// neither the worker nor queued batches keep the console alive.
+pub(super) const QUEUE_LEN: usize = 32;
+
+enum Report {
+    Batch(Vec<Alert>),
+    #[cfg(test)]
+    Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+pub(super) struct Reporter {
+    queue: mpsc::Sender<Report>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Reporter {
+    fn start(console: &Console) -> Self {
+        let (queue, mut incoming) = mpsc::channel(QUEUE_LEN);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let losses = Arc::clone(&dropped);
+        let audit = Arc::downgrade(&console.audit);
+        let notifier = console.notifier.as_ref().map(Arc::downgrade);
+        tokio::spawn(async move {
+            while let Some(report) = incoming.recv().await {
+                let Some(audit) = audit.upgrade() else { break };
+                let notifier = notifier.as_ref().and_then(Weak::upgrade);
+                let counter = Arc::clone(&losses);
+                // Only the worker waits for I/O. Finish this batch before
+                // taking another, even when the blocking pool is busy.
+                let task = tokio::task::spawn_blocking(move || match report {
+                    Report::Batch(alerts) => {
+                        for alert in alerts {
+                            alert.report(&audit, notifier.as_deref());
+                        }
+                        Self::report_losses(&audit, &counter);
+                    }
+                    #[cfg(test)]
+                    Report::Barrier(done) => {
+                        let _ = done.send(());
+                    }
                 });
-                if let Reason::Volume(limit) = reason {
-                    fields["requests_per_minute"] = json!(limit);
+                if task.await.is_err() {
+                    losses.fetch_add(1, Ordering::Relaxed);
                 }
-                console.audit("proxy_anomaly", fields);
             }
-        })
-        .await;
+        });
+        Self { queue, dropped }
+    }
+
+    fn submit(&self, alerts: Vec<Alert>) {
+        if self.queue.try_send(Report::Batch(alerts)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn report_losses(audit: &AuditFile, dropped: &AtomicU64) {
+        let batches = dropped.swap(0, Ordering::Relaxed);
+        if batches != 0
+            && Console::write_audit(audit, "proxy_anomaly_dropped", json!({"batches": batches}))
+                .is_err()
+        {
+            // Keep the count for the next pass if the audit file is down.
+            dropped.fetch_add(batches, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn check_closed(&self, audit: &AuditFile) {
+        // A stopped worker can't announce its own losses. Housekeeping can.
+        if self.queue.is_closed() {
+            Self::report_losses(audit, &self.dropped);
+        }
+    }
+}
+
+impl Console {
+    pub(super) fn enqueue_anomalies(&self, alerts: Vec<Alert>) {
+        if !alerts.is_empty() {
+            self.reporter
+                .get_or_init(|| Reporter::start(self))
+                .submit(alerts);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn flush_anomalies(&self) {
+        if let Some(reporter) = self.reporter.get() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                reporter
+                    .queue
+                    .send(Report::Barrier(done))
+                    .await
+                    .expect("worker");
+                wait.await.expect("barrier");
+            })
+            .await
+            .expect("anomaly reporter stalled");
+        }
+    }
+}
+
+impl Alert {
+    fn report(self, audit: &AuditFile, notifier: Option<&dyn super::Notifier>) {
+        let Alert {
+            session,
+            vault,
+            service,
+            reason,
+        } = self;
+        let (code, message) = match reason {
+            Reason::NewHost => ("new_host", "First use of a destination".to_owned()),
+            Reason::Volume(limit) => (
+                "volume_spike",
+                format!("More than {limit} calls in 60 seconds"),
+            ),
+            Reason::OffHours => ("off_hours", "Activity during off-hours".to_owned()),
+        };
+        if let Some(notifier) = notifier {
+            notifier.send(Push {
+                title: "boopie: unusual activity".into(),
+                body: format!("{message}: session {session}, vault {vault}, service {service}"),
+                priority: Priority::Default,
+                click: None,
+            });
+        }
+        let mut fields = json!({
+            "session": session, "vault": vault, "service": service, "reason": code,
+        });
+        if let Reason::Volume(limit) = reason {
+            fields["requests_per_minute"] = json!(limit);
+        }
+        let _ = Console::write_audit(audit, "proxy_anomaly", fields);
     }
 }

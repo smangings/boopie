@@ -1597,11 +1597,20 @@ Alerts neither change access nor consume rate limits. History is in memory:
 ending or expiring a session or restarting the console clears it. A successful
 reload resets changed checks and forgets destinations removed from the vault.
 
-Each detection produces a `proxy_anomaly` audit event (`new_host`,
-`volume_spike` or `off_hours`) even without a notifier. It records detection,
-not delivery. Pushes use the console's configured notifiers at default priority,
-behind approval prompts. They identify the public session ID, vault and
-service, not the session label, host, URL, request contents or credentials.
+A worker records `proxy_anomaly` events (`new_host`, `volume_spike` or
+`off_hours`) even without a notifier. They record detection, not delivery.
+Pushes use the console's configured notifiers at default priority, behind
+approval prompts. They identify the public session ID, vault and service,
+not the session label, host, URL, request contents or credentials.
+
+Reports can arrive after the response. The proxy never waits for reporting:
+one worker handles up to 32 queued batches per console, one batch per call.
+If the queue is full or closed, the incoming batch is lost, including its
+pushes and individual audit events. Detection history still advances. When
+reporting resumes, `proxy_anomaly_dropped` records the number of lost batches;
+housekeeping reports losses if the worker stopped. Queued reports and pending
+counts can be lost on shutdown. Normal authorization audits still use the
+same audit file synchronously, so stalled storage can still delay requests.
 
 ### Credentials
 

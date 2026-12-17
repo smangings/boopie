@@ -101,7 +101,7 @@ struct Client<'a> {
     series: &'a ServiceMetrics,
 }
 
-async fn handle(console: &Arc<Console>, stream: TcpStream) -> Result<(), String> {
+async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     let mut sock = Client {
         stream,
         series: &console.metrics.unmatched,
@@ -340,7 +340,7 @@ struct Request {
 }
 
 async fn dispatch<'a>(
-    console: &'a Arc<Console>,
+    console: &'a Console,
     mut sock: Client<'a>,
     request: Request,
 ) -> Result<(), String> {
@@ -423,7 +423,7 @@ struct Upstream<'a> {
 }
 
 async fn forward(
-    console: &Arc<Console>,
+    console: &Console,
     sock: &mut Client<'_>,
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
@@ -523,10 +523,11 @@ async fn forward(
         )
         .await;
     };
-    // Time the upstream from the send until its body is read. Dispatch
-    // first; the advisory report runs independently of the send result.
+    // Poll the send first, even if it fails immediately. The second branch
+    // only tries the queue once; it never waits for capacity or reporting.
     let timer = sock.series.duration.timer();
-    let (sent, ()) = tokio::join!(biased; builder.send(), console.report_anomalies(alerts));
+    let (sent, ()) =
+        tokio::join!(biased; builder.send(), async { console.enqueue_anomalies(alerts) });
     let mut response = match sent {
         Ok(response) => response,
         Err(_) => {
@@ -2551,6 +2552,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 resume.send(()).expect("resume");
             };
             let (reply, ()) = tokio::join!(call_to(&run, "hdr", "GET", "/", ""), edit);
+            c.flush_anomalies().await;
             let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
             assert!(!audit.contains(HEADER_VALUE));
             assert!(!audit.contains(&run.token));
