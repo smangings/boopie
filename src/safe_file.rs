@@ -10,10 +10,11 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path};
 
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, fstat, mkdirat, openat, renameat, unlinkat,
 };
 
-const PRIVATE: u32 = 0o077;
+// `st_mode` is 32 bits on Linux and 16 on macOS; `RawMode` is whichever this platform uses.
+const PRIVATE: RawMode = 0o077;
 
 #[derive(Debug)]
 pub enum ReadFile {

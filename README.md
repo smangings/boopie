@@ -101,6 +101,42 @@ Out of scope:
 Keep the page and the relay off the public internet: reach them over a LAN or a
 VPN such as Tailscale.
 
+## Download a release
+
+Each [release](https://github.com/smangings/boopie/releases) carries one
+archive per platform. It holds `aac-broker`, `boopie`, `aac-broker-run`,
+this README, and the license.
+
+| Platform | Archive suffix | Needs |
+|---|---|---|
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | glibc 2.35 or later, OpenSSL 3 (`libssl3`) |
+| Linux arm64 | `aarch64-unknown-linux-gnu` | glibc 2.35 or later, OpenSSL 3 (`libssl3`) |
+| macOS Intel | `x86_64-apple-darwin` | Nothing extra |
+| macOS Apple silicon | `aarch64-apple-darwin` | Nothing extra |
+
+Debian 12 and Ubuntu 22.04 or later meet the Linux needs. Check the archive
+before you install it:
+
+```sh
+v=0.1.0 target=x86_64-unknown-linux-gnu
+gh release download "v$v" --repo smangings/boopie \
+  --pattern "boopie-v$v-$target.tar.gz" --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify "boopie-v$v-$target.tar.gz" --repo smangings/boopie
+tar -xzf "boopie-v$v-$target.tar.gz"
+sudo install -m 0755 "boopie-v$v-$target/aac-broker" "boopie-v$v-$target/boopie" /usr/local/bin/
+```
+
+`gh attestation verify` checks that the archive was built by this
+repository's release workflow from the tagged commit.
+
+The macOS binaries are not signed or notarized. A file downloaded with a
+browser is quarantined and Gatekeeper refuses it. `gh release download` and
+`curl` do not set the quarantine flag; for a browser download, run
+`xattr -d com.apple.quarantine` on each binary.
+
+Maintainers cut releases as described in [docs/releasing.md](docs/releasing.md).
+
 ## Build and test
 
 ```sh
