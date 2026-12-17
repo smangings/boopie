@@ -77,29 +77,34 @@ notifiers=${AAC_BROKER_NOTIFIERS:-}
 if [ -z "$notifiers" ] && [ -f "$root/.env" ]; then
 	notifiers=$(sed -n 's/^AAC_BROKER_NOTIFIERS=//p' "$root/.env" | tail -n 1 | tr -d '"'"'"' \r')
 fi
-notifiers=${notifiers:-ntfy}
-set -f # Never expand a configured notifier name as a shell glob.
-for notifier in $(printf '%s' "$notifiers" | tr ',' ' '); do
+notifiers=${notifiers:-ntfy},
+seen=,
+while [ -n "$notifiers" ]; do
+	notifier=$(printf '%s' "${notifiers%%,*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+	notifiers=${notifiers#*,}
 	case $notifier in
-	ntfy)
-		if [ ! -s "$dest/ntfy_token" ] && [ ! -s "$dest/ntfy_token.sealed" ]; then
-			echo "write secrets/ntfy_token as one line: the ntfy access token, mode 600" >&2
-			missing=1
-		fi
-		;;
-	slack)
-		if [ ! -s "$dest/slack_webhook_url" ] && [ ! -s "$dest/slack_webhook_url.sealed" ]; then
-			echo "write secrets/slack_webhook_url as one line: the Slack incoming webhook URL, mode 600" >&2
-			missing=1
-		fi
-		;;
-	*)
-		echo "AAC_BROKER_NOTIFIERS: unknown notifier (known: ntfy, slack)" >&2
-		missing=1
-		;;
+	ntfy) file=ntfy_token ;;
+	slack) file=slack_webhook_url ;;
+	gotify|pushover|matrix|signal|email|webhook) file=$notifier.json ;;
+	*) echo "AAC_BROKER_NOTIFIERS: empty or unknown notifier" >&2; exit 2 ;;
 	esac
+	case $seen in
+	*,"$notifier",*) echo "AAC_BROKER_NOTIFIERS: duplicate notifier" >&2; exit 2 ;;
+	esac
+	seen=$seen$notifier,
+	if [ -L "$dest/$file" ] || [ -L "$dest/$file.sealed" ] || { [ -e "$dest/$file" ] && [ -e "$dest/$file.sealed" ]; }; then
+		echo "keep just one regular file: secrets/$file or secrets/$file.sealed" >&2
+		missing=1
+	elif [ -f "$dest/$file" ] && [ -s "$dest/$file" ]; then
+		chmod 600 "$dest/$file"
+	elif [ -f "$dest/$file.sealed" ] && [ -s "$dest/$file.sealed" ]; then
+		chmod 600 "$dest/$file.sealed"
+	else
+		echo "write secrets/$file as one line, mode 600 (see Notifiers)" >&2
+		missing=1
+	fi
 done
-for f in identity fingerprint psks.json laptop.token items.json ntfy_token slack_webhook_url; do
+for f in identity fingerprint psks.json laptop.token items.json; do
 	if [ -f "$dest/$f" ]; then
 		chmod 600 "$dest/$f"
 	fi

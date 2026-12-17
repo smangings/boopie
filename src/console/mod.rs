@@ -1967,8 +1967,7 @@ fn lock_console(dir: &std::os::fd::OwnedFd) -> Result<std::os::fd::OwnedFd, Stri
 }
 
 /// Optional pushes for approval requests, to each notifier in `settings`
-/// (see [`NotifierSettings`]). Credentials are the files `ntfy_token` and
-/// `slack_webhook_url`, read only for the notifiers listed. No notifier
+/// (see [`NotifierSettings`]). Only listed credentials are read. No notifier
 /// means the console stays quiet. Call from inside a Tokio runtime.
 pub fn notifier(
     creds: &Path,
@@ -1977,10 +1976,12 @@ pub fn notifier(
     if settings.is_empty() {
         return Ok(None);
     }
-    let built = settings.build(
-        || read_credential(creds, crate::secrets::NTFY_TOKEN_FILE),
-        || read_credential(creds, crate::secrets::SLACK_WEBHOOK_FILE),
-    )?;
+    let built = settings.build(|name| match name {
+        crate::secrets::NTFY_TOKEN_FILE | crate::secrets::SLACK_WEBHOOK_FILE => {
+            read_credential(creds, name)
+        }
+        _ => crate::secrets::load_notifier(creds, name),
+    })?;
     Ok(Some(std::sync::Arc::new(FanOut::new(built))))
 }
 

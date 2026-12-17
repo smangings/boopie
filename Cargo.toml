@@ -28,6 +28,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 httparse = "1"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 listenfd = "1"
 memchr = "2"
 rand = "0.8.6"

@@ -219,10 +219,8 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         identity,
         mut psks,
     } = secrets::load(&creds)?;
-    let notifiers = push::FanOut::new(notifiers.build(
-        || secrets::load_ntfy_token(&creds),
-        || secrets::load_slack_webhook_url(&creds),
-    )?);
+    let notifiers =
+        push::FanOut::new(notifiers.build(|name| secrets::load_notifier(&creds, name))?);
     let notifier_names = notifiers.names().join(", ");
     let notifier: Arc<dyn Notifier> = Arc::new(notifiers);
 

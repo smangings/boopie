@@ -9,7 +9,7 @@
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 
-use super::{Deliver, Failure, Priority, Push, SlackOptions, post};
+use super::{Deliver, Failure, Priority, Push, SlackOptions, checked_https_url, post};
 
 /// Longest title, in characters, after escaping.
 const MAX_TITLE: usize = 150;
@@ -63,34 +63,6 @@ impl Slack {
             options,
         }
     }
-}
-
-/// `https://` with a host and no user info or fragment. The host is not
-/// fixed, so a deployment can use any Slack-compatible webhook.
-fn checked_https_url(url: &str) -> Result<reqwest::Url, String> {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return Err("must start with https://".into());
-    };
-    // Reject ambiguous authorities before URL normalization can discard them.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty()
-        || authority.contains('@')
-        || url.contains('\\')
-        || !url.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err("must have a host and no user info, spaces or backslashes".into());
-    }
-    let parsed = reqwest::Url::parse(url).map_err(|_| "is not a valid URL".to_string())?;
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err("has no host".into());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("must not carry a user name or password".into());
-    }
-    if parsed.fragment().is_some() {
-        return Err("must not have a #fragment".into());
-    }
-    Ok(parsed)
 }
 
 /// The Block Kit message for `push`. Every piece of text is escaped, so

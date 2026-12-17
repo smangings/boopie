@@ -9,7 +9,7 @@ pub const DEFAULT_RELAY_URL: &str = "wss://ap.lesspassword.dev";
 
 /// The page's public origin, e.g. `https://aac.example.com`. Required.
 pub const ORIGIN_VAR: &str = "AAC_BROKER_ORIGIN";
-/// The notifiers pushes go to: a comma-separated list of `ntfy` and `slack`.
+/// The notifiers pushes go to: a comma-separated list of implementations.
 /// Optional; default `ntfy`.
 pub const NOTIFIERS_VAR: &str = "AAC_BROKER_NOTIFIERS";
 /// The ntfy server, e.g. `https://ntfy.example.com`. Required when ntfy is a

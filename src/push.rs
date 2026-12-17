@@ -2,7 +2,7 @@
 //! a link to the page. Never a credential value: the text is the requester's
 //! name, the item or service, and the reason.
 //!
-//! Each implementation ([`Ntfy`], [`Slack`]) delivers one push at a time
+//! Each implementation delivers one push at a time
 //! through [`Deliver`]. [`FanOut`] is the [`Notifier`] the broker and the
 //! console hold: it queues each push for every configured implementation, so
 //! a slow or failing one never blocks another, or the request path.
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 
+mod destinations;
 mod fanout;
 mod settings;
 mod slack;
@@ -40,8 +41,6 @@ pub struct Push {
     pub click: Option<String>,
 }
 
-// TODO: Gotify, Pushover, Apprise, Matrix, email/SMTP, and a generic webhook.
-// ntfy and Slack are the implementations behind this role today.
 pub trait Notifier: Send + Sync {
     /// Queue a push. Never blocks and never fails the caller.
     fn send(&self, push: Push);
@@ -88,7 +87,35 @@ pub trait Deliver: Send + Sync {
     async fn deliver(&self, push: &Push) -> Result<(), Failure>;
 }
 
-/// The HTTP client every implementation uses: HTTPS only, no redirects, and
+/// `https://` with a host and no user info or fragment. Never include the
+/// endpoint (which may itself be a credential) in a diagnostic.
+fn checked_https_url(url: &str) -> Result<reqwest::Url, String> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("must start with https://".into());
+    };
+    // Reject ambiguous authorities before URL normalization can discard them.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || url.contains('\\')
+        || !url.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("must have a host and no user info, spaces or backslashes".into());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| "is not a valid URL".to_string())?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("has no host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not carry a user name or password".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("must not have a #fragment".into());
+    }
+    Ok(parsed)
+}
+
+/// The shared HTTP client: HTTPS only, no redirects, and
 /// [`DELIVERY_TIMEOUT`].
 fn https_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -101,7 +128,10 @@ fn https_client() -> Result<reqwest::Client, String> {
 
 /// Send `req` and turn the outcome into a [`Failure`]. reqwest's own errors
 /// name the URL, so none of them is kept.
-async fn post(req: reqwest::RequestBuilder) -> Result<(), Failure> {
+async fn send_http(
+    req: reqwest::RequestBuilder,
+    read_code: bool,
+) -> Result<reqwest::Response, Failure> {
     let resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
             Failure::Timeout
@@ -113,7 +143,7 @@ async fn post(req: reqwest::RequestBuilder) -> Result<(), Failure> {
     })?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(());
+        return Ok(resp);
     }
     if status.as_u16() == 429 {
         let after = resp
@@ -124,11 +154,20 @@ async fn post(req: reqwest::RequestBuilder) -> Result<(), Failure> {
             .map(Duration::from_secs);
         return Err(Failure::RateLimited(after));
     }
-    let code = short_body(resp).await.and_then(|body| error_code(&body));
+    let code = if read_code {
+        short_body(resp).await.and_then(|body| error_code(&body))
+    } else {
+        None
+    };
     Err(Failure::Status {
         status: status.as_u16(),
         code,
     })
+}
+
+/// Preserve the short, allowlisted error codes of the original transports.
+async fn post(req: reqwest::RequestBuilder) -> Result<(), Failure> {
+    send_http(req, true).await.map(drop)
 }
 
 /// The body when it is at most [`MAX_CODE`] bytes of UTF-8. A longer one is
