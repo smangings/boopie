@@ -11,6 +11,7 @@ mod agent_routes;
 mod config;
 mod placement;
 mod policy;
+pub mod policy_cases;
 mod proxy;
 mod sessions;
 

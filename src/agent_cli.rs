@@ -664,7 +664,7 @@ fn methods_text(methods: &[String]) -> String {
     }
 }
 
-fn permission_text(permission: Permission) -> String {
+pub(crate) fn permission_text(permission: Permission) -> String {
     match permission {
         Permission::Always => "always",
         Permission::Approval => "approval",
@@ -827,7 +827,7 @@ fn check_rows(report: &CheckReport) -> Vec<(&'static str, String)> {
 
 // ---- rendering -------------------------------------------------------------
 
-fn json_line<T: Serialize>(value: &T) -> String {
+pub(crate) fn json_line<T: Serialize>(value: &T) -> String {
     let mut out = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
     out.push('\n');
     out
@@ -844,7 +844,7 @@ fn cell(text: &str) -> String {
     }
 }
 
-fn grid(rows: &[Vec<String>]) -> String {
+pub(crate) fn grid(rows: &[Vec<String>]) -> String {
     let cleaned: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(|c| cell(c)).collect())
@@ -877,7 +877,7 @@ fn grid(rows: &[Vec<String>]) -> String {
     out
 }
 
-fn tsv(rows: &[Vec<String>]) -> String {
+pub(crate) fn tsv(rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     for row in rows {
         let line: Vec<String> = row.iter().map(|c| cell(c)).collect();

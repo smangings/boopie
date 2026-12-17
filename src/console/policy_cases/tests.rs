@@ -1,0 +1,408 @@
+use super::*;
+use crate::agent_api::CHECK_ROUTE;
+use crate::console::{Console, OpenOpts};
+use crate::testutil::temp_dir;
+
+const TRUST: &[u8] = include_bytes!("../../../examples/trust.json");
+const CASES: &[u8] = include_bytes!("../../../examples/policy-tests.json");
+
+fn example() -> TrustConfig {
+    TrustConfig::parse(TRUST).expect("example trust file")
+}
+
+fn one_case(case: &str) -> String {
+    format!(r#"{{"session":{{"vault":"agents"}},"cases":[{case}]}}"#)
+}
+
+fn run_one(case: &str) -> CaseResult {
+    let report = run_cases(&example(), one_case(case).as_bytes()).expect("cases");
+    assert_eq!(report.total, 1);
+    report.cases.into_iter().next().expect("one case")
+}
+
+#[test]
+fn the_example_cases_pass_against_the_example_trust_file() {
+    let report = run_cases(&example(), CASES).expect("example cases");
+    let failed: Vec<_> = report.cases.iter().filter(|c| !c.pass).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(report.total, 15);
+    assert_eq!((report.passed, report.failed), (15, 0));
+    let limited = report
+        .cases
+        .iter()
+        .find(|c| c.got.outcome == Outcome::RateLimited)
+        .expect("a rate-limited case");
+    assert_eq!(limited.got.rule.as_deref(), Some("writes-per-minute"));
+    assert_eq!(limited.got.retry_after, Some(60));
+    assert_eq!(limited.got.step, 4);
+}
+
+#[test]
+fn a_case_lists_each_way_it_missed() {
+    let case = run_one(
+        r#"{"name":"admin is open","method":"GET","url":"http://api.example.com/admin/users",
+            "expect":"allow","reason":"tool_permission","rule":"other"}"#,
+    );
+    assert!(!case.pass);
+    assert_eq!(case.got.outcome, Outcome::Deny);
+    assert_eq!(
+        case.failures,
+        vec![
+            "outcome: want allow, got deny".to_string(),
+            "reason: want tool_permission, got block_rule".to_string(),
+            "rule: want other, got no-admin".to_string(),
+        ]
+    );
+    let case = run_one(
+        r#"{"method":"GET","url":"http://api.example.com/v1/items","expect":"allow","rule":"no-admin"}"#,
+    );
+    assert_eq!(case.failures, vec!["rule: want no-admin, got none"]);
+    assert_eq!(case.name, "cases[0]");
+
+    let both = one_case(
+        r#"{"method":"GET","url":"http://api.example.com/v1/items","expect":"allow"},
+           {"method":"GET","url":"http://api.example.com/v1/items","expect":"deny"}"#,
+    );
+    let report = run_cases(&example(), both.as_bytes()).expect("cases");
+    assert_eq!((report.total, report.passed, report.failed), (2, 1, 1));
+    assert!(report.cases[0].pass && !report.cases[1].pass);
+}
+
+#[test]
+fn a_lower_case_method_and_a_query_are_read_as_the_proxy_reads_them() {
+    let case = run_one(
+        r#"{"method":"post","url":"http://api.example.com/v1/items?draft=1","expect":"approval"}"#,
+    );
+    assert!(case.pass, "{case:#?}");
+    assert_eq!(case.got.method, "POST");
+    assert_eq!(case.got.path, "/v1/items");
+    let case = run_one(
+        r#"{"method":"GET","url":"http://api.example.com:80/v1/file%2etxt","expect":"allow"}"#,
+    );
+    assert!(case.pass, "{case:#?}");
+    assert_eq!(case.got.host, "api.example.com");
+    assert_eq!(case.got.path, "/v1/file.txt");
+}
+
+#[test]
+fn sent_before_spends_the_vaults_rate_rules() {
+    let cfg = TrustConfig::parse(
+        br#"{"vaults":[{"name":"a","services":[{"name":"s","host":"api.example.com","scheme":"https",
+            "credential":{"header":"authorization","value_file":"tok"},"permission":"always",
+            "rules":[{"name":"daily","methods":["GET"],"path":"/v1/*","action":"rate_limit","max_requests":1,"window_secs":86400}]}]}]}"#,
+    )
+    .expect("config");
+    let run = |sent: u64, url: &str| {
+        let json = format!(
+            r#"{{"session":{{"vault":"a"}},"cases":[{{"method":"GET","url":"{url}","sent_before":{sent},"expect":"allow"}}]}}"#
+        );
+        run_cases(&cfg, json.as_bytes()).expect("cases").cases[0]
+            .got
+            .clone()
+    };
+    assert_eq!(
+        run(0, "http://api.example.com/v1/a").outcome,
+        Outcome::Allow
+    );
+    let spent = run(1, "http://api.example.com/v1/a");
+    assert_eq!(spent.outcome, Outcome::RateLimited);
+    assert_eq!(spent.retry_after, Some(86_400));
+    // Past the limit, one more changes nothing, so this stops at once.
+    let started = std::time::Instant::now();
+    assert_eq!(
+        run(1_000_000, "http://api.example.com/v1/a").outcome,
+        Outcome::RateLimited
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // A call the rule does not match is not counted against it.
+    assert_eq!(
+        run(5, "http://api.example.com/other").outcome,
+        Outcome::Allow
+    );
+}
+
+#[test]
+fn the_file_session_lists_every_service_and_a_case_session_replaces_it() {
+    let json = r#"{"session":{"vault":"agents","grants":[{"service":"example-api","tool":"write","permission":"always"}]},
+        "cases":[
+          {"method":"POST","url":"http://api.example.com/v1/items","expect":"allow","reason":"grant"},
+          {"method":"GET","url":"http://reports.example.com/","expect":"approval"},
+          {"session":{"vault":"agents","services":["example-reports"]},
+           "method":"POST","url":"http://api.example.com/v1/items","expect":"deny","reason":"service_not_in_session"},
+          {"session":{"vault":"agents"},
+           "method":"POST","url":"http://api.example.com/v1/items","expect":"approval","reason":"tool_permission"}
+        ]}"#;
+    let report = run_cases(&example(), json.as_bytes()).expect("cases");
+    let failed: Vec<_> = report.cases.iter().filter(|c| !c.pass).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(report.cases.iter().all(|c| c.vault == "agents"));
+}
+
+#[test]
+fn a_case_that_cannot_run_fails_the_file_with_its_location() {
+    let call = r#""method":"GET","url":"http://api.example.com/v1/items","expect":"allow""#;
+    let cases = [
+        (r#"{"cases":[]}"#.to_string(), "list at least one case"),
+        (
+            format!(r#"{{"cases":[{{{call}}}]}}"#),
+            "cases[0].session: required",
+        ),
+        (
+            format!(r#"{{"session":{{"vault":"nope"}},"cases":[{{{call}}}]}}"#),
+            "session.vault: the trust config has no vault named nope",
+        ),
+        (
+            format!(
+                r#"{{"session":{{"vault":"agents"}},"cases":[{{{call}}},{{"session":{{"vault":"agents","services":["nope"]}},{call}}}]}}"#
+            ),
+            "cases[1].session.services: vault agents has no service named nope",
+        ),
+        (
+            format!(r#"{{"cases":[{{"session":{{"vault":"agents","services":[]}},{call}}}]}}"#),
+            "cases[0].session.services: list at least one service",
+        ),
+        (
+            format!(
+                r#"{{"cases":[{{"session":{{"vault":"agents","services":["example-search"],"grants":[{{"service":"example-api","permission":"always"}}]}},{call}}}]}}"#
+            ),
+            "cases[0].session.grants[0].service: example-api is not one of this session's services",
+        ),
+        (
+            format!(
+                r#"{{"cases":[{{"session":{{"vault":"agents","grants":[{{"service":"example-api","tool":"nope","permission":"always"}}]}},{call}}}]}}"#
+            ),
+            "cases[0].session.grants[0].tool: service example-api has no tool named nope",
+        ),
+        (
+            format!(
+                r#"{{"cases":[{{"session":{{"vault":"agents","grants":[{{"service":"example-api","permission":"always"}},{{"service":"example-api","permission":"never"}}]}},{call}}}]}}"#
+            ),
+            "cases[0].session.grants[1]: a second grant",
+        ),
+        (
+            one_case(r#"{"method":"TRACE","url":"http://api.example.com/","expect":"deny"}"#),
+            "cases[0].method:",
+        ),
+        (
+            one_case(r#"{"method":"GET","url":"https://api.example.com/v1","expect":"allow"}"#),
+            "cases[0].url: send http://",
+        ),
+        (
+            one_case(
+                r#"{"method":"GET","url":"http://api.example.com/v1/../admin","expect":"deny"}"#,
+            ),
+            "cases[0].url: path is not accepted",
+        ),
+        (
+            one_case(r#"{"method":"GET","url":"http://api.example.com/%2fadmin","expect":"deny"}"#),
+            "cases[0].url: path is not accepted",
+        ),
+        (
+            one_case(r#"{"method":"GET","url":"http://user:pw@api.example.com/","expect":"deny"}"#),
+            "cases[0].url: userinfo",
+        ),
+        (
+            one_case(r#"{"method":"GET","url":"/v1/items","expect":"allow"}"#),
+            "cases[0].url:",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"sent_before":1000001}}"#)),
+            "cases[0].sent_before: must be at most 1000000",
+        ),
+        (
+            one_case(r#"{"method":"GET","url":"http://api.example.com/v1/items","expect":"hold"}"#),
+            "unknown variant `hold`",
+        ),
+        (
+            one_case(&format!(r#"{{{call},"step":8}}"#)),
+            "unknown field `step`",
+        ),
+        (
+            format!(r#"{{"session":{{"vault":"agents","token":"x"}},"cases":[{{{call}}}]}}"#),
+            "unknown field `token`",
+        ),
+        ("not json".to_string(), "cases file:"),
+    ];
+    for (json, want) in cases {
+        let err = run_cases(&example(), json.as_bytes()).expect_err(&json);
+        assert!(err.contains(want), "{json}\n  want {want}\n  got {err}");
+    }
+    let mut big = one_case(&format!("{{{call}}}")).into_bytes();
+    big.resize(MAX_CASES_FILE + 1, b' ');
+    let err = run_cases(&example(), &big).expect_err("too large");
+    assert!(err.contains("larger than 1 MiB"), "{err}");
+}
+
+#[test]
+fn the_summary_lists_credential_names_and_what_startup_needs() {
+    let summary = summarize(&example());
+    assert_eq!(summary.vaults.len(), 1);
+    let api = &summary.vaults[0].services[0];
+    assert_eq!(
+        (api.name.as_str(), api.tools, api.rules),
+        ("example-api", 2, 2)
+    );
+    assert_eq!(
+        api.credential,
+        CredentialName {
+            source: "file",
+            name: "example-api.token".into()
+        }
+    );
+    assert_eq!(
+        summary.credential_files,
+        vec!["example-api.token", "example-reports.password"]
+    );
+    assert_eq!(
+        summary.secrets,
+        vec![
+            "EXAMPLE_BOT_TOKEN",
+            "EXAMPLE_GIT_TOKEN",
+            "EXAMPLE_SEARCH_KEY"
+        ]
+    );
+}
+
+#[test]
+fn a_report_names_no_credential_and_no_session_token() {
+    let report = run_cases(&example(), CASES).expect("example cases");
+    let text = serde_json::to_string(&report).expect("encode");
+    for needle in [
+        "example-api.token",
+        "example-reports.password",
+        "EXAMPLE_SEARCH_KEY",
+        "EXAMPLE_BOT_TOKEN",
+        "EXAMPLE_GIT_TOKEN",
+        "private-token",
+        "value_file",
+        "secret",
+        "placement",
+        "api_key",
+        "{value}",
+        "prefix",
+        "Bearer",
+        "authorization",
+        "token_hash",
+        &"0".repeat(32),
+    ] {
+        assert!(!text.contains(needle), "{needle} in {text}");
+    }
+}
+
+/// A case and the check route of a running console, for the same session,
+/// give the same answer: one policy, not a copy of it.
+#[test]
+fn each_case_matches_the_check_route_of_a_running_console() {
+    let config = r#"{"vaults":[{"name":"lab","services":[
+        {"name":"up","host":"api.example.com","scheme":"https",
+         "credential":{"header":"authorization","prefix":"Bearer ","value_file":"up.token"},
+         "permission":"approval",
+         "tools":[
+           {"name":"read","methods":["GET","HEAD"],"path":"/v1/*","permission":"always"},
+           {"name":"write","methods":["POST","DELETE"],"path":"/v1/*","permission":"approval"}
+         ],
+         "rules":[
+           {"name":"no-admin","path":"/admin/*","action":"block"},
+           {"name":"hold-export","methods":["GET"],"path":"/v1/export","action":"approval"},
+           {"name":"health","methods":["GET"],"path":"/health","action":"allow"}
+         ]},
+        {"name":"other","host":"other.example.com","scheme":"https",
+         "credential":{"header":"x-api-key","value_file":"up.token"},"permission":"always"}
+    ]}]}"#;
+    let calls = [
+        ("GET", "/v1/items"),
+        ("POST", "/v1/items"),
+        ("DELETE", "/v1/items"),
+        ("GET", "/v1/export"),
+        ("GET", "/health"),
+        ("GET", "/admin/root"),
+        ("PUT", "/v1/items"),
+        ("GET", "/elsewhere"),
+    ];
+    let state = temp_dir("policy-cases-state");
+    let creds = temp_dir("policy-cases-creds");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(creds.join("up.token"))
+            .expect("credential");
+        writeln!(file, "credential-value-canary").expect("write");
+    }
+    let parsed = TrustConfig::parse(config.as_bytes()).expect("config");
+    let console = Console::open(
+        parsed.clone(),
+        &state,
+        &creds,
+        OpenOpts::new("https://boopie.example.com", "127.0.0.1:9"),
+    )
+    .expect("console");
+    let id = console
+        .create_session("agent", "a@example.com", "lab", &["up".into()], 2)
+        .expect("session");
+    let token = console.take_reveal(&id, "a@example.com").expect("token");
+    for grants in [
+        Vec::new(),
+        vec![("write", Permission::Always)],
+        vec![("read", Permission::Never)],
+    ] {
+        for (tool, permission) in &grants {
+            console
+                .grant(
+                    &id,
+                    "a@example.com",
+                    "up",
+                    Some((*tool).into()),
+                    *permission,
+                )
+                .expect("grant");
+        }
+        let grant_json: Vec<String> = grants
+            .iter()
+            .map(|(tool, permission)| {
+                format!(
+                    r#"{{"service":"up","tool":"{tool}","permission":"{}"}}"#,
+                    crate::agent_cli::permission_text(*permission)
+                )
+            })
+            .collect();
+        let cases: Vec<String> = calls
+            .iter()
+            .map(|(method, path)| {
+                format!(
+                    r#"{{"method":"{method}","url":"http://api.example.com{path}","expect":"allow"}}"#
+                )
+            })
+            .chain(std::iter::once(
+                r#"{"method":"GET","url":"http://other.example.com/","expect":"deny"}"#.to_string(),
+            ))
+            .collect();
+        let json = format!(
+            r#"{{"session":{{"vault":"lab","services":["up"],"grants":[{}]}},"cases":[{}]}}"#,
+            grant_json.join(","),
+            cases.join(",")
+        );
+        let report = run_cases(&parsed, json.as_bytes()).expect("cases");
+        for case in &report.cases {
+            let live = console
+                .check_call(
+                    &token,
+                    CHECK_ROUTE,
+                    &case.got.method,
+                    &case.got.host,
+                    &case.got.path,
+                )
+                .unwrap_or_else(|_| panic!("check {}", case.url));
+            assert_eq!(case.got, live, "{grants:?} {}", case.url);
+        }
+        for (tool, _) in &grants {
+            console
+                .revoke_grant(&id, "a@example.com", "up", Some(*tool))
+                .expect("revoke");
+        }
+    }
+}

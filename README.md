@@ -877,7 +877,9 @@ taken from that project. Three differences matter:
 ### Trust model
 
 `BOOPIE_CONFIG` is the path to a JSON file. There is no built-in path.
-`examples/trust.json` is a complete example with a fake host.
+`examples/trust.json` is a complete example with a fake host. `boopie config
+check` checks a trust file without starting boopie, and `boopie config test`
+runs calls through its policy (see *Policy tests*).
 
 A vault is a box of services. A service is one host, a scheme (`http` or
 `https`), one credential (see *Credentials*), and a permission. A service can
@@ -1224,6 +1226,115 @@ to stderr in every format.
 
 `run` and `exec` exit with the command's own code (see *Run a command*).
 
+### Policy tests
+
+These are for the operator. They check a trust file, and run a file of
+calls through the policy, without starting boopie:
+
+```sh
+boopie config check [--config PATH] [-o FORMAT]
+boopie config test [--config PATH] [-o FORMAT] CASES
+boopie config test --config examples/trust.json examples/policy-tests.json
+```
+
+`PATH` is the trust file, and defaults to `BOOPIE_CONFIG`. Both commands
+read the trust file and the cases file, and nothing else. They do not read
+a credential file, ask the secret store, open a socket, or need
+`STATE_DIRECTORY` or `CREDENTIALS_DIRECTORY`, so they run the same on a
+laptop and in CI.
+
+- `boopie config check` parses and checks the trust file the way startup
+  does, with the same messages. It lists each service with
+  its host, scheme, permission, number of tools and rules, and where its
+  credential comes from: a file name or a secret name, never a value. It ends
+  with the credential files startup will read, and the secrets it will need
+  the secret store for. A service made from a template is listed as the
+  template fills it in. Startup also reads each credential file once, which
+  `check` does not.
+- `boopie config test CASES` also runs each case in the `CASES` file and
+  says whether it got the outcome it expects. The URL is parsed as the proxy
+  parses a request line, the outcome comes from the same policy code the
+  proxy runs, and each result is what `POST /.boopie/v1/check` would answer
+  for that call in that session.
+
+`examples/policy-tests.json` holds cases for `examples/trust.json`. Four of
+them:
+
+```json
+{
+  "session": {"vault": "agents"},
+  "cases": [
+    {"name": "reads are allowed", "method": "GET",
+     "url": "http://api.example.com/v1/items", "expect": "allow"},
+    {"name": "admin paths are blocked", "method": "GET",
+     "url": "http://api.example.com/admin/users", "expect": "deny", "rule": "no-admin"},
+    {"name": "the 31st write in a minute is refused", "method": "POST",
+     "url": "http://api.example.com/v1/items", "sent_before": 30,
+     "expect": "rate_limited"},
+    {"name": "a grant of always cannot open admin paths",
+     "session": {"vault": "agents",
+                 "grants": [{"service": "example-api", "permission": "always"}]},
+     "method": "DELETE", "url": "http://api.example.com/admin/users",
+     "expect": "deny", "reason": "block_rule"}
+  ]
+}
+```
+
+| Case field | |
+|---|---|
+| `name` | Optional. Shown in the output; `cases[N]` when it is left out |
+| `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`. Lower case is accepted |
+| `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is accepted and, as in the proxy, not matched |
+| `expect` | `allow`, `approval`, `deny`, or `rate_limited`, the outcomes of `boopie check` |
+| `reason` | Optional. The `reason` that must decide it, from the table under *Agent routes* |
+| `rule` | Optional. The rule that must decide it |
+| `sent_before` | Optional, 0 to 1000000. How many calls that match the same rate rules were already forwarded in the current window. The default is 0, and no counter is spent |
+| `session` | Optional. The session to decide the call in. It replaces the file's `session`; the two are not merged |
+
+A `session` has a `vault`, an optional `services` list (by default every
+service in the vault), and optional `grants`, each a `service`, an optional
+`tool`, and a `permission`, as the admin page grants them. The session is
+open, and has no token. A case without a `session` uses the one at the top
+of the file. Each case starts from fresh rate counters, so cases do not
+depend on their order. Every case is decided at the same moment, the start
+of a day, so a `rate_limited` result has the whole window as its
+`retry_after` and the output is the same on every run.
+
+The cases file is at most 1 MiB, holds 1 to 10000 cases, and has no unknown
+fields. A case that cannot be run stops the whole file, before any case is
+decided, with its place in the file: an unknown vault, service, or tool, a
+grant for a service the session does not list, two grants for the same
+service and tool, or a method or URL the proxy would refuse
+(`cases[3].url: path is not accepted`). Exit code 1 means the trust file or
+the cases file cannot be read or is not valid. A case that runs and gets
+another outcome, reason, or rule fails, and exit code 4 means at least one
+did.
+
+`-o` / `--output` is `json`, `table`, `tsv`, or `none`, with the same
+default as the agent commands. The table has one line per case (`pass` or
+`FAIL`, what it wanted, what it got, and the step, reason, and rule that
+decided it), then a line for each failure that says what differed, and a
+count. In JSON, `config check` is an object with `config`, `vaults` (each
+with `services`), `credential_files`, and `secrets`. `config test` is an
+object with `config`, `cases_file`, `total`, `passed`, `failed`, and
+`cases`. Each case has `index`, `name`, `vault`, `url`, `sent_before`,
+`want` (`outcome`, and `reason` and `rule` when the case sets them), `got`
+(the check route's answer), `pass`, and `failures` when it failed. Errors
+go to stderr, with nothing on stdout.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The trust file is valid, and for `test`, every case passed |
+| 1 | The trust file or the cases file cannot be read, or is not valid |
+| 2 | A usage error, or no `--config` and no `BOOPIE_CONFIG` |
+| 4 | `test`: at least one case did not get what it expects |
+
+In CI, run it on every change to the trust file:
+
+```sh
+boopie config test --config trust.json policy-tests.json -o table
+```
+
 ### Admin page
 
 The routes are `ConsoleService` in `model/console.smithy`, generated into
@@ -1273,7 +1384,7 @@ them it does not start. A trust file with no `secret` does not read either.
 |---|---|
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
-| `BOOPIE_CONFIG` | Path to the trust JSON |
+| `BOOPIE_CONFIG` | Path to the trust JSON. `boopie config` reads it when `--config` is not given |
 | `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json` and `audit.log` |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |

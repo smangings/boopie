@@ -207,14 +207,22 @@ fn check_target(body: &[u8]) -> Result<(String, String, String), &'static str> {
     if !proxy_method(&request.method) {
         return Err("method is not accepted");
     }
-    if !safe_token(&request.url) {
-        return Err("the proxy only accepts an absolute http:// URL");
-    }
-    let (host, path, _query) = parse_target(&request.url)?;
+    let (host, path) = call_target(&request.url)?;
     Ok((request.method, host, path))
 }
 
-fn proxy_method(method: &str) -> bool {
+/// The host and path policy sees for `http://<service-host>/<path>`, parsed
+/// as a request line is. The check route and `boopie config test` both use
+/// this, so neither can accept a URL the proxy would refuse.
+pub(super) fn call_target(url: &str) -> Result<(String, String), &'static str> {
+    if !safe_token(url) {
+        return Err("the proxy only accepts an absolute http:// URL");
+    }
+    let (host, path, _query) = parse_target(url)?;
+    Ok((host, path))
+}
+
+pub(super) fn proxy_method(method: &str) -> bool {
     matches!(
         method,
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"

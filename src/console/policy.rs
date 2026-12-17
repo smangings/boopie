@@ -61,6 +61,12 @@ pub(crate) struct MatchedRate<'a> {
     window_secs: u64,
 }
 
+impl MatchedRate<'_> {
+    pub(crate) fn max_requests(&self) -> u64 {
+        self.max_requests
+    }
+}
+
 impl Rates {
     pub(crate) fn over_limit(
         &self,

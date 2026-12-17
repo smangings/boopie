@@ -1,0 +1,363 @@
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::testutil::temp_dir;
+
+const CANARY: &str = "credential-value-canary";
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn example(name: &str) -> String {
+    format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).expect("write");
+    path
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn run(command: Command, config: Option<&str>, format: Format) -> Ran {
+    let parsed = Parsed {
+        command,
+        config: config.map(str::to_string),
+        format: Some(format),
+    };
+    run_command(&parsed, None, format)
+}
+
+fn test_cmd(cases: &str) -> Command {
+    Command::Test {
+        cases: cases.to_string(),
+    }
+}
+
+#[test]
+fn arguments_parse() {
+    let parsed = parse_args(&words(&["check"])).expect("check");
+    assert_eq!(
+        parsed,
+        Parsed {
+            command: Command::Check,
+            config: None,
+            format: None
+        }
+    );
+    let parsed =
+        parse_args(&words(&["check", "--config", "trust.json", "-o", "tsv"])).expect("check");
+    assert_eq!(parsed.config.as_deref(), Some("trust.json"));
+    assert_eq!(parsed.format, Some(Format::Tsv));
+    let parsed = parse_args(&words(&[
+        "test",
+        "cases.json",
+        "--config=trust.json",
+        "--output=json",
+    ]))
+    .expect("test");
+    assert_eq!(parsed.command, test_cmd("cases.json"));
+    assert_eq!(parsed.config.as_deref(), Some("trust.json"));
+    assert_eq!(parsed.format, Some(Format::Json));
+    let parsed = parse_args(&words(&["test", "--output", "none", "cases.json"])).expect("test");
+    assert_eq!(parsed.format, Some(Format::None));
+
+    for (args, want) in [
+        (&[][..], "check or test"),
+        (&["lint"][..], "unknown config command lint"),
+        (&["check", "cases.json"][..], "takes no file"),
+        (&["test"][..], "needs one CASES file"),
+        (&["test", "a.json", "b.json"][..], "needs one CASES file"),
+        (&["check", "--config"][..], "--config needs a value"),
+        (&["check", "--config="][..], "--config needs a path"),
+        (&["check", "--config", "a", "--config", "b"][..], "once"),
+        (&["check", "-o", "yaml"][..], "not yaml"),
+        (&["check", "-o", "json", "--output", "tsv"][..], "once"),
+        (&["check", "--secret", "x"][..], "unknown option --secret"),
+        (&["check", "-x"][..], "unknown option -x"),
+    ] {
+        let err = parse_args(&words(args)).expect_err(&format!("{args:?}"));
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn the_config_path_comes_from_the_flag_then_the_variable() {
+    let parsed = Parsed {
+        command: Command::Check,
+        config: None,
+        format: Some(Format::Json),
+    };
+    let ran = run_command(&parsed, None, Format::Json);
+    assert_eq!(ran.code, exit::USAGE);
+    assert!(ran.stderr.contains("BOOPIE_CONFIG"), "{}", ran.stderr);
+    assert!(ran.stdout.is_empty());
+
+    let ran = run_command(&parsed, Some(example("trust.json")), Format::Json);
+    assert_eq!(ran.code, exit::OK, "{}", ran.stderr);
+
+    let flagged = Parsed {
+        config: Some(example("trust.json")),
+        ..parsed
+    };
+    let ran = run_command(&flagged, Some("/nowhere/trust.json".into()), Format::Json);
+    assert_eq!(ran.code, exit::OK, "{}", ran.stderr);
+}
+
+#[test]
+fn check_lists_the_example_in_each_format() {
+    let trust = example("trust.json");
+    let ran = run(Command::Check, Some(&trust), Format::Json);
+    assert_eq!(ran.code, exit::OK, "{}", ran.stderr);
+    assert!(ran.stderr.is_empty());
+    let json: serde_json::Value = serde_json::from_str(&ran.stdout).expect("json");
+    assert_eq!(json["config"], trust.as_str());
+    assert_eq!(json["vaults"][0]["name"], "agents");
+    assert_eq!(
+        json["vaults"][0]["services"].as_array().map(Vec::len),
+        Some(5)
+    );
+    assert_eq!(json["secrets"][0], "EXAMPLE_BOT_TOKEN");
+    assert_eq!(json["credential_files"][1], "example-reports.password");
+
+    let ran = run(Command::Check, Some(&trust), Format::Table);
+    assert_eq!(ran.code, exit::OK);
+    assert!(ran.stdout.starts_with("VAULT"), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains("is valid: 1 vault, 5 services"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout
+            .contains("startup needs the secret store, for: EXAMPLE_BOT_TOKEN, EXAMPLE_GIT_TOKEN, EXAMPLE_SEARCH_KEY"),
+        "{}",
+        ran.stdout
+    );
+
+    let ran = run(Command::Check, Some(&trust), Format::Tsv);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].starts_with("vault\tservice\thost"));
+    assert!(
+        lines[2].ends_with("\tsecret_store\tEXAMPLE_SEARCH_KEY"),
+        "{}",
+        lines[2]
+    );
+
+    let ran = run(Command::Check, Some(&trust), Format::None);
+    assert_eq!((ran.code, ran.stdout.as_str()), (exit::OK, ""));
+}
+
+#[test]
+fn an_invalid_or_unreadable_trust_file_exits_1_with_its_path() {
+    let dir = temp_dir("config-cli-invalid");
+    let bad = write(
+        &dir,
+        "trust.json",
+        r#"{"vaults":[{"name":"a","services":[{"name":"s","host":"API.example.com","scheme":"https","credential":{"header":"authorization","value_file":"tok"},"permission":"always"}]}]}"#,
+    );
+    for command in [Command::Check, test_cmd(&example("policy-tests.json"))] {
+        let ran = run(command, Some(&path_text(&bad)), Format::Json);
+        assert_eq!(ran.code, exit::INVALID);
+        assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+        assert!(
+            ran.stderr
+                .contains("trust.json: vaults[0].services[0].host"),
+            "{}",
+            ran.stderr
+        );
+    }
+    let missing = path_text(&dir.join("missing.json"));
+    let ran = run(Command::Check, Some(&missing), Format::Json);
+    assert_eq!(ran.code, exit::INVALID);
+    assert!(
+        ran.stderr.contains("missing.json: cannot read"),
+        "{}",
+        ran.stderr
+    );
+    let ran = run(Command::Check, Some(&path_text(&dir)), Format::Json);
+    assert_eq!(ran.code, exit::INVALID);
+    assert!(ran.stderr.contains("cannot read"), "{}", ran.stderr);
+
+    let big = write(&dir, "big.json", &" ".repeat(MAX_TRUST_FILE + 10));
+    let ran = run(Command::Check, Some(&path_text(&big)), Format::Json);
+    assert_eq!(ran.code, exit::INVALID);
+    assert!(ran.stderr.contains("larger than 256 KiB"), "{}", ran.stderr);
+}
+
+#[test]
+fn test_passes_fails_and_refuses_a_bad_cases_file() {
+    let trust = example("trust.json");
+    let ran = run(
+        test_cmd(&example("policy-tests.json")),
+        Some(&trust),
+        Format::Json,
+    );
+    assert_eq!(ran.code, exit::OK, "{}{}", ran.stdout, ran.stderr);
+    let json: serde_json::Value = serde_json::from_str(&ran.stdout).expect("json");
+    assert_eq!(
+        (json["total"].as_u64(), json["failed"].as_u64()),
+        (Some(15), Some(0))
+    );
+    assert_eq!(json["cases"][0]["got"]["reason"], "tool_permission");
+    assert_eq!(json["cases"][0]["want"]["outcome"], "allow");
+
+    let dir = temp_dir("config-cli-cases");
+    let failing = write(
+        &dir,
+        "cases.json",
+        r#"{"session":{"vault":"agents"},"cases":[
+            {"name":"reads","method":"GET","url":"http://api.example.com/v1/items","expect":"allow"},
+            {"name":"admin is open","method":"GET","url":"http://api.example.com/admin/users","expect":"allow"},
+            {"method":"POST","url":"http://api.example.com/v1/items","sent_before":30,"expect":"approval"}
+        ]}"#,
+    );
+    let ran = run(test_cmd(&path_text(&failing)), Some(&trust), Format::Table);
+    assert_eq!(ran.code, exit::CASE_FAILED, "{}", ran.stderr);
+    assert!(ran.stdout.starts_with("RESULT"), "{}", ran.stdout);
+    assert!(
+        ran.stdout
+            .contains("FAIL cases[1] admin is open: outcome: want allow, got deny"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout
+            .contains("FAIL cases[2]: outcome: want approval, got rate_limited"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout
+            .contains("POST http://api.example.com/v1/items after 30")
+    );
+    assert!(
+        ran.stdout.ends_with("2 of 3 cases failed\n"),
+        "{}",
+        ran.stdout
+    );
+
+    let ran = run(test_cmd(&path_text(&failing)), Some(&trust), Format::Tsv);
+    assert_eq!(ran.code, exit::CASE_FAILED);
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(
+        lines[1].starts_with("pass\t0\treads\tGET\t"),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[2].starts_with("fail\t1\tadmin is open\t"),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[2].ends_with("\toutcome: want allow, got deny"),
+        "{}",
+        lines[2]
+    );
+
+    let ran = run(test_cmd(&path_text(&failing)), Some(&trust), Format::None);
+    assert_eq!((ran.code, ran.stdout.as_str()), (exit::CASE_FAILED, ""));
+
+    let bad = write(
+        &dir,
+        "bad.json",
+        r#"{"cases":[{"method":"GET","url":"http://api.example.com/v1/items","expect":"allow"}]}"#,
+    );
+    let ran = run(test_cmd(&path_text(&bad)), Some(&trust), Format::Json);
+    assert_eq!(ran.code, exit::INVALID);
+    assert!(ran.stdout.is_empty());
+    assert!(
+        ran.stderr.contains("bad.json: cases[0].session: required"),
+        "{}",
+        ran.stderr
+    );
+
+    let missing = path_text(&dir.join("missing.json"));
+    let ran = run(test_cmd(&missing), Some(&trust), Format::Json);
+    assert_eq!(ran.code, exit::INVALID);
+    assert!(
+        ran.stderr.contains("missing.json: cannot read"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn control_characters_in_a_case_name_do_not_reach_the_terminal() {
+    let dir = temp_dir("config-cli-escape");
+    let cases = write(
+        &dir,
+        "cases.json",
+        r#"{"session":{"vault":"agents"},"cases":[
+            {"name":"\u001b[2Jwiped\nFAKE pass","method":"GET","url":"http://api.example.com/admin/x","expect":"allow"}
+        ]}"#,
+    );
+    for format in [Format::Table, Format::Tsv] {
+        let ran = run(
+            test_cmd(&path_text(&cases)),
+            Some(&example("trust.json")),
+            format,
+        );
+        assert_eq!(ran.code, exit::CASE_FAILED);
+        assert!(!ran.stdout.contains('\u{1b}'), "{format:?}: {}", ran.stdout);
+        assert!(
+            !ran.stdout.lines().any(|line| line.starts_with("FAKE")),
+            "{format:?}: {}",
+            ran.stdout
+        );
+    }
+}
+
+/// Neither command reads a credential: a trust file whose credential file
+/// sits next to it, holding a canary value, never shows that value, in any
+/// format, on success or failure.
+#[test]
+fn no_credential_value_reaches_the_output() {
+    let dir = temp_dir("config-cli-canary");
+    write(&dir, "up.token", CANARY);
+    write(&dir, "bws_token", CANARY);
+    let trust = write(
+        &dir,
+        "trust.json",
+        r#"{"vaults":[{"name":"lab","services":[
+            {"name":"up","host":"api.example.com","scheme":"https",
+             "credential":{"header":"authorization","prefix":"Bearer ","value_file":"up.token"},
+             "permission":"approval","tools":[{"name":"read","methods":["GET"],"path":"/v1/*","permission":"always"}]},
+            {"name":"store","host":"store.example.com","scheme":"https",
+             "credential":{"placement":"query","param":"key","secret":"STORE_KEY"},"permission":"always"}
+        ]}]}"#,
+    );
+    let cases = write(
+        &dir,
+        "cases.json",
+        r#"{"session":{"vault":"lab"},"cases":[
+            {"method":"GET","url":"http://api.example.com/v1/items","expect":"allow"},
+            {"method":"GET","url":"http://store.example.com/q?key=guess","expect":"deny"},
+            {"method":"POST","url":"http://api.example.com/v1/items","expect":"allow"}
+        ]}"#,
+    );
+    let bad = write(&dir, "bad.json", r#"{"cases":[{"method":"GET"}]}"#);
+    let trust = path_text(&trust);
+    for format in [Format::Json, Format::Table, Format::Tsv, Format::None] {
+        for command in [
+            Command::Check,
+            test_cmd(&path_text(&cases)),
+            test_cmd(&path_text(&bad)),
+        ] {
+            let ran = run(command.clone(), Some(&trust), format);
+            assert!(
+                ran.code == exit::OK || ran.code == exit::CASE_FAILED || ran.code == exit::INVALID
+            );
+            for text in [&ran.stdout, &ran.stderr] {
+                assert!(!text.contains(CANARY), "{command:?} {format:?}: {text}");
+            }
+        }
+    }
+}

@@ -1,0 +1,117 @@
+{
+  "session": {"vault": "agents"},
+  "cases": [
+    {
+      "name": "reads are allowed",
+      "method": "GET",
+      "url": "http://api.example.com/v1/items",
+      "expect": "allow",
+      "reason": "tool_permission"
+    },
+    {
+      "name": "writes wait for a person",
+      "method": "POST",
+      "url": "http://api.example.com/v1/items",
+      "expect": "approval",
+      "reason": "tool_permission"
+    },
+    {
+      "name": "admin paths are blocked",
+      "method": "GET",
+      "url": "http://api.example.com/admin/users",
+      "expect": "deny",
+      "rule": "no-admin"
+    },
+    {
+      "name": "a grant of always skips the approval for writes",
+      "session": {
+        "vault": "agents",
+        "grants": [{"service": "example-api", "permission": "always"}]
+      },
+      "method": "POST",
+      "url": "http://api.example.com/v1/items",
+      "expect": "allow",
+      "reason": "grant"
+    },
+    {
+      "name": "a grant of always cannot open admin paths",
+      "session": {
+        "vault": "agents",
+        "grants": [{"service": "example-api", "permission": "always"}]
+      },
+      "method": "DELETE",
+      "url": "http://api.example.com/admin/users",
+      "expect": "deny",
+      "reason": "block_rule"
+    },
+    {
+      "name": "a path no tool covers is refused",
+      "method": "GET",
+      "url": "http://api.example.com/other",
+      "expect": "deny",
+      "reason": "no_matching_tool"
+    },
+    {
+      "name": "the 30th write in a minute still asks",
+      "method": "POST",
+      "url": "http://api.example.com/v1/items",
+      "sent_before": 29,
+      "expect": "approval"
+    },
+    {
+      "name": "the 31st write in a minute is refused",
+      "method": "POST",
+      "url": "http://api.example.com/v1/items",
+      "sent_before": 30,
+      "expect": "rate_limited",
+      "rule": "writes-per-minute"
+    },
+    {
+      "name": "search is always allowed",
+      "method": "GET",
+      "url": "http://search.example.com/v1/search?q=example",
+      "expect": "allow",
+      "reason": "service_permission"
+    },
+    {
+      "name": "a session without search cannot use it",
+      "session": {"vault": "agents", "services": ["example-api"]},
+      "method": "GET",
+      "url": "http://search.example.com/v1/search",
+      "expect": "deny",
+      "reason": "service_not_in_session"
+    },
+    {
+      "name": "the bot can read its updates",
+      "method": "GET",
+      "url": "http://bot.example.com/getUpdates",
+      "expect": "allow"
+    },
+    {
+      "name": "the bot asks before it sends",
+      "method": "POST",
+      "url": "http://bot.example.com/sendMessage",
+      "expect": "approval"
+    },
+    {
+      "name": "a service from a template gets its tools",
+      "method": "GET",
+      "url": "http://git.example.com/api/v4/projects",
+      "expect": "allow",
+      "reason": "tool_permission"
+    },
+    {
+      "name": "a templated service still asks before it writes",
+      "method": "POST",
+      "url": "http://git.example.com/api/graphql",
+      "expect": "approval"
+    },
+    {
+      "name": "a host that is not a service is refused",
+      "method": "GET",
+      "url": "http://other.example.com/",
+      "expect": "deny",
+      "reason": "no_service"
+    }
+  ]
+}

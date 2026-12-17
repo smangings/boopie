@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
+use aac_broker::config_cli;
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
 use aac_broker::identities::valid_env_name;
 use aac_broker::run::{self, ChildEnv};
@@ -24,6 +25,8 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
+       boopie config check [--config PATH] [-o FORMAT]
+       boopie config test [--config PATH] [-o FORMAT] CASES
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -49,8 +52,15 @@ reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
 CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
 from stdin, and no command prints one.
 
-exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
-5 denied. exec and run exit with the command's own code.
+config check reads the trust file as startup does and lists its services.
+config test also runs each call in the CASES file through the policy the
+proxy uses, and compares the outcome with the one the case expects. PATH
+defaults to BOOPIE_CONFIG. Neither reads a credential, asks the secret
+store, or needs a running boopie.
+
+exit codes: 0 ok, 1 error (for config, a file that cannot be read or is
+not valid), 2 usage or session needed, 3 not found, 4 a config test case
+failed, 5 denied. exec and run exit with the command's own code.
 ";
 
 fn main() -> ExitCode {
@@ -87,6 +97,7 @@ fn main() -> ExitCode {
         Some("run") => run_cmd(args, Mode::Run),
         Some("exec") => run_cmd(args, Mode::Exec),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
+        Some("config") => config_cmd(args),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -116,6 +127,34 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     };
     let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
     let ran = agent_cli::run_command(&AgentEnv::from_process(), &parsed.command, format);
+    ExitCode::from(agent_cli::emit(&ran))
+}
+
+fn config_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(config_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let parsed = match config_cli::parse_args(&words) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
+            return ExitCode::from(config_cli::exit::USAGE);
+        }
+    };
+    let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
+    let env_config = std::env::var(config_cli::CONFIG_VAR)
+        .ok()
+        .filter(|path| !path.is_empty());
+    let ran = config_cli::run_command(&parsed, env_config, format);
     ExitCode::from(agent_cli::emit(&ran))
 }
 

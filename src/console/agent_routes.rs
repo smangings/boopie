@@ -124,7 +124,15 @@ fn service_info(session: &Session, service: &config::Service) -> ServiceInfo {
     }
 }
 
-fn check_report(verdict: Verdict, why: Why, method: &str, host: &str, path: &str) -> CheckReport {
+/// The check route's answer for one decision. `boopie config test` reports
+/// each case with this too.
+pub(super) fn check_report(
+    verdict: Verdict,
+    why: Why,
+    method: &str,
+    host: &str,
+    path: &str,
+) -> CheckReport {
     let (outcome, message, retry_after) = match verdict {
         Verdict::Forward(_) => (Outcome::Allow, describe(&why, "allowed"), None),
         Verdict::Hold(_) => (Outcome::Approval, describe(&why, "needs approval"), None),
