@@ -6,6 +6,11 @@
 # AAC_BROKER_SOCKET_GID, when set, is the reverse proxy's numeric group id.
 # The socket directory is setgid to that group, so the socket the broker
 # creates belongs to the proxy and mode 0660 does not let anyone else connect.
+#
+# AAC_BROKER_SEAL_KEY_FILE, when set, is the path inside the container of the
+# unseal key for sealed credential files (<name>.sealed). It is copied into
+# the private tmpfs as seal_key, so the key can come from its own mount (a
+# compose secret) instead of the credentials mount.
 set -eu
 cd /
 
@@ -38,6 +43,12 @@ is_tmpfs() {
 	[ "$(stat -f -c %T -- "$target" 2>/dev/null || true)" = tmpfs ]
 }
 
+# Install one credential into the private tmpfs, mode 0400, owned by the
+# broker. The source is read, never changed.
+copy_in() {
+	install -T -m 0400 -o "$uid" -g "$gid" -- "$1" "$privdir/$2"
+}
+
 # Remove every entry, including dotfiles. Does not change the shell's own
 # positional parameters.
 empty_dir() {
@@ -48,7 +59,7 @@ empty_dir() {
 }
 
 case ${1:-} in
-init-identity|healthcheck|--version)
+init-identity|healthcheck|--version|seal-key|seal-pub|seal|reseal)
 	drop "$@"
 	;;
 esac
@@ -74,7 +85,26 @@ if [ "$state" = "$sockdir" ] || [ "$state" = "$cred" ] || [ "$sockdir" = "$cred"
 	exit 1
 fi
 
+seal_key_src=${AAC_BROKER_SEAL_KEY_FILE:-}
+if [ -n "$seal_key_src" ]; then
+	case $seal_key_src in
+	/*) ;;
+	*)
+		printf 'aac-broker: AAC_BROKER_SEAL_KEY_FILE must be an absolute path\n' >&2
+		exit 1
+		;;
+	esac
+	if [ -e "$cred/seal_key" ] || [ -L "$cred/seal_key" ]; then
+		printf 'aac-broker: AAC_BROKER_SEAL_KEY_FILE is set and the credentials mount has a seal_key too; keep one\n' >&2
+		exit 1
+	fi
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
+	if [ -n "$seal_key_src" ]; then
+		printf 'aac-broker: AAC_BROKER_SEAL_KEY_FILE needs the entrypoint to start as root to copy the key\n' >&2
+		exit 1
+	fi
 	drop "$@"
 fi
 
@@ -111,24 +141,43 @@ chmod "$sock_dir_mode" "$sockdir"
 # credential mount as given, and that mount has to be readable by uid 65532.
 # The source mount is never modified.
 privdir=/run/aac-broker-private
+copied=0
 if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 	mkdir -p -- "$privdir"
 	if is_tmpfs "$privdir"; then
 		chown -- "$uid:$gid" "$privdir"
 		chmod 0700 "$privdir"
 		empty_dir "$privdir"
+		# Each file may be sealed instead (<name>.sealed). Both are copied
+		# when both exist, and the broker refuses to start, so a stale plain
+		# copy is not used by mistake. A required file with neither fails here.
 		for name in items.json ntfy_token identity psks.json; do
-			install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"
-		done
-		# Optional. Present only when central boopie releases named secrets.
-		for name in identity_psks.json bws_token; do
-			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then
-				install -T -m 0400 -o "$uid" -g "$gid" -- "$cred/$name" "$privdir/$name"
+			if [ -e "$cred/$name.sealed" ]; then
+				copy_in "$cred/$name.sealed" "$name.sealed"
+			fi
+			if [ -e "$cred/$name" ] || [ ! -e "$cred/$name.sealed" ]; then
+				copy_in "$cred/$name" "$name"
 			fi
 		done
+		# Optional. Present only when central boopie releases named secrets.
+		for name in identity_psks.json identity_psks.json.sealed bws_token bws_token.sealed; do
+			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then
+				copy_in "$cred/$name" "$name"
+			fi
+		done
+		if [ -n "$seal_key_src" ]; then
+			copy_in "$seal_key_src" seal_key
+		elif [ -f "$cred/seal_key" ] && [ ! -L "$cred/seal_key" ]; then
+			copy_in "$cred/seal_key" seal_key
+		fi
 		CREDENTIALS_DIRECTORY=$privdir
 		export CREDENTIALS_DIRECTORY
+		copied=1
 	fi
+fi
+if [ -n "$seal_key_src" ] && [ "$copied" -ne 1 ]; then
+	printf 'aac-broker: AAC_BROKER_SEAL_KEY_FILE needs a tmpfs at %s to copy the key into\n' "$privdir" >&2
+	exit 1
 fi
 
 drop "$@"

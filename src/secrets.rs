@@ -1,5 +1,5 @@
 //! The four credential files in `$CREDENTIALS_DIRECTORY` (a container mount,
-//! or systemd `LoadCredential`).
+//! or systemd `LoadCredential`). Each may be sealed instead (see `sealed`).
 //!
 //! Every parser here fails closed and never puts file content in an error:
 //! serde's own messages can quote the offending value, so only the line and
@@ -107,7 +107,11 @@ pub fn load(dir: &Path) -> Result<Secrets, String> {
     })
 }
 
+/// One credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.
 fn read(dir: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    if let Some(bytes) = crate::sealed::read_if_sealed(dir, name)? {
+        return Ok(bytes);
+    }
     let path = dir.join(name);
     let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!("{name}: missing"),
@@ -119,9 +123,11 @@ fn read(dir: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     if meta.len() > MAX_FILE {
         return Err(format!("{name}: larger than {MAX_FILE} bytes"));
     }
-    std::fs::read(&path)
+    let bytes = std::fs::read(&path)
         .map(Zeroizing::new)
-        .map_err(|e| format!("{name}: cannot read ({})", e.kind()))
+        .map_err(|e| format!("{name}: cannot read ({})", e.kind()))?;
+    crate::sealed::refuse_sealed_text(name, &bytes)?;
+    Ok(bytes)
 }
 
 fn json_error(file: &str, e: &serde_json::Error) -> String {
@@ -413,6 +419,91 @@ mod tests {
             };
             assert!(!err.contains(&ah), "error echoes a key: {err}");
             assert!(!err.contains(&ah[..62]), "error echoes a key: {err}");
+        }
+    }
+
+    #[test]
+    fn all_four_files_may_be_sealed_and_errors_name_the_file_only() {
+        use crate::sealed::SealKey;
+        use crate::testutil::{seal_file, temp_dir, write_private};
+
+        let dir = temp_dir("secrets-sealed");
+        let key = SealKey::generate();
+        let secret = fake_secret();
+        let ntfy = format!("tk_{}", crate::util::random_hex(8));
+        let identity = IdentityKeyPair::generate();
+        let psk = Psk::generate();
+        let items = format!(
+            r#"{{"{ID}": {{"label": "example item", "fields": {{"password": "{secret}"}}}}}}"#
+        );
+        let psks = format!(r#"{{"mac": "{}"}}"#, psk.to_hex());
+        seal_file(&dir, &key, ITEMS_FILE, items.as_bytes());
+        seal_file(&dir, &key, NTFY_TOKEN_FILE, format!("{ntfy}\n").as_bytes());
+        seal_file(
+            &dir,
+            &key,
+            IDENTITY_FILE,
+            encode_identity(&identity).as_bytes(),
+        );
+        // One stays plain: sealing is per file.
+        write_private(&dir.join(PSKS_FILE), psks.as_bytes());
+
+        let loaded = load(&dir).expect("loads");
+        assert_eq!(
+            loaded
+                .item
+                .credential()
+                .password
+                .as_deref()
+                .map(|s| s.as_str()),
+            Some(secret.as_str())
+        );
+        assert_eq!(loaded.ntfy_token.as_str(), ntfy);
+        assert_eq!(
+            loaded.identity.identity().fingerprint(),
+            identity.identity().fingerprint()
+        );
+        assert!(loaded.psks[0].psk == psk);
+
+        // Sealed text in a plain file is refused rather than parsed.
+        let text = crate::sealed::seal(&key.public(), PSKS_FILE, psks.as_bytes()).expect("seal");
+        write_private(&dir.join(PSKS_FILE), text.as_bytes());
+        let err = load(&dir).err().expect("sealed text in a plain file");
+        assert!(err.contains("psks.json.sealed"), "{err}");
+        write_private(&dir.join(PSKS_FILE), psks.as_bytes());
+
+        // Sealed for one name, renamed to another.
+        std::fs::rename(dir.join("items.json.sealed"), dir.join("ntfy_token.sealed"))
+            .expect("rename");
+        seal_file(&dir, &key, ITEMS_FILE, items.as_bytes());
+        let renamed = load(&dir).err().expect("renamed");
+        assert!(
+            renamed.starts_with("ntfy_token.sealed: does not open"),
+            "{renamed}"
+        );
+
+        // A rotated key with the old files left in place.
+        let other = SealKey::generate();
+        write_private(
+            &dir.join(crate::sealed::KEY_FILE),
+            other.encode().as_bytes(),
+        );
+        let rotated = load(&dir).err().expect("other key");
+        assert!(
+            rotated.starts_with("items.json.sealed: sealed for key"),
+            "{rotated}"
+        );
+
+        let encoded = key.encode();
+        let (_, key_hex) = encoded.rsplit_once(':').expect("key text");
+        let key_hex = key_hex.to_owned();
+        for err in [err, renamed, rotated] {
+            for value in [&secret, &ntfy, &psk.to_hex(), &key_hex] {
+                assert!(
+                    !err.contains(value.as_str()),
+                    "an error holds a value: {err}"
+                );
+            }
         }
     }
 

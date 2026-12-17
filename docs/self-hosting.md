@@ -123,6 +123,74 @@ credential.
 A restart picks up edits to the broker files. The broker reads them once at
 start.
 
+### Sealed files (optional)
+
+`secrets/` holds the broker's item and tokens in the clear, so a copy of that
+directory, or a backup of the host, is a copy of them. Sealed files keep it
+ciphertext. The README's *Sealed credential files* has the rules; this is the
+compose setup.
+
+Make the unseal key on the Docker host. With a TPM, encrypt it in the same
+pipe so the private key is not written in the clear:
+
+```sh
+target/release/aac-broker seal-key 2> secrets/seal.pub \
+  | systemd-creds encrypt --with-key=tpm2 --name=seal_key - /etc/credstore.encrypted/boopie.seal_key
+```
+
+Without a local build, the image has the same commands:
+`docker run --rm --log-driver none -i aac-broker seal-key`, and
+`docker run --rm -i aac-broker seal --to "$pub" <name>` with the value on
+stdin. `--log-driver none` keeps the private key out of Docker's log.
+
+Seal each file:
+
+```sh
+pub=$(cat secrets/seal.pub)
+for f in items.json ntfy_token identity psks.json; do
+  target/release/aac-broker seal --to "$pub" "$f" < "secrets/$f" > "secrets/$f.sealed"
+  chmod 600 "secrets/$f.sealed"
+done
+```
+
+Then move the plain copies out of `secrets/`: the broker refuses to start
+when a file is there in both forms. Once it starts with the sealed files,
+delete the plain ones in a way that suits your disk (`shred` does little on
+a copy-on-write or SSD filesystem). `seal.pub` is not a secret.
+
+The key must not sit in `secrets/`, or a copy of that directory opens
+everything again. Decrypt it at boot to a tmpfs on the host, for example
+with a oneshot unit that runs before compose:
+
+```ini
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/install -d -m 0700 /run/boopie-seal
+ExecStart=/usr/bin/systemd-creds decrypt --name=seal_key /etc/credstore.encrypted/boopie.seal_key /run/boopie-seal/seal_key
+ExecStop=/usr/bin/rm -f /run/boopie-seal/seal_key
+```
+
+Give it to the container as a compose secret, and tell the entrypoint where
+it is. The commented lines in `compose.yaml` show this. The entrypoint copies
+the key into the private tmpfs as `seal_key`, beside the sealed files.
+
+```yaml
+services:
+  aac-broker:
+    environment:
+      AAC_BROKER_SEAL_KEY_FILE: /run/secrets/seal_key
+    secrets:
+      - seal_key
+secrets:
+  seal_key:
+    file: /run/boopie-seal/seal_key
+```
+
+Without a TPM, `--with-key=host` still keeps the key encrypted at rest, but
+its key is `/var/lib/systemd/credential.secret` on the same disk, so a full
+backup holds both. Rotation and recovery are in the README.
+
 ## Run
 
 ```sh
@@ -220,8 +288,9 @@ to it, and the audit log stays in `aac-broker-state`.
   (Postgres 18 and newer keep the files under a versioned directory there).
 
 A backup of that volume plus `secrets/postgres_password` is a copy of the
-database. A backup of `secrets/` is also a copy of the broker's item. Rotate
-the item to retire an old copy.
+database. A backup of `secrets/` is also a copy of the broker's item, unless
+the files are sealed (see *Sealed files* above). Rotate the item to retire an
+old copy.
 
 ## Requesting
 
