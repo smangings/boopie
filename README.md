@@ -1137,16 +1137,19 @@ A field the service sets wins over the template:
 
 | The service sets | Result |
 |---|---|
-| `host`, `scheme` | Used instead of the template's |
+| `host`, `scheme` | Used instead of the template's, but the template's default host requires `https` on every port |
 | Any placement field in `credential`: `placement`, `header`, `prefix`, `param`, `template`, or `user` | The whole placement is the service's, and none of it comes from the template. A `prefix` alone is missing its `header` and stops startup |
 | `tools` | Replaces the template's list. `[]` means no tools, so the service `permission` decides every call |
 | `rules` | Applied as usual. Templates have no rules |
 
-The tools decide each call, as any tools do: the service `permission`
-applies only when the list is empty, and a path that no tool matches is never
-(unless an allow rule matches). Each template lets reads and the calls an
-agent makes all the time through (`always`), holds writes for approval, and
-leaves the rest at never. Every template's scheme is `https`.
+The service `permission` is the most any **inherited** tool allows. With
+`always`, the tools keep the permissions in the table below. With `approval`,
+even reads need approval. With `never`, all inherited tools deny. A call that
+matches no tool is denied. Explicit `tools` keep their own permissions, and
+rules and session grants still apply as described in *Trust model*.
+
+Templates can change on upgrade. To keep a policy fixed across upgrades,
+write the service out in full instead of using a template.
 
 | `template` | Host | The upstream request gets | Tools |
 |---|---|---|---|
@@ -1158,9 +1161,10 @@ leaves the rest at never. Every template's scheme is `https`.
 | `proxmox` | None: set `host` | `authorization: PVEAPIToken=value`, where the value is `<user>@<realm>!<token id>=<secret>` | always: `read` (GET `/api2/json/*`). approval: `write` (POST, PUT, DELETE `/api2/json/*`) |
 | `telegram` | `api.telegram.org` | `path_template` `/bot{value}` | always: `read` (GET, POST `/get*`). approval: `send` (POST `/send*`) |
 
-A self-hosted API often listens on its own port: put the port in `host`
-(`app.example.com:8443`). Set `"scheme": "http"` only for a service that is
-reached over plain HTTP.
+All templates default to `https`. Setting `"scheme": "http"` for a template's
+public host stops startup, even if you set that host explicitly. You can use
+plain HTTP for a different host or a self-hosted API, but it sends the
+credential unencrypted. Put any nonstandard port in `host` (`app.example.com:8443`).
 
 A `template` that is not one of these names stops startup. The error lists
 the known names and does not repeat the value. The templates are JSON files

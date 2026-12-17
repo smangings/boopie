@@ -64,11 +64,18 @@ pub(super) fn apply(service: &mut RawService, label: &str) -> Result<(), String>
     };
     let template: Template = serde_json::from_str(json)
         .map_err(|e| format!("{label}.template: the built-in template does not load ({e})"))?;
-    if service.host.is_none() {
-        service.host = template.host;
-    }
-    if service.scheme.is_none() {
-        service.scheme = Some(template.scheme);
+    let scheme = service.scheme.get_or_insert(template.scheme);
+    if let Some(default) = template.host {
+        // A port override (including :80) doesn't change the destination host.
+        let host = service.host.as_deref().unwrap_or(&default);
+        if scheme.eq_ignore_ascii_case("http")
+            && host.split(':').next() == default.split(':').next()
+        {
+            return Err(format!(
+                "{label}.scheme: the template's default host requires TLS"
+            ));
+        }
+        service.host.get_or_insert(default);
     }
     if !service.credential.has_placement() {
         let from = template.credential;
@@ -81,14 +88,19 @@ pub(super) fn apply(service: &mut RawService, label: &str) -> Result<(), String>
         to.user = from.user;
     }
     if service.tools.is_none() {
-        service.tools = Some(template.tools);
+        // Only inherited tools are capped. Explicit tools are the operator's policy.
+        let mut tools = template.tools;
+        for tool in &mut tools {
+            tool.permission = tool.permission.stricter(service.permission);
+        }
+        service.tools = Some(tools);
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Placement, Source, TrustConfig};
+    use super::super::{Permission, Placement, Service, Source, TrustConfig};
     use super::*;
 
     fn template(name: &str) -> Template {
@@ -101,14 +113,18 @@ mod tests {
 
     /// One service from `template`, with `extra` fields and a file source
     /// unless `extra` sets the credential.
-    fn service(template: &str, extra: &str) -> Result<super::super::Service, String> {
+    fn service(template: &str, extra: &str) -> Result<Service, String> {
+        with_permission(template, "approval", extra)
+    }
+
+    fn with_permission(template: &str, permission: &str, extra: &str) -> Result<Service, String> {
         let credential = if extra.contains("\"credential\"") {
             String::new()
         } else {
             r#","credential":{"value_file":"tok"}"#.to_string()
         };
         let json = format!(
-            r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","template":"{template}","permission":"approval"{credential}{extra}}}]}}]}}"#
+            r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","template":"{template}","permission":"{permission}"{credential}{extra}}}]}}]}}"#
         );
         TrustConfig::parse(json.as_bytes()).map(|cfg| cfg.vaults[0].services[0].clone())
     }
@@ -136,7 +152,7 @@ mod tests {
             };
             let service = service(name, extra).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(service.credential.source, Source::File("tok".into()));
-            assert_eq!(service.permission, super::super::Permission::Approval);
+            assert_eq!(service.permission, Permission::Approval);
             assert_eq!(service.tools.len(), parsed.tools.len(), "{name}");
         }
         let mut sorted = seen.clone();
@@ -145,13 +161,158 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_lists_every_template() {
+    fn built_in_destinations_placements_and_tool_policies() {
+        use Permission::{Always, Approval, Never};
+        let header = |name: &str, prefix: &str| Placement::Header {
+            name: name.into(),
+            prefix: prefix.into(),
+        };
+        let bearer = header("authorization", "Bearer ");
+        let expected = [
+            (
+                "anthropic",
+                Some("api.anthropic.com"),
+                header("x-api-key", ""),
+                vec![
+                    ("models", "GET HEAD", "/v1/models*", Always),
+                    ("messages", "POST", "/v1/messages", Always),
+                    ("count-tokens", "POST", "/v1/messages/count_tokens", Always),
+                    (
+                        "batches",
+                        "GET POST DELETE",
+                        "/v1/messages/batches*",
+                        Approval,
+                    ),
+                ],
+            ),
+            (
+                "github",
+                Some("api.github.com"),
+                bearer.clone(),
+                vec![
+                    ("read", "GET HEAD", "*", Always),
+                    ("write", "POST PUT PATCH DELETE", "*", Approval),
+                ],
+            ),
+            (
+                "gitlab",
+                Some("gitlab.com"),
+                header("private-token", ""),
+                vec![
+                    ("read", "GET HEAD", "/api/v4/*", Always),
+                    ("write", "POST PUT PATCH DELETE", "/api/v4/*", Approval),
+                    ("graphql", "POST", "/api/graphql", Approval),
+                ],
+            ),
+            (
+                "home-assistant",
+                None,
+                bearer.clone(),
+                vec![
+                    ("read", "GET", "/api/*", Always),
+                    ("write", "POST DELETE", "/api/*", Approval),
+                ],
+            ),
+            (
+                "openai",
+                Some("api.openai.com"),
+                bearer,
+                vec![
+                    ("models", "GET HEAD", "/v1/models*", Always),
+                    ("responses", "POST", "/v1/responses", Always),
+                    ("chat", "POST", "/v1/chat/completions", Always),
+                    ("embeddings", "POST", "/v1/embeddings", Always),
+                ],
+            ),
+            (
+                "proxmox",
+                None,
+                header("authorization", "PVEAPIToken="),
+                vec![
+                    ("read", "GET", "/api2/json/*", Always),
+                    ("write", "POST PUT DELETE", "/api2/json/*", Approval),
+                ],
+            ),
+            (
+                "telegram",
+                Some("api.telegram.org"),
+                Placement::PathTemplate {
+                    before: "/bot".into(),
+                    after: String::new(),
+                },
+                vec![
+                    ("read", "GET POST", "/get*", Always),
+                    ("send", "POST", "/send*", Approval),
+                ],
+            ),
+        ];
+        assert_eq!(expected.len(), TEMPLATES.len());
         let readme = include_str!("../../../README.md");
-        for (name, _) in TEMPLATES {
-            assert!(
-                readme.contains(&format!("| `{name}` |")),
-                "README has no row for {name}"
+        for (name, expected_host, placement, tools) in expected {
+            // Pin the credential destination independently of both the JSON and the docs.
+            assert_eq!(
+                template(name).host.as_deref(),
+                expected_host,
+                "{name} default host"
             );
+            let (host, extra) = match expected_host {
+                Some(host) => {
+                    assert!(
+                        readme.contains(&format!("| `{name}` | `{host}` |")),
+                        "{name} README host"
+                    );
+                    (host, "")
+                }
+                None => {
+                    assert!(
+                        readme.contains(&format!("| `{name}` | None: set `host` |")),
+                        "{name} README host"
+                    );
+                    let err = service(name, "").expect_err(name);
+                    assert!(err.contains(".host: required"), "{name}: {err}");
+                    ("api.example.com", r#","host":"api.example.com""#)
+                }
+            };
+            for (permission, cap) in [("always", Always), ("approval", Approval), ("never", Never)]
+            {
+                let svc = with_permission(name, permission, extra).expect(name);
+                assert_eq!(svc.host, host, "{name} parsed host");
+                assert_eq!(svc.scheme, "https", "{name}");
+                assert_eq!(svc.credential.placement, placement, "{name}");
+                assert_eq!(svc.tools.len(), tools.len(), "{name}");
+                for (tool, &(id, methods, path, default)) in svc.tools.iter().zip(&tools) {
+                    assert_eq!(tool.name, id, "{name}");
+                    assert_eq!(tool.methods.join(" "), methods, "{name} {id}");
+                    assert_eq!(tool.path, path, "{name} {id}");
+                    assert_eq!(
+                        tool.permission,
+                        default.stricter(cap),
+                        "{name} {id} at {permission}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_hosts_require_tls_even_when_explicit() {
+        for &(name, _) in TEMPLATES {
+            let Some(host) = template(name).host else {
+                service(name, r#","host":"api.example.com","scheme":"http""#).expect(name);
+                continue;
+            };
+            for extra in [
+                r#","scheme":"http""#.to_string(),
+                format!(r#","host":"{host}","scheme":"http""#),
+                format!(r#","host":"{host}:80","scheme":"HTTP""#),
+                format!(r#","host":"{host}:8080","scheme":"http""#),
+            ] {
+                let err = service(name, &extra).expect_err(name);
+                assert_eq!(
+                    err,
+                    "vaults[0].services[0].scheme: the template's default host requires TLS"
+                );
+            }
         }
     }
 
@@ -205,6 +366,7 @@ mod tests {
         .expect("own tools");
         assert_eq!(own_tools.tools.len(), 1);
         assert_eq!(own_tools.tools[0].name, "issues");
+        assert_eq!(own_tools.tools[0].permission, Permission::Always);
 
         let no_tools = service("github", r#","tools":[]"#).expect("no tools");
         assert!(
@@ -321,6 +483,27 @@ mod tests {
         assert!(err.contains("host api.github.com is used twice"), "{err}");
     }
 
+    #[test]
+    fn template_proxy_calls_keep_credentials_out_of_process_logs() {
+        // Capture the actual proxy's stderr without redirecting other tests' output.
+        let filter = "console::config::templates::tests::proxied::";
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--no-capture", filter])
+            .output()
+            .expect("run proxy cases");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(filter), "no proxy cases ran");
+        for log in [stdout, String::from_utf8_lossy(&output.stderr)] {
+            assert!(!log.contains(proxied::CODE_VALUE));
+            assert!(!log.contains("templated-bot-value"));
+            assert!(
+                crate::util::scrub_hex_runs(&log) == log,
+                "token-like output"
+            );
+        }
+    }
+
     /// Templated services through the proxy: the value goes where the
     /// template says, the template's tools decide, and the value stays out
     /// of the listing, the pages, the push, the errors, and the audit log.
@@ -332,15 +515,16 @@ mod tests {
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::mpsc::{self, UnboundedReceiver};
         use zeroize::Zeroizing;
 
         use crate::bws::SecretSource;
-        use crate::console::config::TrustConfig;
+        use crate::console::config::{Permission, TrustConfig};
         use crate::console::{ApprovalState, Console, OpenOpts};
         use crate::push::{Notifier, Recorder};
         use crate::testutil::temp_dir;
 
-        const CODE_VALUE: &str = "templated-code-value";
+        pub(super) const CODE_VALUE: &str = "templated-code-value";
         const BOT_VALUE: &str = "123:templated-bot-value";
 
         struct Store(HashMap<String, String>);
@@ -364,12 +548,14 @@ mod tests {
             }
         }
 
-        /// Answers with the request line and the credential headers it got.
-        async fn upstream() -> u16 {
+        /// Record requests upstream rather than reflecting credentials to the client.
+        async fn upstream() -> (u16, UnboundedReceiver<String>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
             let port = listener.local_addr().expect("addr").port();
+            let (sent, received) = mpsc::unbounded_channel();
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
+                    let sent = sent.clone();
                     tokio::spawn(async move {
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 1024];
@@ -390,20 +576,17 @@ mod tests {
                                 .unwrap_or_default()
                         };
                         let target = text.split(' ').nth(1).unwrap_or("").to_string();
-                        let body = format!(
-                            "target={target}\nauth={}\ntoken={}\n",
-                            header("authorization"),
-                            header("private-token")
-                        );
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sent.send(format!(
+                            "target={target}\nauth={}\n",
+                            header("authorization")
+                        ));
+                        let response =
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(response).await;
                     });
                 }
             });
-            port
+            (port, received)
         }
 
         struct Run {
@@ -412,16 +595,19 @@ mod tests {
             token: String,
             code: u16,
             bot: u16,
+            code_requests: UnboundedReceiver<String>,
+            bot_requests: UnboundedReceiver<String>,
             push: Arc<Recorder>,
             state: std::path::PathBuf,
         }
 
-        async fn start() -> Run {
-            let (code, bot) = (upstream().await, upstream().await);
+        async fn start(code_permission: &str) -> Run {
+            let (code, code_requests) = upstream().await;
+            let (bot, bot_requests) = upstream().await;
             let json = format!(
                 r#"{{"vaults":[{{"name":"lab","services":[
-                    {{"name":"code","template":"github","host":"127.0.0.1:{code}","scheme":"http","credential":{{"secret":"CODE_TOKEN"}},"permission":"approval"}},
-                    {{"name":"bot","template":"telegram","host":"127.0.0.1:{bot}","scheme":"http","credential":{{"value_file":"bot.token"}},"permission":"approval"}}
+                    {{"name":"code","template":"github","host":"127.0.0.1:{code}","scheme":"http","credential":{{"secret":"CODE_TOKEN"}},"permission":"{code_permission}"}},
+                    {{"name":"bot","template":"telegram","host":"127.0.0.1:{bot}","scheme":"http","credential":{{"value_file":"bot.token"}},"permission":"always"}}
                 ]}}]}}"#
             );
             let config = TrustConfig::parse(json.as_bytes()).expect("config");
@@ -465,6 +651,8 @@ mod tests {
                 token,
                 code,
                 bot,
+                code_requests,
+                bot_requests,
                 push,
                 state,
             }
@@ -517,61 +705,90 @@ mod tests {
 
         #[tokio::test]
         async fn templated_services_inject_where_the_template_says_and_never_show_it() {
-            let run = start().await;
-            let mut shown = Vec::new();
-
+            let mut run = start("always").await;
             let read = send(run.proxy, request(&run, "GET", run.code, "/repos/o/r")).await;
             assert!(read.starts_with("HTTP/1.1 200 "), "{read}");
-            assert!(read.contains("target=/repos/o/r\n"), "{read}");
-            assert!(
-                read.contains(&format!("auth=Bearer {CODE_VALUE}\n")),
-                "{read}"
+            assert_eq!(
+                run.code_requests.try_recv().expect("read"),
+                format!("target=/repos/o/r\nauth=Bearer {CODE_VALUE}\n")
             );
 
             let me = send(run.proxy, request(&run, "GET", run.bot, "/getMe")).await;
             assert!(me.starts_with("HTTP/1.1 200 "), "{me}");
-            assert!(
-                me.contains(&format!("target=/bot{BOT_VALUE}/getMe\n")),
-                "{me}"
+            assert_eq!(
+                run.bot_requests.try_recv().expect("bot"),
+                format!("target=/bot{BOT_VALUE}/getMe\nauth=\n")
             );
-            assert!(me.contains("auth=\n"), "{me}");
+            check_approval(
+                &mut run,
+                "POST",
+                "/repos/o/r/issues",
+                Permission::Always,
+                vec![read, me],
+            )
+            .await;
+        }
 
-            let other = send(run.proxy, request(&run, "POST", run.bot, "/deleteMessage")).await;
+        #[tokio::test]
+        async fn service_approval_holds_even_a_template_read() {
+            let mut run = start("approval").await;
+            check_approval(
+                &mut run,
+                "GET",
+                "/repos/o/r",
+                Permission::Approval,
+                Vec::new(),
+            )
+            .await;
+        }
+
+        async fn check_approval(
+            run: &mut Run,
+            method: &str,
+            path: &str,
+            read_permission: Permission,
+            mut shown: Vec<String>,
+        ) {
+            let other = send(run.proxy, request(run, "POST", run.bot, "/deleteMessage")).await;
             assert!(
                 other.starts_with("HTTP/1.1 403 "),
                 "a path no template tool covers is never: {other}"
             );
             shown.push(other);
 
-            let held = tokio::spawn(send(
-                run.proxy,
-                request(&run, "POST", run.code, "/repos/o/r/issues"),
-            ));
-            let approval = loop {
-                if let Some(a) = run
-                    .console
-                    .approvals()
-                    .into_iter()
-                    .find(|a| a.state == ApprovalState::Waiting)
-                {
-                    break a;
+            let held = tokio::spawn(send(run.proxy, request(run, method, run.code, path)));
+            let approval = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(a) = run
+                        .console
+                        .approvals()
+                        .into_iter()
+                        .find(|a| a.state == ApprovalState::Waiting)
+                    {
+                        break a;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
+            })
+            .await
+            .expect("request held for approval");
             assert_eq!(approval.service, "code");
-            assert_eq!(approval.path, "/repos/o/r/issues");
+            assert_eq!(approval.path, path);
+            assert!(run.code_requests.is_empty(), "forwarded before approval");
+            assert!(!held.is_finished());
             shown.push(page(&run.console, &format!("/approvals/{}", approval.id)).await);
             run.console
                 .decide_approval(&approval.id, "a@example.com", true)
                 .expect("approve");
-            let write = held.await.expect("task");
-            assert!(write.starts_with("HTTP/1.1 200 "), "{write}");
-            assert!(
-                write.contains(&format!("auth=Bearer {CODE_VALUE}\n")),
-                "{write}"
+            let response = held.await.expect("task");
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            shown.push(response);
+            assert_eq!(
+                run.code_requests.try_recv().expect("approved"),
+                format!("target={path}\nauth=Bearer {CODE_VALUE}\n")
             );
 
-            let listing = send(run.proxy, request(&run, "GET", 0, "/.boopie/v1/session")).await;
+            let listing = send(run.proxy, request(run, "GET", 0, "/.boopie/v1/session")).await;
             assert!(listing.starts_with("HTTP/1.1 200 "), "{listing}");
             let body = listing.split_once("\r\n\r\n").expect("body").1;
             let report: crate::agent_api::SessionReport =
@@ -582,6 +799,8 @@ mod tests {
                 .map(|s| s.tools.iter().map(|t| t.name.as_str()).collect())
                 .collect();
             assert_eq!(tools, [vec!["read", "write"], vec!["read", "send"]]);
+            assert_eq!(report.services[0].tools[0].permission, read_permission);
+            assert_eq!(report.services[0].tools[1].permission, Permission::Approval);
             for needle in [
                 "CODE_TOKEN",
                 "bot.token",
@@ -599,15 +818,24 @@ mod tests {
             for push in pushes {
                 shown.push(push.title);
                 shown.push(push.body);
+                shown.extend(push.click);
             }
             shown.push(page(&run.console, "/").await);
             shown.push(
                 std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE))
                     .expect("audit log"),
             );
-            for text in &shown {
-                for value in [CODE_VALUE, BOT_VALUE, "templated-bot-value"] {
-                    assert!(!text.contains(value), "{value} was shown: {text}");
+            for text in shown {
+                for value in [
+                    CODE_VALUE,
+                    BOT_VALUE,
+                    "templated-bot-value",
+                    run.token.as_str(),
+                ] {
+                    assert!(
+                        !text.contains(value),
+                        "credential or session token was shown"
+                    );
                 }
             }
         }
