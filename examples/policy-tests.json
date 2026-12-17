@@ -94,11 +94,24 @@
       "expect": "approval"
     },
     {
+      "name": "an approved report can proceed",
+      "method": "GET",
+      "url": "http://reports.example.com/",
+      "approved": true,
+      "expect": "allow"
+    },
+    {
       "name": "a service from a template gets its tools",
       "method": "GET",
       "url": "http://git.example.com/api/v4/projects",
       "expect": "allow",
       "reason": "tool_permission"
+    },
+    {
+      "name": "a templated service asks before changing a project",
+      "method": "PATCH",
+      "url": "http://git.example.com/api/v4/projects/1",
+      "expect": "approval"
     },
     {
       "name": "a templated service still asks before it writes",

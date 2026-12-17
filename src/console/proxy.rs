@@ -2439,6 +2439,53 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn offline_cases_predict_forwarding_refusal_and_holds_on_the_wire() {
+        use crate::agent_api::Outcome;
+        use crate::console::policy_cases::run_cases;
+
+        let run = running(Duration::from_secs(5)).await;
+        let url = |path: &str| format!("http://127.0.0.1:{}{path}", run.port);
+        let cases = serde_json::json!({"session":{"vault":"lab"},"cases":[
+            {"method":"GET","url":url("/slow/a"),"expect":"allow"},
+            {"method":"GET","url":url("/slow/b"),"sent_before":1,"expect":"rate_limited"},
+            {"method":"GET","url":url("/admin/root"),"expect":"deny"},
+            {"method":"POST","url":url("/v1/items"),"expect":"approval"}
+        ]});
+        let report =
+            run_cases(&run.console.config, cases.to_string().as_bytes()).expect("offline cases");
+        assert_eq!(report.passed, 4);
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        assert!(run.console.approvals().is_empty());
+        let output = serde_json::to_string(&report).expect("report");
+        assert!(!output.contains(&run.token) && !output.contains("file-token"));
+        for case in report.cases {
+            let before = run.hits.load(Ordering::SeqCst);
+            let got = case.got;
+            let request = call(&run, &got.method, &got.path, "Content-Length: 0\r\n");
+            match got.outcome {
+                Outcome::Allow => assert!(request.await.starts_with("HTTP/1.1 200 ")),
+                Outcome::Deny => assert!(request.await.starts_with("HTTP/1.1 403 ")),
+                Outcome::RateLimited => assert!(request.await.starts_with("HTTP/1.1 429 ")),
+                Outcome::Approval => {
+                    let (response, ()) = tokio::join!(request, async {
+                        let held = waiting_approval(&run.console).await;
+                        assert_eq!(held.path, got.path);
+                        assert_eq!(run.hits.load(Ordering::SeqCst), before);
+                        run.console
+                            .decide_approval(&held.id, "approver", false)
+                            .expect("deny held request");
+                    });
+                    assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
+                }
+            }
+            assert_eq!(
+                run.hits.load(Ordering::SeqCst),
+                before + usize::from(got.outcome == Outcome::Allow)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn check_runs_the_policy_without_a_call_or_an_approval() {
         let run = running(Duration::from_secs(3)).await;
         let ask = |method: &str, path: &str| {

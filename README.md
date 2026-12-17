@@ -1233,29 +1233,38 @@ calls through the policy, without starting boopie:
 
 ```sh
 boopie config check [--config PATH] [-o FORMAT]
-boopie config test [--config PATH] [-o FORMAT] CASES
+boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
 boopie config test --config examples/trust.json examples/policy-tests.json
 ```
 
 `PATH` is the trust file, and defaults to `BOOPIE_CONFIG`. Both commands
-read the trust file and the cases file, and nothing else. They do not read
+read the trust file; only `test` reads the cases file. They do not read
 a credential file, ask the secret store, open a socket, or need
 `STATE_DIRECTORY` or `CREDENTIALS_DIRECTORY`, so they run the same on a
 laptop and in CI.
 
-- `boopie config check` parses and checks the trust file the way startup
-  does, with the same messages. It lists each service with
+- `boopie config check` validates the trust file (up to 256 KiB) with the
+  console's parser. It lists each service with
   its host, scheme, permission, number of tools and rules, and where its
   credential comes from: a file name or a secret name, never a value. It ends
   with the credential files startup will read, and the secrets it will need
   the secret store for. A service made from a template is listed as the
-  template fills it in. Startup also reads each credential file once, which
-  `check` does not.
+  template fills it in.
 - `boopie config test CASES` also runs each case in the `CASES` file and
   says whether it got the outcome it expects. The URL is parsed as the proxy
   parses a request line, the outcome comes from the same policy code the
-  proxy runs, and each result is what `POST /.boopie/v1/check` would answer
-  for that call in that session.
+  proxy runs, and each result uses the `POST /.boopie/v1/check` report format.
+
+**A valid trust file does not guarantee startup.** Neither command checks
+that each `value_file` exists, has the right permissions, can be unsealed
+if sealed, and contains 1–4096 bytes of visible ASCII after trimming a
+trailing newline. Neither checks that the secret store is configured or
+that `sessions.json` still matches. Removing a vault, service or tool that a
+stored session references can stop the console from starting.
+
+Use synthetic inputs, never real tokens in URLs or case names. Reports can
+include these inputs, hosts, credential file names and secret names. Protect
+CI logs like the trust file.
 
 `examples/policy-tests.json` holds cases for `examples/trust.json`. Four of
 them:
@@ -1289,13 +1298,16 @@ them:
 | `reason` | Optional. The `reason` that must decide it, from the table under *Agent routes* |
 | `rule` | Optional. The rule that must decide it |
 | `sent_before` | Optional, 0 to 1000000. How many calls that match the same rate rules were already forwarded in the current window. The default is 0, and no counter is spent |
+| `approved` | Optional boolean, default `false`. Set `true` to simulate the proxy's recheck after approval. Block rules, grants of `never` and spent rate limits still apply |
 | `session` | Optional. The session to decide the call in. It replaces the file's `session`; the two are not merged |
 
 A `session` has a `vault`, an optional `services` list (by default every
 service in the vault), and optional `grants`, each a `service`, an optional
-`tool`, and a `permission`, as the admin page grants them. The session is
-open, and has no token. A case without a `session` uses the one at the top
-of the file. Each case starts from fresh rate counters, so cases do not
+`tool`, and a `permission`. The session must include at least one service.
+If you list `services`, include every service you grant; unlike the admin
+page, the test does not add it for you. The session is open and has no token.
+A case without a `session` uses the one at the top of the file.
+Each case starts from fresh rate counters, so cases do not
 depend on their order. Every case is decided at the same moment, the start
 of a day, so a `rate_limited` result has the whole window as its
 `retry_after` and the output is the same on every run.
@@ -1307,32 +1319,42 @@ grant for a service the session does not list, two grants for the same
 service and tool, or a method or URL the proxy would refuse
 (`cases[3].url: path is not accepted`). Exit code 1 means the trust file or
 the cases file cannot be read or is not valid. A case that runs and gets
-another outcome, reason, or rule fails, and exit code 4 means at least one
-did.
+another outcome, reason, or rule fails with exit code 4.
+
+`test` lists uncovered services (`vault/service`), tools (`vault/service/tool/name`)
+and rules (`vault/service/rule/name`). A service or tool counts when it appears
+in a case's `got.service` or `got.tools`; a rule must decide a case (`got.rule`).
+For a rate rule, include a case that exhausts it. This measures what the policy
+reported, not whether every path or outcome was tested. `--require-coverage`
+makes any gap fail the run even if all individual cases passed.
 
 `-o` / `--output` is `json`, `table`, `tsv`, or `none`, with the same
 default as the agent commands. The table has one line per case (`pass` or
 `FAIL`, what it wanted, what it got, and the step, reason, and rule that
 decided it), then a line for each failure that says what differed, and a
-count. In JSON, `config check` is an object with `config`, `vaults` (each
+count. The table lists gaps as `uncovered:` lines; TSV appends rows with
+`uncovered` in `result` and the qualified name in `name`.
+
+In JSON, `config check` is an object with `config`, `vaults` (each
 with `services`), `credential_files`, and `secrets`. `config test` is an
-object with `config`, `cases_file`, `total`, `passed`, `failed`, and
-`cases`. Each case has `index`, `name`, `vault`, `url`, `sent_before`,
+object with `config`, `cases_file`, `total`, `passed`, `failed`, `uncovered`
+(a list of gaps), and `cases`. Each case has `index`, `name`, `vault`, `url`,
+`sent_before`, `approved`,
 `want` (`outcome`, and `reason` and `rule` when the case sets them), `got`
 (the check route's answer), `pass`, and `failures` when it failed. Errors
 go to stderr, with nothing on stdout.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The trust file is valid, and for `test`, every case passed |
+| 0 | The trust file is valid, and for `test`, every case passed and any required coverage was met |
 | 1 | The trust file or the cases file cannot be read, or is not valid |
 | 2 | A usage error, or no `--config` and no `BOOPIE_CONFIG` |
-| 4 | `test`: at least one case did not get what it expects |
+| 4 | `test`: a case failed or required coverage is missing |
 
 In CI, run it on every change to the trust file:
 
 ```sh
-boopie config test --config trust.json policy-tests.json -o table
+boopie config test --config trust.json --require-coverage policy-tests.json -o table
 ```
 
 ### Admin page

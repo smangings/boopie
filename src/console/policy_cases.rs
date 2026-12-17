@@ -8,15 +8,17 @@
 //! socket, or holds a session token: a case's session is made up for the
 //! case, and has none.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
 use super::config::{Permission, Source, TrustConfig};
 use super::policy::{self, Query, Rates};
-use super::sessions::{Grant, Session};
+use super::sessions::{Grant, Session, check_session_shape};
 use super::{agent_routes, proxy};
 use crate::agent_api::{CheckReport, Outcome};
+use crate::util::clean_text;
 
 /// Largest cases file read.
 pub const MAX_CASES_FILE: usize = 1024 * 1024;
@@ -131,6 +133,7 @@ pub struct CaseResult {
     pub vault: String,
     pub url: String,
     pub sent_before: u64,
+    pub approved: bool,
     pub want: Want,
     /// What the check route would answer for this call.
     pub got: CheckReport,
@@ -145,6 +148,42 @@ pub struct CasesReport {
     pub passed: usize,
     pub failed: usize,
     pub cases: Vec<CaseResult>,
+    /// Qualified names in stable order. Config names cannot contain `/`.
+    pub uncovered: BTreeSet<String>,
+}
+
+/// Only count what the policy reported, not rules that might have matched
+/// had another step not decided the call first.
+fn uncovered(config: &TrustConfig, cases: &[CaseResult]) -> BTreeSet<String> {
+    let mut gaps = BTreeSet::new();
+    for vault in &config.vaults {
+        for service in &vault.services {
+            let key = format!("{}/{}", vault.name, service.name);
+            for tool in &service.tools {
+                gaps.insert(format!("{key}/tool/{}", tool.name));
+            }
+            for rule in &service.rules {
+                gaps.insert(format!("{key}/rule/{}", rule.name));
+            }
+            gaps.insert(key);
+        }
+    }
+    for case in cases {
+        if gaps.is_empty() {
+            break;
+        }
+        if let Some(service) = &case.got.service {
+            let key = format!("{}/{service}", case.vault);
+            gaps.remove(&key);
+            for tool in &case.got.tools {
+                gaps.remove(&format!("{key}/tool/{tool}"));
+            }
+            if let Some(rule) = &case.got.rule {
+                gaps.remove(&format!("{key}/rule/{rule}"));
+            }
+        }
+    }
+    gaps
 }
 
 #[derive(Deserialize)]
@@ -185,6 +224,8 @@ struct RawCase {
     url: String,
     #[serde(default)]
     sent_before: u64,
+    #[serde(default)]
+    approved: bool,
     expect: Outcome,
     #[serde(default)]
     reason: Option<String>,
@@ -195,7 +236,8 @@ struct RawCase {
 /// One case, checked and ready to decide.
 struct Case {
     name: String,
-    session: Session,
+    session: Rc<Session>,
+    approved: bool,
     method: String,
     url: String,
     host: String,
@@ -219,6 +261,7 @@ pub fn run_cases(config: &TrustConfig, bytes: &[u8]) -> Result<CasesReport, Stri
         total: results.len(),
         passed,
         failed: results.len() - passed,
+        uncovered: uncovered(config, &results),
         cases: results,
     })
 }
@@ -266,6 +309,7 @@ fn parse_cases(config: &TrustConfig, bytes: &[u8]) -> Result<Vec<Case>, String> 
         cases.push(Case {
             name: case.name.unwrap_or(label),
             session,
+            approved: case.approved,
             method,
             url: case.url,
             host,
@@ -283,26 +327,26 @@ fn parse_cases(config: &TrustConfig, bytes: &[u8]) -> Result<Vec<Case>, String> 
 
 /// A session as the admin page would make it, open at [`NOW`], with no
 /// token. Leaving out `services` lists every service in the vault.
-fn build_session(config: &TrustConfig, raw: &RawSession, label: &str) -> Result<Session, String> {
+fn build_session(
+    config: &TrustConfig,
+    raw: &RawSession,
+    label: &str,
+) -> Result<Rc<Session>, String> {
     let Some(vault) = config.vault(&raw.vault) else {
         return Err(format!(
-            "{label}.vault: the trust config has no vault named {}",
-            raw.vault
+            "{label}.vault: the trust config has no vault named {:?}",
+            clean_text(&raw.vault, 64)
         ));
     };
     let services: Vec<String> = match &raw.services {
-        Some(list) if list.is_empty() => {
-            return Err(format!(
-                "{label}.services: list at least one service, or leave it out for every service in the vault"
-            ));
-        }
         Some(list) => {
             let mut names = Vec::new();
             for name in list {
                 if config.service(&vault.name, name).is_none() {
                     return Err(format!(
-                        "{label}.services: vault {} has no service named {name}",
-                        vault.name
+                        "{label}.services: vault {} has no service named {:?}",
+                        vault.name,
+                        clean_text(name, 64)
                     ));
                 }
                 if !names.contains(name) {
@@ -319,16 +363,17 @@ fn build_session(config: &TrustConfig, raw: &RawSession, label: &str) -> Result<
         let glabel = format!("{label}.grants[{j}]");
         if !services.contains(&grant.service) {
             return Err(format!(
-                "{glabel}.service: {} is not one of this session's services",
-                grant.service
+                "{glabel}.service: {:?} is not one of this session's services",
+                clean_text(&grant.service, 64)
             ));
         }
         if let Some(tool) = &grant.tool {
             let service = config.service(&vault.name, &grant.service);
             if !service.is_some_and(|s| s.tools.iter().any(|t| t.name == *tool)) {
                 return Err(format!(
-                    "{glabel}.tool: service {} has no tool named {tool}",
-                    grant.service
+                    "{glabel}.tool: service {} has no tool named {:?}",
+                    grant.service,
+                    clean_text(tool, 64)
                 ));
             }
         }
@@ -343,7 +388,7 @@ fn build_session(config: &TrustConfig, raw: &RawSession, label: &str) -> Result<
             permission: grant.permission,
         });
     }
-    Ok(Session {
+    let session = Session {
         id: "0".repeat(32),
         token_hash: "0".repeat(64),
         label: "policy test".into(),
@@ -355,7 +400,19 @@ fn build_session(config: &TrustConfig, raw: &RawSession, label: &str) -> Result<
         stopped: false,
         closed_unix: None,
         created_unix: NOW,
-    })
+    };
+    validate_session(config, &session, label)?;
+    Ok(Rc::new(session))
+}
+
+/// Stored sessions may be empty, but a new session cannot be created empty.
+fn validate_session(config: &TrustConfig, session: &Session, label: &str) -> Result<(), String> {
+    if session.services.is_empty() {
+        return Err(format!(
+            "{label}.services: list at least one service in a nonempty vault"
+        ));
+    }
+    check_session_shape(session, config).map_err(|e| format!("{label}: {e}"))
 }
 
 fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
@@ -367,14 +424,13 @@ fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
         host,
         path,
         sent_before,
+        approved,
         want,
     } = case;
     let mut rates = Rates::default();
-    let rules = policy::rate_rules(config, &session, &method, &host, &path);
-    // Past the largest limit that matches, one more forward changes nothing.
-    let largest = rules.iter().map(|r| r.max_requests()).max().unwrap_or(0);
-    for _ in 0..sent_before.min(largest) {
-        let _ = rates.commit(&session.vault, &rules, NOW);
+    if sent_before > 0 {
+        let rules = policy::rate_rules(config, &session, &method, &host, &path);
+        let _ = rates.commit(&session.vault, &rules, NOW, sent_before);
     }
     let (verdict, why) = policy::decide(
         config,
@@ -384,7 +440,7 @@ fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
             host: &host,
             path: &path,
             now: NOW,
-            approved: false,
+            approved,
         },
         &rates,
     );
@@ -413,9 +469,10 @@ fn decide_case(config: &TrustConfig, index: usize, case: Case) -> CaseResult {
     CaseResult {
         index,
         name,
-        vault: session.vault,
+        vault: session.vault.clone(),
         url,
         sent_before,
+        approved,
         pass: failures.is_empty(),
         want,
         got,

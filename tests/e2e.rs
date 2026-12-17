@@ -940,12 +940,13 @@ mod config_commands {
         outputs.push(checked);
 
         let tested = boopie(
-            &["config", "test", &cases, "-o", "json"],
+            &["config", "test", "--require-coverage", &cases, "-o", "json"],
             &[("BOOPIE_CONFIG", &trust)],
         );
         assert_eq!(tested.status.code(), Some(0), "{tested:?}");
         let report = json(&tested);
-        assert_eq!(report["total"], 15);
+        assert_eq!(report["total"], 17);
+        assert_eq!(report["uncovered"], serde_json::json!([]));
         assert_eq!(report["failed"], 0);
         outputs.push(tested);
 
@@ -970,7 +971,10 @@ mod config_commands {
                 "-o",
                 "table",
             ],
-            &[("CREDENTIALS_DIRECTORY", &creds)],
+            &[
+                ("CREDENTIALS_DIRECTORY", &creds),
+                ("BOOPIE_SESSION", CANARY),
+            ],
         );
         assert_eq!(failed.status.code(), Some(4), "{failed:?}");
         let text = String::from_utf8_lossy(&failed.stdout).into_owned();

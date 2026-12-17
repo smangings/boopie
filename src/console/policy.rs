@@ -61,12 +61,6 @@ pub(crate) struct MatchedRate<'a> {
     window_secs: u64,
 }
 
-impl MatchedRate<'_> {
-    pub(crate) fn max_requests(&self) -> u64 {
-        self.max_requests
-    }
-}
-
 impl Rates {
     pub(crate) fn over_limit(
         &self,
@@ -86,13 +80,14 @@ impl Rates {
         None
     }
 
-    /// Count this forward against every matching rate rule. `Some` means the
-    /// request that crossed the limit is itself refused.
+    /// Count forwards in this window against every matching rate rule. The
+    /// proxy commits one and refuses it on `Some`; policy tests seed a batch.
     pub(crate) fn commit(
         &mut self,
         vault: &str,
         rules: &[MatchedRate<'_>],
         now: u64,
+        count: u64,
     ) -> Option<RateDeny> {
         let mut blocked = None;
         for rule in rules {
@@ -108,7 +103,7 @@ impl Rates {
                 hit.window_secs = rule.window_secs;
                 hit.count = 0;
             }
-            hit.count = hit.count.saturating_add(1);
+            hit.count = hit.count.saturating_add(count);
             if hit.count > rule.max_requests && blocked.is_none() {
                 blocked = Some(rate_deny(rule, now));
             }
@@ -611,7 +606,7 @@ mod tests {
         let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
         let now = 1_500_000;
         for _ in 0..30 {
-            assert!(rates.commit("agents", &rules, now).is_none());
+            assert!(rates.commit("agents", &rules, now, 1).is_none());
         }
         assert!(matches!(
             evaluate(&cfg, &session, at("POST", "/v1/items", now), &rates),
@@ -749,7 +744,7 @@ mod tests {
         let mut spent = Rates::default();
         let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
         for _ in 0..30 {
-            assert!(spent.commit("agents", &rules, 1_500_000).is_none());
+            assert!(spent.commit("agents", &rules, 1_500_000, 1).is_none());
         }
         let w = why(&cfg, &session, "POST", "/v1/items", &spent);
         assert_eq!((w.step, w.reason), (4, "rate_limit"));

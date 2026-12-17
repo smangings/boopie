@@ -25,8 +25,9 @@ fn the_example_cases_pass_against_the_example_trust_file() {
     let report = run_cases(&example(), CASES).expect("example cases");
     let failed: Vec<_> = report.cases.iter().filter(|c| !c.pass).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(report.total, 15);
-    assert_eq!((report.passed, report.failed), (15, 0));
+    assert_eq!(report.total, 17);
+    assert_eq!((report.passed, report.failed), (17, 0));
+    assert!(report.uncovered.is_empty(), "{:?}", report.uncovered);
     let limited = report
         .cases
         .iter()
@@ -107,17 +108,71 @@ fn sent_before_spends_the_vaults_rate_rules() {
     let spent = run(1, "http://api.example.com/v1/a");
     assert_eq!(spent.outcome, Outcome::RateLimited);
     assert_eq!(spent.retry_after, Some(86_400));
-    // Past the limit, one more changes nothing, so this stops at once.
-    let started = std::time::Instant::now();
+    // Past the limit, one more changes nothing.
     assert_eq!(
         run(1_000_000, "http://api.example.com/v1/a").outcome,
         Outcome::RateLimited
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     // A call the rule does not match is not counted against it.
     assert_eq!(
         run(5, "http://api.example.com/other").outcome,
         Outcome::Allow
+    );
+}
+
+#[test]
+fn maximum_rate_history_is_seeded_in_one_batch_per_case() {
+    let config = TrustConfig::parse(br#"{"vaults":[{"name":"agents","services":[{
+        "name":"up","host":"example.com","scheme":"https","permission":"always",
+        "credential":{"header":"authorization","value_file":"tok"},
+        "rules":[{"name":"limit","path":"*","action":"rate_limit","max_requests":1000000,"window_secs":60}]
+    }]}]}"#).expect("rate config");
+    let case = r#"{"method":"GET","url":"http://example.com/","sent_before":1000000,"expect":"rate_limited"}"#;
+    let cases = one_case(&vec![case; MAX_CASES].join(","));
+    let start = std::time::Instant::now();
+    let report = run_cases(&config, cases.as_bytes()).expect("maximum suite");
+    assert_eq!(report.passed, MAX_CASES);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn approval_skips_holds_but_not_block_never_or_spent_limits() {
+    let cases = one_case(
+        r#"
+        {"method":"POST","url":"http://api.example.com/v1/items","approved":true,"expect":"allow"},
+        {"method":"GET","url":"http://api.example.com/admin/users","approved":true,"expect":"deny","reason":"block_rule"},
+        {"method":"POST","url":"http://api.example.com/v1/items","approved":true,"sent_before":30,"expect":"rate_limited"},
+        {"method":"GET","url":"http://api.example.com/v1/items","approved":true,"expect":"deny","reason":"grant_never",
+         "session":{"vault":"agents","grants":[{"service":"example-api","permission":"never"}]}}
+    "#,
+    );
+    let report = run_cases(&example(), cases.as_bytes()).expect("approved cases");
+    assert_eq!(report.passed, 4, "{report:?}");
+    assert!(report.cases.iter().all(|case| case.approved));
+}
+
+#[test]
+fn an_empty_vault_cannot_supply_a_session() {
+    let config = TrustConfig::parse(br#"{"vaults":[{"name":"agents","services":[]}]}"#)
+        .expect("empty vault");
+    let cases = br#"{"cases":[{"session":{"vault":"agents"},"method":"GET","url":"http://example.com/","expect":"deny"}]}"#;
+    let err = run_cases(&config, cases).expect_err("no services");
+    assert!(
+        err.contains("cases[0].session.services: list at least one service"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_session_shape_error_identifies_the_case() {
+    let config = example();
+    let mut cases = parse_cases(&config, CASES).expect("cases");
+    let session = Rc::make_mut(&mut cases[0].session);
+    session.started_by.clear();
+    let err = validate_session(&config, session, "cases[0].session").expect_err("incomplete");
+    assert!(
+        err.starts_with("cases[0].session:") && err.contains("incomplete"),
+        "{err}"
     );
 }
 
@@ -149,13 +204,13 @@ fn a_case_that_cannot_run_fails_the_file_with_its_location() {
         ),
         (
             format!(r#"{{"session":{{"vault":"nope"}},"cases":[{{{call}}}]}}"#),
-            "session.vault: the trust config has no vault named nope",
+            "session.vault: the trust config has no vault named \"nope\"",
         ),
         (
             format!(
                 r#"{{"session":{{"vault":"agents"}},"cases":[{{{call}}},{{"session":{{"vault":"agents","services":["nope"]}},{call}}}]}}"#
             ),
-            "cases[1].session.services: vault agents has no service named nope",
+            "cases[1].session.services: vault agents has no service named \"nope\"",
         ),
         (
             format!(r#"{{"cases":[{{"session":{{"vault":"agents","services":[]}},{call}}}]}}"#),
@@ -165,13 +220,13 @@ fn a_case_that_cannot_run_fails_the_file_with_its_location() {
             format!(
                 r#"{{"cases":[{{"session":{{"vault":"agents","services":["example-search"],"grants":[{{"service":"example-api","permission":"always"}}]}},{call}}}]}}"#
             ),
-            "cases[0].session.grants[0].service: example-api is not one of this session's services",
+            "cases[0].session.grants[0].service: \"example-api\" is not one of this session's services",
         ),
         (
             format!(
                 r#"{{"cases":[{{"session":{{"vault":"agents","grants":[{{"service":"example-api","tool":"nope","permission":"always"}}]}},{call}}}]}}"#
             ),
-            "cases[0].session.grants[0].tool: service example-api has no tool named nope",
+            "cases[0].session.grants[0].tool: service example-api has no tool named \"nope\"",
         ),
         (
             format!(

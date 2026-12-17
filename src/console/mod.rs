@@ -918,7 +918,7 @@ fn commit_rate(
     now: u64,
 ) -> Option<RateDeny> {
     let rules = policy::rate_rules(config, session, method, host, path);
-    inner.rates.commit(&session.vault, &rules, now)
+    inner.rates.commit(&session.vault, &rules, now, 1)
 }
 
 fn body_sha256(body: &[u8]) -> String {

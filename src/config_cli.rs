@@ -25,7 +25,7 @@ pub mod exit {
     /// The trust file or the cases file cannot be read, or is not valid.
     pub const INVALID: u8 = 1;
     pub const USAGE: u8 = 2;
-    /// `config test`: at least one case did not get what it expects.
+    /// `config test`: a case failed or required coverage is missing.
     pub const CASE_FAILED: u8 = 4;
 }
 
@@ -40,7 +40,10 @@ const MAX_TRUST_FILE: usize = 256 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Check,
-    Test { cases: String },
+    Test {
+        cases: String,
+        require_coverage: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,11 +61,19 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     };
     let mut format = None;
     let mut config = None;
+    let mut require_coverage = false;
     let mut words = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
         i += 1;
+        if arg == "--require-coverage" && sub == "test" {
+            if require_coverage {
+                return Err("give --require-coverage once".into());
+            }
+            require_coverage = true;
+            continue;
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((key, value)) if key.starts_with("--") => (key, Some(value)),
             _ => (arg, None),
@@ -110,6 +121,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         ("check", _) => return Err("config check takes no file; use config test CASES".into()),
         ("test", [cases]) => Command::Test {
             cases: cases.clone(),
+            require_coverage,
         },
         ("test", _) => return Err("config test needs one CASES file".into()),
         (other, _) => {
@@ -136,7 +148,10 @@ pub fn run_command(parsed: &Parsed, env_config: Option<String>, format: Format) 
         ),
         Some(path) => match &parsed.command {
             Command::Check => check(&path, format),
-            Command::Test { cases } => test(&path, cases, format),
+            Command::Test {
+                cases,
+                require_coverage,
+            } => test(&path, cases, format, *require_coverage),
         },
     };
     Ran {
@@ -147,7 +162,31 @@ pub fn run_command(parsed: &Parsed, env_config: Option<String>, format: Format) 
 }
 
 fn fail(code: u8, message: &str) -> (u8, String, String) {
-    (code, String::new(), format!("boopie: {message}\n"))
+    // Parser diagnostics can contain arbitrary input, including terminal escapes.
+    (
+        code,
+        String::new(),
+        format!("boopie: {}\n", clean_text(message, 1024)),
+    )
+}
+
+/// JSON already escapes ASCII controls below 0x20. Escape the remaining
+/// terminal controls and line separators without changing the decoded data.
+fn report_json(value: &impl Serialize) -> String {
+    let json = json_line(value);
+    let unsafe_char = |c| matches!(c, '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}');
+    if !json.contains(unsafe_char) {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if unsafe_char(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn shown(path: &str) -> String {
@@ -187,7 +226,7 @@ fn check(path: &str, format: Format) -> (u8, String, String) {
     };
     let summary = policy_cases::summarize(&config);
     let stdout = match format {
-        Format::Json => json_line(&CheckOutput {
+        Format::Json => report_json(&CheckOutput {
             config: path,
             summary: &summary,
         }),
@@ -306,7 +345,7 @@ struct TestOutput<'a> {
     report: &'a CasesReport,
 }
 
-fn test(path: &str, cases: &str, format: Format) -> (u8, String, String) {
+fn test(path: &str, cases: &str, format: Format, require_coverage: bool) -> (u8, String, String) {
     let config = match load_config(path) {
         Ok(config) => config,
         Err(e) => return fail(exit::INVALID, &e),
@@ -319,18 +358,19 @@ fn test(path: &str, cases: &str, format: Format) -> (u8, String, String) {
         Ok(report) => report,
         Err(e) => return fail(exit::INVALID, &format!("{}: {e}", shown(cases))),
     };
-    let code = if report.failed == 0 {
+    let coverage_failed = require_coverage && !report.uncovered.is_empty();
+    let code = if report.failed == 0 && !coverage_failed {
         exit::OK
     } else {
         exit::CASE_FAILED
     };
     let stdout = match format {
-        Format::Json => json_line(&TestOutput {
+        Format::Json => report_json(&TestOutput {
             config: path,
             cases_file: cases,
             report: &report,
         }),
-        Format::Table => test_table(&report),
+        Format::Table => test_table(&report, coverage_failed),
         Format::Tsv => test_tsv(&report),
         Format::None => String::new(),
     };
@@ -338,12 +378,14 @@ fn test(path: &str, cases: &str, format: Format) -> (u8, String, String) {
 }
 
 fn call_text(case: &CaseResult) -> String {
-    let call = format!("{} {}", case.got.method, case.url);
-    if case.sent_before == 0 {
-        call
-    } else {
-        format!("{call} after {}", case.sent_before)
+    let mut call = format!("{} {}", case.got.method, case.url);
+    if case.sent_before > 0 {
+        call.push_str(&format!(" after {}", case.sent_before));
     }
+    if case.approved {
+        call.push_str(" (approved)");
+    }
+    call
 }
 
 fn label(case: &CaseResult) -> String {
@@ -355,7 +397,7 @@ fn label(case: &CaseResult) -> String {
     }
 }
 
-fn test_table(report: &CasesReport) -> String {
+fn test_table(report: &CasesReport, coverage_failed: bool) -> String {
     let mut rows = vec![
         [
             "RESULT", "CASE", "CALL", "WANT", "GOT", "STEP", "REASON", "RULE",
@@ -384,6 +426,9 @@ fn test_table(report: &CasesReport) -> String {
             clean_text(&case.failures.join("; "), 400)
         ));
     }
+    for gap in &report.uncovered {
+        out.push_str(&format!("uncovered: {gap}\n"));
+    }
     if report.failed == 0 {
         out.push_str(&format!(
             "all {} {} passed\n",
@@ -398,6 +443,9 @@ fn test_table(report: &CasesReport) -> String {
             plural(report.total, "case", "cases")
         ));
     }
+    if coverage_failed {
+        out.push_str("FAIL: required coverage is incomplete\n");
+    }
     out
 }
 
@@ -410,6 +458,7 @@ fn test_tsv(report: &CasesReport) -> String {
             "method",
             "url",
             "sent_before",
+            "approved",
             "want",
             "outcome",
             "step",
@@ -429,6 +478,7 @@ fn test_tsv(report: &CasesReport) -> String {
             case.got.method.clone(),
             case.url.clone(),
             case.sent_before.to_string(),
+            case.approved.to_string(),
             case.want.outcome.as_str().to_string(),
             case.got.outcome.as_str().to_string(),
             case.got.step.to_string(),
@@ -437,6 +487,12 @@ fn test_tsv(report: &CasesReport) -> String {
             case.got.service.clone().unwrap_or_default(),
             case.failures.join("; "),
         ]);
+    }
+    for gap in &report.uncovered {
+        let mut row = vec![String::new(); rows[0].len()];
+        row[0] = "uncovered".into();
+        row[2] = gap.clone();
+        rows.push(row);
     }
     tsv(&rows)
 }

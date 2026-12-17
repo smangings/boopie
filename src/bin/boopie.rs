@@ -26,7 +26,7 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie run [--secret NAME]... -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
        boopie config check [--config PATH] [-o FORMAT]
-       boopie config test [--config PATH] [-o FORMAT] CASES
+       boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -52,15 +52,17 @@ reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
 CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
 from stdin, and no command prints one.
 
-config check reads the trust file as startup does and lists its services.
+config check validates the trust file alone and lists its services.
 config test also runs each call in the CASES file through the policy the
 proxy uses, and compares the outcome with the one the case expects. PATH
 defaults to BOOPIE_CONFIG. Neither reads a credential, asks the secret
-store, or needs a running boopie.
+store, or needs a running boopie. --require-coverage fails if any service,
+tool or rule is untested.
 
 exit codes: 0 ok, 1 error (for config, a file that cannot be read or is
 not valid), 2 usage or session needed, 3 not found, 4 a config test case
-failed, 5 denied. exec and run exit with the command's own code.
+failed or required coverage missing, 5 denied. exec and run exit with the
+command's own code.
 ";
 
 fn main() -> ExitCode {
