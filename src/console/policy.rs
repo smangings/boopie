@@ -41,6 +41,7 @@ pub struct Injection {
     pub scheme: String,
     pub host: String,
     pub credential: Credential,
+    pub scrub_patterns: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -616,6 +617,7 @@ fn injection_for(service: &Service) -> Injection {
         scheme: service.scheme.clone(),
         host: service.host.clone(),
         credential: service.credential.clone(),
+        scrub_patterns: service.scrub_patterns,
     }
 }
 

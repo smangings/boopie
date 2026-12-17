@@ -28,7 +28,9 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 listenfd = "1"
+memchr = "2"
 rand = "0.8.6"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 semver = "1.0.28"
