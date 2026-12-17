@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
 use aac_broker::identities::valid_env_name;
@@ -17,15 +18,31 @@ use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (started by systemd)
+       boopie status [-o FORMAT]
+       boopie services [NAME] [-o FORMAT]
+       boopie check <METHOD> <URL> [-o FORMAT]
+       boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
        boopie --version
 
-run with no --secret starts the command with a session token and
-HTTP_PROXY / http_proxy pointed at the proxy. The command does not receive
-service credentials.
+status, services and check ask the proxy about this session: its state,
+its services and their permissions, and what the policy would do with one
+call. check sends nothing and asks nobody. They never print the session
+token or a credential. FORMAT is json, table, tsv, or none: a table at a
+terminal, JSON when piped.
+
+exec starts the command with a session token and HTTP_PROXY / http_proxy
+pointed at the proxy. It never fetches a secret, so the command holds no
+service credential. run with no --secret does the same.
 
 --secret NAME asks central boopie for that one value. NAME is the environment
 variable set on the command. The value is not written to disk.
+
+The session is BOOPIE_PROXY_URL with BOOPIE_SESSION_FILE, or BOOPIE_SESSION
+(which run and exec set on the command).
+
+exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
+5 denied. exec and run exit with the command's own code.
 ";
 
 fn main() -> ExitCode {
@@ -43,7 +60,13 @@ fn main() -> ExitCode {
             println!("boopie {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("run") => run_cmd(args),
+        Some("--help" | "-h" | "help") => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("run") => run_cmd(args, Mode::Run),
+        Some("exec") => run_cmd(args, Mode::Exec),
+        Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -51,7 +74,39 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let parsed = match agent_cli::parse_args(name, &words) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
+    let ran = agent_cli::run_command(&AgentEnv::from_process(), &parsed.command, format);
+    ExitCode::from(agent_cli::emit(&ran))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Run,
+    /// `run` with no `--secret`: the proxy path only.
+    Exec,
+}
+
+fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
     let args: Vec<OsString> = args.collect();
     let mut names = Vec::new();
     let mut i = 0;
@@ -63,6 +118,10 @@ fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
         if flag == "--" {
             i += 1;
             break;
+        }
+        if flag == "--secret" && mode == Mode::Exec {
+            eprintln!("boopie: exec never fetches a secret; use boopie run --secret");
+            return ExitCode::from(2);
         }
         if flag == "--secret" {
             i += 1;
@@ -100,34 +159,27 @@ fn run_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
         session: None,
         secrets: Vec::new(),
     };
-    let proxy_url = std::env::var(run::proxy_url_var())
-        .ok()
-        .filter(|s| !s.is_empty());
-    let session_path = std::env::var(run::session_file_var())
-        .ok()
-        .filter(|s| !s.is_empty());
-    match (&proxy_url, &session_path) {
-        (Some(url), Some(path)) => {
+    let env = AgentEnv::from_process();
+    match (&env.proxy_url, agent_cli::read_token(&env)) {
+        (Some(url), Ok(Some(session))) => {
             if let Err(err) = run::check_proxy_url(url) {
                 eprintln!("boopie: {err}");
                 return ExitCode::from(2);
             }
-            let session = match run::read_session(Path::new(path)) {
-                Ok(session) => session,
-                Err(err) => {
-                    eprintln!("boopie: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
             child.proxy = Some(url.clone());
             child.session = Some(session);
         }
-        (None, None) if !names.is_empty() => {}
+        (Some(_), Err(err)) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(2);
+        }
+        (None, _) if !names.is_empty() && env.session_file.is_none() => {}
         _ => {
             eprintln!(
-                "boopie: set {} and {}",
+                "boopie: set {} and {} (or {})",
                 run::proxy_url_var(),
-                run::session_file_var()
+                run::session_file_var(),
+                agent_cli::SESSION_VAR
             );
             return ExitCode::from(2);
         }

@@ -159,6 +159,48 @@ pub(crate) fn evaluate(
     query: Query<'_>,
     rates: &Rates,
 ) -> Verdict {
+    decide(config, session, query, rates).0
+}
+
+/// Which step of the order above decided a call, and what it matched.
+/// `reason` is one word per way a step can decide; see the README.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Why {
+    pub step: u8,
+    pub reason: &'static str,
+    pub service: Option<String>,
+    pub rule: Option<String>,
+    pub tools: Vec<String>,
+    pub permission: Option<Permission>,
+}
+
+impl Why {
+    fn at(mut self, step: u8, reason: &'static str) -> Self {
+        self.step = step;
+        self.reason = reason;
+        self
+    }
+
+    fn rule(mut self, name: &str) -> Self {
+        self.rule = Some(name.to_string());
+        self
+    }
+
+    fn permission(mut self, permission: Permission) -> Self {
+        self.permission = Some(permission);
+        self
+    }
+}
+
+/// [`evaluate`], plus the step that decided. `boopie check` reads the
+/// second half; the proxy uses only the verdict. One body, so the two
+/// cannot disagree.
+pub(crate) fn decide(
+    config: &TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: &Rates,
+) -> (Verdict, Why) {
     let Query {
         method,
         host,
@@ -166,20 +208,39 @@ pub(crate) fn evaluate(
         now,
         approved,
     } = query;
+    let why = Why {
+        step: 1,
+        reason: "session_ended",
+        service: None,
+        rule: None,
+        tools: Vec::new(),
+        permission: None,
+    };
     if !session.is_open(now) {
-        return deny(403, "session ended");
+        return (deny(403, "session ended"), why);
     }
     let Some(vault) = config.vault(&session.vault) else {
-        return deny(403, "session ended");
+        return (deny(403, "session ended"), why);
     };
     let Some(host) = super::config::canonical_host(host).ok() else {
-        return deny(403, "no service for this host");
+        return (
+            deny(403, "no service for this host"),
+            why.at(1, "no_service"),
+        );
     };
     let Some(service) = vault.services.iter().find(|s| s.host == host) else {
-        return deny(403, "no service for this host");
+        return (
+            deny(403, "no service for this host"),
+            why.at(1, "no_service"),
+        );
     };
+    let mut why = why;
+    why.service = Some(service.name.clone());
     if !session.services.iter().any(|name| name == &service.name) {
-        return deny(403, "session does not include this service");
+        return (
+            deny(403, "session does not include this service"),
+            why.at(1, "service_not_in_session"),
+        );
     }
 
     let matched: Vec<&super::config::Rule> = service
@@ -191,46 +252,73 @@ pub(crate) fn evaluate(
         .iter()
         .find(|rule| matches!(rule.action, Action::Block))
     {
-        return deny(403, format!("blocked by {}", rule.name));
+        return (
+            deny(403, format!("blocked by {}", rule.name)),
+            why.at(2, "block_rule").rule(&rule.name),
+        );
     }
 
     let tools = matching_tools(service, method, path);
+    why.tools = tools.iter().map(|tool| tool.name.clone()).collect();
     let configured = configured_permission(service, &tools);
     let granted = grant_permission(session, service, &tools);
     if granted == Some(Permission::Never) {
-        return deny(403, "permission is never");
+        return (
+            deny(403, "permission is never"),
+            why.at(3, "grant_never").permission(Permission::Never),
+        );
     }
 
     let rate_rules = matched_rates(&matched);
     if let Some(limit) = rates.over_limit(&vault.name, &rate_rules, now) {
-        return Verdict::RateLimited(limit);
+        let why = why.at(4, "rate_limit").rule(&limit.rule);
+        return (Verdict::RateLimited(limit), why);
     }
 
     let injection = injection_for(service);
     if !approved && granted == Some(Permission::Approval) {
-        return Verdict::Hold(injection);
+        return (
+            Verdict::Hold(injection),
+            why.at(5, "grant_approval").permission(Permission::Approval),
+        );
     }
     if !approved
-        && matched
+        && let Some(rule) = matched
             .iter()
-            .any(|rule| matches!(rule.action, Action::Approval))
+            .find(|rule| matches!(rule.action, Action::Approval))
     {
-        return Verdict::Hold(injection);
+        return (
+            Verdict::Hold(injection),
+            why.at(6, "approval_rule").rule(&rule.name),
+        );
     }
-    if matched
+    if let Some(rule) = matched
         .iter()
-        .any(|rule| matches!(rule.action, Action::Allow))
+        .find(|rule| matches!(rule.action, Action::Allow))
     {
-        return Verdict::Forward(injection);
+        return (
+            Verdict::Forward(injection),
+            why.at(7, "allow_rule").rule(&rule.name),
+        );
     }
     let perm = granted.unwrap_or(configured);
+    let source = if granted.is_some() {
+        "grant"
+    } else if !tools.is_empty() {
+        "tool_permission"
+    } else if !service.tools.is_empty() {
+        "no_matching_tool"
+    } else {
+        "service_permission"
+    };
+    let why = why.at(8, source).permission(perm);
     if perm == Permission::Never {
-        return deny(403, "permission is never");
+        return (deny(403, "permission is never"), why);
     }
     if !approved && perm == Permission::Approval {
-        return Verdict::Hold(injection);
+        return (Verdict::Hold(injection), why);
     }
-    Verdict::Forward(injection)
+    (Verdict::Forward(injection), why)
 }
 
 /// Rate rules that matched this request, for [`Rates::commit`] after a forward.
@@ -329,6 +417,26 @@ fn grant_permission(session: &Session, service: &Service, tools: &[&Tool]) -> Op
         return None;
     }
     acc
+}
+
+/// The permission this session lists for a whole service, or for one of its
+/// tools, before rules apply. A session grant replaces the configured value,
+/// and a grant for the whole service covers each tool without its own grant.
+pub(crate) fn listed_permission(
+    session: &Session,
+    service: &Service,
+    tool: Option<&Tool>,
+) -> Permission {
+    let whole = session
+        .grants
+        .iter()
+        .find(|g| g.service == service.name && g.tool.is_none());
+    match tool {
+        None => whole.map_or(service.permission, |g| g.permission),
+        Some(tool) => tool_grant(&session.grants, &service.name, &tool.name)
+            .or(whole)
+            .map_or(tool.permission, |g| g.permission),
+    }
 }
 
 fn tool_grant<'a>(grants: &'a [Grant], service: &str, tool: &str) -> Option<&'a Grant> {
@@ -543,5 +651,166 @@ mod tests {
         allowed.approved = true;
         let verdict = evaluate(&cfg, &watched, allowed, &rates);
         assert!(matches!(verdict, Verdict::Forward(_)));
+    }
+
+    fn why(cfg: &TrustConfig, session: &Session, method: &str, path: &str, rates: &Rates) -> Why {
+        let (verdict, why) = decide(cfg, session, at(method, path, 1_500_000), rates);
+        assert_eq!(
+            verdict,
+            evaluate(cfg, session, at(method, path, 1_500_000), rates)
+        );
+        why
+    }
+
+    #[test]
+    fn decide_names_the_step_and_rule_for_each_outcome() {
+        let mut cfg = example();
+        cfg.vaults[0].services[0]
+            .rules
+            .push(super::super::config::Rule {
+                name: "health".into(),
+                methods: vec!["GET".into()],
+                path: "/health".into(),
+                action: Action::Allow,
+            });
+        cfg.vaults[0].services[0]
+            .rules
+            .push(super::super::config::Rule {
+                name: "hold-exports".into(),
+                methods: vec!["GET".into()],
+                path: "/v1/export".into(),
+                action: Action::Approval,
+            });
+        let rates = Rates::default();
+        let session = open_session(&["example-api"], vec![]);
+
+        let w = why(&cfg, &session, "GET", "/v1/items", &rates);
+        assert_eq!((w.step, w.reason), (8, "tool_permission"));
+        assert_eq!(w.tools, vec!["read".to_string()]);
+        assert_eq!(w.permission, Some(Permission::Always));
+        assert_eq!(w.service.as_deref(), Some("example-api"));
+
+        let w = why(&cfg, &session, "GET", "/admin/root", &rates);
+        assert_eq!((w.step, w.reason), (2, "block_rule"));
+        assert_eq!(w.rule.as_deref(), Some("no-admin"));
+
+        let w = why(&cfg, &session, "GET", "/v1/export", &rates);
+        assert_eq!((w.step, w.reason), (6, "approval_rule"));
+        assert_eq!(w.rule.as_deref(), Some("hold-exports"));
+
+        let w = why(&cfg, &session, "GET", "/health", &rates);
+        assert_eq!((w.step, w.reason), (7, "allow_rule"));
+        assert_eq!(w.rule.as_deref(), Some("health"));
+
+        let w = why(&cfg, &session, "GET", "/other", &rates);
+        assert_eq!((w.step, w.reason), (8, "no_matching_tool"));
+        assert_eq!(w.permission, Some(Permission::Never));
+
+        let never = open_session(
+            &["example-api"],
+            vec![Grant {
+                service: "example-api".into(),
+                tool: Some("read".into()),
+                permission: Permission::Never,
+            }],
+        );
+        let w = why(&cfg, &never, "GET", "/v1/items", &rates);
+        assert_eq!((w.step, w.reason), (3, "grant_never"));
+
+        let watched = open_session(
+            &["example-api"],
+            vec![Grant {
+                service: "example-api".into(),
+                tool: None,
+                permission: Permission::Approval,
+            }],
+        );
+        let w = why(&cfg, &watched, "GET", "/v1/items", &rates);
+        assert_eq!((w.step, w.reason), (5, "grant_approval"));
+
+        let opened = open_session(
+            &["example-api"],
+            vec![Grant {
+                service: "example-api".into(),
+                tool: Some("write".into()),
+                permission: Permission::Always,
+            }],
+        );
+        let w = why(&cfg, &opened, "POST", "/v1/items", &rates);
+        assert_eq!((w.step, w.reason), (8, "grant"));
+        assert_eq!(w.permission, Some(Permission::Always));
+
+        let mut spent = Rates::default();
+        let rules = rate_rules(&cfg, &session, "POST", "api.example.com", "/v1/items");
+        for _ in 0..30 {
+            assert!(spent.commit("agents", &rules, 1_500_000).is_none());
+        }
+        let w = why(&cfg, &session, "POST", "/v1/items", &spent);
+        assert_eq!((w.step, w.reason), (4, "rate_limit"));
+        assert_eq!(w.rule.as_deref(), Some("writes-per-minute"));
+
+        let outside = open_session(&[], vec![]);
+        let w = why(&cfg, &outside, "GET", "/v1/items", &rates);
+        assert_eq!((w.step, w.reason), (1, "service_not_in_session"));
+        let (_, w) = decide(
+            &cfg,
+            &session,
+            Query {
+                method: "GET",
+                host: "other.example",
+                path: "/",
+                now: 1_500_000,
+                approved: false,
+            },
+            &rates,
+        );
+        assert_eq!((w.step, w.reason), (1, "no_service"));
+        let mut ended = open_session(&["example-api"], vec![]);
+        ended.stopped = true;
+        let w = why(&cfg, &ended, "GET", "/v1/items", &rates);
+        assert_eq!((w.step, w.reason), (1, "session_ended"));
+    }
+
+    #[test]
+    fn listed_permission_follows_grants() {
+        let cfg = example();
+        let service = &cfg.vaults[0].services[0];
+        let write = service
+            .tools
+            .iter()
+            .find(|t| t.name == "write")
+            .expect("tool");
+        let plain = open_session(&["example-api"], vec![]);
+        assert_eq!(
+            listed_permission(&plain, service, None),
+            Permission::Approval
+        );
+        assert_eq!(
+            listed_permission(&plain, service, Some(write)),
+            Permission::Approval
+        );
+        let granted = open_session(
+            &["example-api"],
+            vec![
+                Grant {
+                    service: "example-api".into(),
+                    tool: None,
+                    permission: Permission::Always,
+                },
+                Grant {
+                    service: "example-api".into(),
+                    tool: Some("write".into()),
+                    permission: Permission::Never,
+                },
+            ],
+        );
+        assert_eq!(
+            listed_permission(&granted, service, None),
+            Permission::Always
+        );
+        assert_eq!(
+            listed_permission(&granted, service, Some(write)),
+            Permission::Never
+        );
     }
 }

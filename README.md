@@ -20,7 +20,8 @@ attaches credentials), and `boopie run`, which starts a command with a
 session and, when asked, one secret fetched from the secret store after
 approval. Bitwarden Secrets Manager (`bws`) is the current implementation
 of that role. The console is under *Management console*. `boopie run` is
-under *Run a command*.
+under *Run a command*. `boopie status`, `services`, `check`, and `exec`, which
+let an agent see its own access before it calls, are under *Agent commands*.
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
@@ -620,6 +621,22 @@ BOOPIE_SESSION_FILE=/run/boopie/session \
 `BOOPIE_SESSION_FILE` is 64 lowercase hex characters, mode 0600, owned by the
 reader. The session is placed in `BOOPIE_SESSION`.
 
+Instead of `BOOPIE_SESSION_FILE`, the token may be in `BOOPIE_SESSION`, the
+variable `boopie run` sets on its command, so a nested `boopie run` or
+`boopie exec` works. The file wins when both are set.
+
+`boopie exec -- <command>` is `boopie run` with no `--secret`, and refuses
+`--secret`. It is kept as its own word because it promises something `run`
+does not: the command gets the proxy and the session token, and never a
+secret value. An agent's configuration can be limited to `exec`. It is the
+same word as OneCLI's.
+
+Once the command starts, `run` and `exec` exit with its code. A command
+killed by a signal exits 128 plus the signal number. A command that does
+not exist exits 127, and one that cannot be run exits 126. Before the command
+starts, `boopie` exits 2 for a usage error or a missing session, and 1 for
+other errors.
+
 ```sh
 BOOPIE_RELAY_URL=wss://relay.example/ \
 BOOPIE_IDENTITY_FILE=/run/user/token \
@@ -804,14 +821,120 @@ approval page and the push show the query, the body length, and the SHA-256
 of the body. They never show an injected parameter or path value. The audit
 log does not record the query.
 
-| Response | When |
+Every refusal or error the proxy writes itself has an `X-Boopie-Decision`
+header that says why. An upstream's copy of that header is dropped, so an
+error without it came from the service. An agent can tell a policy refusal
+from the service's own 403 or 502. The 200 answers of the agent routes below
+have no decision header.
+
+| Response | `X-Boopie-Decision` | When |
+|---|---|---|
+| 400 | `bad_request` | The request was not accepted as sent: a bad path, `CONNECT`, an `https://` target, or a malformed header |
+| 404 | `not_found` | An unknown path under `/.boopie/` |
+| 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
+| 407 | `unauthenticated` | No token, or a token that does not match a session |
+| 403 | `denied` | The policy refused the request, or the session ended while it waited |
+| 403 | `approval_denied` | A person denied the approval |
+| 403 | `approval_timeout` | Nobody answered the approval in time |
+| 408 | `timeout` | The headers did not finish within 10 seconds, or the body within 30 |
+| 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
+| 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, or placed. Nothing is sent |
+| 502 | `upstream_error` | The upstream failed, or its body passed 1 MiB. The body does not include the upstream URL or the value |
+| 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
+
+### Agent routes
+
+An origin-form request under `/.boopie/` is answered by the proxy itself. An
+absolute `http://host/...` target is always a service call, so the two do not
+collide. Both routes need the session token in the same header as a proxied
+call. They answer only about the session that token matches. Neither one
+connects to a service, reads a credential file, fetches from the secret
+store, counts against a rate limit, or creates an approval. Neither returns
+the token, the approver, or anything about a service's credential: its
+source (file or secret name) or its placement (header, prefix, query
+parameter, path template, or basic-auth user). They write no audit line,
+except a refused token, which is a `proxy_deny` line like any other refused
+token.
+
+| Route | Answer |
 |---|---|
-| 407 | No token, or a token that does not match a session |
-| 403 | Policy denied the request, or approval was denied or timed out |
-| 408 | The headers did not finish within 10 seconds, or the body within 30 |
-| 429 | A rate limit is already spent (`Retry-After` is set) |
-| 502 | The credential cannot be read, fetched from the secret store, or placed (`credential unavailable`, and no upstream call), the upstream failed, or its body passed 1 MiB. The body does not include the upstream URL or the value |
-| 503 | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
+| `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, and its `services`. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). A session that is not open lists no services |
+| `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `tools`, `permission`, `retry_after`, and a `message` |
+
+A listed `permission` is the session's: a session grant replaces the
+configured value, and a grant for the whole service covers each tool without
+its own grant. Rules still apply on top. A service with tools, called on a
+path no tool matches, is `never` unless an allow rule matches. `check`
+answers for one call.
+
+`step` is the number in the trust-model order above. `reason` is one of:
+
+| `step` | `reason` |
+|---|---|
+| 1 | `session_ended`, `no_service`, `service_not_in_session` |
+| 2 | `block_rule` |
+| 3 | `grant_never` |
+| 4 | `rate_limit` |
+| 5 | `grant_approval` |
+| 6 | `approval_rule` |
+| 7 | `allow_rule` |
+| 8 | `grant`, `tool_permission`, `service_permission`, `no_matching_tool` |
+
+`check` does not count approvals already waiting or requests in flight, so a
+call it reports as `allow` or `approval` can still get `busy`.
+
+### Agent commands
+
+These ask the agent routes. They read `BOOPIE_PROXY_URL`, and the token from
+`BOOPIE_SESSION_FILE` or, when that is not set, `BOOPIE_SESSION`, as
+`boopie run` does. None of them prints the token. As a last guard, any copy
+of the token in text from the proxy is replaced with `[token]` before it is
+printed. Control characters in a table or TSV cell become spaces.
+
+```sh
+boopie status
+boopie services [NAME]
+boopie check <METHOD> <URL>
+```
+
+- `boopie status` shows whether a session is set up, whether the proxy
+  answers, and the session's state, vault, and end time. Its `state` is
+  `open`, `expired`, `ended`, `not_configured`, `refused`, `proxy_down`, or
+  `error`. With no token, it still asks the proxy, to report whether it
+  answers.
+- `boopie services` lists the services in the session with their host,
+  scheme, and permission, and each tool's methods, path glob, and permission.
+  `boopie services NAME` lists one, and exits 3 when the session does not
+  have it. `*` in the methods column means any method.
+- `boopie check GET http://api.example.com/v1/items` prints the outcome and
+  the step, reason, and rule that decided it. It sends nothing to the service
+  and creates no approval. The method may be lower case. The URL is the one
+  the agent would send to the proxy, so it is `http://` even for a service
+  whose scheme is `https`.
+
+In JSON, `status` is an object with `state`, `proxy_url`, `token_source`
+(`BOOPIE_SESSION_FILE` or `BOOPIE_SESSION`), `session_file`, `proxy` (`up`,
+`down`, or `unknown`), `session` (`id`, `label`, `vault`, `state`,
+`ends_unix`, `ends`, and the number of `services`), and `message` when
+something is wrong. `services` is an array of services, shaped as in the
+session route. `check` is the check route's answer.
+
+`-o` / `--output` is `json`, `table`, `tsv`, or `none`. The default is a
+table when stdout is a terminal, and JSON when it is piped. TSV has a header
+line. For `status` and `check` that is one line of keys and one line of
+values. For `services` it is one line per service, with `-` in the tool
+columns, and one line per tool. `none` prints nothing on stdout. Errors go
+to stderr in every format.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK. For `check`, the call would be allowed or held for approval |
+| 1 | An error: the proxy does not answer, or its reply cannot be read |
+| 2 | A usage error, or no usable session: not set up, refused, expired, or ended |
+| 3 | Not found: `services NAME` names a service that is not in the session |
+| 5 | Denied: `check` reports `deny` or `rate_limited` |
+
+`run` and `exec` exit with the command's own code (see *Run a command*).
 
 ### Admin page
 

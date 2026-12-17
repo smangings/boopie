@@ -257,15 +257,34 @@ pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
     cmd.args(&argv[1..]);
     prepare(&mut cmd, env);
     match cmd.status() {
-        Ok(status) => status
-            .code()
-            .and_then(|code| u8::try_from(code).ok())
-            .map(ExitCode::from)
-            .unwrap_or(ExitCode::FAILURE),
+        Ok(status) => ExitCode::from(child_exit_code(status)),
         Err(err) => {
             eprintln!("boopie: cannot start the command ({})", err.kind());
-            ExitCode::FAILURE
+            ExitCode::from(start_failure_code(err.kind()))
         }
+    }
+}
+
+/// The command's own exit code. A command killed by a signal gives
+/// 128 + the signal number, as a shell reports it.
+pub fn child_exit_code(status: std::process::ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        return u8::try_from(code).unwrap_or(1);
+    }
+    match status.signal() {
+        Some(signal) => u8::try_from(128 + signal).unwrap_or(1),
+        None => 1,
+    }
+}
+
+/// 127 when the command does not exist and 126 when it cannot be run, as
+/// `env` and the shell report it, so they are not taken for boopie's own codes.
+pub fn start_failure_code(kind: std::io::ErrorKind) -> u8 {
+    match kind {
+        std::io::ErrorKind::NotFound => 127,
+        std::io::ErrorKind::PermissionDenied => 126,
+        _ => 1,
     }
 }
 
@@ -392,6 +411,32 @@ mod tests {
         assert!(check_proxy_url("http://user:pass@127.0.0.1:10255").is_err());
         assert!(check_relay_url("wss://relay.example.com").is_ok());
         assert!(check_relay_url("ws://relay.example.com").is_err());
+    }
+
+    #[test]
+    fn the_command_exit_code_and_signal_pass_through() {
+        let dir = temp_dir("run-exit");
+        let env = ChildEnv {
+            proxy: None,
+            session: None,
+            secrets: Vec::new(),
+        };
+        for (script, want) in [
+            ("exit 0", 0u8),
+            ("exit 2", 2),
+            ("exit 5", 5),
+            ("exit 77", 77),
+            ("kill -TERM $$", 128 + 15),
+        ] {
+            let argv: Vec<OsString> = ["/bin/sh", "-c", script].map(OsString::from).to_vec();
+            let out = capture_child(&dir, &argv, &env).expect("run");
+            assert_eq!(child_exit_code(out.status), want, "{script}");
+        }
+        assert_eq!(start_failure_code(std::io::ErrorKind::NotFound), 127);
+        assert_eq!(
+            start_failure_code(std::io::ErrorKind::PermissionDenied),
+            126
+        );
     }
 
     #[test]
