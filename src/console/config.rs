@@ -4,13 +4,14 @@
 //! credential. Permissions are `always`, `approval`, or `never`. Rules on a
 //! service are the stricter overlay: block, approval, allow, and a per-vault
 //! rate limit. Nothing here is a credential value: each service names a file
-//! in the credentials directory or a secret in the secret store, and says
-//! where on the request the value goes. A service may name a built-in
-//! template (see `templates`) for the host, placement, and tools it leaves out.
+//! in the credentials directory, a secret in the secret store, or an OAuth
+//! app whose refresh token boopie holds, and says where on the request the
+//! value goes. A service may name a built-in template (see `templates`) for
+//! the host, placement, and tools it leaves out.
 
 mod templates;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -55,6 +56,8 @@ pub enum Source {
     File(String),
     /// A secret name in the secret store.
     SecretStore(String),
+    /// An access token minted from the refresh token of this OAuth app.
+    OAuth(String),
 }
 
 /// Where the value goes on the upstream request.
@@ -86,11 +89,12 @@ impl Credential {
         }
     }
 
-    /// `file` or `secret_store`, for the audit log.
+    /// `file`, `secret_store`, or `oauth`, for the audit log.
     pub fn source_kind(&self) -> &'static str {
         match self.source {
             Source::File(_) => "file",
             Source::SecretStore(_) => "secret_store",
+            Source::OAuth(_) => "oauth",
         }
     }
 }
@@ -112,9 +116,36 @@ pub struct Vault {
     pub services: Vec<Service>,
 }
 
+/// How boopie proves to the token endpoint that it is the OAuth client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAuth {
+    /// `Authorization: Basic` of the client id and secret (the default).
+    Basic,
+    /// `client_id` and `client_secret` in the form body.
+    Post,
+    /// A public client: `client_id` in the form body, and no secret.
+    Public,
+}
+
+/// An OAuth app the operator registered with a provider. The client secret
+/// is a credential file or a secret-store name, never a value here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthApp {
+    pub name: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: Option<Source>,
+    pub client_auth: ClientAuth,
+    pub scopes: Vec<String>,
+    /// Extra parameters for the consent link, such as `access_type=offline`.
+    pub authorize_params: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustConfig {
     pub vaults: Vec<Vault>,
+    pub oauth_apps: Vec<OAuthApp>,
 }
 
 impl TrustConfig {
@@ -152,12 +183,21 @@ impl TrustConfig {
             .find(|s| s.name == service)
     }
 
-    /// True when some service takes its credential from the secret store.
+    pub fn oauth_app(&self, name: &str) -> Option<&OAuthApp> {
+        self.oauth_apps.iter().find(|app| app.name == name)
+    }
+
+    /// True when a service's credential, or an OAuth app's client secret,
+    /// comes from the secret store.
     pub fn uses_secret_store(&self) -> bool {
         self.vaults
             .iter()
             .flat_map(|vault| &vault.services)
             .any(|service| matches!(service.credential.source, Source::SecretStore(_)))
+            || self
+                .oauth_apps
+                .iter()
+                .any(|app| matches!(app.client_secret, Some(Source::SecretStore(_))))
     }
 }
 
@@ -254,6 +294,34 @@ pub fn method_ok(methods: &[String], method: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     vaults: Vec<RawVault>,
+    #[serde(default)]
+    oauth_apps: Vec<RawOAuthApp>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOAuthApp {
+    name: String,
+    authorize_url: String,
+    token_url: String,
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<RawSecretSource>,
+    #[serde(default)]
+    client_auth: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    authorize_params: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSecretSource {
+    #[serde(default)]
+    value_file: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +370,8 @@ struct RawCredential {
     value_file: Option<String>,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(default)]
+    oauth: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -330,6 +400,18 @@ struct RawRule {
 
 impl RawConfig {
     fn into_config(self) -> Result<TrustConfig, String> {
+        if self.oauth_apps.len() > 64 {
+            return Err("oauth_apps: at most 64 apps".into());
+        }
+        let mut app_names = HashSet::new();
+        let mut oauth_apps = Vec::with_capacity(self.oauth_apps.len());
+        for (i, app) in self.oauth_apps.into_iter().enumerate() {
+            let label = format!("oauth_apps[{i}]");
+            if !app_names.insert(app.name.clone()) {
+                return Err(format!("{label}: app name {} is used twice", app.name));
+            }
+            oauth_apps.push(app.into_app(&label)?);
+        }
         let mut names = HashSet::new();
         let mut vaults = Vec::with_capacity(self.vaults.len());
         for (i, vault) in self.vaults.into_iter().enumerate() {
@@ -337,9 +419,177 @@ impl RawConfig {
             if !names.insert(vault.name.clone()) {
                 return Err(format!("{label}: vault name {} is used twice", vault.name));
             }
-            vaults.push(vault.into_vault(&label)?);
+            let vault = vault.into_vault(&label)?;
+            for (j, service) in vault.services.iter().enumerate() {
+                if let Source::OAuth(app) = &service.credential.source
+                    && !app_names.contains(app)
+                {
+                    return Err(format!(
+                        "{label}.services[{j}].credential.oauth: no OAuth app is named {app}"
+                    ));
+                }
+            }
+            vaults.push(vault);
         }
-        Ok(TrustConfig { vaults })
+        Ok(TrustConfig { vaults, oauth_apps })
+    }
+}
+
+/// Parameters boopie sets on the consent link itself.
+const RESERVED_AUTHORIZE_PARAMS: [&str; 7] = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+];
+
+impl RawOAuthApp {
+    fn into_app(self, label: &str) -> Result<OAuthApp, String> {
+        if !valid_name(&self.name) {
+            return Err(format!(
+                "{label}.name: must be 1-64 of A-Z a-z 0-9 . _ -, starting with a letter or digit"
+            ));
+        }
+        let authorize_url =
+            oauth_url(&self.authorize_url).map_err(|e| format!("{label}.authorize_url: {e}"))?;
+        let token_url =
+            oauth_url(&self.token_url).map_err(|e| format!("{label}.token_url: {e}"))?;
+        if self.client_id.is_empty()
+            || self.client_id.len() > 256
+            || !self.client_id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(format!(
+                "{label}.client_id: must be 1-256 visible ASCII characters, without spaces"
+            ));
+        }
+        let client_secret = match self.client_secret {
+            None => None,
+            Some(raw) => Some(
+                secret_source(raw.value_file, raw.secret)
+                    .map_err(|e| format!("{label}.client_secret{e}"))?,
+            ),
+        };
+        let client_auth = match (self.client_auth.as_deref(), client_secret.is_some()) {
+            (None | Some("basic"), true) => ClientAuth::Basic,
+            (Some("post"), true) => ClientAuth::Post,
+            (None, false) => ClientAuth::Public,
+            (Some("basic" | "post"), false) => {
+                return Err(format!(
+                    "{label}.client_auth: only used with a client_secret"
+                ));
+            }
+            (Some(_), _) => {
+                return Err(format!("{label}.client_auth: must be basic or post"));
+            }
+        };
+        if self.scopes.len() > 32 {
+            return Err(format!("{label}.scopes: at most 32 scopes"));
+        }
+        let mut scopes: Vec<String> = Vec::with_capacity(self.scopes.len());
+        for scope in self.scopes {
+            if scope.is_empty()
+                || scope.len() > 128
+                || !scope
+                    .bytes()
+                    .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+            {
+                return Err(format!(
+                    "{label}.scopes: each scope is 1-128 visible ASCII characters, without spaces, quotes, or backslashes"
+                ));
+            }
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        if self.authorize_params.len() > 16 {
+            return Err(format!("{label}.authorize_params: at most 16 parameters"));
+        }
+        let mut authorize_params = Vec::with_capacity(self.authorize_params.len());
+        for (key, value) in self.authorize_params {
+            if !valid_param(&key) {
+                return Err(format!(
+                    "{label}.authorize_params: a name must be 1-64 of A-Z a-z 0-9 - . _ ~"
+                ));
+            }
+            if RESERVED_AUTHORIZE_PARAMS.contains(&key.as_str()) {
+                return Err(format!(
+                    "{label}.authorize_params.{key}: boopie sets this parameter itself"
+                ));
+            }
+            if value.is_empty()
+                || value.len() > 256
+                || !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Err(format!(
+                    "{label}.authorize_params.{key}: must be 1-256 visible ASCII characters"
+                ));
+            }
+            authorize_params.push((key, value));
+        }
+        Ok(OAuthApp {
+            name: self.name,
+            authorize_url,
+            token_url,
+            client_id: self.client_id,
+            client_secret,
+            client_auth,
+            scopes,
+            authorize_params,
+        })
+    }
+}
+
+/// `https://host[:port]/path`, or `http://` to a loopback address for a
+/// provider on the same host. No user, query, or fragment.
+fn oauth_url(raw: &str) -> Result<String, &'static str> {
+    const SHAPE: &str = "must be an https:// URL (http:// only to a loopback address), \
+with no user, query, or fragment, at most 512 characters";
+    if raw.len() > 512 || !raw.is_ascii() {
+        return Err(SHAPE);
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| SHAPE)?;
+    let host = url.host_str().ok_or(SHAPE)?;
+    let loopback = host == "localhost"
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !scheme_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.contains('?')
+        || raw.contains('#')
+    {
+        return Err(SHAPE);
+    }
+    Ok(url.as_str().to_string())
+}
+
+/// `value_file` or `secret`, exactly one. The error starts with the field.
+fn secret_source(value_file: Option<String>, secret: Option<String>) -> Result<Source, String> {
+    match (value_file, secret) {
+        (Some(file), None) => {
+            if !valid_name(&file) {
+                return Err(".value_file: must be a file name, not a path".into());
+            }
+            crate::sealed::check_name(&file).map_err(|e| format!(".value_file: {e}"))?;
+            Ok(Source::File(file))
+        }
+        (None, Some(name)) => {
+            if !valid_env_name(&name) {
+                return Err(
+                    ".secret: must be 1-64 of A-Z a-z 0-9 _, not starting with a digit".into(),
+                );
+            }
+            Ok(Source::SecretStore(name))
+        }
+        _ => Err(": set exactly one of value_file or secret".into()),
     }
 }
 
@@ -447,26 +697,20 @@ impl RawCredential {
     }
 
     fn into_credential(self, label: &str) -> Result<Credential, String> {
-        let source = match (self.value_file, self.secret) {
-            (Some(file), None) => {
-                if !valid_name(&file) {
-                    return Err(format!(
-                        "{label}.value_file: must be a file name, not a path"
-                    ));
+        let source = match (self.value_file, self.secret, self.oauth) {
+            (None, None, Some(app)) => {
+                if !valid_name(&app) {
+                    return Err(format!("{label}.oauth: must name an OAuth app"));
                 }
-                crate::sealed::check_name(&file).map_err(|e| format!("{label}.value_file: {e}"))?;
-                Source::File(file)
+                Source::OAuth(app)
             }
-            (None, Some(name)) => {
-                if !valid_env_name(&name) {
-                    return Err(format!(
-                        "{label}.secret: must be 1-64 of A-Z a-z 0-9 _, not starting with a digit"
-                    ));
-                }
-                Source::SecretStore(name)
+            (file, secret, None) if file.is_some() != secret.is_some() => {
+                secret_source(file, secret).map_err(|e| format!("{label}{e}"))?
             }
             _ => {
-                return Err(format!("{label}: set exactly one of value_file or secret"));
+                return Err(format!(
+                    "{label}: set exactly one of value_file, secret, or oauth"
+                ));
             }
         };
         let kind = self.placement.as_deref().unwrap_or("header");
@@ -796,6 +1040,22 @@ mod tests {
         let tools: Vec<_> = git.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tools, ["read", "write", "graphql"]);
         assert!(cfg.uses_secret_store());
+        let app = cfg.oauth_app("example-mail").expect("oauth app");
+        assert_eq!(app.client_auth, ClientAuth::Basic);
+        assert_eq!(
+            app.client_secret,
+            Some(Source::SecretStore("EXAMPLE_MAIL_CLIENT_SECRET".into()))
+        );
+        assert_eq!(
+            placement("example-mail"),
+            (
+                &Source::OAuth("example-mail".into()),
+                &Placement::Header {
+                    name: "authorization".into(),
+                    prefix: "Bearer ".into(),
+                }
+            )
+        );
     }
 
     fn one_credential(credential: &str) -> Result<Credential, String> {
@@ -853,11 +1113,11 @@ mod tests {
         let cases = [
             (
                 r#"{"header":"authorization"}"#,
-                "exactly one of value_file or secret",
+                "exactly one of value_file, secret, or oauth",
             ),
             (
                 r#"{"header":"authorization","value_file":"tok","secret":"TOKEN"}"#,
-                "exactly one of value_file or secret",
+                "exactly one of value_file, secret, or oauth",
             ),
             (
                 r#"{"header":"authorization","secret":"not-a-name"}"#,
@@ -953,6 +1213,178 @@ mod tests {
             one_credential(r#"{"placement":"basic","user":"a","token":"x","value_file":"tok"}"#)
                 .expect_err("unknown field");
         assert!(err.contains("token"), "{err}");
+    }
+
+    fn with_app(app: &str, credential: &str) -> Result<TrustConfig, String> {
+        let json = format!(
+            r#"{{"oauth_apps":[{app}],"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{credential},"permission":"always"}}]}}]}}"#
+        );
+        TrustConfig::parse(json.as_bytes())
+    }
+
+    const APP: &str = r#"{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie"}"#;
+    const BEARER: &str = r#"{"header":"authorization","prefix":"Bearer ","oauth":"mail"}"#;
+
+    #[test]
+    fn oauth_apps_parse_with_their_defaults() {
+        let cfg = with_app(APP, BEARER).expect("public client");
+        let app = cfg.oauth_app("mail").expect("app");
+        assert_eq!(app.client_auth, ClientAuth::Public);
+        assert_eq!(app.client_secret, None);
+        assert!(app.scopes.is_empty());
+        assert_eq!(
+            cfg.vaults[0].services[0].credential.source,
+            Source::OAuth("mail".into())
+        );
+        assert_eq!(cfg.vaults[0].services[0].credential.source_kind(), "oauth");
+        assert!(!cfg.uses_secret_store());
+
+        let cfg = with_app(
+            r#"{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"http://127.0.0.1:8080/token","client_id":"boopie","client_secret":{"secret":"MAIL_CLIENT_SECRET"},"scopes":["mail.read","offline_access","mail.read"],"authorize_params":{"prompt":"consent","access_type":"offline"}}"#,
+            BEARER,
+        )
+        .expect("confidential client");
+        let app = cfg.oauth_app("mail").expect("app");
+        assert_eq!(app.client_auth, ClientAuth::Basic);
+        assert_eq!(
+            app.client_secret,
+            Some(Source::SecretStore("MAIL_CLIENT_SECRET".into()))
+        );
+        assert_eq!(app.scopes, ["mail.read", "offline_access"]);
+        assert_eq!(
+            app.authorize_params,
+            [
+                ("access_type".to_string(), "offline".to_string()),
+                ("prompt".to_string(), "consent".to_string())
+            ]
+        );
+        assert_eq!(app.token_url, "http://127.0.0.1:8080/token");
+        assert!(
+            cfg.uses_secret_store(),
+            "a client secret in the secret store needs the store"
+        );
+
+        let cfg = with_app(
+            r#"{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie","client_secret":{"value_file":"mail.client-secret"},"client_auth":"post"}"#,
+            r#"{"placement":"query","param":"access_token","oauth":"mail"}"#,
+        )
+        .expect("post client");
+        assert_eq!(cfg.oauth_apps[0].client_auth, ClientAuth::Post);
+        assert_eq!(
+            cfg.oauth_apps[0].client_secret,
+            Some(Source::File("mail.client-secret".into()))
+        );
+    }
+
+    #[test]
+    fn oauth_app_fields_are_checked_when_the_config_loads() {
+        let app = |field: &str| {
+            format!(
+                r#"{{"name":"mail","authorize_url":"https://auth.example.com/authorize","token_url":"https://auth.example.com/token","client_id":"boopie"{field}}}"#
+            )
+        };
+        let cases = [
+            (
+                APP.replace(
+                    "https://auth.example.com/token",
+                    "http://auth.example.com/token",
+                ),
+                "token_url",
+            ),
+            (
+                APP.replace(
+                    "https://auth.example.com/authorize",
+                    "https://auth.example.com/authorize?x=1",
+                ),
+                "authorize_url",
+            ),
+            (
+                APP.replace(
+                    "https://auth.example.com/authorize",
+                    "https://user@auth.example.com/authorize",
+                ),
+                "authorize_url",
+            ),
+            (
+                APP.replace(
+                    "https://auth.example.com/token",
+                    "https://auth.example.com/token#f",
+                ),
+                "token_url",
+            ),
+            (
+                APP.replace(
+                    "https://auth.example.com/token",
+                    "ftp://auth.example.com/token",
+                ),
+                "token_url",
+            ),
+            (APP.replace("\"boopie\"", "\"has space\""), "client_id"),
+            (APP.replace("\"mail\"", "\"../mail\""), ".name"),
+            (
+                app(r#","client_auth":"post""#),
+                "only used with a client_secret",
+            ),
+            (
+                app(r#","client_secret":{"value_file":"s"},"client_auth":"jwt""#),
+                "basic or post",
+            ),
+            (
+                app(r#","client_secret":{"value_file":"s","secret":"S"}"#),
+                "client_secret: set exactly one",
+            ),
+            (
+                app(r#","client_secret":{"value_file":"../s"}"#),
+                "client_secret.value_file",
+            ),
+            (
+                app(r#","client_secret":{"secret":"not-a-name"}"#),
+                "client_secret.secret",
+            ),
+            (app(r#","client_secret":{"value":"inline"}"#), "value"),
+            (app(r#","scopes":["has space"]"#), "scopes"),
+            (app(r#","scopes":["quote\""]"#), "scopes"),
+            (
+                app(r#","authorize_params":{"state":"mine"}"#),
+                "boopie sets this parameter itself",
+            ),
+            (
+                app(r#","authorize_params":{"redirect_uri":"https://evil.example"}"#),
+                "boopie sets this parameter itself",
+            ),
+            (
+                app(r#","authorize_params":{"a b":"c"}"#),
+                "authorize_params",
+            ),
+            (
+                app(r#","authorize_params":{"prompt":""}"#),
+                "authorize_params.prompt",
+            ),
+            (app(r#","refresh_token":"no""#), "refresh_token"),
+        ];
+        for (app, want) in &cases {
+            let err = with_app(app, BEARER).expect_err(app);
+            assert!(err.contains(want), "{app}: {err}");
+            assert!(
+                err.contains("oauth_apps[0]") || err.contains("unknown field"),
+                "{app}: {err}"
+            );
+        }
+
+        let err = with_app(APP, r#"{"header":"authorization","oauth":"other"}"#)
+            .expect_err("unknown app");
+        assert!(err.contains("no OAuth app is named other"), "{err}");
+        let err = with_app(
+            APP,
+            r#"{"header":"authorization","oauth":"mail","secret":"TOKEN"}"#,
+        )
+        .expect_err("two sources");
+        assert!(
+            err.contains("exactly one of value_file, secret, or oauth"),
+            "{err}"
+        );
+        let err = with_app(&format!("{APP},{APP}"), BEARER).expect_err("twice");
+        assert!(err.contains("used twice"), "{err}");
     }
 
     #[test]

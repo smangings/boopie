@@ -6,6 +6,13 @@
                 crate::output::ApproveProxyRequestOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
             );
+/// Descriptor for the `com.smangings.boopie.console#ConnectOauthApp` operation.
+            pub(crate) static OPERATION_CONNECT_OAUTH_APP: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ConnectOauthApp", "com.smangings.boopie.console", "ConnectOauthApp"),
+                crate::input::ConnectOauthAppInput::SCHEMA,
+                crate::output::ConnectOauthAppOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
 /// Descriptor for the `com.smangings.boopie.console#CreateSession` operation.
             pub(crate) static OPERATION_CREATE_SESSION: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#CreateSession", "com.smangings.boopie.console", "CreateSession"),
@@ -20,12 +27,26 @@
                 crate::output::DenyProxyRequestOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
             );
+/// Descriptor for the `com.smangings.boopie.console#DisconnectOauthApp` operation.
+            pub(crate) static OPERATION_DISCONNECT_OAUTH_APP: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#DisconnectOauthApp", "com.smangings.boopie.console", "DisconnectOauthApp"),
+                crate::input::DisconnectOauthAppInput::SCHEMA,
+                crate::output::DisconnectOauthAppOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
 /// Descriptor for the `com.smangings.boopie.console#EndSession` operation.
             pub(crate) static OPERATION_END_SESSION: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#EndSession", "com.smangings.boopie.console", "EndSession"),
                 crate::input::EndSessionInput::SCHEMA,
                 crate::output::EndSessionOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
+/// Descriptor for the `com.smangings.boopie.console#FinishOauthConsent` operation.
+            pub(crate) static OPERATION_FINISH_OAUTH_CONSENT: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#FinishOauthConsent", "com.smangings.boopie.console", "FinishOauthConsent"),
+                crate::input::FinishOauthConsentInput::SCHEMA,
+                crate::output::FinishOauthConsentOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::InternalError::SCHEMA],
             );
 /// Descriptor for the `com.smangings.boopie.console#GetApproval` operation.
             pub(crate) static OPERATION_GET_APPROVAL: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
@@ -68,6 +89,13 @@
                 crate::input::GrantSessionInput::SCHEMA,
                 crate::output::GrantSessionOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
+/// Descriptor for the `com.smangings.boopie.console#ListOauthApps` operation.
+            pub(crate) static OPERATION_LIST_OAUTH_APPS: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ListOauthApps", "com.smangings.boopie.console", "ListOauthApps"),
+                crate::input::ListOauthAppsInput::SCHEMA,
+                crate::output::ListOauthAppsOutput::SCHEMA,
+                &[],
             );
 /// Descriptor for the `com.smangings.boopie.console#ListSessions` operation.
             pub(crate) static OPERATION_LIST_SESSIONS: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(

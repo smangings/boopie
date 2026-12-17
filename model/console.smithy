@@ -41,6 +41,10 @@ service ConsoleService {
         GetApproval,
         ApproveProxyRequest,
         DenyProxyRequest,
+        ListOauthApps,
+        ConnectOauthApp,
+        FinishOauthConsent,
+        DisconnectOauthApp,
         GetProxyHealth
     ]
 }
@@ -311,6 +315,75 @@ structure DenyProxyRequestInput with [FormRequestFields] {}
 
 @output
 structure DenyProxyRequestOutput with [SeeOtherFields] {}
+
+@readonly
+@http(method: "GET", uri: "/oauth")
+operation ListOauthApps {
+    input: ListOauthAppsInput
+    output: ListOauthAppsOutput
+}
+
+@input
+structure ListOauthAppsInput {}
+
+@output
+structure ListOauthAppsOutput with [HtmlPageFields] {}
+
+/// Answers with a page that links to the provider, not a redirect: the
+/// page's `form-action 'self'` would block a redirect to another origin
+/// after a form post.
+@http(method: "POST", uri: "/oauth/{id}/connect")
+operation ConnectOauthApp {
+    input: ConnectOauthAppInput
+    output: ConnectOauthAppOutput
+    errors: [Forbidden, NotFound, BadRequest, InternalError]
+}
+
+@input
+structure ConnectOauthAppInput with [FormRequestFields] {}
+
+@output
+structure ConnectOauthAppOutput with [HtmlPageFields] {}
+
+/// The provider sends the approver's browser here after consent. A GET that
+/// changes state: it redeems a single-use state bound to the approver who
+/// started the consent, so a forged link does nothing.
+@suppress(["HttpMethodSemantics", "HttpResponseCodeSemantics"])
+@http(method: "GET", uri: "/oauth/callback", code: 303)
+operation FinishOauthConsent {
+    input: FinishOauthConsentInput
+    output: FinishOauthConsentOutput
+    errors: [BadRequest, InternalError]
+}
+
+@input
+structure FinishOauthConsentInput {
+    @httpQuery("state")
+    state: String
+
+    @httpQuery("code")
+    code: String
+
+    @httpQuery("error")
+    error: String
+}
+
+@output
+structure FinishOauthConsentOutput with [SeeOtherFields] {}
+
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/oauth/{id}/disconnect", code: 303)
+operation DisconnectOauthApp {
+    input: DisconnectOauthAppInput
+    output: DisconnectOauthAppOutput
+    errors: [Forbidden, NotFound, BadRequest, InternalError]
+}
+
+@input
+structure DisconnectOauthAppInput with [FormRequestFields] {}
+
+@output
+structure DisconnectOauthAppOutput with [SeeOtherFields] {}
 
 @readonly
 @http(method: "GET", uri: "/healthz")

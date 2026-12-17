@@ -3,12 +3,14 @@
 //! The admin page is the same shape of gate as the approval broker (unix
 //! socket, `X-Approver-Email`, exact `Origin`, single-use CSRF). The proxy
 //! is separate. It never forwards to a host that is not a service in the
-//! session's vault, and it reads the credential (a file, or a secret from
-//! the secret store) only after the policy says to send the request.
+//! session's vault, and it reads the credential (a file, a secret from the
+//! secret store, or an access token minted from an OAuth app's refresh
+//! token) only after the policy says to send the request.
 
 mod admin;
 mod agent_routes;
 mod config;
+mod oauth;
 mod placement;
 mod policy;
 mod proxy;
@@ -16,6 +18,7 @@ mod sessions;
 
 pub use admin::router;
 pub use config::TrustConfig;
+pub use oauth::{ConnectionView, OAuthAppView};
 pub use proxy::serve as serve_proxy;
 
 use std::collections::HashMap;
@@ -142,7 +145,7 @@ struct Inner {
     deny_log: HashMap<String, u64>,
 }
 
-fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
     inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -159,6 +162,7 @@ pub struct Console {
     audit: AuditFile,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    oauth: oauth::OAuthState,
     proxy_up: AtomicBool,
 }
 
@@ -262,10 +266,25 @@ impl Console {
                             vault.name, service.name
                         ));
                     }
-                    Source::SecretStore(_) => {}
+                    Source::SecretStore(_) | Source::OAuth(_) => {}
                 }
             }
         }
+        for app in &config.oauth_apps {
+            match &app.client_secret {
+                Some(Source::File(name)) => {
+                    let _ = read_credential(creds, name)?;
+                }
+                Some(Source::SecretStore(_)) if opts.secret_store.is_none() => {
+                    return Err(format!(
+                        "OAuth app {}: the client secret names a secret, and no secret store is configured",
+                        app.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let (oauth, dropped) = oauth::OAuthState::load(state, &config)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -292,12 +311,19 @@ impl Console {
             audit: AuditFile::open(state)?,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
+            oauth,
             proxy_up: AtomicBool::new(false),
         };
         console.audit(
             "start",
             json!({"origin": console.origin, "proxy": console.proxy_label}),
         );
+        for dropped in dropped {
+            console.audit(
+                "oauth_disconnect",
+                json!({"app": dropped.app, "by": "", "reason": dropped.reason, "had_token": true}),
+            );
+        }
         Ok(std::sync::Arc::new(console))
     }
 
@@ -832,8 +858,9 @@ impl Console {
     }
 
     /// The value for one forward: the file is read again, or the secret is
-    /// fetched from the secret store again. Nothing is cached, and an error
-    /// never includes the value.
+    /// fetched from the secret store again. Neither is cached. An OAuth
+    /// access token is kept in memory until shortly before it expires, then
+    /// minted again. An error never includes the value.
     pub(crate) async fn credential_value(
         &self,
         credential: &Credential,
@@ -847,6 +874,7 @@ impl Console {
                 let value = store.fetch(name).await?;
                 placement::check_value(value).map_err(str::to_string)
             }
+            Source::OAuth(app) => self.oauth_access(app).await,
         }
     }
 
@@ -880,6 +908,8 @@ impl Console {
             inner.deny_log.clear();
         }
         let _ = inner.sessions.purge(now);
+        drop(inner);
+        self.oauth.housekeeping();
     }
 
     fn audit(&self, event: &str, fields: Value) {

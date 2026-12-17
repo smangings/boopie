@@ -1935,6 +1935,526 @@ impl ::std::convert::From<crate::error::ValidationException> for crate::error::D
 }
 
 
+/// Error type for the `ConnectOauthApp` operation.
+/// Each variant represents an error that can occur for the `ConnectOauthApp` operation.
+#[derive(::std::fmt::Debug)]
+pub enum ConnectOauthAppError {
+    #[allow(missing_docs)] // documentation missing in model
+    Forbidden(crate::error::Forbidden),
+    #[allow(missing_docs)] // documentation missing in model
+    NotFound(crate::error::NotFound),
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+    #[allow(missing_docs)] // documentation missing in model
+    ValidationException(crate::error::ValidationException),
+}
+impl ::std::fmt::Display for ConnectOauthAppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            ConnectOauthAppError::Forbidden(_inner) =>
+            _inner.fmt(f)
+            ,
+            ConnectOauthAppError::NotFound(_inner) =>
+            _inner.fmt(f)
+            ,
+            ConnectOauthAppError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            ConnectOauthAppError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+            ConnectOauthAppError::ValidationException(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl ConnectOauthAppError {
+    /// Returns `true` if the error kind is `ConnectOauthAppError::Forbidden`.
+    pub fn is_forbidden(&self) -> bool {
+        matches!(&self, ConnectOauthAppError::Forbidden(_))
+    }
+    /// Returns `true` if the error kind is `ConnectOauthAppError::NotFound`.
+    pub fn is_not_found(&self) -> bool {
+        matches!(&self, ConnectOauthAppError::NotFound(_))
+    }
+    /// Returns `true` if the error kind is `ConnectOauthAppError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, ConnectOauthAppError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `ConnectOauthAppError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, ConnectOauthAppError::InternalError(_))
+    }
+    /// Returns `true` if the error kind is `ConnectOauthAppError::ValidationException`.
+    pub fn is_validation_exception(&self) -> bool {
+        matches!(&self, ConnectOauthAppError::ValidationException(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            ConnectOauthAppError::Forbidden(_inner) =>
+            _inner.name()
+            ,
+            ConnectOauthAppError::NotFound(_inner) =>
+            _inner.name()
+            ,
+            ConnectOauthAppError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            ConnectOauthAppError::InternalError(_inner) =>
+            _inner.name()
+            ,
+            ConnectOauthAppError::ValidationException(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for ConnectOauthAppError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            ConnectOauthAppError::Forbidden(_inner) =>
+            Some(_inner)
+            ,
+            ConnectOauthAppError::NotFound(_inner) =>
+            Some(_inner)
+            ,
+            ConnectOauthAppError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            ConnectOauthAppError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+            ConnectOauthAppError::ValidationException(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for ConnectOauthAppError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            ConnectOauthAppError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ConnectOauthAppError::NotFound(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ConnectOauthAppError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ConnectOauthAppError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ConnectOauthAppError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            ConnectOauthAppError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ConnectOauthAppError::NotFound(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ConnectOauthAppError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ConnectOauthAppError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ConnectOauthAppError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for ConnectOauthAppError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            ConnectOauthAppError::Forbidden(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ConnectOauthAppError::NotFound(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ConnectOauthAppError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ConnectOauthAppError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ConnectOauthAppError::ValidationException(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::ConnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for ConnectOauthAppError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::Forbidden> for crate::error::ConnectOauthAppError {
+    fn from(variant: crate::error::Forbidden) -> crate::error::ConnectOauthAppError {
+        Self::Forbidden(variant)
+    }
+}
+impl ::std::convert::From<crate::error::NotFound> for crate::error::ConnectOauthAppError {
+    fn from(variant: crate::error::NotFound) -> crate::error::ConnectOauthAppError {
+        Self::NotFound(variant)
+    }
+}
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::ConnectOauthAppError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::ConnectOauthAppError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::ConnectOauthAppError {
+    fn from(variant: crate::error::InternalError) -> crate::error::ConnectOauthAppError {
+        Self::InternalError(variant)
+    }
+}
+impl ::std::convert::From<crate::error::ValidationException> for crate::error::ConnectOauthAppError {
+    fn from(variant: crate::error::ValidationException) -> crate::error::ConnectOauthAppError {
+        Self::ValidationException(variant)
+    }
+}
+
+/// Error type for the `FinishOauthConsent` operation.
+/// Each variant represents an error that can occur for the `FinishOauthConsent` operation.
+#[derive(::std::fmt::Debug)]
+pub enum FinishOauthConsentError {
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+}
+impl ::std::fmt::Display for FinishOauthConsentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            FinishOauthConsentError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            FinishOauthConsentError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl FinishOauthConsentError {
+    /// Returns `true` if the error kind is `FinishOauthConsentError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, FinishOauthConsentError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `FinishOauthConsentError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, FinishOauthConsentError::InternalError(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            FinishOauthConsentError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            FinishOauthConsentError::InternalError(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for FinishOauthConsentError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            FinishOauthConsentError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            FinishOauthConsentError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for FinishOauthConsentError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            FinishOauthConsentError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            FinishOauthConsentError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            FinishOauthConsentError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            FinishOauthConsentError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for FinishOauthConsentError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            FinishOauthConsentError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            FinishOauthConsentError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::FinishOauthConsent as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for FinishOauthConsentError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::FinishOauthConsentError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::FinishOauthConsentError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::FinishOauthConsentError {
+    fn from(variant: crate::error::InternalError) -> crate::error::FinishOauthConsentError {
+        Self::InternalError(variant)
+    }
+}
+
+/// Error type for the `DisconnectOauthApp` operation.
+/// Each variant represents an error that can occur for the `DisconnectOauthApp` operation.
+#[derive(::std::fmt::Debug)]
+pub enum DisconnectOauthAppError {
+    #[allow(missing_docs)] // documentation missing in model
+    Forbidden(crate::error::Forbidden),
+    #[allow(missing_docs)] // documentation missing in model
+    NotFound(crate::error::NotFound),
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+    #[allow(missing_docs)] // documentation missing in model
+    ValidationException(crate::error::ValidationException),
+}
+impl ::std::fmt::Display for DisconnectOauthAppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            DisconnectOauthAppError::Forbidden(_inner) =>
+            _inner.fmt(f)
+            ,
+            DisconnectOauthAppError::NotFound(_inner) =>
+            _inner.fmt(f)
+            ,
+            DisconnectOauthAppError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            DisconnectOauthAppError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+            DisconnectOauthAppError::ValidationException(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl DisconnectOauthAppError {
+    /// Returns `true` if the error kind is `DisconnectOauthAppError::Forbidden`.
+    pub fn is_forbidden(&self) -> bool {
+        matches!(&self, DisconnectOauthAppError::Forbidden(_))
+    }
+    /// Returns `true` if the error kind is `DisconnectOauthAppError::NotFound`.
+    pub fn is_not_found(&self) -> bool {
+        matches!(&self, DisconnectOauthAppError::NotFound(_))
+    }
+    /// Returns `true` if the error kind is `DisconnectOauthAppError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, DisconnectOauthAppError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `DisconnectOauthAppError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, DisconnectOauthAppError::InternalError(_))
+    }
+    /// Returns `true` if the error kind is `DisconnectOauthAppError::ValidationException`.
+    pub fn is_validation_exception(&self) -> bool {
+        matches!(&self, DisconnectOauthAppError::ValidationException(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            DisconnectOauthAppError::Forbidden(_inner) =>
+            _inner.name()
+            ,
+            DisconnectOauthAppError::NotFound(_inner) =>
+            _inner.name()
+            ,
+            DisconnectOauthAppError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            DisconnectOauthAppError::InternalError(_inner) =>
+            _inner.name()
+            ,
+            DisconnectOauthAppError::ValidationException(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for DisconnectOauthAppError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            DisconnectOauthAppError::Forbidden(_inner) =>
+            Some(_inner)
+            ,
+            DisconnectOauthAppError::NotFound(_inner) =>
+            Some(_inner)
+            ,
+            DisconnectOauthAppError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            DisconnectOauthAppError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+            DisconnectOauthAppError::ValidationException(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for DisconnectOauthAppError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            DisconnectOauthAppError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DisconnectOauthAppError::NotFound(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DisconnectOauthAppError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DisconnectOauthAppError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DisconnectOauthAppError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            DisconnectOauthAppError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DisconnectOauthAppError::NotFound(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DisconnectOauthAppError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DisconnectOauthAppError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DisconnectOauthAppError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for DisconnectOauthAppError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            DisconnectOauthAppError::Forbidden(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DisconnectOauthAppError::NotFound(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DisconnectOauthAppError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DisconnectOauthAppError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DisconnectOauthAppError::ValidationException(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::DisconnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for DisconnectOauthAppError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::Forbidden> for crate::error::DisconnectOauthAppError {
+    fn from(variant: crate::error::Forbidden) -> crate::error::DisconnectOauthAppError {
+        Self::Forbidden(variant)
+    }
+}
+impl ::std::convert::From<crate::error::NotFound> for crate::error::DisconnectOauthAppError {
+    fn from(variant: crate::error::NotFound) -> crate::error::DisconnectOauthAppError {
+        Self::NotFound(variant)
+    }
+}
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::DisconnectOauthAppError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::DisconnectOauthAppError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::DisconnectOauthAppError {
+    fn from(variant: crate::error::InternalError) -> crate::error::DisconnectOauthAppError {
+        Self::InternalError(variant)
+    }
+}
+impl ::std::convert::From<crate::error::ValidationException> for crate::error::DisconnectOauthAppError {
+    fn from(variant: crate::error::ValidationException) -> crate::error::DisconnectOauthAppError {
+        Self::ValidationException(variant)
+    }
+}
+
+
 #[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct Forbidden  {
