@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "boopie-client"
+version = "0.1.0"
+description = "Python clients for the boopie phone page and admin page, generated from the Smithy models"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+    # Publishing is not decided yet; PyPI rejects uploads with this classifier.
+    "Private :: Do Not Upload",
+]
+
+[tool.setuptools]
+packages = ["boopie_client"]
+
+[tool.setuptools.package-data]
+boopie_client = ["py.typed"]

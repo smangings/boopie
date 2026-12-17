@@ -13,3 +13,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # The TypeScript client's dev dependencies: the type checker and Node's types.
+  - package-ecosystem: npm
+    directory: /clients/typescript
+    schedule:
+      interval: weekly
