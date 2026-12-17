@@ -8,8 +8,11 @@
 {{- if and .Values.console.trust .Values.console.existingTrustConfigMap }}
 {{- fail "set console.trust or console.existingTrustConfigMap, not both" }}
 {{- end }}
-{{- if ne (empty .Values.console.ntfy.url) (empty .Values.console.ntfy.topic) }}
-{{- fail "console.ntfy.url and console.ntfy.topic: set both, or neither" }}
+{{- if ne (empty .Values.console.notifier.url) (empty .Values.console.notifier.topic) }}
+{{- fail "console.notifier.url and console.notifier.topic: set both, or neither" }}
+{{- end }}
+{{- if and .Values.console.notifier.url (not (regexMatch "^https://[^/]" .Values.console.notifier.url)) }}
+{{- fail "console.notifier.url must be https://" }}
 {{- end }}
 {{- $trustMap := .Values.console.existingTrustConfigMap | default (printf "%s-trust" $name) }}
 {{- $trust := "" }}
@@ -99,11 +102,11 @@ spec:
             - name: BOOPIE_PROXY_BIND
               # The pod's own address: the binary refuses 0.0.0.0.
               value: {{ .Values.console.proxy.bind | default (printf "$(POD_IP):%v" .Values.console.proxy.port) | quote }}
-            {{- if .Values.console.ntfy.url }}
+            {{- if .Values.console.notifier.url }}
             - name: BOOPIE_NTFY_URL
-              value: {{ .Values.console.ntfy.url | quote }}
+              value: {{ .Values.console.notifier.url | quote }}
             - name: BOOPIE_NTFY_TOPIC
-              value: {{ .Values.console.ntfy.topic | quote }}
+              value: {{ .Values.console.notifier.topic | quote }}
             {{- end }}
             {{- with .Values.console.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -200,6 +203,9 @@ spec:
       port: {{ .Values.console.proxy.port }}
       targetPort: proxy
 {{- if .Values.ingress.enabled }}
+{{- if and (not .Values.ingress.consoleTlsSecret) (ne .Values.ingress.tlsTerminatedUpstream true) }}
+{{- fail "ingress.consoleTlsSecret is required unless ingress.tlsTerminatedUpstream is true" }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

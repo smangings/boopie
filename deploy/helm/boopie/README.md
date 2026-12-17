@@ -4,9 +4,27 @@ Runs the approval broker (`aac-broker`) and, optionally, the management
 console (`boopie`) from the release image. The repository README explains
 both; this file is the chart's values.
 
+## Verify and pin the image
+
+From a trusted checkout of the release, inspect the **multi-platform index**
+(not a single architecture). Copy its top-level `Digest:` into `digest`.
+Verify that exact digest against the intended release workflow and tag before
+installing or upgrading. Helm pins the bytes; it does not verify provenance.
+
 ```sh
-helm install boopie deploy/helm/boopie -f my-values.yaml
+v=0.2.0
+image=ghcr.io/smangings/boopie
+docker buildx imagetools inspect "$image:$v"
+digest='sha256:<64 hex digits>'
+gh attestation verify "oci://$image@$digest" --repo smangings/boopie \
+  --signer-workflow smangings/boopie/.github/workflows/release.yml \
+  --source-ref "refs/tags/v$v" &&
+helm install boopie deploy/helm/boopie -f my-values.yaml --set-string image.digest="$digest"
 ```
+
+Set `broker.notifier.url` and `.topic` and, if used, `console.notifier.url`
+and `.topic` in the values file. These role names replace `broker.ntfy` and
+`console.ntfy`; the binaries' environment variables and Secret keys are unchanged.
 
 ## What it creates
 
@@ -51,6 +69,18 @@ memory volume (`emptyDir`, `medium: Memory`) as a regular file, mode 0400,
 owned by uid 65532. Nothing is written to the node's disk, and the copy is
 gone with the pod.
 
+**Rotation requires a restart.** Update the Secret, then restart every affected
+Deployment (both for a shared login gate Secret). Old credentials can still be
+accepted until the old pods stop. Check rollout status before considering a
+credential revoked. For the example release name:
+
+```sh
+kubectl rollout restart deploy/boopie-broker
+kubectl rollout status deploy/boopie-broker
+kubectl rollout restart deploy/boopie-console  # if enabled
+kubectl rollout status deploy/boopie-console
+```
+
 Sealed credential files (`<name>.sealed`, see *Sealed credential files* in
 the README) are copied the same way. A `seal_key` in the same Secret opens
 them all, so it protects nothing against someone who can read that Secret.
@@ -61,12 +91,13 @@ them all, so it protects nothing against someone who can read that Secret.
 |---|---|---|
 | `image.repository` | `ghcr.io/smangings/boopie` | |
 | `image.tag` | the chart's `appVersion` | |
-| `image.digest` | | `sha256:...`; when set, the image is pulled by digest |
+| `image.digest` | | Required; `sha256:...` overrides the tag |
+| `image.allowUnpinnedTag` | `false` | Development only: permit a mutable tag without a digest |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | |
 | `broker.enabled` | `true` | |
 | `broker.origin` | | Required. `https://` plus a lowercase host and optional `:port`, no path |
-| `broker.ntfy.url`, `broker.ntfy.topic` | | Required |
+| `broker.notifier.url`, `broker.notifier.topic` | | Required |
 | `broker.relayUrl` | | `wss://`. Unset uses the default relay |
 | `broker.credentialsSecret` | | Required |
 | `broker.extraEnv` | `[]` | More variables, such as `BOOPIE_IDENTITIES_FILE` or `BOOPIE_BWS_PROJECT` |
@@ -77,7 +108,7 @@ them all, so it protects nothing against someone who can read that Secret.
 | `console.trust` | `{}` | The trust model as YAML, stored as `trust.json` |
 | `console.existingTrustConfigMap` | | Or a ConfigMap with a `trust.json` key. Not both |
 | `console.credentialsSecret` | | Optional when the trust model names no file |
-| `console.ntfy.url`, `console.ntfy.topic` | | Both, or neither |
+| `console.notifier.url`, `console.notifier.topic` | | Both, or neither |
 | `console.extraEnv` | `[]` | For example `BOOPIE_BWS_PROJECT` |
 | `console.proxy.port` | `10255` | |
 | `console.proxy.bind` | `$(POD_IP):<port>` | Set `[$(POD_IP)]:<port>` on an IPv6 pod network |
@@ -90,7 +121,8 @@ them all, so it protects nothing against someone who can read that Secret.
 | `loginGate.resources` | `{}` | |
 | `ingress.enabled`, `.className`, `.annotations` | `false` | |
 | `ingress.brokerTlsSecret`, `ingress.consoleTlsSecret` | | TLS certificates for each host |
-| `networkPolicy.enabled` | `false` | |
+| `ingress.tlsTerminatedUpstream` | `false` | Allow missing TLS Secrets only behind a trusted TLS terminator |
+| `networkPolicy.enabled` | `true` | Requires a CNI that enforces NetworkPolicy |
 | `networkPolicy.gateFrom` | `[]` | Peers that may reach the login gates, such as the ingress controller's namespace. Empty lets nothing in |
 | `networkPolicy.proxyFrom` | `[]` | Peers that may reach the console's proxy, such as the agents' pods. Empty lets nothing in |
 | `podAnnotations`, `nodeSelector`, `tolerations`, `affinity` | | |
@@ -122,7 +154,14 @@ could then approve.
   escalation, and the runtime's default seccomp profile.
 - The gate reaches the socket through the pod's `fsGroup`, 65532. The socket
   is mode 0660.
-- The proxy is plain TCP. Keep it inside the cluster and set
-  `networkPolicy.proxyFrom`.
+- With ingress enabled, supply a TLS Secret per enabled component and enforce
+  HTTPS at the edge. Set `ingress.tlsTerminatedUpstream: true` only if TLS is
+  mandatory at an earlier hop. Do not expose the HTTP backend directly.
+- `networkPolicy.enabled` defaults to true. With ingress, set
+  `networkPolicy.gateFrom` to the ingress controller's namespace or pods.
+  `networkPolicy.proxyFrom` defaults to no peers. Allow only trusted agents.
+  Use a CNI that enforces the policies and check other additive allow rules.
+  Policies do not encrypt traffic: protect the plain TCP proxy and the HTTP
+  hop to the login gate with an isolated or encrypted cluster network.
 - The image does not include `bws`. A trust model or identities that use the
   secret store need an image that adds it, with `BOOPIE_BWS_BIN` set.

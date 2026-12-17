@@ -1,4 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- if and .Values.ingress.enabled (not .Values.networkPolicy.gateFrom) }}
+{{- fail "set networkPolicy.gateFrom to allow the ingress controller's namespace" }}
+{{- end }}
 {{- range $component := list "broker" "console" }}
 {{- if (index $.Values $component).enabled }}
 ---

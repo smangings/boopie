@@ -6,8 +6,10 @@ image:
   repository: ghcr.io/smangings/boopie
   # Defaults to the chart's appVersion.
   tag: ""
-  # sha256:... When set, the image is pulled by digest and tag is ignored.
+  # Required: verified sha256:... of the image index. Overrides tag.
   digest: ""
+  # Development only. A tag can be changed after verification.
+  allowUnpinnedTag: false
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -19,7 +21,7 @@ broker:
   # https:// plus a lowercase host and optional :port. Push links start with
   # it, and the ingress host is taken from it.
   origin: ""
-  ntfy:
+  notifier:
     # Required. https:// only, no trailing slash.
     url: ""
     # Required. 1-64 of A-Z a-z 0-9 _ -
@@ -54,7 +56,7 @@ console:
   # (value_file), plus ntfy_token and bws_token when those are used.
   # Optional when the trust model names none.
   credentialsSecret: ""
-  ntfy:
+  notifier:
     # Both, or neither. The token is ntfy_token in credentialsSecret.
     url: ""
     topic: ""
@@ -92,15 +94,16 @@ ingress:
   enabled: false
   className: ""
   annotations: {}
-  # Secret names of TLS certificates for each host. Empty serves no TLS
-  # from the ingress, which a browser approving over the LAN should not use.
+  # Only when a trusted upstream already enforces HTTPS.
+  tlsTerminatedUpstream: false
+  # Required for each enabled component unless TLS ends upstream.
   brokerTlsSecret: ""
   consoleTlsSecret: ""
 
 # When enabled, only these peers reach the login gate and the proxy. An
 # empty list lets nothing in on that port. Egress is not restricted.
 networkPolicy:
-  enabled: false
+  enabled: true
   # For example the ingress controller's namespace.
   gateFrom: []
   # For example the pods of the agents that call services through boopie.

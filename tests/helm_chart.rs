@@ -127,10 +127,50 @@ fn renders_no_secret_and_locks_down_every_pod() {
     // The ingress hosts come from the origins.
     assert!(text.contains("- host: \"aac.example.com\""), "{text}");
     assert!(text.contains("- host: \"boopie.example.com\""), "{text}");
-    assert!(
-        text.contains("ghcr.io/smangings/boopie@sha256:"),
-        "pulled by digest"
+    assert_eq!(
+        count(&text, "image: ghcr.io/smangings/boopie@sha256:"),
+        4,
+        "both prepare and both application containers"
     );
+    assert_eq!(count(&text, "image: caddy:2.11.9@sha256:"), 2);
+    assert_eq!(count(&text, "  tls:"), 2);
+    assert!(text.contains("secretName: aac-example-com-tls"));
+    assert!(text.contains("secretName: boopie-example-com-tls"));
+    for prefix in ["AAC_BROKER", "BOOPIE"] {
+        assert!(text.contains(&format!("name: {prefix}_NTFY_URL")));
+        assert!(text.contains(&format!("name: {prefix}_NTFY_TOPIC")));
+    }
+}
+
+#[test]
+fn unpinned_tags_and_external_tls_require_explicit_opt_in() {
+    let Some(helm) = helm() else { return };
+    let text = render(
+        &helm,
+        &[
+            "image.digest=",
+            "image.allowUnpinnedTag=true",
+            "ingress.tlsTerminatedUpstream=true",
+            "ingress.consoleTlsSecret=",
+            "ingress.brokerTlsSecret=",
+            "networkPolicy.proxyFrom=null",
+        ],
+    )
+    .expect("opt in");
+    let tag = format!(
+        "image: ghcr.io/smangings/boopie:{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(count(&text, &tag), 4);
+    assert_eq!(count(&text, "kind: Ingress"), 2);
+    assert!(!text.contains("  tls:"));
+    assert_eq!(count(&text, "kind: NetworkPolicy"), 2);
+    for (_, doc) in documents(&text)
+        .iter()
+        .filter(|(kind, _)| kind == "NetworkPolicy")
+    {
+        assert!(doc.contains("port: http") && !doc.contains("port: proxy"));
+    }
 }
 
 #[test]
@@ -139,6 +179,7 @@ fn a_network_policy_with_no_peers_lets_nothing_in() {
     let text = render(
         &helm,
         &[
+            "ingress.enabled=false",
             "networkPolicy.gateFrom=null",
             "networkPolicy.proxyFrom=null",
         ],
@@ -179,13 +220,24 @@ fn missing_or_malformed_settings_stop_the_render() {
             "console.origin",
         ),
         ("broker.credentialsSecret=", "broker.credentialsSecret"),
-        ("broker.ntfy.url=http://ntfy.example.com", "broker.ntfy.url"),
-        ("broker.ntfy.topic=bad topic", "broker.ntfy.topic"),
+        (
+            "broker.notifier.url=http://127.0.0.1",
+            "broker.notifier.url",
+        ),
+        ("broker.notifier.topic=bad topic", "broker.notifier.topic"),
         ("broker.relayUrl=ws://relay.example.com", "broker.relayUrl"),
         ("loginGate.envSecret=", "loginGate.envSecret"),
         ("console.trust=null", "console.trust"),
         ("console.existingTrustConfigMap=trust", "not both"),
-        ("console.ntfy.topic=", "console.ntfy"),
+        ("console.notifier.topic=", "console.notifier"),
+        (
+            "console.notifier.url=http://127.0.0.1",
+            "console.notifier.url",
+        ),
+        ("image.digest=", "image.digest"),
+        ("ingress.brokerTlsSecret=", "ingress.brokerTlsSecret"),
+        ("ingress.consoleTlsSecret=", "ingress.consoleTlsSecret"),
+        ("networkPolicy.gateFrom=null", "networkPolicy.gateFrom"),
         ("image.digest=sha256:abc", "image.digest"),
     ] {
         let err = render(&helm, &[set]).expect_err(set);
@@ -207,7 +259,7 @@ fn the_console_is_optional() {
 }
 
 #[test]
-fn the_chart_installs_this_version_by_default() {
+fn the_chart_app_version_matches_the_package() {
     let chart = std::fs::read_to_string(chart().join("Chart.yaml")).expect("Chart.yaml");
     let app = chart
         .lines()

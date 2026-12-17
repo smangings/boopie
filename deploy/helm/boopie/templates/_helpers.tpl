@@ -34,8 +34,10 @@ app.kubernetes.io/component: {{ .component }}
 {{- fail "image.digest must be sha256: and 64 hex digits" -}}
 {{- end -}}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
-{{- else -}}
+{{- else if eq .Values.image.allowUnpinnedTag true -}}
 {{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- else -}}
+{{- fail "image.digest is required; verify the release image first (image.allowUnpinnedTag is for development only)" -}}
 {{- end -}}
 {{- end -}}
 
