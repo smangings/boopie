@@ -2446,8 +2446,10 @@ and written its audit entry.
    `limited_grants` (grants that became service-wide restrictions).
 5. An OAuth app that left the config, or whose issuer, token URL or client
    id changed, loses its stored refresh token, as at startup
-   (`oauth_disconnect`, `by: reload`). A token is only ever sent for the app
-   it was issued to. An app the reload adds can be connected at once.
+   (`oauth_disconnect`, `by: reload`). The reload also clears its cached access
+   token and pending consents. A refresh or consent already in progress cannot
+   restore that connection. Unchanged apps keep their tokens, and new apps
+   can be connected at once.
 
 Grants and windows bind to a SHA-256 fingerprint of the resolved service:
 name, host, scheme, credential source and placement, permissions, tools and

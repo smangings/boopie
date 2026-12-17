@@ -167,6 +167,7 @@ struct Seen {
 struct Provider {
     port: u16,
     seen: Arc<Mutex<Vec<Seen>>>,
+    received: Arc<tokio::sync::Notify>,
     replies: Arc<Mutex<VecDeque<(u16, String)>>>,
 }
 
@@ -235,6 +236,7 @@ async fn provider() -> Provider {
     let provider = Provider {
         port: listener.local_addr().expect("addr").port(),
         seen: Arc::new(Mutex::new(Vec::new())),
+        received: Arc::default(),
         replies: Arc::new(Mutex::new(VecDeque::new())),
     };
     let served = provider.clone();
@@ -255,6 +257,7 @@ async fn provider() -> Provider {
                     .expect("replies")
                     .pop_front()
                     .unwrap_or((500, "{}".into()));
+                served.received.notify_waiters();
                 // Slow enough that concurrent forwards queue up behind it.
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 let resp = format!(
@@ -355,6 +358,7 @@ fn open_config(
 ) -> Arc<Console> {
     let mut opts = OpenOpts::new(ORIGIN, "127.0.0.1:9");
     opts.approval_wait = Duration::from_secs(3);
+    opts.config_path = Some(state.join("trust.json"));
     opts.notifier = Some(Arc::clone(push) as Arc<dyn Notifier>);
     Console::open(config, state, creds, opts).expect("console")
 }
@@ -1591,6 +1595,68 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
     assert_eq!(param(&public, "client_id"), CLIENT_ID);
     assert!(!seen[1].body.contains("client_secret"));
     assert!(seen[1].authorization.is_empty());
+}
+
+#[tokio::test]
+async fn in_flight_refreshes_and_first_consents_survive_only_an_unchanged_binding() {
+    for (refresh, client) in [
+        (true, "new-client"),
+        (false, "new-client"),
+        (true, CLIENT_ID),
+        (false, CLIENT_ID),
+    ] {
+        let lab = lab().await;
+        let console = &lab.console;
+        if refresh {
+            connect(&lab).await;
+            console.expire_oauth_access("mailbox");
+        }
+        let (_, pairs) = start_consent(console).await;
+        let state = param(&pairs, "state");
+        lab.provider.reply(
+            200,
+            &format!(r#"{{"access_token":"{ACCESS_2}","refresh_token":"{REFRESH_2}"}}"#),
+        );
+        let exchange = async {
+            if refresh {
+                console.oauth_access("mailbox", &lab.session).await.is_ok()
+            } else {
+                console
+                    .finish_oauth_consent("mailbox", EMAIL, None, Some(state), Some(CODE), None)
+                    .await
+                    .is_ok()
+            }
+        };
+        // Stop polling the exchange once the provider has the request. No
+        // timing assumptions about how long the provider takes to answer.
+        tokio::pin!(exchange);
+        tokio::select! {
+            biased;
+            _ = lab.provider.received.notified() => {}
+            _ = &mut exchange => panic!("expected a token request"),
+        }
+        std::fs::write(
+            lab.state.join("trust.json"),
+            config_json(lab.provider.port, lab.upstream, client),
+        )
+        .expect("write config");
+        console.reload("test").expect("reload");
+        if client == CLIENT_ID {
+            assert!(exchange.await, "unchanged exchange failed");
+            assert!(console.oauth_apps()[0].connection.is_some());
+            continue;
+        }
+        assert!(!exchange.await, "old exchange succeeded");
+        assert!(console.oauth_apps()[0].connection.is_none());
+        let calls = lab.provider.calls();
+        let err = console
+            .oauth_access("mailbox", &lab.session)
+            .await
+            .expect_err("old access token cached");
+        assert!(err.contains("not connected"), "{err}");
+        assert_eq!(lab.provider.calls(), calls);
+        assert!(audit_text(&lab.state).contains("app_changed"));
+    }
 }
 
 #[tokio::test]

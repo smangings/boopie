@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -133,7 +133,8 @@ struct Consent {
 pub(crate) struct OAuthState {
     grants: Mutex<Grants>,
     cache: Mutex<Cache>,
-    /// One per app, so a refresh, a consent, and a disconnect never overlap.
+    /// One per app binding. Reload retires the turn on a binding change,
+    /// so even changing away and back cannot revive an in-flight exchange.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     consents: Mutex<HashMap<String, Consent>>,
 }
@@ -451,6 +452,7 @@ impl Console {
     /// The link carries a single-use state bound to this approver and app,
     /// and a PKCE challenge whose verifier never leaves boopie.
     pub fn start_oauth_consent(&self, name: &str, by: &str) -> Result<String, OpError> {
+        let _reload = lock(&self.reload_lock);
         let config = self.config();
         let app = config
             .oauth_app(name)
@@ -523,16 +525,21 @@ impl Console {
             .oauth_turn(name)
             .map_err(|_| OpError::invalid(EXPIRED))?;
         let _turn = turn.lock().await;
-        let consent = lock(&self.oauth.consents)
-            .remove(state)
-            .ok_or_else(|| OpError::invalid(EXPIRED))?;
+        let (config, consent) = {
+            let _reload = self
+                .current_turn(name, &turn)
+                .map_err(|_| OpError::invalid(EXPIRED))?;
+            let consent = lock(&self.oauth.consents)
+                .remove(state)
+                .ok_or_else(|| OpError::invalid(EXPIRED))?;
+            (self.config(), consent)
+        };
         if consent.app != name
             || !ct_eq(consent.email.as_bytes(), by.as_bytes())
             || consent.issued.elapsed() >= CONSENT_TTL
         {
             return Err(OpError::invalid(EXPIRED));
         }
-        let config = self.config();
         let app = config
             .oauth_app(&consent.app)
             .ok_or_else(|| OpError::invalid("Unknown OAuth app."))?;
@@ -592,6 +599,10 @@ impl Console {
         let scopes = GrantedScopes::new(app, tokens.scope.as_deref());
         let scope = scopes.known.clone();
         let extra = scopes.extra;
+        let _reload = self.current_turn(name, &turn).map_err(|_| {
+            failed("app_changed");
+            OpError::invalid(EXPIRED)
+        })?;
         let replaced = match lock(&self.oauth.grants).connect(app, refresh_token, scopes, by, self)
         {
             Ok(replaced) => replaced,
@@ -620,23 +631,24 @@ impl Console {
 
     /// Forgets the stored refresh token and any minted access token.
     pub async fn disconnect_oauth(&self, name: &str, by: &str) -> Result<(), OpError> {
+        let turn = self.oauth_turn(name).map_err(OpError::invalid)?;
+        let _turn = turn.lock().await;
         let config = self.config();
         let app = config
             .oauth_app(name)
             .ok_or_else(|| OpError::invalid("Unknown OAuth app."))?;
-        let turn = self.oauth_turn(name).map_err(OpError::failed)?;
-        let _turn = turn.lock().await;
         let token = {
+            let _reload = self.current_turn(name, &turn).map_err(OpError::failed)?;
             let mut grants = lock(&self.oauth.grants);
             let token = grants.refresh_token(app);
             grants
                 .remove(name, false, self)
                 .map_err(|_| OpError::failed("The refresh token could not be removed."))?;
+            lock(&self.oauth.consents).retain(|_, consent| consent.app != name);
+            self.oauth.forget(name);
+            lock(&self.oauth.cache).lost.remove(name);
             token
         };
-        lock(&self.oauth.consents).retain(|_, consent| consent.app != name);
-        self.oauth.forget(name);
-        lock(&self.oauth.cache).lost.remove(name);
         self.audit(
             "oauth_disconnect",
             json!({"app": name, "by": by, "reason": "the approver disconnected it", "had_token": token.is_some()}),
@@ -691,14 +703,15 @@ impl Console {
         name: &str,
         session: &str,
     ) -> Result<Arc<Zeroizing<String>>, String> {
+        let turn = self.oauth_turn(name)?;
+        let _turn = turn.lock().await;
         let config = self.config();
         let app = config
             .oauth_app(name)
             .ok_or_else(|| "no such OAuth app".to_string())?;
-        let turn = self.oauth_turn(name)?;
-        let _turn = turn.lock().await;
         self.retry_oauth_save();
-        {
+        let refresh_token = {
+            let _reload = self.current_turn(name, &turn)?;
             let cache = lock(&self.oauth.cache);
             if let Some(minted) = cache.minted.get(name)
                 && minted.usable_until > Instant::now()
@@ -712,13 +725,15 @@ impl Console {
             {
                 return Err("the last token refresh failed; boopie tries again shortly".into());
             }
-        }
-        let Some(refresh_token) = lock(&self.oauth.grants).refresh_token(app) else {
-            return Err("the OAuth app is not connected; give consent on the admin page".into());
+            drop(cache);
+            lock(&self.oauth.grants).refresh_token(app).ok_or_else(|| {
+                "the OAuth app is not connected; give consent on the admin page".to_string()
+            })?
         };
         let secret = match self.client_secret(app).await {
             Ok(secret) => secret,
             Err(_) => {
+                let _reload = self.current_turn(name, &turn)?;
                 lock(&self.oauth.cache)
                     .failed
                     .insert(name.to_string(), Instant::now());
@@ -735,7 +750,19 @@ impl Console {
             }
         };
         let grant = TokenGrant::Refresh(&refresh_token);
-        match token_request(self.http(), app, secret.as_deref(), grant).await {
+        let result = token_request(self.http(), app, secret.as_deref(), grant).await;
+        let _reload = self.current_turn(name, &turn).inspect_err(|_| {
+            self.audit(
+                "oauth_refresh",
+                json!({
+                    "app": name,
+                    "session": session,
+                    "outcome": "failed",
+                    "error": "app_changed",
+                }),
+            );
+        })?;
+        match result {
             Ok(tokens) => {
                 let rotated = tokens.refresh_token.is_some();
                 let scopes = tokens
@@ -838,6 +865,7 @@ impl Console {
     }
 
     fn oauth_turn(&self, name: &str) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
+        let _reload = lock(&self.reload_lock);
         if self.config().oauth_app(name).is_none() {
             return Err("no such OAuth app".to_string());
         }
@@ -846,11 +874,41 @@ impl Console {
         ))
     }
 
+    /// Check and publish under the same lock as config swap and reconciliation.
+    /// Never hold this guard while awaiting the provider or the app's turn.
+    fn current_turn(
+        &self,
+        name: &str,
+        turn: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<MutexGuard<'_, ()>, String> {
+        let guard = lock(&self.reload_lock);
+        if lock(&self.oauth.turns)
+            .get(name)
+            .is_some_and(|active| Arc::ptr_eq(active, turn))
+        {
+            Ok(guard)
+        } else {
+            Err("the OAuth app changed during the request".into())
+        }
+    }
+
     /// After a reload: forget the refresh tokens of apps that left the
     /// config or whose issuer, token URL or client id changed, the way
     /// startup does. The token leaves memory even if the file write fails;
     /// the next start drops it from the file for the same reason.
-    pub(crate) fn reconcile_oauth(&self, config: &TrustConfig) {
+    pub(crate) fn reconcile_oauth(&self, previous: &TrustConfig, config: &TrustConfig) {
+        // Pending and in-flight first consents have no stored grant yet.
+        for app in &previous.oauth_apps {
+            if config
+                .oauth_app(&app.name)
+                .is_none_or(|new| binding(new) != binding(app))
+            {
+                lock(&self.oauth.turns).remove(&app.name);
+                lock(&self.oauth.consents).retain(|_, consent| consent.app != app.name);
+                self.oauth.forget(&app.name);
+                lock(&self.oauth.cache).lost.remove(&app.name);
+            }
+        }
         let dropped = {
             let mut grants = lock(&self.oauth.grants);
             let dropped = drop_stale(&mut grants.list, config);
@@ -865,9 +923,6 @@ impl Console {
             dropped
         };
         for gone in dropped {
-            lock(&self.oauth.consents).retain(|_, consent| consent.app != gone.app);
-            self.oauth.forget(&gone.app);
-            lock(&self.oauth.cache).lost.remove(&gone.app);
             self.audit(
                 "oauth_disconnect",
                 json!({"app": gone.app, "by": "reload", "reason": gone.reason, "had_token": true}),

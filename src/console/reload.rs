@@ -93,8 +93,9 @@ impl Console {
         }
         check_credentials(&config, &self.creds, self.secret_store.is_some())?;
         super::check_metrics_token(&config, self.metrics_on)?;
+        let previous = self.config();
         let applied = self.apply_config(config)?;
-        self.reconcile_oauth(&self.config());
+        self.reconcile_oauth(&previous, &self.config());
         Ok(applied)
     }
 
