@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp compose.yaml tests/login-gates/check.py "$work/"
+cp tests/login-gates/compose.yaml "$work/test.yaml"
+mkdir "$work/deploy"
+cp -r deploy/login-gates "$work/deploy/"
+cd "$work"
+export AAC_BROKER_HOST=example.com:8443 AAC_BROKER_PORT=8443
+export AAC_LOGIN_ISSUER=http://127.0.0.1:9481 AAC_LOGIN_CLIENT_ID=approvals
+export AAC_LOGIN_NODE=approvals AAC_APPROVER_LOGINS='approver@example.com backup@example.com'
+mkdir gate-secrets results
+printf '%s\n' approver@example.com > gate-secrets/approvers
+openssl rand -hex 24 | tr -d '\n' > gate-secrets/client_secret
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > gate-secrets/cookie_secret
+openssl rand -hex 24 > gate-secrets/auth_key
+# Synthetic files under the private temp directory, readable by the image UID.
+chmod 755 gate-secrets
+chmod 444 gate-secrets/*
+
+for RECIPE in oidc tailscale; do (
+    export RECIPE
+    compose=(docker compose -p "gate-$RECIPE-$$" -f compose.yaml -f "deploy/login-gates/$RECIPE/compose.yaml")
+    "${compose[@]}" config --format json | python3 -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+assert not services["login"].get("ports")
+assert not services["caddy"].get("env_file")
+if sys.argv[1] == "tailscale":
+    assert not services["caddy"].get("ports")
+    assert services["login"]["environment"]["TS_AUTHKEY"] == "file:/run/secrets/auth_key"
+    assert services["login"]["logging"]["driver"] == "none"
+    serve = json.load(open("deploy/login-gates/tailscale/serve/serve.json"))
+    assert serve["TCP"] == {"443": {"HTTPS": True}} and not serve.get("AllowFunnel")
+    assert serve["Web"]["${TS_CERT_DOMAIN}:443"]["Handlers"]["/"]["Proxy"] == "unix:/run/boopie-gate/gate.sock"
+' "$RECIPE"
+    compose+=(-f test.yaml)
+    trap '"${compose[@]}" down -v' EXIT
+    if [[ $RECIPE == oidc ]]; then "${compose[@]}" pull login; fi
+    "${compose[@]}" up -d caddy checks
+    id=$("${compose[@]}" ps -aq checks)
+    if [[ $RECIPE == oidc ]]; then
+        # Discovery must be available before the OIDC client starts.
+        for _ in {1..100}; do [[ -f results/ready ]] && break; sleep .1; done
+        test -f results/ready
+        "${compose[@]}" up -d login
+    fi
+    status=$(docker wait "$id")
+    "${compose[@]}" logs --no-color > logs
+    test -s results/markers
+    if grep -qFf results/markers logs; then
+        echo 'Gate credential in logs' >&2
+        exit 1
+    else
+        test "$?" = 1  # A read error isn't a clean scan.
+    fi
+    "${compose[@]}" logs checks
+    test "$status" = 0
+); done
