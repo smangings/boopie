@@ -24,6 +24,7 @@ pub(crate) fn service_config() -> &'static ::aws_smithy_http_server::config::Ser
 ("com.smangings.boopie.console#GrantSession".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#ListSessions".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),
 ("com.smangings.boopie.console#NewSession".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(300000u64)))),
+("com.smangings.boopie.console#RevokeApprovalWindow".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#RevokeSessionGrant".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#SetSessionExpiry".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#SetSessionServices".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),])))

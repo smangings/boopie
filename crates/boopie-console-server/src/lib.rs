@@ -187,6 +187,7 @@
 //!        .grant_session(grant_session)
 //!        .list_sessions(list_sessions)
 //!        .new_session(new_session)
+//!        .revoke_approval_window(revoke_approval_window)
 //!        .revoke_session_grant(revoke_session_grant)
 //!        .set_session_expiry(set_session_expiry)
 //!        .set_session_services(set_session_services)
@@ -252,6 +253,10 @@
 //! }
 //!
 //! async fn new_session(input: input::NewSessionInput) -> output::NewSessionOutput {
+//!     todo!()
+//! }
+//!
+//! async fn revoke_approval_window(input: input::RevokeApprovalWindowInput) -> Result<output::RevokeApprovalWindowOutput, error::RevokeApprovalWindowError> {
 //!     todo!()
 //! }
 //!

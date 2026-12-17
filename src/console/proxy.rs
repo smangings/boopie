@@ -29,8 +29,7 @@ use tokio::sync::Semaphore;
 
 use super::config::canonical_host;
 use super::placement;
-use super::policy::Injection;
-use super::{Console, HoldNow, Start, Stop};
+use super::{Console, ForwardNow, HoldNow, Start, Stop};
 use crate::agent_api::{
     CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, ROUTE_PREFIX,
     SESSION_ROUTE,
@@ -329,25 +328,9 @@ async fn dispatch(
         body,
         token: _,
     } = request;
-    match start {
-        Start::Stop(stop) => write_stop(sock, &stop, via).await,
-        Start::Forward(forward_now) => {
-            forward(
-                &console,
-                &mut sock,
-                Upstream {
-                    via,
-                    session_id: &forward_now.session_id,
-                    method: &method,
-                    path: &path,
-                    query: &query,
-                    headers: &headers,
-                    body: &body,
-                    injection: &forward_now.injection,
-                },
-            )
-            .await
-        }
+    let permit = match start {
+        Start::Stop(stop) => return write_stop(sock, &stop, via).await,
+        Start::Forward(permit) => permit,
         Start::Hold(hold) => {
             let HoldNow {
                 approval_id,
@@ -373,38 +356,35 @@ async fn dispatch(
                 }
             }
             match console.release_request(&session_id, &method, &host, &path) {
-                Ok(injection) => {
-                    forward(
-                        &console,
-                        &mut sock,
-                        Upstream {
-                            via,
-                            session_id: &session_id,
-                            method: &method,
-                            path: &path,
-                            query: &query,
-                            headers: &headers,
-                            body: &body,
-                            injection: &injection,
-                        },
-                    )
-                    .await
-                }
-                Err(stop) => write_stop(sock, &stop, via).await,
+                Ok(permit) => permit,
+                Err(stop) => return write_stop(sock, &stop, via).await,
             }
         }
-    }
+    };
+    forward(
+        &console,
+        &mut sock,
+        Upstream {
+            via,
+            permit: &permit,
+            method: &method,
+            path: &path,
+            query: &query,
+            headers: &headers,
+            body: &body,
+        },
+    )
+    .await
 }
 
 struct Upstream<'a> {
     via: Via,
-    session_id: &'a str,
+    permit: &'a ForwardNow,
     method: &'a str,
     path: &'a str,
     query: &'a str,
     headers: &'a [(String, String)],
     body: &'a [u8],
-    injection: &'a Injection,
 }
 
 async fn forward(
@@ -414,14 +394,15 @@ async fn forward(
 ) -> Result<(), String> {
     let Upstream {
         via,
-        session_id,
+        permit,
         method,
         path,
         query,
         headers,
         body,
-        injection,
     } = upstream;
+    let session_id = &permit.session_id;
+    let injection = &permit.injection;
     let url = upstream_url(&injection.scheme, &injection.host, path, query);
     if !parsed_url_has_path(&url, path) {
         return write_text_ref(
@@ -484,6 +465,17 @@ async fn forward(
     }
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
+    }
+    if !console.fence(permit, method, path) {
+        drop(builder);
+        return write_text_ref(
+            sock,
+            403,
+            "access changed before the call was sent",
+            None,
+            Decision::Denied,
+        )
+        .await;
     }
     let mut response = match builder.send().await {
         Ok(response) => response,
@@ -1891,6 +1883,12 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     struct FakeStore {
         values: HashMap<String, String>,
         calls: std::sync::Mutex<Vec<String>>,
+        pause: std::sync::Mutex<Option<FetchPause>>,
+    }
+
+    struct FetchPause {
+        started: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
     }
 
     impl SecretSource for FakeStore {
@@ -1907,7 +1905,14 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 .cloned()
                 .map(Zeroizing::new)
                 .ok_or_else(|| "secret store: secret was not found".to_string());
-            Box::pin(async move { result })
+            let pause = self.pause.lock().expect("pause").take();
+            Box::pin(async move {
+                if let Some(pause) = pause {
+                    pause.started.send(()).expect("signal fetch");
+                    pause.resume.await.expect("resume fetch");
+                }
+                result
+            })
         }
     }
 
@@ -1984,6 +1989,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             format!("{BASIC_VALUE}\n").as_bytes(),
         );
         let store = Arc::new(FakeStore {
+            pause: std::sync::Mutex::new(None),
             values: [
                 ("HDR_KEY", HEADER_VALUE),
                 ("QRY_KEY", QUERY_VALUE),
@@ -2010,6 +2016,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         .expect("a secret without a secret store is refused");
         assert!(refused.contains("no secret store"), "{refused}");
         opts.secret_store = Some(Arc::clone(&store) as Arc<dyn SecretSource>);
+        opts.config_path = Some(state.join("trust.json"));
         let console = Console::open(config, &state, &creds, opts).expect("console");
         assert!(
             store.calls.lock().expect("calls").is_empty(),
@@ -2061,6 +2068,99 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         extra: &str,
     ) -> String {
         raw(run.proxy, &request_to(run, service, method, target, extra)).await
+    }
+
+    #[tokio::test]
+    async fn a_slow_credential_fetch_cannot_outlive_access() {
+        use crate::console::{ApproveMode, Target};
+        use crate::permission::Permission;
+        use tokio::sync::oneshot;
+
+        for change in [
+            "revoke",
+            "expire",
+            "end",
+            "remove",
+            "reload",
+            "grant",
+            "unchanged",
+        ] {
+            let run = placements().await;
+            let c = &run.console;
+            let id = &c.sessions().0[0].id;
+            c.grant(id, "operator", "hdr", None, Permission::Approval)
+                .expect("require approval");
+            let host = format!("{}:{}", std::net::Ipv4Addr::LOCALHOST, run.ports["hdr"]);
+            let Start::Hold(hold) = c.start_request(&run.token, "GET", &host, "/", "", b"") else {
+                panic!("expected a permission hold");
+            };
+            c.approve(
+                &hold.approval_id,
+                "operator",
+                ApproveMode::Window { minutes: 1 },
+            )
+            .expect("open window");
+
+            // Pause the actual asynchronous fetch after the policy decision.
+            let (started, fetching) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            *run.store.pause.lock().expect("pause") = Some(FetchPause {
+                started,
+                resume: paused,
+            });
+            let edit = async {
+                tokio::time::timeout(Duration::from_secs(5), fetching)
+                    .await
+                    .expect("fetch timeout")
+                    .expect("fetch started");
+                match change {
+                    "revoke" => c
+                        .revoke_window(
+                            id,
+                            &Target {
+                                service: "hdr".into(),
+                                tool: None,
+                            },
+                            "operator",
+                        )
+                        .expect("revoke"),
+                    "expire" => c.end_windows_now(),
+                    "end" => c.stop_session(id, "operator").expect("end"),
+                    "remove" => c
+                        .remove_services(id, "operator", &["hdr".into()])
+                        .expect("remove"),
+                    "reload" => {
+                        std::fs::write(run.state.join("trust.json"), r#"{"vaults":[]}"#)
+                            .expect("config");
+                        c.reload("test").expect("reload");
+                    }
+                    "grant" => c
+                        .grant(id, "operator", "hdr", None, Permission::Never)
+                        .expect("revoke access"),
+                    "unchanged" => (),
+                    _ => unreachable!(),
+                }
+                resume.send(()).expect("resume");
+            };
+            let (reply, ()) = tokio::join!(call_to(&run, "hdr", "GET", "/", ""), edit);
+            let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+            assert!(!audit.contains(HEADER_VALUE));
+            assert!(!audit.contains(&run.token));
+            if change == "unchanged" {
+                assert!(reply.starts_with("HTTP/1.1 200 "));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+                assert!(!audit.contains("changed_before_send"));
+            } else {
+                assert!(reply.starts_with("HTTP/1.1 403 "), "{change}");
+                assert_eq!(decision(&reply).as_deref(), Some("denied"));
+                assert!(reply.contains("access changed before the call was sent"));
+                assert!(!reply.contains(HEADER_VALUE));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 0, "{change}");
+                assert!(audit.lines().any(
+                    |line| line.contains("proxy_deny") && line.contains("changed_before_send")
+                ));
+            }
+        }
     }
 
     async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {

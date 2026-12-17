@@ -20,6 +20,14 @@ use super::config::{
 };
 use super::sessions::{Grant, Session};
 
+/// Hash the resolved definition, not the input JSON or the credential value.
+/// Struct fields have fixed order; tool, method and rule lists retain their order.
+pub(super) fn basis(service: &Service) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(service).expect("service has only JSON-compatible fields");
+    hex::encode(Sha256::digest(bytes))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Injection {
     pub service: String,
@@ -143,6 +151,7 @@ pub fn window_name(secs: u64) -> &'static str {
 }
 
 /// One proxy call, as the policy engine sees it.
+#[derive(Clone, Copy)]
 pub(crate) struct Query<'a> {
     pub method: &'a str,
     pub host: &'a str,
@@ -151,6 +160,10 @@ pub(crate) struct Query<'a> {
     /// Set once a person has allowed a held request, so the same permission
     /// does not hold it again. Block, never, and the rate limit still apply.
     pub approved: bool,
+    /// Set when an approval window covers this call. Like `approved`, but
+    /// only for a hold that comes from a permission (steps 5 and 8): an
+    /// approval rule still asks every time.
+    pub standing: bool,
 }
 
 pub(crate) fn evaluate(
@@ -159,7 +172,7 @@ pub(crate) fn evaluate(
     query: Query<'_>,
     rates: &Rates,
 ) -> Verdict {
-    decide(config, session, query, rates).0
+    decide(config, session, query, Some(rates)).0
 }
 
 /// Which step of the order above decided a call, and what it matched.
@@ -194,12 +207,13 @@ impl Why {
 
 /// [`evaluate`], plus the step that decided. `boopie check` reads the
 /// second half; the proxy uses only the verdict. One body, so the two
-/// cannot disagree.
+/// cannot disagree. Only the pre-send check omits rates: the call already
+/// consumed its slot, which may have been the last one.
 pub(crate) fn decide(
     config: &TrustConfig,
     session: &Session,
     query: Query<'_>,
-    rates: &Rates,
+    rates: Option<&Rates>,
 ) -> (Verdict, Why) {
     let Query {
         method,
@@ -207,6 +221,7 @@ pub(crate) fn decide(
         path,
         now,
         approved,
+        standing,
     } = query;
     let why = Why {
         step: 1,
@@ -262,21 +277,36 @@ pub(crate) fn decide(
     why.tools = tools.iter().map(|tool| tool.name.clone()).collect();
     let configured = configured_permission(service, &tools);
     let granted = grant_permission(session, service, &tools);
-    if granted == Some(Permission::Never) {
+    let floor = stale_floor(session, service);
+    if granted == Some(Permission::Never) || floor == Some(Permission::Never) {
         return (
             deny(403, "permission is never"),
             why.at(3, "grant_never").permission(Permission::Never),
         );
     }
 
-    let rate_rules = matched_rates(&matched);
-    if let Some(limit) = rates.over_limit(&vault.name, &rate_rules, now) {
+    if let Some(rates) = rates
+        && let Some(limit) = rates.over_limit(&vault.name, &matched_rates(&matched), now)
+    {
         let why = why.at(4, "rate_limit").rule(&limit.rule);
         return (Verdict::RateLimited(limit), why);
     }
 
+    // A whole-service grant can restrict an allow rule, but cannot open
+    // paths outside the configured tools. A stale floor never substitutes
+    // for the configured permission, even after a person approves the call.
+    let unmatched = tools.is_empty() && !service.tools.is_empty();
+    let replacement = granted.filter(|_| !unmatched);
+    let perm = replacement.unwrap_or(configured);
+    let allow = matched
+        .iter()
+        .find(|rule| matches!(rule.action, Action::Allow));
     let injection = injection_for(service);
-    if !approved && granted == Some(Permission::Approval) {
+    if !approved
+        && !standing
+        && (granted == Some(Permission::Approval) || floor == Some(Permission::Approval))
+        && (perm != Permission::Never || allow.is_some())
+    {
         return (
             Verdict::Hold(injection),
             why.at(5, "grant_approval").permission(Permission::Approval),
@@ -292,17 +322,13 @@ pub(crate) fn decide(
             why.at(6, "approval_rule").rule(&rule.name),
         );
     }
-    if let Some(rule) = matched
-        .iter()
-        .find(|rule| matches!(rule.action, Action::Allow))
-    {
+    if let Some(rule) = allow {
         return (
             Verdict::Forward(injection),
             why.at(7, "allow_rule").rule(&rule.name),
         );
     }
-    let perm = granted.unwrap_or(configured);
-    let source = if granted.is_some() {
+    let source = if replacement.is_some() {
         "grant"
     } else if !tools.is_empty() {
         "tool_permission"
@@ -315,10 +341,69 @@ pub(crate) fn decide(
     if perm == Permission::Never {
         return (deny(403, "permission is never"), why);
     }
-    if !approved && perm == Permission::Approval {
+    if !approved && !standing && perm == Permission::Approval {
         return (Verdict::Hold(injection), why);
     }
     (Verdict::Forward(injection), why)
+}
+
+/// What one standing approval covers: a service and one of its tools, or
+/// the whole service when it has no tools. An approval window is keyed by
+/// this and the session, and "approve and remember" grants always to it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Target {
+    pub service: String,
+    pub tool: Option<String>,
+}
+
+impl Target {
+    /// `service` or `service/tool`, as the admin page and CLI write it.
+    pub fn label(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("{}/{tool}", self.service),
+            None => self.service.clone(),
+        }
+    }
+
+    pub(super) fn basis(&self, config: &TrustConfig, session: &Session) -> Option<String> {
+        if !session.services.contains(&self.service) || !self.fits(config, &session.vault) {
+            return None;
+        }
+        config
+            .service(&session.vault, &self.service)
+            .map(|s| s.basis.clone())
+    }
+
+    /// The target still names a service in the vault, and the right kind
+    /// of tool: none when the service has no tools, else one it has.
+    pub fn fits(&self, config: &TrustConfig, vault: &str) -> bool {
+        let Some(service) = config.service(vault, &self.service) else {
+            return false;
+        };
+        match &self.tool {
+            None => service.tools.is_empty(),
+            Some(tool) => service.tools.iter().any(|t| t.name == *tool),
+        }
+    }
+}
+
+/// The target a held call maps to, when it maps to exactly one: its service
+/// has no tools, or exactly one tool matched. A call several tools match,
+/// or none, can only be approved once.
+pub(crate) fn hold_target(config: &TrustConfig, session: &Session, why: &Why) -> Option<Target> {
+    let name = why.service.as_ref()?;
+    let service = config.service(&session.vault, name)?;
+    let tool = if service.tools.is_empty() {
+        None
+    } else if let [one] = why.tools.as_slice() {
+        Some(one.clone())
+    } else {
+        return None;
+    };
+    Some(Target {
+        service: name.clone(),
+        tool,
+    })
 }
 
 /// Rate rules that matched this request, for [`Rates::commit`] after a forward.
@@ -387,21 +472,30 @@ fn configured_permission(service: &Service, tools: &[&Tool]) -> Permission {
     }
 }
 
+/// The old tool name no longer tells us which paths it restricted. Until
+/// explicitly reset or revoked, its restriction follows the entire service.
+fn stale_floor(session: &Session, service: &Service) -> Option<Permission> {
+    session
+        .grants
+        .iter()
+        .filter(|grant| grant.service == service.name && !grant.bound_to(service))
+        .map(|grant| grant.permission)
+        .filter(|&permission| permission != Permission::Always)
+        .reduce(Permission::stricter)
+}
+
 /// A grant that covers the match. When several tools match, an uncovered tool
 /// keeps the configured permission (so one tool's allow cannot loosen another),
 /// unless some covered tool is never, which still revokes the call.
 fn grant_permission(session: &Session, service: &Service, tools: &[&Tool]) -> Option<Permission> {
-    let whole = session
-        .grants
-        .iter()
-        .find(|g| g.service == service.name && g.tool.is_none());
+    let whole = bound_grant(session, service, None);
     if tools.is_empty() {
         return whole.map(|g| g.permission);
     }
     let mut acc: Option<Permission> = None;
     let mut uncovered = false;
     for tool in tools {
-        if let Some(grant) = tool_grant(&session.grants, &service.name, &tool.name).or(whole) {
+        if let Some(grant) = bound_grant(session, service, Some(&tool.name)).or(whole) {
             acc = Some(match acc {
                 None => grant.permission,
                 Some(prev) => prev.stricter(grant.permission),
@@ -420,29 +514,32 @@ fn grant_permission(session: &Session, service: &Service, tools: &[&Tool]) -> Op
 }
 
 /// The permission this session lists for a whole service, or for one of its
-/// tools, before rules apply. A session grant replaces the configured value,
-/// and a grant for the whole service covers each tool without its own grant.
+/// tools, before rules apply. Only a bound grant replaces the configured
+/// value. An older restriction can only tighten the result.
 pub(crate) fn listed_permission(
     session: &Session,
     service: &Service,
     tool: Option<&Tool>,
 ) -> Permission {
-    let whole = session
-        .grants
-        .iter()
-        .find(|g| g.service == service.name && g.tool.is_none());
-    match tool {
-        None => whole.map_or(service.permission, |g| g.permission),
-        Some(tool) => tool_grant(&session.grants, &service.name, &tool.name)
-            .or(whole)
-            .map_or(tool.permission, |g| g.permission),
-    }
+    let permission = tool
+        .and_then(|t| bound_grant(session, service, Some(&t.name)))
+        .or_else(|| bound_grant(session, service, None))
+        .map_or_else(
+            || tool.map_or(service.permission, |t| t.permission),
+            |g| g.permission,
+        );
+    stale_floor(session, service).map_or(permission, |floor| floor.stricter(permission))
 }
 
-fn tool_grant<'a>(grants: &'a [Grant], service: &str, tool: &str) -> Option<&'a Grant> {
-    grants
+fn bound_grant<'a>(
+    session: &'a Session,
+    service: &Service,
+    tool: Option<&str>,
+) -> Option<&'a Grant> {
+    session
+        .grants
         .iter()
-        .find(|g| g.service == service && g.tool.as_deref() == Some(tool))
+        .find(|g| g.tool.as_deref() == tool && g.bound_to(service))
 }
 
 fn injection_for(service: &Service) -> Injection {
@@ -469,7 +566,16 @@ mod tests {
         TrustConfig::parse(include_bytes!("../../examples/trust.json")).expect("example")
     }
 
-    fn open_session(services: &[&str], grants: Vec<Grant>) -> Session {
+    fn open_session(services: &[&str], mut grants: Vec<Grant>) -> Session {
+        let cfg = example();
+        for grant in &mut grants {
+            grant.basis = Some(
+                cfg.service("agents", &grant.service)
+                    .expect("service")
+                    .basis
+                    .clone(),
+            );
+        }
         Session {
             id: "a".repeat(32),
             token_hash: "b".repeat(64),
@@ -492,6 +598,7 @@ mod tests {
             path,
             now,
             approved: false,
+            standing: false,
         }
     }
 
@@ -505,6 +612,7 @@ mod tests {
                 path,
                 now: 1_500_000,
                 approved,
+                standing: false,
             },
             rates,
         )
@@ -535,7 +643,15 @@ mod tests {
     #[test]
     fn grants_change_the_session_and_cannot_beat_a_block() {
         let mut session = open_session(&["example-api"], vec![]);
+        let basis = Some(
+            example()
+                .service("agents", "example-api")
+                .expect("service")
+                .basis
+                .clone(),
+        );
         session.grants.push(Grant {
+            basis: basis.clone(),
             service: "example-api".into(),
             tool: Some("write".into()),
             permission: Permission::Always,
@@ -546,6 +662,7 @@ mod tests {
             Verdict::Forward(_)
         ));
         session.grants.push(Grant {
+            basis: basis.clone(),
             service: "example-api".into(),
             tool: Some("read".into()),
             permission: Permission::Never,
@@ -555,6 +672,7 @@ mod tests {
             Verdict::Deny { ref message, .. } if message == "permission is never"
         ));
         session.grants.push(Grant {
+            basis,
             service: "example-api".into(),
             tool: None,
             permission: Permission::Always,
@@ -578,6 +696,7 @@ mod tests {
                 path: "/",
                 now: 1_500_000,
                 approved: false,
+                standing: false,
             },
             &rates,
         );
@@ -643,6 +762,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: None,
                 permission: Permission::Approval,
+                basis: None,
             }],
         );
         let verdict = evaluate(&cfg, &watched, at("GET", "/health", 1_500_000), &rates);
@@ -654,7 +774,7 @@ mod tests {
     }
 
     fn why(cfg: &TrustConfig, session: &Session, method: &str, path: &str, rates: &Rates) -> Why {
-        let (verdict, why) = decide(cfg, session, at(method, path, 1_500_000), rates);
+        let (verdict, why) = decide(cfg, session, at(method, path, 1_500_000), Some(rates));
         assert_eq!(
             verdict,
             evaluate(cfg, session, at(method, path, 1_500_000), rates)
@@ -712,6 +832,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: Some("read".into()),
                 permission: Permission::Never,
+                basis: None,
             }],
         );
         let w = why(&cfg, &never, "GET", "/v1/items", &rates);
@@ -723,6 +844,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: None,
                 permission: Permission::Approval,
+                basis: None,
             }],
         );
         let w = why(&cfg, &watched, "GET", "/v1/items", &rates);
@@ -734,6 +856,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: Some("write".into()),
                 permission: Permission::Always,
+                basis: None,
             }],
         );
         let w = why(&cfg, &opened, "POST", "/v1/items", &rates);
@@ -761,8 +884,9 @@ mod tests {
                 path: "/",
                 now: 1_500_000,
                 approved: false,
+                standing: false,
             },
-            &rates,
+            Some(&rates),
         );
         assert_eq!((w.step, w.reason), (1, "no_service"));
         let mut ended = open_session(&["example-api"], vec![]);
@@ -796,8 +920,10 @@ mod tests {
                     service: "example-api".into(),
                     tool: None,
                     permission: Permission::Always,
+                    basis: None,
                 },
                 Grant {
+                    basis: None,
                     service: "example-api".into(),
                     tool: Some("write".into()),
                     permission: Permission::Never,

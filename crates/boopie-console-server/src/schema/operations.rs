@@ -83,6 +83,13 @@
                 crate::output::NewSessionOutput::SCHEMA,
                 &[],
             );
+/// Descriptor for the `com.smangings.boopie.console#RevokeApprovalWindow` operation.
+            pub(crate) static OPERATION_REVOKE_APPROVAL_WINDOW: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#RevokeApprovalWindow", "com.smangings.boopie.console", "RevokeApprovalWindow"),
+                crate::input::RevokeApprovalWindowInput::SCHEMA,
+                crate::output::RevokeApprovalWindowOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::NotFound::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
 /// Descriptor for the `com.smangings.boopie.console#RevokeSessionGrant` operation.
             pub(crate) static OPERATION_REVOKE_SESSION_GRANT: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#RevokeSessionGrant", "com.smangings.boopie.console", "RevokeSessionGrant"),

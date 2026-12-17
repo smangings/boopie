@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::identities::valid_env_name;
 use crate::secrets::valid_name;
@@ -23,7 +23,7 @@ use crate::secrets::valid_name;
 pub use crate::permission::Permission;
 
 /// What a matching rule does. Several rules may match; see `policy`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Action {
     Block,
     Approval,
@@ -31,7 +31,7 @@ pub enum Action {
     RateLimit { max_requests: u64, window_secs: u64 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Tool {
     pub name: String,
     pub methods: Vec<String>,
@@ -39,7 +39,7 @@ pub struct Tool {
     pub permission: Permission,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Rule {
     pub name: String,
     pub methods: Vec<String>,
@@ -49,7 +49,7 @@ pub struct Rule {
 
 /// Where a credential value comes from. It is read on each request, after
 /// the policy says to send it, and is not kept here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Source {
     /// A file in the credentials directory.
     File(String),
@@ -58,7 +58,7 @@ pub enum Source {
 }
 
 /// Where the value goes on the upstream request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Placement {
     /// `name: prefix + value`, replacing any client copy of that header.
     Header { name: String, prefix: String },
@@ -70,7 +70,7 @@ pub enum Placement {
     Basic { user: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Credential {
     pub source: Source,
     pub placement: Placement,
@@ -95,8 +95,11 @@ impl Credential {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    /// Fingerprint of the resolved definition, computed once at load.
+    #[serde(skip)]
+    pub(super) basis: String,
     pub name: String,
     pub host: String,
     pub scheme: String,
@@ -423,7 +426,8 @@ impl RawService {
             }
             rules.push(rule.into_rule(&rlabel)?);
         }
-        Ok(Service {
+        let mut service = Service {
+            basis: String::new(),
             name: self.name,
             host,
             scheme,
@@ -431,7 +435,9 @@ impl RawService {
             permission: self.permission,
             tools,
             rules,
-        })
+        };
+        service.basis = super::policy::basis(&service);
+        Ok(service)
     }
 }
 

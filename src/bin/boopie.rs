@@ -8,9 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use aac_broker::admin_cli;
 use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
-use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
+use aac_broker::console::{
+    Console, OpenOpts, TrustConfig, bind_admin_socket, ntfy_notifier, router, serve_admin_socket,
+    serve_proxy,
+};
 use aac_broker::run::{self, ChildEnv, RelayError};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
@@ -25,6 +29,7 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
                   [--shell SH] -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
+       boopie admin [--socket PATH] [-o FORMAT] <command>   (see boopie admin --help)
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -53,6 +58,10 @@ bound to that full command.
 
 The session is BOOPIE_PROXY_URL with BOOPIE_SESSION_FILE, or BOOPIE_SESSION
 (which run and exec set on the command).
+
+admin runs the console's operator commands (sessions, services, grants,
+approvals, windows, reload) over BOOPIE_ADMIN_SOCKET, for root and the user
+the console runs as.
 
 seal-key prints a new unseal key (private on stdout, public on stderr).
 seal-pub prints the public key of the private key on stdin.
@@ -96,6 +105,7 @@ fn main() -> ExitCode {
             }
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
+        Some("admin") => admin_cmd(args),
         Some("run") => run_cmd(args, Mode::Run),
         Some("exec") => run_cmd(args, Mode::Exec),
         Some("secrets") => secrets_cmd(args),
@@ -105,6 +115,39 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `boopie admin`: one operator request over the admin socket.
+fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{}", admin_cli::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let parsed = match admin_cli::parse_args(&words) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{}", admin_cli::USAGE);
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let socket = match admin_cli::socket_path(&parsed) {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
+    let ran = admin_cli::run(Path::new(&socket), &parsed.request, format);
+    ExitCode::from(agent_cli::emit(&ran))
 }
 
 fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -341,7 +384,7 @@ fn take_socket() -> Result<UnixListener, String> {
     let mut fds = listenfd::ListenFd::from_env();
     if fds.len() != 1 {
         return Err(format!(
-            "expected exactly one socket from systemd (LISTEN_FDS), got {}; boopie never opens its own admin socket",
+            "expected exactly one socket from systemd (LISTEN_FDS), got {}; boopie never opens the admin page's socket itself",
             fds.len()
         ));
     }
@@ -408,6 +451,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
+    opts.config_path = Some(config_path.clone());
     match (
         std::env::var("BOOPIE_NTFY_URL"),
         std::env::var("BOOPIE_NTFY_TOPIC"),
@@ -426,6 +470,10 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     if config.uses_secret_store() {
         opts.secret_store = Some(secret_store(&creds)?);
     }
+    let operator = match std::env::var(aac_broker::admin_api::SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => Some((bind_admin_socket(&path)?, path)),
+        _ => None,
+    };
     let console = Console::open(config, &state, &creds, opts)?;
     let vaults = console.vaults();
     let listed = if vaults.is_empty() {
@@ -458,6 +506,25 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let proxy_console = std::sync::Arc::clone(&console);
     let mut proxy_task =
         tokio::spawn(async move { serve_proxy(proxy_console, proxy_listener).await });
+
+    if let Some((listener, path)) = operator {
+        let listener = tokio::net::UnixListener::from_std(listener)
+            .map_err(|err| format!("cannot use the operator socket ({})", err.kind()))?;
+        let operator_console = std::sync::Arc::clone(&console);
+        tokio::spawn(async move { serve_admin_socket(operator_console, listener).await });
+        eprintln!("boopie: operator socket {path}");
+    }
+
+    // SIGHUP reloads the trust config. A bad file keeps the old one.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|err| format!("cannot watch SIGHUP ({})", err.kind()))?;
+    let reloader = std::sync::Arc::clone(&console);
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            let console = std::sync::Arc::clone(&reloader);
+            let _ = tokio::task::spawn_blocking(move || console.reload("SIGHUP")).await;
+        }
+    });
 
     let keeper = std::sync::Arc::clone(&console);
     let mut keeper_task = tokio::spawn(async move {

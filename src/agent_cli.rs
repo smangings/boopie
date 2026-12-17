@@ -141,7 +141,7 @@ pub fn parse_output_only(name: &str, args: &[String]) -> Result<Option<Format>, 
 }
 
 /// `-o` / `--output` and the other words, in order.
-fn split_output(args: &[String]) -> Result<(Option<Format>, Vec<String>), String> {
+pub(crate) fn split_output(args: &[String]) -> Result<(Option<Format>, Vec<String>), String> {
     let mut format = None;
     let mut words = Vec::new();
     let mut i = 0;
@@ -681,7 +681,7 @@ fn methods_text(methods: &[String]) -> String {
     }
 }
 
-fn permission_text(permission: Permission) -> String {
+pub(crate) fn permission_text(permission: Permission) -> String {
     match permission {
         Permission::Always => "always",
         Permission::Approval => "approval",
@@ -920,7 +920,7 @@ fn listing_tsv(listing: &Listing) -> String {
 
 // ---- rendering -------------------------------------------------------------
 
-fn json_line<T: Serialize>(value: &T) -> String {
+pub(crate) fn json_line<T: Serialize>(value: &T) -> String {
     let mut out = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
     out.push('\n');
     out
@@ -937,7 +937,7 @@ fn cell(text: &str) -> String {
     }
 }
 
-fn grid(rows: &[Vec<String>]) -> String {
+pub(crate) fn grid(rows: &[Vec<String>]) -> String {
     let cleaned: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(|c| cell(c)).collect())
@@ -970,7 +970,7 @@ fn grid(rows: &[Vec<String>]) -> String {
     out
 }
 
-fn tsv(rows: &[Vec<String>]) -> String {
+pub(crate) fn tsv(rows: &[Vec<String>]) -> String {
     let mut out = String::new();
     for row in rows {
         let line: Vec<String> = row.iter().map(|c| cell(c)).collect();
@@ -980,7 +980,7 @@ fn tsv(rows: &[Vec<String>]) -> String {
     out
 }
 
-fn kv_table(rows: &[(&'static str, String)]) -> String {
+pub(crate) fn kv_table(rows: &[(&'static str, String)]) -> String {
     let grid_rows: Vec<Vec<String>> = rows
         .iter()
         .map(|(key, value)| vec![key.to_ascii_uppercase().replace('_', " "), value.clone()])
@@ -989,7 +989,7 @@ fn kv_table(rows: &[(&'static str, String)]) -> String {
 }
 
 /// A header line of keys, then one line of values.
-fn kv_tsv(rows: &[(&'static str, String)]) -> String {
+pub(crate) fn kv_tsv(rows: &[(&'static str, String)]) -> String {
     let keys = rows.iter().map(|(k, _)| (*k).to_string()).collect();
     let values = rows.iter().map(|(_, v)| v.clone()).collect();
     tsv(&[keys, values])
