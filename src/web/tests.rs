@@ -128,7 +128,12 @@ async fn missing_approver_email_is_refused_everywhere_but_healthz() {
     let token = approve_token(&f, &id).await;
     let approve = format!("/r/{id}/approve");
     let body = format!("csrf={token}&mode=once");
-    for email in [None, Some(""), Some("   ")] {
+    for email in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("first@example.com, second@example.com"),
+    ] {
         for req in [
             get("/", email),
             get(&format!("/r/{id}"), email),
@@ -137,6 +142,7 @@ async fn missing_approver_email_is_refused_everywhere_but_healthz() {
             let resp = send(&f, req).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "email {email:?}");
             assert_security_headers(&resp, "no approver");
+            assert!(!text(resp).await.contains("@example.com"));
         }
     }
     // Two approver headers are refused too.
@@ -544,18 +550,49 @@ async fn bad_window_minutes_are_refused_without_spending_the_token() {
 }
 
 #[tokio::test]
-async fn deny_button_denies() {
+async fn deny_button_denies_without_disclosing_stray_login_credentials() {
     let f = fixture();
     let (id, mut rx) = waiting_request(&f).await;
-    let page = text(send(&f, get(&format!("/r/{id}"), Some(EMAIL))).await).await;
-    let token = csrf_for(&page, &format!("/r/{id}/deny"));
+    // Even if a gate forgets to strip its credentials, only the approver
+    // header should affect a decision or its audit trail.
+    let marker = crate::util::random_hex(24);
+    let with_credentials = |mut req: Request<RequestBody>| {
+        let headers = req.headers_mut();
+        headers.insert(
+            header::COOKIE,
+            format!("session={marker}").parse().expect("cookie"),
+        );
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {marker}").parse().expect("bearer"),
+        );
+        headers.insert(
+            "x-auth-request-access-token",
+            marker.parse().expect("token"),
+        );
+        req
+    };
+    let path = format!("/r/{id}");
+    let refused = send(&f, with_credentials(get(&path, None))).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!text(refused).await.contains(&marker));
+    let page = text(send(&f, with_credentials(get(&path, Some(EMAIL)))).await).await;
+    assert!(!page.contains(&marker));
+    let deny = format!("{path}/deny");
+    let token = csrf_for(&page, &deny);
     let resp = send(
         &f,
-        good_post(&format!("/r/{id}/deny"), &format!("csrf={token}")),
+        with_credentials(good_post(&deny, &format!("csrf={token}"))),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(!text(resp).await.contains(&marker));
     assert_eq!(outcome(&mut rx), Some(false));
+    settle().await;
+    assert!(!format!("{:?}", f.push.take()).contains(&marker));
+    let audit = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit log");
+    assert!(audit.contains(EMAIL));
+    assert!(!audit.contains(&marker));
 }
 
 #[tokio::test]

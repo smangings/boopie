@@ -1139,8 +1139,11 @@ mod tests {
         let health = send(&fix.console, get("/healthz", None)).await;
         assert_eq!(health.status(), StatusCode::OK);
         assert!(text(health).await.contains("proxy:"));
-        let page = send(&fix.console, get("/", None)).await;
-        assert_eq!(page.status(), StatusCode::FORBIDDEN);
+        for email in [None, Some("first@example.com,second@example.com")] {
+            let page = send(&fix.console, get("/", email)).await;
+            assert_eq!(page.status(), StatusCode::FORBIDDEN);
+            assert!(!text(page).await.contains("@example.com"));
+        }
         let headers = send(&fix.console, get("/", Some(EMAIL))).await;
         assert_eq!(
             headers
