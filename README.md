@@ -45,6 +45,8 @@ This repository holds:
 | `src/console/config/templates/` | Built-in service templates for common APIs (see *Service templates*). No deployment details. |
 | `scripts/aac-broker-run` | A wrapper for requesters: `aac run` against the broker with a pairing token |
 | `Dockerfile`, `compose.yaml`, `docker/` | The container image and an example compose file. No lab hostnames. |
+| `deploy/helm/boopie/` | A Helm chart for the broker and the console, each behind a login gate. Its own `README.md` lists the values. |
+| `install.sh`, `release/public-key.pem`, `scripts/release-keygen` | The installer for release binaries, the release public key, and the script that makes that key. See *Download a release* and [docs/releasing.md](docs/releasing.md). |
 | `docs/self-hosting.md`, `.env.example`, `caddy.env.example`, `deploy/` | How to run that compose file, including the Caddy login gate. |
 
 The broker is packaged as a container image (`Dockerfile`). The crate root is
@@ -109,7 +111,12 @@ VPN such as Tailscale.
 
 Each [release](https://github.com/smangings/boopie/releases) carries one
 archive per platform. It holds `aac-broker`, `boopie`, `aac-broker-run`,
-this README, and the license.
+this README, and the license. Each binary is also published on its own, as
+`aac-broker-v<version>-<target>` and `boopie-v<version>-<target>`.
+`SHA256SUMS` covers every archive and binary, and `SHA256SUMS.sig` is an
+Ed25519 signature over `SHA256SUMS` by the release key in
+`release/public-key.pem`. The image `ghcr.io/smangings/boopie:<version>`
+(amd64 and arm64) holds the same Linux binaries.
 
 | Platform | Archive suffix | Needs |
 |---|---|---|
@@ -118,13 +125,41 @@ this README, and the license.
 | macOS Intel | `x86_64-apple-darwin` | Nothing extra |
 | macOS Apple silicon | `aarch64-apple-darwin` | Nothing extra |
 
-Debian 12 and Ubuntu 22.04 or later meet the Linux needs. Check the archive
-before you install it:
+Debian 12 and Ubuntu 22.04 or later meet the Linux needs.
+
+### With `install.sh`
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smangings/boopie/main/install.sh | sh
+```
+
+`install.sh` needs `curl` and OpenSSL 3 (on macOS, Homebrew's `openssl@3`
+first on `PATH`; the system `openssl` is LibreSSL). Before it installs anything, the
+signature must check out against the key written into the script, each binary
+must match its line in `SHA256SUMS`, and each must print its name and the
+release version when run with `--version`. The new files are written beside
+the old ones and renamed over them, so a running binary is never half
+written. It never asks for a password or a token.
+
+| Variable | |
+|---|---|
+| `BOOPIE_VERSION` | A release such as `0.2.0` (a leading `v` is fine). Default: the latest. The signed file names must be for that version |
+| `BOOPIE_INSTALL_DIR` | Default `/usr/local/bin` as root, else `~/.local/bin` |
+| `BOOPIE_BINARIES` | `boopie`, `aac-broker`, or both (the default), space separated |
+| `BOOPIE_RELEASE_URL` | Default `https://github.com/smangings/boopie/releases`. A mirror with the same layout: `https`, or `http` to a loopback address. The signature is still checked |
+| `BOOPIE_RELEASE_KEY_FILE` | A PEM public key to trust instead of the one in the script |
+| `BOOPIE_VERIFY_ATTESTATION` | `1` also runs `gh attestation verify` on each binary, which must name this repository and `release.yml` |
+
+### By hand
+
+Check the signature, then the archive, before you install it:
 
 ```sh
 v=0.1.0 target=x86_64-unknown-linux-gnu
 gh release download "v$v" --repo smangings/boopie \
-  --pattern "boopie-v$v-$target.tar.gz" --pattern SHA256SUMS
+  --pattern "boopie-v$v-$target.tar.gz" --pattern SHA256SUMS --pattern SHA256SUMS.sig
+openssl pkeyutl -verify -pubin -inkey release/public-key.pem -rawin \
+  -in SHA256SUMS -sigfile SHA256SUMS.sig
 sha256sum --check --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 gh attestation verify "boopie-v$v-$target.tar.gz" --repo smangings/boopie
 tar -xzf "boopie-v$v-$target.tar.gz"
@@ -132,12 +167,51 @@ sudo install -m 0755 "boopie-v$v-$target/aac-broker" "boopie-v$v-$target/boopie"
 ```
 
 `gh attestation verify` checks that the archive was built by this
-repository's release workflow from the tagged commit.
+repository's release workflow from the tagged commit. The same works for
+each binary on its own, and for the image:
+`gh attestation verify oci://ghcr.io/smangings/boopie:$v --repo smangings/boopie`.
 
 The macOS binaries are not signed or notarized. A file downloaded with a
 browser is quarantined and Gatekeeper refuses it. `gh release download` and
 `curl` do not set the quarantine flag; for a browser download, run
 `xattr -d com.apple.quarantine` on each binary.
+
+### `boopie update`
+
+```sh
+boopie update [--check] [--version VERSION] [--key FILE] [--from URL]
+```
+
+Replaces the running `boopie`, and the `aac-broker` in the same directory when
+there is one, with the latest release. A symlink is followed to the file it
+points to. Nothing is replaced unless all of this holds:
+
+1. `SHA256SUMS.sig` is a valid signature over `SHA256SUMS` by the release key
+   built into this binary (or `--key FILE`). Nothing else is downloaded until
+   it is.
+2. Every binary `SHA256SUMS` names has the same version. Without `--version`
+   that version must be newer than this one; an equal one prints `up to date`
+   and an older one changes nothing. With `--version` it must be that
+   version, which may be older.
+3. Each binary matches its line, is written beside the file it replaces
+   (keeping that file's mode), and prints `<name> <version>` when run with
+   `--version`.
+
+Then `aac-broker` is renamed into place, then `boopie`. A running service
+keeps the old file open; restart it to use the new one.
+
+| Flag | |
+|---|---|
+| `--check` | Download and verify `SHA256SUMS` and say whether a newer release exists. Replaces nothing |
+| `--version VERSION` | That release rather than the latest |
+| `--key FILE` | A PEM public key to trust instead of the one built in. A private key is refused |
+| `--from URL` | A release base other than this repository's releases: `<URL>/latest/download/<file>` and `<URL>/download/v<version>/<file>`. `https`, or `http` to a loopback address. No user name, password, or query |
+
+A build with no key in `release/public-key.pem` (any build before a
+maintainer runs `scripts/release-keygen`) needs `--key`. Exit codes: 0 done or
+up to date, 1 a download, signature, checksum, or file error, 2 a usage error
+or no key. Containers update by pulling a new image, and the chart by
+`helm upgrade`, not with this command.
 
 Maintainers cut releases as described in [docs/releasing.md](docs/releasing.md).
 
@@ -150,7 +224,10 @@ cargo build --release --locked      # target/release/aac-broker and target/relea
 ```
 
 The tests and build need only Rust (`>= 1.94.1`) and no network, so a packager's
-check phase can run them directly. Smithy CLI 1.74.1 is needed only when
+check phase can run them directly. The tests of `install.sh` also need `curl`
+and OpenSSL 3, and the tests of the Helm chart need `helm` (`HELM` names
+another binary). Each of those tests is skipped, with a note on stderr, when
+its tool is missing; CI has all three. Smithy CLI 1.74.1 is needed only when
 regenerating `crates/aac-broker-server/` and `crates/boopie-console-server/`
 after changing `model/approval.smithy`, `model/console.smithy`, or
 `smithy-build.json`:
@@ -162,15 +239,17 @@ scripts/regen-server
 ## How to run it
 
 The broker listens on a unix socket and never opens a TCP port. Run the image
-below, or the systemd units further down. Either way it needs the four
-credential files, a state directory of mode 0700, and the environment under
-*Running*.
+below, the Helm chart, or the release binaries under the systemd units further
+down. Either way it needs the four credential files, a state directory of mode
+0700, and the environment under *Running*.
 
 ### Container
 
 The image runs the broker as uid 65532 (`aac-broker`). It may start as root
 only to lock down the state directory, then it drops to that user and clears
-its capabilities. Nothing in the image is specific to a lab.
+its capabilities. Nothing in the image is specific to a lab. The image also
+holds `boopie`, the console, at `/usr/local/bin/boopie`; the entrypoint runs
+the broker.
 
 ```sh
 docker build -t aac-broker .
@@ -254,6 +333,37 @@ the image.
 If you set a container `user` of `65532:65532`, the entrypoint cannot fix
 ownership. The state directory then has to already be mode 0700 and owned by
 that uid, and the socket directory has to be writable by it.
+
+### Kubernetes (Helm)
+
+`deploy/helm/boopie/` runs the broker, and optionally the console, from the
+release image. Each is one pod with one replica: an init container, the
+binary, and a login gate sidecar. The gate is the only thing that reaches the
+unix socket, and an Ingress (or anything else that ends TLS) reaches the gate.
+
+```sh
+helm install boopie deploy/helm/boopie \
+  --set broker.origin=https://aac.example.com \
+  --set broker.ntfy.url=https://ntfy.example.com \
+  --set broker.ntfy.topic=approvals \
+  --set broker.credentialsSecret=boopie-broker-credentials \
+  --set loginGate.envSecret=boopie-approver
+```
+
+- **No secret in values.** Credentials are Secrets you create; the chart
+  names them and renders none. The init container copies each key to a
+  memory volume as a regular file, mode 0400, owned by the pod's user, because
+  both binaries refuse the symlinks a Secret volume holds.
+- **Locked-down pods.** Every container is non-root, has a read-only root
+  filesystem, drops all capabilities, and cannot gain privileges. There is
+  no service account token. The gate's admin API is off.
+- **State is kept.** The state directory and audit log are on a volume claim
+  that `helm uninstall` leaves in place.
+- The console's proxy is a ClusterIP service, plain TCP. Set
+  `networkPolicy.enabled` and `networkPolicy.proxyFrom` to limit who reaches
+  it.
+
+`deploy/helm/boopie/README.md` lists every value and the Secrets' keys.
 
 ### systemd socket activation
 
@@ -1036,14 +1146,8 @@ the target host in the URL is the service host from the trust file. boopie
 connects to that service's configured scheme and attaches the credential as
 *Credentials* describes, dropping any client copy of it.
 `X-HTTP-Method-Override`, `X-Original-URL`, and `X-Rewrite-URL` are dropped
-on the way in, and an upstream `Set-Cookie` is not forwarded. Headers that a
-proxy, CDN, or login gate uses to name the client, its host or scheme, or a
-signed-in user are also dropped: `Forwarded`, `Via`, every `X-Forwarded-*`,
-`X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
-`X-Original-Host`, `X-Approver-Email`, `Remote-User`, and similar
-(`is_provenance` in `src/console/proxy.rs` has the list). boopie does not set
-them itself, so an upstream sees boopie's own address and no client claim.
-Redirects are not followed. Headers must finish within 10
+on the way in, and an upstream `Set-Cookie` is not forwarded. Redirects are
+not followed. Headers must finish within 10
 seconds and the body within 30. The upstream body is read with a running
 count and stopped at 1 MiB. A path is refused when a segment is `.` or `..`
 after percent-encoded unreserved characters (`%2e`, `%2E`) are decoded, or
@@ -1125,9 +1229,7 @@ audit log show it the same way. The credential is placed as
 
 The listener is the same plain-TCP one, with the same binding advice. A
 client can use `https://<proxy>/r/...` only when a TLS terminator sits in
-front of it and passes the request through unchanged. The `Forwarded` and
-`X-Forwarded-*` headers such a terminator adds are dropped like any client
-copy, as *Proxy* says; boopie does not pass them on to the service.
+front of it and passes the request through unchanged.
 
 ### Agent routes
 
@@ -1238,7 +1340,8 @@ Every response goes through `src/gate.rs`, the same checks as the phone page:
 `X-Approver-Email`, an exact `Origin`, `Sec-Fetch-Site: same-origin`, a
 single-use CSRF token on each form, and on every response the security headers
 and CSP. Request bodies are limited to 16 KiB and must arrive within 30
-seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
+seconds. The listener is a unix socket, `http1_only`: the one systemd passes
+in (`LISTEN_FDS=1`), or else one it binds at `BOOPIE_SOCKET`. It has no TCP
 listener of its own. There is no script. Pages: an overview, the list of agent
 sessions, a new session, a session (services, grants, end time, end session),
 the one-time token, and an approval. `GET /healthz` needs no approver. It says
@@ -1279,7 +1382,9 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
 | `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
-| `LISTEN_FDS` | `1`, the admin unix socket from systemd |
+| `LISTEN_FDS` | `1`, the admin unix socket from systemd. When set, `BOOPIE_SOCKET` is ignored |
+| `BOOPIE_SOCKET` | Without `LISTEN_FDS`, the absolute path of the admin socket to bind, as for `AAC_BROKER_SOCKET`: a leftover socket is replaced only when nothing listens on it, and the directory must exist. Also the socket `boopie healthcheck` probes |
+| `BOOPIE_SOCKET_MODE` | Octal mode for that socket, 600 to 666 with no execute bit. Default 660 |
 
 Audit events include session create, grant, revoke, service changes, expiry,
 end, approve, deny, approval timeout, approval request, proxy forward, proxy
@@ -1332,6 +1437,10 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 ```
+
+`boopie healthcheck` sends `GET /healthz` to `BOOPIE_SOCKET` and exits 0 on
+HTTP 200, 1 otherwise, and 2 when `BOOPIE_SOCKET` is not set. The Helm chart
+uses it as the console's probe.
 
 `BOOPIE_PROXY_BIND=127.0.0.1:10255` is documentation. The binary has no
 default bind address. Serve the unix socket at `BOOPIE_ORIGIN` behind a login

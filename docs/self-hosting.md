@@ -339,9 +339,13 @@ git pull
 docker compose up -d --build
 ```
 
-The state volume, the Postgres volume, and `secrets/` stay. A new identity is
-not generated unless you delete `secrets/identity` and run
+The state volume, the Postgres volume, and `secrets/` stay. A new identity
+is not generated unless you delete `secrets/identity` and run
 `deploy/init-secrets.sh` again.
+
+Binaries installed from a release with `install.sh` update with
+`boopie update`, which checks the release signature first (see *Download a
+release* in the README).
 
 ## systemd
 

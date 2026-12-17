@@ -51,6 +51,10 @@ memory volume (`emptyDir`, `medium: Memory`) as a regular file, mode 0400,
 owned by uid 65532. Nothing is written to the node's disk, and the copy is
 gone with the pod.
 
+Sealed credential files (`<name>.sealed`, see *Sealed credential files* in
+the README) are copied the same way. A `seal_key` in the same Secret opens
+them all, so it protects nothing against someone who can read that Secret.
+
 ## Values
 
 | Value | Default | |
