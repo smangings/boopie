@@ -52,7 +52,7 @@ usage: boopie admin [--socket PATH] [-o FORMAT] <command>
 
 The socket is --socket or BOOPIE_ADMIN_SOCKET. Only root and the user the
 console runs as may use it. sessions create prints the new session token
-once. approvals approve --minutes N also sends the same calls from that
+once and rejects -o none. approvals approve --minutes N also sends calls from that
 session to that service and tool for N minutes (1-120); --remember adds a
 session grant of always for them.
 
@@ -127,6 +127,11 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         ["sessions", "list"] => Request::SessionsList,
         ["sessions", "get", id] => Request::SessionGet { id: id.to_string() },
         ["sessions", "create", label, vault, services @ ..] if !services.is_empty() => {
+            if format == Some(Format::None) {
+                return Err(
+                    "sessions create must print the token; choose json, table or tsv".into(),
+                );
+            }
             Request::SessionCreate {
                 label: label.to_string(),
                 vault: vault.to_string(),
@@ -665,6 +670,8 @@ mod tests {
             String::new(),
             "sessions".to_string(),
             "sessions create agent agents".to_string(),
+            "sessions create agent agents api -o none".to_string(),
+            "--output=none sessions create agent agents api".to_string(),
             format!("sessions extend {id} soon"),
             format!("grants set {id} example-api sometimes"),
             format!("approvals approve {id} --minutes 5 --remember"),
