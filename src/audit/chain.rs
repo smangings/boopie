@@ -134,7 +134,7 @@ pub(super) fn resume(dir: &Path) -> io::Result<(Head, Option<&'static str>)> {
 mod tests;
 
 #[derive(Default)]
-struct Check {
+pub(super) struct Check {
     first: Option<u64>,
     head: Option<Head>,
     lines: u64,
@@ -144,13 +144,13 @@ struct Check {
 }
 
 #[derive(Debug)]
-enum Failure {
+pub(super) enum Failure {
     Io,
     Broken(String),
 }
 
 impl Check {
-    fn read(&mut self, name: &str, mut input: impl BufRead) -> Result<(), Failure> {
+    pub(super) fn read(&mut self, name: &str, mut input: impl BufRead) -> Result<(), Failure> {
         let mut buf = Vec::new();
         for line in 1.. {
             let n = next(&mut input, &mut buf).map_err(|e| match e.kind() {
@@ -211,7 +211,7 @@ impl Check {
         Ok(())
     }
 
-    fn finish(self) -> Result<String, Failure> {
+    pub(super) fn finish(self) -> Result<String, Failure> {
         if let Some(at) = self.pending {
             return Err(Failure::Broken(at));
         }

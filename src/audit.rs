@@ -4,8 +4,10 @@
 //! each up to `MAX_BYTES`: 176 MiB in all. Refusals go through [`Throttle`].
 
 mod chain;
+mod sink;
 pub use chain::verify_command;
 use chain::{Head, digest};
+pub use sink::Sinks;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -14,6 +16,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tokio::sync::watch;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
 use serde_json::{Value, json};
@@ -29,6 +32,8 @@ const MAX_LINE: usize = 1024 * 1024;
 pub struct AuditFile {
     inner: Mutex<Inner>,
     _lock: File,
+    initial: Head,
+    changed: watch::Sender<u64>,
 }
 
 struct Inner {
@@ -77,6 +82,7 @@ impl AuditFile {
         let file = regular(&path, true).map_err(|_| "cannot open audit.log")?;
         let (head, start) = chain::resume(dir).map_err(|_| "cannot recover audit log")?;
         let size = file.metadata().map_err(|_| "cannot stat audit.log")?.len();
+        let initial = head.clone();
         let audit = Self {
             inner: Mutex::new(Inner {
                 path,
@@ -86,6 +92,8 @@ impl AuditFile {
                 head,
             }),
             _lock: lock,
+            initial,
+            changed: watch::channel(0).0,
         };
         if let Some(why) = start {
             audit.write("chain_start", json!({"why": why}))?;
@@ -132,6 +140,7 @@ impl AuditFile {
         }
         inner.size += line.len() as u64;
         inner.head = Head { seq, hash };
+        self.changed.send_replace(seq);
         Ok(())
     }
 }
