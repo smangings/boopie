@@ -23,15 +23,28 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "generated/*/package.json",
+    "generated/*/dist-cjs"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "check": "tsc -p tsconfig.json",
+    "sdk": "tsc -p generated/approval/tsconfig.json --declaration --outDir generated/approval/dist-cjs && tsc -p generated/console/tsconfig.json --declaration --outDir generated/console/dist-cjs",
+    "build": "npm run sdk && tsc -p tsconfig.build.json",
+    "check": "npm run sdk && tsc -p tsconfig.json",
+    "pretest": "npm run sdk",
     "test": "node --test --test-timeout=15000 \"test/*.test.ts\""
   },
   "devDependencies": {
+    "@tsconfig/node20": "20.1.8",
     "@types/node": "24.19.5",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "@aws-sdk/core": "3.982.2",
+    "@smithy/core": "3.43.2",
+    "@smithy/fetch-http-handler": "5.8.1",
+    "@smithy/node-http-handler": "4.14.2",
+    "@smithy/types": "4.21.0",
+    "tslib": "2.9.1"
   }
 }

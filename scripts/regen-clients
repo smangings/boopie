@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Run the upstream plugins, installing only their unmodified sources and TS build metadata.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+unset PYTHONPATH
+work="$PWD/build/client-tools"
+cache="$work/downloads"
+mkdir -p "$cache"
+
+# Never put unverified files (including stale jars from another version) on the classpath.
+fetch() {
+    local sha=$1 file="$cache/$2" url=$3
+    if [[ ! -f "$file" ]] || ! echo "$sha  $file" | sha256sum -c --status; then
+        curl --fail --silent --show-error --location --proto '=https' --retry 2 "$url" -o "$file"
+        echo "$sha  $file" | sha256sum -c --status
+    fi
+}
+classpath=''
+while read -r sha jar; do
+    artifact=${jar%-*}
+    version=${jar##*-}
+    case $artifact in
+        prettier4j) group=com/opencastsoftware ;;
+        *typescript-codegen) group=software/amazon/smithy/typescript ;;
+        *) group=software/amazon/smithy ;;
+    esac
+    fetch "$sha" "$jar" "https://repo.maven.apache.org/maven2/$group/$artifact/${version%.jar}/$jar"
+    classpath+="$cache/$jar:"
+done < clients/codegen.sha256
+
+# smithy-python's client plugin isn't on Maven Central. Compile the upstream core
+# module against the same pinned Smithy jars used to launch the CLI.
+revision=78977cb039abb38e051254054e61c8144c69f4b2
+fetch 07a4b286ec72f662277942f83141df5de55891a2b196ae491ea9d4d62608560b python.tar.gz \
+    "https://codeload.github.com/smithy-lang/smithy-python/tar.gz/$revision"
+rm -rf "$work/src" "$work/classes" "$work/venv" build/clients
+mkdir -p "$work/src" "$work/classes"
+tar -xzf "$cache/python.tar.gz" -C "$work/src" --strip-components=5 "smithy-python-$revision/codegen/core/src/main"
+find "$work/src/java" -name '*.java' -print0 | xargs -0 javac --release 17 -encoding UTF-8 -cp "${classpath%:}" -d "$work/classes"
+
+# The official plugin invokes pandoc and auto-detects Ruff on PATH.
+python3 -c 'import sys; assert sys.version_info >= (3, 12), "Python 3.12+ required"'
+python3 -m venv "$work/venv"
+export PATH="$work/venv/bin:$PATH"
+python3 -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r clients/codegen.txt
+export PATH="$(python3 -c 'import pypandoc, pathlib; print(pathlib.Path(pypandoc.__file__).parent / "files")'):$PATH"
+java -Dfile.encoding=UTF-8 -cp "$classpath$work/classes:$work/src/resources" software.amazon.smithy.cli.SmithyCli \
+    build --config clients/smithy-build.json --output build/clients \
+    "$cache/smithy-aws-traits-1.75.1.jar" "$cache/smithy-protocol-traits-1.75.1.jar"
+
+for service in approval console; do
+    ts=clients/typescript/generated/$service
+    py=clients/python/boopie_$service
+    source=build/clients/$service
+    test -s "$source/python-client-codegen/src/boopie_$service/client.py"
+    test -s "$source/typescript-codegen/src/index.ts"
+    rm -rf "$ts" "$py"
+    mkdir -p "$ts"
+    cp -R "$source/typescript-codegen/"{src,package.json,tsconfig.json} "$ts/"
+    cp -R "$source/python-client-codegen/src/boopie_$service" "$py"
+done
+
+# Offline Rust tests check this inventory; CI also regenerates and compares the tree.
+{
+    printf '%s\n' clients/smithy-build.json clients/codegen.{txt,sha256} scripts/regen-clients
+    find model clients/typescript/generated clients/python/boopie_{approval,console} -type f
+} | sort | xargs sha256sum > clients/generated.sha256

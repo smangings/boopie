@@ -74,23 +74,6 @@
           }
         }
       }
-    },
-    "clients": {
-      "transforms": [{ "name": "flattenAndRemoveMixins" }],
-      "plugins": {
-        "run::typescript-client": {
-          "command": [
-            "sh", "-c",
-            "exec python3 \"$SMITHY_ROOT_DIR/scripts/clientgen\" typescript --form-payload com.smangings.boopie#FormBody --form-payload com.smangings.boopie.console#FormBody"
-          ]
-        },
-        "run::python-client": {
-          "command": [
-            "sh", "-c",
-            "exec python3 \"$SMITHY_ROOT_DIR/scripts/clientgen\" python --form-payload com.smangings.boopie#FormBody --form-payload com.smangings.boopie.console#FormBody"
-          ]
-        }
-      }
     }
   }
 }
