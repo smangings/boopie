@@ -792,6 +792,9 @@ sent a `boopie secrets` listing, which holds names only), `deny_sent`, `expire`,
 groups joined by `:`, so the log holds no 64-hex run. No credential value, PSK,
 identity key, token or environment is ever logged, pushed or shown.
 
+An approved reply is logged as `secret_list` only when both the query and
+the sent credential ID identify a listing; all other approvals log a `release`.
+
 Listings (`secret_list`) and refusals (`deny` lines the broker writes without
 anyone deciding, and `deny_sent`) are rate-limited per fingerprint and reason:
 the first is written, then at most one `throttled` line a minute with `of`,

@@ -34,7 +34,8 @@ pub const MAX_GRANTS: usize = 64;
 pub const MAX_COMMAND_LINE: usize = 200;
 
 const RELEASE_ID: &str = "boopie-secret";
-const LIST_ID: &str = "boopie-secret-list";
+/// Identifies a listing in both the reply and the SDK's send audit event.
+pub const LIST_CREDENTIAL_ID: &str = "boopie-secret-list";
 
 /// One secret and the environment variable it is set as on the command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,13 +475,13 @@ pub fn values_from_credential(
 pub fn credential_from_listing(listing: &Listing) -> Result<CredentialData, &'static str> {
     check_listing(listing)?;
     let json = serde_json::to_string(listing).map_err(|_| "bad listing")?;
-    Ok(only_password(json, LIST_ID))
+    Ok(only_password(json, LIST_CREDENTIAL_ID))
 }
 
 /// A listing reply: names and permissions only. A value field, a `never`
 /// entry, or a name that is not allowed refuses the whole reply.
 pub fn listing_from_credential(data: &CredentialData) -> Result<Listing, &'static str> {
-    let password = only_password_of(data, LIST_ID)?;
+    let password = only_password_of(data, LIST_CREDENTIAL_ID)?;
     let listing: Listing = serde_json::from_str(password).map_err(|_| "bad listing")?;
     check_listing(&listing)?;
     Ok(listing)
@@ -712,7 +713,7 @@ mod tests {
         let extra = only_password(
             r#"{"secrets":[{"name":"A","permission":"always","value":"leak"}],"bundles":[]}"#
                 .into(),
-            LIST_ID,
+            LIST_CREDENTIAL_ID,
         );
         assert!(listing_from_credential(&extra).is_err());
         let never = Listing {

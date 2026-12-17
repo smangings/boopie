@@ -259,7 +259,7 @@ impl SecretService {
             Ok(credential) => CredentialRequestReply {
                 approved: true,
                 credential: Some(credential),
-                credential_id: Some("boopie-secret-list".into()),
+                credential_id: Some(secret_protocol::LIST_CREDENTIAL_ID.into()),
             },
             Err(_) => denied(),
         }

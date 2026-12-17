@@ -59,8 +59,6 @@ const CSRF_EVICT_TO: usize = MAX_CSRF * 9 / 10;
 /// one key per reason, so a fingerprint-rotating flood is bounded too.
 const THROTTLE_PERIOD: Duration = Duration::from_secs(60);
 const THROTTLE_KEYS: usize = 64;
-/// Listing replies waiting for the SDK to report them sent.
-const MAX_LISTINGS: usize = 64;
 const RENAMED: &str = "fingerprint's PSK name changed";
 
 type Reply = oneshot::Sender<CredentialRequestReply>;
@@ -227,9 +225,6 @@ struct Inner {
     windows: HashMap<WindowKey, Window>,
     csrf: HashMap<String, CsrfEntry>,
     throttle: Throttle<ThrottleKey>,
-    /// Request IDs of `boopie secrets` listings. The SDK reports their reply
-    /// as approved, but nothing was released, so it is audited apart.
-    listings: VecDeque<String>,
 }
 
 impl Inner {
@@ -404,7 +399,6 @@ impl Broker {
             windows: HashMap::new(),
             csrf: HashMap::new(),
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
-            listings: VecDeque::new(),
         };
         Ok(Arc::new(Self {
             audit: AuditFile::open(state_dir)?,
@@ -543,25 +537,26 @@ impl Broker {
         });
     }
 
-    /// The SDK reports a reply it sent over the relay.
-    /// A release is always written; a sent deny echoes a refusal, a page
-    /// deny or an expiry already written, so it is throttled like refusals.
-    pub fn on_sent(&self, approved: bool, fp: &IdentityFingerprint, request_id: &str) {
+    /// Classify each SDK send independently of the number or order of replies
+    /// in flight. A requester-controlled query alone must never hide a release.
+    fn on_sent(
+        &self,
+        approved: bool,
+        fp: &IdentityFingerprint,
+        request_id: &str,
+        query: &CredentialQuery,
+        credential_id: Option<&str>,
+    ) {
         let request_id = clean_text(request_id, 128);
-        let listing = {
-            let mut inner = lock(&self.inner);
-            match inner.listings.iter().position(|id| *id == request_id) {
-                Some(at) => inner.listings.remove(at).is_some(),
-                None => false,
-            }
-        };
         let fields = json!({"request_id": request_id, "fingerprint": fp_grouped(fp)});
-        if approved && listing {
-            self.audit_limited(Some(fp), "secret_list", "secret_list", fields);
-        } else if approved {
-            let _ = self.audit("release", fields);
-        } else {
+        if !approved {
             self.audit_limited(Some(fp), "deny_sent", "deny_sent", fields);
+        } else if secret_protocol::is_list_query(query)
+            && credential_id == Some(secret_protocol::LIST_CREDENTIAL_ID)
+        {
+            self.audit_limited(Some(fp), "secret_list", "secret_list", fields);
+        } else {
+            let _ = self.audit("release", fields);
         }
     }
 
@@ -1553,13 +1548,6 @@ impl Broker {
             let _ = reply.send(deny_reply());
             return;
         };
-        if secret_protocol::is_list_query(&query) {
-            let mut inner = lock(&self.inner);
-            if inner.listings.len() >= MAX_LISTINGS {
-                inner.listings.pop_front();
-            }
-            inner.listings.push_back(seen.request_id.clone());
-        }
         svc.handle(&name, &query, reply);
     }
 
@@ -1609,17 +1597,21 @@ impl AuditLog for Hook {
             AuditEvent::CredentialApproved {
                 remote_identity,
                 request_id,
+                query,
+                credential_id,
                 ..
-            } => {
-                self.0.on_sent(true, remote_identity, request_id);
-            }
+            } => self
+                .0
+                .on_sent(true, remote_identity, request_id, query, credential_id),
             AuditEvent::CredentialDenied {
                 remote_identity,
                 request_id,
+                query,
+                credential_id,
                 ..
-            } => {
-                self.0.on_sent(false, remote_identity, request_id);
-            }
+            } => self
+                .0
+                .on_sent(false, remote_identity, request_id, query, credential_id),
             AuditEvent::SessionRefreshed { remote_identity } => {
                 eprintln!("session refreshed for {}", fp_short(remote_identity));
             }
