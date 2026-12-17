@@ -505,7 +505,7 @@ fn a_stale_whole_service_grant_can_only_tighten_each_tool() {
             ));
             assert!(
                 f.console
-                    .release_request(&f.id, "POST", HOST, "/admin/a")
+                    .release_request(&f.id, "POST", HOST, "/admin/a", None)
                     .is_err()
             );
             assert_eq!(session_file(f), before);
@@ -604,7 +604,10 @@ fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Once)
         .expect("once");
-    let Ok(permit) = f.console.release_request(&f.id, "GET", HOST, "/v1/a") else {
+    let Ok(permit) = f
+        .console
+        .release_request(&f.id, "GET", HOST, "/v1/a", Some(&hold.original))
+    else {
         panic!("release failed")
     };
     f.console.set_hours(&f.id, EMAIL, 1).expect("hours");

@@ -7,12 +7,14 @@
 //! in it), and a service. Only a service rule may allow, so a rule above a
 //! service can only make it stricter. Nothing here is a credential value:
 //! each service names a file in the credentials directory, a secret in the
-//! secret store, or an OAuth app whose refresh token boopie holds, and says
+//! secret store, an OAuth app, or a per-request issuer, and says
 //! where on the request the value goes. A service may name a built-in
 //! template (see `templates`) for the host, placement, and tools it leaves
 //! out.
 
 mod templates;
+
+use super::issuer::CredentialIssuer;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -94,6 +96,8 @@ pub enum Source {
     SecretStore(String),
     /// An access token minted from the refresh token of this OAuth app.
     OAuth(String),
+    /// An operator-bound issuer. No result is shared between requests.
+    Mint(Box<CredentialIssuer>),
 }
 
 /// Where the value goes on the upstream request.
@@ -107,6 +111,8 @@ pub enum Placement {
     PathTemplate { before: String, after: String },
     /// `Authorization: Basic` with this user and the value as the password.
     Basic { user: String },
+    /// The issuer fixes how the request is authenticated.
+    Issued,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -120,17 +126,18 @@ impl Credential {
     pub fn header(&self) -> Option<&str> {
         match &self.placement {
             Placement::Header { name, .. } => Some(name),
-            Placement::Basic { .. } => Some("authorization"),
+            Placement::Basic { .. } | Placement::Issued => Some("authorization"),
             Placement::Query { .. } | Placement::PathTemplate { .. } => None,
         }
     }
 
-    /// `file`, `secret_store`, or `oauth`, for the audit log.
+    /// A bounded source label for the audit log.
     pub fn source_kind(&self) -> &'static str {
         match self.source {
             Source::File(_) => "file",
             Source::SecretStore(_) => "secret_store",
             Source::OAuth(_) => "oauth",
+            Source::Mint(_) => "mint",
         }
     }
 }
@@ -244,7 +251,10 @@ impl TrustConfig {
         self.vaults
             .iter()
             .flat_map(|vault| &vault.services)
-            .any(|service| matches!(service.credential.source, Source::SecretStore(_)))
+            .any(|service| match &service.credential.source {
+                Source::Mint(issuer) => matches!(issuer.key().source(), Source::SecretStore(_)),
+                source => matches!(source, Source::SecretStore(_)),
+            })
             || self
                 .oauth_apps
                 .iter()
@@ -439,6 +449,17 @@ struct RawCredential {
     secret: Option<String>,
     #[serde(default)]
     oauth: Option<String>,
+    #[serde(default, deserialize_with = "parse_mint")]
+    mint: Option<Box<CredentialIssuer>>,
+}
+
+// Never quote a misplaced inline key or an issuer response in a config error.
+fn parse_mint<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Box<CredentialIssuer>>, D::Error> {
+    CredentialIssuer::deserialize(input)
+        .map(|issuer| Some(Box::new(issuer)))
+        .map_err(|_| serde::de::Error::custom("invalid credential.mint fields"))
 }
 
 #[derive(Deserialize)]
@@ -514,6 +535,27 @@ impl RawConfig {
                 }
             }
             vaults.push(vault);
+        }
+        // A signing or issuer key must not also be released by a plain
+        // service or sent to an OAuth endpoint, even in another vault.
+        let services = vaults.iter().flat_map(|v| &v.services);
+        for service in services.clone() {
+            if let Source::Mint(issuer) = &service.credential.source {
+                let key = issuer.key().source();
+                if services.clone().any(|s| match &s.credential.source {
+                    Source::Mint(other) => {
+                        issuer.kind() != other.kind() && issuer.key() == other.key()
+                    }
+                    source => *source == key,
+                }) || oauth_apps
+                    .iter()
+                    .any(|app| app.client_secret.as_ref() == Some(&key))
+                {
+                    return Err(
+                        "issuer keys cannot also be used for a different credential role".into(),
+                    );
+                }
+            }
         }
         let rules = parse_rules(self.rules, "rules", RuleScope::Global)?;
         Ok(TrustConfig {
@@ -796,6 +838,11 @@ impl RawService {
         let credential = self
             .credential
             .into_credential(&format!("{label}.credential"))?;
+        if let Source::Mint(issuer) = &credential.source {
+            issuer
+                .validate(&scheme, &host)
+                .map_err(|e| format!("{label}.credential.mint: {e}"))?;
+        }
         let raw_tools = self.tools.unwrap_or_default();
         let mut tool_names = HashSet::new();
         let mut tools = Vec::with_capacity(raw_tools.len());
@@ -835,6 +882,22 @@ impl RawCredential {
     }
 
     fn into_credential(self, label: &str) -> Result<Credential, String> {
+        if self.mint.is_some()
+            && (self.has_placement()
+                || self.value_file.is_some()
+                || self.secret.is_some()
+                || self.oauth.is_some())
+        {
+            return Err(format!(
+                "{label}: mint cannot be combined with another source or placement"
+            ));
+        }
+        if let Some(issuer) = self.mint {
+            return Ok(Credential {
+                source: Source::Mint(issuer),
+                placement: Placement::Issued,
+            });
+        }
         let source = match (self.value_file, self.secret, self.oauth) {
             (None, None, Some(app)) => {
                 if !valid_name(&app) {
@@ -847,7 +910,7 @@ impl RawCredential {
             }
             _ => {
                 return Err(format!(
-                    "{label}: set exactly one of value_file, secret, or oauth"
+                    "{label}: set exactly one of value_file, secret, or oauth, or use mint alone"
                 ));
             }
         };

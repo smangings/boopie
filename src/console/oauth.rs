@@ -947,7 +947,9 @@ impl Console {
                     .map(Some)
                     .map_err(str::to_string)
             }
-            Some(Source::OAuth(_)) => Err("a client secret cannot come from an OAuth app".into()),
+            Some(Source::OAuth(_) | Source::Mint(_)) => {
+                Err("a client secret cannot come from a token issuer".into())
+            }
         }
     }
 }

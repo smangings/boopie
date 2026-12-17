@@ -204,7 +204,7 @@ impl Hits {
 
 /// The searches for one upstream response.
 pub(crate) struct Scrubber {
-    folded: Option<Zeroizing<Vec<u8>>>,
+    folded: Vec<Zeroizing<Vec<u8>>>,
     form_spaces: bool,
     utf16: Vec<Zeroizing<Vec<u8>>>,
     base64: Vec<Zeroizing<Vec<u8>>>,
@@ -213,38 +213,51 @@ pub(crate) struct Scrubber {
 
 impl Scrubber {
     pub fn new(placement: &Placement, value: &str, patterns: bool) -> Self {
-        let mut this = Self {
-            folded: None,
-            form_spaces: value.contains(' '),
+        let mut this = Self::issued(patterns);
+        this.form_spaces = value.contains(' ');
+        this.add(value);
+        if let Placement::Basic { user } = placement {
+            this.add_basic(user, value);
+        }
+        this
+    }
+
+    pub(super) fn issued(patterns: bool) -> Self {
+        Self {
+            folded: vec![],
+            form_spaces: false,
             utf16: vec![],
             base64: vec![],
             patterns,
-        };
+        }
+    }
+
+    pub(super) fn add_basic(&mut self, user: &str, password: &str) {
+        let pair = Zeroizing::new(format!("{user}:{password}"));
+        self.add_base64(pair.as_bytes(), 0..(pair.len() * 8).div_ceil(6));
+    }
+
+    pub(super) fn add(&mut self, value: &str) {
         if value.len() >= MIN_VALUE_LEN {
-            let lower = this.fold(value.as_bytes());
+            let lower = self.fold(value.as_bytes());
             // Credential values are visible ASCII, one UTF-16 unit per byte.
             for zero_first in [false, true] {
                 let mut wide = Zeroizing::new(Vec::with_capacity(2 * lower.len()));
                 for &b in lower.iter() {
                     wide.extend(if zero_first { [0, b] } else { [b, 0] });
                 }
-                this.utf16.push(wide);
+                self.utf16.push(wide);
             }
-            this.folded = Some(lower);
+            self.folded.push(lower);
             for prefix in 0..3 {
                 // Only complete six-bit groups are independent of the bytes
                 // surrounding the value in an arbitrary base64 blob.
                 let mut bytes = Zeroizing::new(Vec::with_capacity(prefix + value.len()));
                 bytes.resize(prefix, 0);
                 bytes.extend_from_slice(value.as_bytes());
-                this.add_base64(&bytes, (prefix * 8).div_ceil(6)..bytes.len() * 8 / 6);
+                self.add_base64(&bytes, (prefix * 8).div_ceil(6)..bytes.len() * 8 / 6);
             }
         }
-        if let Placement::Basic { user } = placement {
-            let pair = Zeroizing::new(format!("{user}:{value}"));
-            this.add_base64(pair.as_bytes(), 0..(pair.len() * 8).div_ceil(6));
-        }
-        this
     }
 
     // A form can mix `+` and `%20` in the same value. Fold spaces to

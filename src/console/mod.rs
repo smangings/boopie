@@ -11,8 +11,9 @@ mod admin;
 mod admin_socket;
 mod agent_routes;
 mod config;
-mod oauth;
+mod issuer;
 mod metrics;
+mod oauth;
 mod placement;
 mod policy;
 pub mod policy_cases;
@@ -333,6 +334,7 @@ pub(crate) struct ForwardNow {
 }
 
 pub(crate) struct HoldNow {
+    pub original: Injection,
     pub approval_id: String,
     pub rx: oneshot::Receiver<bool>,
     pub session_id: String,
@@ -361,6 +363,7 @@ impl Console {
         let metrics = metrics::Metrics::new(&config);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .no_proxy()
@@ -1245,6 +1248,7 @@ impl Console {
                     }),
                 );
                 Start::Hold(HoldNow {
+                    original: injection,
                     approval_id: id,
                     rx,
                     session_id,
@@ -1274,6 +1278,7 @@ impl Console {
         method: &str,
         host: &str,
         path: &str,
+        original: Option<&Injection>,
     ) -> Result<ForwardNow, Stop> {
         let query = policy::Query {
             method,
@@ -1298,6 +1303,22 @@ impl Console {
         let generation = inner.generation;
         drop(inner);
         match verdict {
+            // A one-shot approval must not be repurposed for a different
+            // issuer (including a switch to or from a scalar credential).
+            Verdict::Forward(ref injection)
+                if original != Some(injection)
+                    && (matches!(injection.credential.source, Source::Mint(_))
+                        || original.is_some_and(|old| {
+                            matches!(old.credential.source, Source::Mint(_))
+                        })) =>
+            {
+                Err(self.refusal(
+                    session_id,
+                    query,
+                    Some(&why),
+                    deny_stop(403, "credential issuer changed during approval".into()),
+                ))
+            }
             Verdict::Forward(injection) => {
                 let service = injection.service.clone();
                 self.audit(
@@ -1376,31 +1397,33 @@ impl Console {
         allowed
     }
 
-    /// The value for one forward: the file is read again, or the secret is
+    /// A scalar for ordinary placement: the file is read again, or the secret is
     /// fetched from the secret store again. Neither is cached. An OAuth
     /// access token is kept in memory until shortly before it expires, then
     /// minted again. An error never includes the value.
-    pub(crate) async fn credential_value(
+    async fn scalar_value(
         &self,
         credential: &Credential,
         session: &str,
     ) -> Result<std::sync::Arc<Zeroizing<String>>, String> {
-        let histogram = match credential.source {
-            Source::File(_) => &self.metrics.file,
-            Source::SecretStore(_) => &self.metrics.store,
-            Source::OAuth(_) => &self.metrics.oauth,
-        };
-        let _timer = histogram.timer();
         let value = match &credential.source {
-            Source::File(name) => read_credential(&self.creds, name),
+            Source::File(name) => {
+                let _timer = self.metrics.file.timer();
+                read_credential(&self.creds, name)
+            }
             Source::SecretStore(name) => {
+                let _timer = self.metrics.store.timer();
                 let Some(store) = &self.secret_store else {
                     return Err("no secret store is configured".into());
                 };
                 let value = store.fetch(name).await?;
                 placement::check_value(value).map_err(str::to_string)
             }
-            Source::OAuth(app) => return self.oauth_access(app, session).await,
+            Source::OAuth(app) => {
+                let _timer = self.metrics.oauth.timer();
+                return self.oauth_access(app, session).await;
+            }
+            Source::Mint(_) => return Err("issued credentials have no scalar value".into()),
         }?;
         Ok(std::sync::Arc::new(value))
     }
@@ -1696,6 +1719,7 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
                     ));
                 }
                 Source::SecretStore(_) | Source::OAuth(_) => {}
+                Source::Mint(issuer) => issuer.check_key(creds, has_store)?,
             }
         }
     }

@@ -70,7 +70,7 @@ fn current_whole_grants_cannot_open_unmatched_paths_but_restrict_allow_rules() {
         denied(start(&f, "GET", "/other"));
         assert!(
             f.console
-                .release_request(&f.id, "GET", HOST, "/other")
+                .release_request(&f.id, "GET", HOST, "/other", None)
                 .is_err()
         );
         let report = check(&f, "GET", "/other");
@@ -86,7 +86,7 @@ fn current_whole_grants_cannot_open_unmatched_paths_but_restrict_allow_rules() {
         .expect("once");
     assert!(
         f.console
-            .release_request(&f.id, "GET", HOST, "/health")
+            .release_request(&f.id, "GET", HOST, "/health", Some(&hold.original))
             .is_ok()
     );
 }
@@ -108,7 +108,7 @@ fn adding_tools_keeps_the_approval_requirement_but_not_access_to_unmatched_paths
         denied(start_on(f, OTHER, "GET", "/other"));
         assert!(
             f.console
-                .release_request(&f.id, "GET", OTHER, "/other")
+                .release_request(&f.id, "GET", OTHER, "/other", None)
                 .is_err()
         );
     };

@@ -1397,10 +1397,10 @@ commands: a table at a terminal, JSON when piped.
 
 `boopie` is the second binary in this crate. An agent calls a service through
 it. The proxy checks that the session may use that service, attaches the
-credential (from a file, fetched from the secret store, or an access token
-minted from an OAuth refresh token), and forwards the request. The agent
-does not receive the credential, and a copy the service echoes back is
-replaced before the agent reads the response.
+credential (from a file, the secret store, OAuth, or a per-request issuer),
+and forwards the request. The agent does not receive the injected credential,
+and a copy the service echoes back is replaced before the agent reads the
+response. A certificate service instead returns a public SSH user certificate.
 
 The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
 (Apache-2.0): a vault of services, a session that picks services from one
@@ -1574,8 +1574,9 @@ the upstream request. Set exactly one source:
 | `value_file` | A file in `CREDENTIALS_DIRECTORY`, read again on each request |
 | `secret` | A secret name in the secret store, fetched again on each request. Bitwarden Secrets Manager is the current implementation of that role |
 | `oauth` | The name of an app in `oauth_apps`. An access token minted from the refresh token boopie holds (see *OAuth apps*) |
+| `mint` | A scoped credential issued for one authorized request. The issuer fixes its placement; omit all placement fields (see *Per-request issuers*) |
 
-`placement` says where the value goes. It defaults to `header`, so a trust
+For the first three sources, `placement` says where the value goes. It defaults to `header`, so a trust
 file written before placements existed still loads. For `oauth`, only
 `header` and `basic` are allowed. Redirects, pagination links and error
 bodies often repeat request URLs, which could expose a token placed in the
@@ -1618,11 +1619,110 @@ shows up on its first request: the proxy answers 502 `credential unavailable`,
 makes no upstream call, and writes a `credential_unavailable` audit line that
 names the session, the service, and the source, not the value.
 
+### Per-request issuers
+
+Set `credential` to `{"mint": {...}}` on an HTTPS service. In the examples
+below each object is the **whole credential**. The service `host` is the
+only target. Use an operator-controlled API, not a public echo or arbitrary
+forwarding route. Scope, lifetime and key references come from the trust
+file, never the agent. A service template can still supply tools and host;
+`mint` replaces its placement. Explicit placement or another source is an
+error. `boopie config check` validates the binding without fetching anything.
+
+`key` is exactly one `value_file` (including sealed storage) or `secret`
+reference. Keep each bootstrap credential dedicated to its role; never grant
+it through `run` or another service. Store values as one line of visible
+ASCII, at most 4096 bytes. Files are checked on startup and reload and read
+again per call. Store secrets are fetched only after authorization. Changing
+the binding invalidates standing permissions as for other credential changes;
+a pending approval or in-flight result cannot cross an issuer change.
+
+**App installation** (for example, a GitHub App):
+
+```json
+{"mint":{"kind":"installation","key":{"value_file":"app-signing"},"app_id":1,"installation_id":2,"repository_ids":[3],"permissions":{"contents":"read"},"ttl_secs":3600}}
+```
+
+Use the API host as the service host. The key is standard base64 of a
+PKCS#1 DER RSA private key (2048–4096 bits). Boopie signs a short RS256
+assertion locally and posts it to `/app/installations/{installation_id}/access_tokens`
+on that origin. Only the resulting bearer token goes on the service call.
+Choose 1–20 distinct positive repository IDs and at least one `read` or
+`write` permission (`contents`, `issues`, `pull_requests`, `checks`,
+`statuses`, `actions`). The reply must report `selected`, the exact set of
+repositories, matching permissions except for extra read-only `metadata`, and a
+live expiry within an hour. GitHub fixes this lifetime; a shorter configured
+TTL is rejected, not simulated by forgetting the token.
+
+**Cloud session** (for example, AWS STS):
+
+```json
+{"mint":{"kind":"cloud","key":{"secret":"EXAMPLE_ROLE_KEY"},"issuer":"https://issuer.example.com","region":"example-1","service":"s3","role":"arn:aws:iam::000000000000:role/reader","actions":["s3:GetObject"],"resources":["arn:aws:s3:::example/item"],"ttl_secs":900}}
+```
+
+Use a bootstrap `access_key_id:secret_access_key` authorized only to assume
+that role. `issuer` is the trusted regional HTTPS origin (no path, trailing
+slash, credentials, query or fragment). Boopie signs `AssumeRole` with a
+random session name, 900–3600 seconds and an inline allow policy of at most
+2048 bytes. Use explicit actions and resource ARNs in the `aws` partition
+with the same service prefix as the SigV4 signing name. No wildcards.
+The issuer must enforce that policy; the reply identifies the assumed role
+and session, not the effective permissions. Boopie checks both identities
+and expiry, then signs the final method, URL, headers and payload with the
+temporary keys. It does not send the secret key. Client `Authorization` is
+replaced; `Date`, signing query parameters and `X-Amz-*` headers other than
+`X-Amz-Target` are refused. No presigned URLs or streaming signatures.
+
+**Database lease** (for example, a Vault-compatible dynamic role):
+
+```json
+{"mint":{"kind":"database","key":{"secret":"EXAMPLE_LEASE_TOKEN"},"issuer":"https://issuer.example.com","role":"reader","ttl_secs":120}}
+```
+
+Configure server-side user expiry and minimal privileges on the role first.
+`ttl_secs` (1–3600) is an upper bound, **not** a request to shorten the
+issuer's configured duration. The bootstrap token authorizes
+`GET /v1/database/creds/{role}` at the trusted HTTPS issuer origin. The
+reply must include a matching lease ID, a positive duration within the cap,
+and a fresh username and password (each 8–4096 non-space visible ASCII
+characters, no colon in the username). Boopie uses the pair for Basic auth
+to the HTTPS database API, not for raw SQL or a database tunnel. It attempts
+`PUT /v1/sys/leases/revoke` after dispatch or a failed final authorization
+check, with a two-second timeout. Expiry must work even if cleanup fails.
+
+**SSH user certificate** (a dedicated local Boopie CA):
+
+```json
+{"mint":{"kind":"certificate","key":{"value_file":"ssh-ca"},"public_key":"ssh-ed25519 <base64-public-key>","principals":["reader"],"ttl_secs":300}}
+```
+
+Use a distinct Ed25519 CA. Its file holds the base64 body of an unencrypted
+OpenSSH private key, without armor or line breaks. `public_key` is a different
+Ed25519 public key without a comment. Configure 1–16 explicit principals
+using service-name syntax, with validity of 1–3600 seconds. Trust that CA
+only where those principals are appropriate. The service host is a routing
+name: only `POST /certificate` with no query or body is accepted through
+either proxy mode (`POST /r/<service-host>/certificate` on the reverse
+route). Apply normal service rules, for example `permission: "approval"`.
+No upstream call is made. The response is a public OpenSSH user certificate
+with a random serial, no extensions and `Cache-Control: no-store`. The
+holder needs the matching subject private key. Ending a session stops new
+issuance, **not** use of an already delivered certificate before expiry.
+
+**Limits and failures.** Denials, unanswered prompts and `check` mint
+nothing. Concurrent calls issue independently; there is no token cache,
+persistence, retry or fallback. Up to eight issuances run at once, with a
+10-second deadline and 128 KiB issuer response limit. The HTTP client
+uses neither redirects nor ambient proxies. Issuance failure returns 502
+`credential_unavailable` without sending the service request. Even with
+`scrub_patterns: false`, the response scrubber checks the issued components,
+Basic encoding and SigV4 signature. Its normal echo limitations still apply.
+
 ### Service templates
 
 A service can name a built-in `template` for a common API instead of writing
 out its host, scheme, credential placement, and tools. The trust file still
-names the credential source (`value_file`, `secret`, or `oauth`) and the
+names the credential source (`value_file`, `secret`, `oauth`, or `mint`) and the
 `permission`. A template never supplies either.
 
 ```json
@@ -1922,7 +2022,7 @@ have no decision header.
 | 403 | `approval_timeout` | Nobody answered the approval in time |
 | 408 | `timeout` | The headers did not finish within 10 seconds, or the body within 30 |
 | 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
-| 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, minted from an OAuth refresh token, or placed. Nothing is sent |
+| 502 | `credential_unavailable` | The credential cannot be read, fetched, issued or placed. The service request is not sent |
 | 502 | `upstream_error` | The upstream failed, its body passed 1 MiB, or it sent a compressed body that boopie cannot check. The body does not include the upstream URL or the value |
 | 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
 
@@ -2073,7 +2173,7 @@ the session token in the same header as a call through the proxy
 connects to a service, reads a credential file, fetches from the secret
 store, counts against a rate limit, or creates an approval. Neither returns
 the token, the approver, or anything about a service's credential: its
-source (file, secret name, or OAuth app) or its placement (header, prefix, query
+source (file, secret name, OAuth app or issuer) or its placement (header, prefix, query
 parameter, path template, or basic-auth user). They write no audit line,
 except a refused token, which is a `proxy_deny` line like any other refused
 token.
@@ -2486,7 +2586,7 @@ systemd fills `CREDENTIALS_DIRECTORY` when the service starts.
 ### Files and environment
 
 Credential files are the `value_file` names in the trust file (a service's
-credential, or an OAuth app's `client_secret`), plus `ntfy_token` when ntfy
+credential, a `mint.key`, or an OAuth app's `client_secret`), plus `ntfy_token` when ntfy
 is on, `slack_webhook_url` when Slack is on, and `bws_token` when a service
 or a client secret names a `secret`. They are separate from the broker's
 item, identity, and PSK files.
@@ -2500,7 +2600,7 @@ read at startup; restart after rotation. Each `value_file` is read again on
 request, then dropped. Every `value_file` is read once at startup, and a
 missing one stops it.
 
-When any service, or any OAuth app's `client_secret`, names a `secret`, the
+When any service, `mint.key` or OAuth app's `client_secret` names a `secret`, the
 console needs the secret store, set up the same way as for the broker (see `bws_token` under *Credential files*):
 `bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`. Without
 them it does not start. A trust file with no `secret` does not read either.
@@ -2797,7 +2897,7 @@ name or credential becomes a label. Use non-sensitive vault and service names.
 | `boopie_proxy_requests_total` | Counter by final `outcome`: `forwarded` or an `X-Boopie-Decision` (including `rate_limited`). Only matched calls have `vault` and `service`. Includes proxy refusals, not successful agent reports. |
 | `boopie_upstream_responses_total` | Counter by `vault`, `service` and response `class` (`2xx` through `5xx`, `other`) |
 | `boopie_upstream_duration_seconds` | Histogram by `vault`, `service`, from send through body read or failure |
-| `boopie_credential_fetch_duration_seconds` | Histogram by `source` (`file`, `secret_store`, `oauth`; an OAuth access token is timed whether it comes from memory or is minted) |
+| `boopie_credential_fetch_duration_seconds` | Histogram by `source` (`file`, `secret_store`, `oauth`, `mint`; an OAuth access token is timed whether it comes from memory or is minted) |
 | `boopie_approvals_total` | Counter by `outcome` (`requested`, `approved`, `denied`, `timed_out`) |
 | `boopie_approval_wait_seconds` | Histogram from hold to decision or timeout |
 | `boopie_approvals_pending`, `boopie_approvals_pending_limit` | Gauges of waiting approvals and capacity |

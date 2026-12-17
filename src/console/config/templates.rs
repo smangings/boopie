@@ -77,7 +77,7 @@ pub(super) fn apply(service: &mut RawService, label: &str) -> Result<(), String>
         }
         service.host.get_or_insert(default);
     }
-    if !service.credential.has_placement() {
+    if service.credential.mint.is_none() && !service.credential.has_placement() {
         let from = template.credential;
         let to = &mut service.credential;
         to.placement = from.placement;
