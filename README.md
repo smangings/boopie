@@ -887,7 +887,12 @@ that by method and a path glob (`*` matches across slashes). If a service has
 tools and none match, the configured permission is never, unless an allow
 rule matches.
 
-Rules can be written in three places. Each place takes the same rule fields:
+Rules apply to forward-proxy calls, reverse-proxy calls (`/r/`), and the
+policy preview in `boopie check`. They do **not** govern secret releases
+through `boopie run --secret`. Identity grants control those releases.
+
+Rules can be written in three places. Each `rules` list can have at most
+256 entries; a longer list stops startup. Each takes the same rule fields:
 `name`, `methods` (omitted or `["*"]` for any), `path`, `action`, and, for a
 rate limit, `max_requests` and `window_secs`.
 
@@ -901,7 +906,14 @@ rate limit, `max_requests` and `window_secs`.
 rules may use `allow`. A global or vault `allow` stops startup, so a rule
 above a service can only make a call stricter. A name is used once among the
 rules in one place. The same name in another place is a different rule, with
-its own counter.
+its own counter. Keep names non-sensitive: any agent a rule covers can
+see its name in `check` or a refusal message (403 or 429).
+
+Paths are case-sensitive. For example, `/admin/*` misses `/admin` and
+`/Admin/users`. To block the whole lowercase subtree, use separate rules
+for `/admin` and `/admin/*`, or use `/admin*` if blocking `/administrator`
+is also intended. A `GET` rule does not cover `HEAD`. List both methods
+explicitly or omit `methods` to cover every method.
 
 ```json
 {
@@ -941,9 +953,13 @@ calls-per-hour (1000 per hour)`. A service rule keeps its bare name.
 
 A forwarded call counts against every rate limit that matches it, in every
 place. Each rate rule has one counter, shared by every session it covers. A
-global rule's counter spans every vault. A vault rule's counter covers that
-vault. A service rule's counter covers that one service, so two services with
-a rule of the same name count apart.
+global rule's counter spans every vault, so one vault can spend the entire
+budget. Use a rule on each vault for separate budgets.
+
+**Upgrade note:** Same-named rate rules on different services in one vault
+used to share a counter. They now count separately, which can increase the
+combined number of calls allowed. To preserve a shared cap, move the rule
+to the vault and check that it should cover all services there.
 
 The admin page lists the global rules, and each vault's rules above its
 services.
@@ -1101,6 +1117,14 @@ the template and the value in front of it). Query strings are forwarded. The
 approval page and the push show the query, the body length, and the SHA-256
 of the body. They never show an injected parameter or path value. The audit
 log does not record the query.
+
+A block writes `proxy_deny` and a spent rate limit writes
+`proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
+(`global`, `vault`, or `service`) along with the session ID, method, host,
+path and message. Repeated refusals for the same session and rule write at
+most one line in 60 seconds, across both proxy forms. Denials without a
+matching rule omit the rule fields. A policy preview spends no budget and
+writes no refusal for the simulated call.
 
 Every refusal or error the proxy writes itself has an `X-Boopie-Decision`
 header that says why. An upstream's copy of that header is dropped, so an
