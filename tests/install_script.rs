@@ -118,6 +118,10 @@ fn serve(files: HashMap<String, Vec<u8>>) -> String {
             }
             let path = request.split(' ').nth(1).unwrap_or("");
             let reply = match files.get(path) {
+                Some(location) if path.starts_with("/redirect/") => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    String::from_utf8_lossy(location)
+                ).into_bytes(),
                 Some(body) => {
                     let mut reply = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -361,7 +365,7 @@ fn a_tampered_binary_installs_nothing() {
     let base = serve(files);
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
-    std::fs::write(bin.join("boopie"), b"old").expect("old");
+    put_binary(&bin, "boopie", &fake_binary("boopie", "0.1.0"));
     let out = install(
         &base,
         &dir,
@@ -374,7 +378,10 @@ fn a_tampered_binary_installs_nothing() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("does not match SHA256SUMS"), "{stderr}");
     assert_eq!(names(&bin), vec!["boopie"]);
-    assert_eq!(std::fs::read(bin.join("boopie")).expect("read"), b"old");
+    assert_eq!(
+        std::fs::read(bin.join("boopie")).expect("read"),
+        fake_binary("boopie", "0.1.0")
+    );
 }
 
 #[test]
@@ -440,6 +447,198 @@ fn a_private_key_is_refused_and_not_printed() {
     );
     assert!(all.contains("private key"), "{all}");
     assert!(!all.contains(body), "{all}");
+}
+
+fn put_binary(dir: &Path, name: &str, body: &[u8]) {
+    let path = dir.join(name);
+    std::fs::write(&path, body).expect("write binary");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[test]
+fn latest_checks_every_binary_but_a_pin_allows_downgrade() {
+    let Some(target) = tools_present() else {
+        return;
+    };
+    let home = temp_dir("downgrade");
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let key = signing_key();
+    let pem = write_public_key(&home, &key);
+    let base = serve(release(&key, "0.2.0", target));
+    let mut env = vec![
+        ("BOOPIE_INSTALL_DIR", bin.to_str().expect("dir")),
+        ("BOOPIE_RELEASE_KEY_FILE", pem.to_str().expect("pem")),
+    ];
+    put_binary(&bin, "boopie", &fake_binary("boopie", "0.1.0"));
+    put_binary(&bin, "aac-broker", &fake_binary("aac-broker", "0.3.0"));
+    let out = install(&base, &home, &env);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BOOPIE_VERSION"));
+    for (binary, version) in [("boopie", "0.1.0"), ("aac-broker", "0.3.0")] {
+        assert_eq!(
+            std::fs::read(bin.join(binary)).expect("read"),
+            fake_binary(binary, version)
+        );
+    }
+    env.push(("BOOPIE_VERSION", "0.2.0"));
+    assert!(install(&base, &home, &env).status.success());
+    env.pop();
+    for binary in update::BINARIES {
+        assert_eq!(
+            std::fs::read(bin.join(binary)).expect("read"),
+            fake_binary(binary, "0.2.0")
+        );
+    }
+    let unchanged = b"#!/bin/sh\necho 'boopie 0.2.0'\n# local build\n";
+    put_binary(&bin, "boopie", unchanged);
+    let out = install(&base, &home, &env);
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("already installed")
+    );
+    assert_eq!(std::fs::read(bin.join("boopie")).expect("read"), unchanged);
+    put_binary(
+        &bin,
+        "boopie",
+        b"#!/bin/sh\necho 'boopie secret-output'\necho secret-output >&2\n",
+    );
+    let out = install(&base, &home, &env);
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-output"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-output"));
+}
+
+#[test]
+fn installer_follows_semver_precedence_in_both_directions() {
+    let Some(target) = tools_present() else {
+        return;
+    };
+    let home = temp_dir("semver");
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    let key = signing_key();
+    let pem = write_public_key(&home, &key);
+    for (a, b) in [
+        ("0.10.0", "0.9.0"),
+        ("1.0.0", "1.0.0-rc.1"),
+        ("1.0.0-rc.2", "1.0.0-rc.10"),
+        ("1.0.0-alpha", "1.0.0-beta"),
+        ("1.0.0-1", "1.0.0-alpha"),
+        ("1.0.0-alpha", "1.0.0-alpha.1"),
+        ("1.0.0-9007199254740992", "1.0.0-9007199254740993"),
+    ] {
+        for (old, new) in [(a, b), (b, a)] {
+            put_binary(&bin, "boopie", &fake_binary("boopie", old));
+            let out = install(
+                &serve(release(&key, new, target)),
+                &home,
+                &[
+                    ("BOOPIE_INSTALL_DIR", bin.to_str().expect("dir")),
+                    ("BOOPIE_RELEASE_KEY_FILE", pem.to_str().expect("pem")),
+                    ("BOOPIE_BINARIES", "boopie"),
+                ],
+            );
+            let newer = semver::Version::parse(new).expect("new")
+                > semver::Version::parse(old).expect("old");
+            assert_eq!(
+                out.status.success(),
+                newer,
+                "{old} -> {new}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                std::fs::read(bin.join("boopie")).expect("read"),
+                fake_binary("boopie", if newer { new } else { old })
+            );
+        }
+    }
+}
+
+#[test]
+fn refuses_directory_targets_and_rolls_back_failed_second_rename() {
+    let Some(target) = tools_present() else {
+        return;
+    };
+    let home = temp_dir("rollback");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(bin.join("aac-broker")).expect("directory target");
+    let key = signing_key();
+    let pem = write_public_key(&home, &key);
+    let base = serve(release(&key, "0.2.0", target));
+    let path = format!(
+        "{}:{}",
+        home.display(),
+        std::env::var("PATH").expect("path")
+    );
+    let env = [
+        ("BOOPIE_INSTALL_DIR", bin.to_str().expect("dir")),
+        ("BOOPIE_RELEASE_KEY_FILE", pem.to_str().expect("pem")),
+        ("PATH", path.as_str()),
+    ];
+    let old = fake_binary("boopie", "0.1.0");
+    put_binary(&bin, "boopie", &old);
+    let out = install(&base, &home, &env);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("not a regular file")
+    );
+    assert_eq!(std::fs::read(bin.join("boopie")).expect("read"), old);
+    std::fs::remove_dir(bin.join("aac-broker")).expect("empty directory");
+    put_binary(&bin, "aac-broker", &fake_binary("aac-broker", "0.1.0"));
+    put_binary(
+        &home,
+        "mv",
+        b"#!/bin/sh\ncase $4 in */aac-broker) exit 1;; esac\nexec /bin/mv \"$@\"\n",
+    );
+    for existing in [true, false] {
+        if !existing {
+            std::fs::remove_file(bin.join("boopie")).expect("remove");
+        }
+        let out = install(&base, &home, &env);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("rolled back boopie")
+        );
+        assert!(out.stdout.is_empty());
+        if existing {
+            assert_eq!(std::fs::read(bin.join("boopie")).expect("read"), old);
+            assert_eq!(names(&bin), ["aac-broker", "boopie"]);
+        } else {
+            assert_eq!(names(&bin), ["aac-broker"]);
+        }
+    }
+}
+
+#[test]
+fn loopback_mirror_cannot_redirect_to_plain_http() {
+    let Some(_) = tools_present() else { return };
+    let home = temp_dir("redirect");
+    let pem = write_public_key(&home, &signing_key());
+    let base = serve(HashMap::from([(
+        "/redirect/latest/download/SHA256SUMS".into(),
+        b"http://192.0.2.1/private-url".to_vec(),
+    )]))
+    .replace("/releases", "/redirect");
+    // Catch any attempt to follow the redirect locally instead of leaving the host.
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("proxy");
+    proxy.set_nonblocking(true).expect("nonblocking");
+    let url = format!("http://{}", proxy.local_addr().expect("addr"));
+    let out = install(
+        &base,
+        &home,
+        &[
+            ("BOOPIE_RELEASE_KEY_FILE", pem.to_str().expect("pem")),
+            ("http_proxy", &url),
+            ("no_proxy", "127.0.0.1"),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot download SHA256SUMS") && !err.contains("private-url"));
+    assert_eq!(
+        proxy.accept().expect_err("no connection").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

@@ -3,16 +3,11 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/smangings/boopie/main/install.sh | sh
 #
-# Before anything is installed:
-#   1. SHA256SUMS.sig must be a valid Ed25519 signature over SHA256SUMS by the
-#      release key below (or BOOPIE_RELEASE_KEY_FILE).
-#   2. Each binary must match its line in SHA256SUMS.
-#   3. Each binary must report the release version.
-# With BOOPIE_VERIFY_ATTESTATION=1, `gh attestation verify` must also accept
-# each binary's build provenance.
+# Verify the Ed25519 signature over SHA256SUMS, then each binary's digest,
+# optional provenance and reported version before replacing any file.
 #
 # Variables, all optional:
-#   BOOPIE_VERSION            a release such as 0.2.0 (default: the latest)
+#   BOOPIE_VERSION            pin a release such as 0.2.0, allowing downgrade
 #   BOOPIE_INSTALL_DIR        default /usr/local/bin as root, else ~/.local/bin
 #   BOOPIE_BINARIES           default "boopie aac-broker"
 #   BOOPIE_RELEASE_URL        default https://github.com/smangings/boopie/releases
@@ -57,6 +52,7 @@ esac
 
 need curl
 need openssl
+need awk
 case $(openssl version 2>/dev/null) in
 "OpenSSL "[3-9]* | "OpenSSL "[1-9][0-9]*) ;;
 *) die "OpenSSL 3 or newer is required to check the Ed25519 signature" ;;
@@ -78,27 +74,61 @@ case $base in
 *@* | *\?* | *\#*) die "BOOPIE_RELEASE_URL must not have a user name, query or fragment" ;;
 esac
 
+# Compare release SemVer (no build metadata). Use digit counts then byte
+# order, not awk floating point, even for long numeric prerelease fields.
+compare_versions() {
+	printf '%s\n%s\n' "$1" "$2" | LC_ALL=C awk '
+	function parse(s, parts,    dash, n, i) {
+		if (s !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/) exit 1
+		dash = index(s, "-")
+		if (dash) s = substr(s, 1, dash-1) "." substr(s, dash+1)
+		n = split(s, parts, /\./)
+		for (i=1; i<=n; i++) if (parts[i] ~ /^0[0-9]+$/) exit 1
+		return n
+	}
+	function compare(a,b,    an,bn) {
+		an = (a ~ /^[0-9]+$/); bn = (b ~ /^[0-9]+$/)
+		if (an != bn) return an ? -1 : 1
+		if (an && length(a) != length(b)) return length(a) < length(b) ? -1 : 1
+		if ("x" a == "x" b) return 0
+		return "x" a < "x" b ? -1 : 1
+	}
+	NR == 1 { na = parse($0, left) }
+	NR == 2 {
+		nb = parse($0, right)
+		for (i=1; i<=na && i<=nb; i++) {
+			c = compare(left[i], right[i]); if (c) break
+		}
+		if (!c && na != nb) {
+			c = (na < nb) ? -1 : 1
+			if (na == 3 || nb == 3) c = -c
+		}
+		print c
+	}
+	END { if (NR != 2) exit 1 }'
+}
+
 if [ -n "${BOOPIE_VERSION:-}" ]; then
 	want=${BOOPIE_VERSION#v}
-	case $want in
-	[0-9]*.[0-9]*.[0-9]*) ;;
-	*) die "BOOPIE_VERSION must be a release version such as 0.2.0" ;;
-	esac
-	case $want in
-	*[!0-9A-Za-z.-]*) die "BOOPIE_VERSION must be a release version such as 0.2.0" ;;
-	esac
+	compare_versions "$want" "$want" >/dev/null || die "BOOPIE_VERSION must be a release version such as 0.2.0"
 	sums_dir="download/v$want"
 else
 	want=
 	sums_dir=latest/download
 fi
 
-binaries=${BOOPIE_BINARIES:-boopie aac-broker}
-for bin in $binaries; do
+# BOOPIE_BINARIES is a list of words, never a glob.
+set -f
+binaries=
+for bin in ${BOOPIE_BINARIES-boopie aac-broker}; do
 	case $bin in
 	boopie | aac-broker) ;;
 	*) die "BOOPIE_BINARIES may name boopie and aac-broker only" ;;
 	esac
+	case " $binaries " in
+	*" $bin "*) die "duplicate binary name" ;;
+	esac
+	binaries="$binaries $bin"
 done
 [ -n "$binaries" ] || die "BOOPIE_BINARIES is empty"
 
@@ -113,11 +143,28 @@ fi
 
 tmp=$(mktemp -d)
 staging=
+rollback=
 cleanup() {
+	trap '' HUP INT TERM
+	keep=
+	for bin in $rollback; do
+		# A failed rename leaves the staged file in place.
+		[ ! -e "$staging/$bin" ] || continue
+		failed=
+		if [ -f "$staging/$bin.previous" ]; then
+			mv -f -- "$staging/$bin.previous" "$dir/$bin" || failed=1
+		else
+			rm -f -- "$dir/$bin" || failed=1
+		fi
+		if [ -n "$failed" ]; then
+			printf 'rollback failed for %s %s; check %s for backups\n' "$bin" "$version" "$staging" >&2
+			keep=1
+		else
+			printf 'rolled back %s\n' "$bin" >&2
+		fi
+	done
+	if [ -n "$staging" ] && [ -z "$keep" ]; then rm -rf -- "$staging"; fi
 	rm -rf -- "$tmp"
-	if [ -n "$staging" ]; then
-		rm -f -- "$dir/.boopie.install-$$" "$dir/.aac-broker.install-$$"
-	fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -138,8 +185,8 @@ if grep -q 'PRIVATE KEY-----' "$key"; then
 fi
 
 fetch() {
-	curl -fsSL --retry 2 --proto "$proto" --proto-redir "$proto" \
-		-o "$tmp/$2" -- "$base/$1/$2" ||
+	curl -q -fsL --retry 2 --proto "$proto" --proto-redir '=https' \
+		-o "$tmp/$2" -- "$base/$1/$2" 2>/dev/null ||
 		die "cannot download $2"
 }
 
@@ -153,8 +200,38 @@ openssl pkeyutl -verify -pubin -inkey "$key" -rawin \
 version=$(sed -n "s/^[0-9a-f]\{64\}  boopie-v\([0-9A-Za-z.-]*\)-$target\$/\1/p" "$tmp/SHA256SUMS" | head -n 1)
 [ -n "$version" ] || version=$(sed -n "s/^[0-9a-f]\{64\}  aac-broker-v\([0-9A-Za-z.-]*\)-$target\$/\1/p" "$tmp/SHA256SUMS" | head -n 1)
 [ -n "$version" ] || die "SHA256SUMS lists no binary for $target"
+compare_versions "$version" "$version" >/dev/null || die "invalid release version"
 if [ -n "$want" ] && [ "$version" != "$want" ]; then
 	die "the release for $want lists binaries for $version"
+fi
+
+# Check every requested target, even if another one needs an upgrade.
+change=
+for bin in $binaries; do
+	path=$dir/$bin
+	if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+		die "$bin is not a regular file; nothing was replaced"
+	fi
+	if [ -n "$want" ] || [ ! -e "$path" ]; then
+		change=1
+		continue
+	fi
+	got=$(env -i "$path" --version </dev/null 2>/dev/null) || die "cannot check installed $bin version"
+	case $got in
+	"$bin "*) current=${got#* } ;;
+	*) die "invalid installed $bin version" ;;
+	esac
+	order=$(compare_versions "$version" "$current") || die "invalid installed $bin version"
+	case $order in
+	-1) die "latest is older than installed $bin; pin BOOPIE_VERSION to downgrade" ;;
+	0) ;;
+	1) change=1 ;;
+	*) die "cannot compare $bin versions" ;;
+	esac
+done
+if [ -z "$change" ]; then
+	printf 'release %s already installed\n' "$version"
+	exit 0
 fi
 
 repo=
@@ -180,25 +257,30 @@ for bin in $binaries; do
 	[ "$actual" = "$expected" ] || die "$file: the download does not match SHA256SUMS"
 	if [ -n "$repo" ]; then
 		gh attestation verify "$tmp/$file" --repo "$repo" \
-			--signer-workflow "$repo/.github/workflows/release.yml" >/dev/null ||
+			--signer-workflow "$repo/.github/workflows/release.yml" >/dev/null 2>&1 ||
 			die "$file: gh attestation verify failed"
 	fi
 done
 
-# Write each binary beside the file it replaces and run it there (the
-# temporary directory may be mounted noexec). Rename only when all are good,
-# so a running binary is never half written.
+# A private staging directory on the destination filesystem allows atomic
+# renames and hard-link backups, even when the download directory is noexec.
 mkdir -p -- "$dir"
-staging=1
+staging=$(mktemp -d "$dir/.boopie.install-XXXXXXXX")
 for bin in $binaries; do
-	file=$bin-v$version-$target
-	cp -- "$tmp/$file" "$dir/.$bin.install-$$"
-	chmod 0755 "$dir/.$bin.install-$$"
-	[ "$("$dir/.$bin.install-$$" --version 2>/dev/null)" = "$bin $version" ] ||
-		die "$file does not report version $version"
+	cp -- "$tmp/$bin-v$version-$target" "$staging/$bin"
+	chmod 0755 "$staging/$bin"
+	got=$(env -i "$staging/$bin" --version </dev/null 2>/dev/null) || die "cannot run new $bin"
+	[ "$got" = "$bin $version" ] || die "$bin does not report version $version"
+	if [ -f "$dir/$bin" ]; then
+		ln -- "$dir/$bin" "$staging/$bin.previous" || die "cannot back up $bin; nothing was replaced"
+	fi
 done
 for bin in $binaries; do
-	mv -f -- "$dir/.$bin.install-$$" "$dir/$bin"
+	rollback="$bin $rollback"
+	mv -f -- "$staging/$bin" "$dir/$bin" || die "cannot replace $bin"
+done
+rollback=
+for bin in $binaries; do
 	printf 'installed %s %s at %s\n' "$bin" "$version" "$dir/$bin"
 done
 
