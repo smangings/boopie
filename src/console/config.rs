@@ -795,6 +795,12 @@ mod tests {
         );
         let tools: Vec<_> = git.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tools, ["read", "write", "graphql"]);
+        assert_eq!(git.permission, Permission::Approval);
+        assert!(
+            git.tools
+                .iter()
+                .all(|t| t.permission == Permission::Approval)
+        );
         assert!(cfg.uses_secret_store());
     }
 
