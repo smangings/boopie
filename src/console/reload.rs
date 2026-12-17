@@ -92,7 +92,9 @@ impl Console {
             after_load();
         }
         check_credentials(&config, &self.creds, self.secret_store.is_some())?;
-        self.apply_config(config)
+        let applied = self.apply_config(config)?;
+        self.reconcile_oauth(&self.config());
+        Ok(applied)
     }
 
     /// Put a checked config in force. Sessions are saved before the config

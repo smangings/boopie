@@ -1,4 +1,16 @@
 {
+  "oauth_apps": [
+    {
+      "name": "example-mail",
+      "api_hosts": ["mail.example.com"],
+      "authorize_url": "https://auth.example.com/oauth2/authorize",
+      "token_url": "https://auth.example.com/oauth2/token",
+      "client_id": "boopie-example",
+      "client_secret": { "secret": "EXAMPLE_MAIL_CLIENT_SECRET" },
+      "scopes": ["mail.read", "mail.send"],
+      "authorize_params": { "access_type": "offline", "prompt": "consent" }
+    }
+  ],
   "vaults": [
     {
       "name": "agents",
@@ -98,6 +110,25 @@
             "secret": "EXAMPLE_GIT_TOKEN"
           },
           "permission": "approval"
+        },
+        {
+          "name": "example-mail",
+          "host": "mail.example.com",
+          "scheme": "https",
+          "credential": {
+            "header": "authorization",
+            "prefix": "Bearer ",
+            "oauth": "example-mail"
+          },
+          "permission": "approval",
+          "tools": [
+            {
+              "name": "read",
+              "methods": ["GET"],
+              "path": "/v1/messages*",
+              "permission": "always"
+            }
+          ]
         }
       ]
     }

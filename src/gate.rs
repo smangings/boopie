@@ -71,6 +71,13 @@ where
                 is_head,
             );
         };
+        // This GET redeems a one-use consent. Never promote a HEAD probe to it.
+        if is_head && path.starts_with("/oauth/") && path.ends_with("/callback") {
+            return finalize_early(
+                refuse_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
+                true,
+            );
+        }
         if method == Method::POST {
             let origin_ok = parts
                 .headers

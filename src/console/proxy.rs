@@ -417,13 +417,20 @@ async fn forward(
     let verb = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "method is not accepted".to_string())?;
     let credential = &injection.credential;
-    let placed = match console.credential_value(credential).await {
-        Ok(value) => {
-            placement::place(&credential.placement, &value, path, query).map_err(str::to_string)
-        }
-        Err(err) => Err(err),
-    };
-    let placed = match placed {
+    let placed = console
+        .credential_value(credential, session_id)
+        .await
+        .and_then(|value| {
+            let placed = placement::place(&credential.placement, &value, path, query)
+                .map_err(str::to_string)?;
+            // Only keep an OAuth mint identity for handling a possible 401.
+            let mint = match &credential.source {
+                super::Source::OAuth(app) => Some((app, value)),
+                _ => None,
+            };
+            Ok((placed, mint))
+        });
+    let (placed, mint) = match placed {
         Ok(placed) => placed,
         Err(err) => {
             console.note_credential_error(session_id, injection, &err);
@@ -484,6 +491,11 @@ async fn forward(
                 .await;
         }
     };
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some((app, value)) = mint
+    {
+        console.reject_oauth_access(app, &value);
+    }
     if response
         .content_length()
         .is_some_and(|n| n > MAX_BODY as u64)
@@ -601,7 +613,7 @@ fn upstream_url(scheme: &str, host: &str, path: &str, query: &str) -> String {
     }
 }
 
-fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
+pub(super) fn forward_request_header(name: &str, credential: Option<&str>) -> bool {
     !is_hop(name)
         && !is_provenance(name)
         && name != "host"

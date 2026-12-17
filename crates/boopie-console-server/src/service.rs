@@ -4,7 +4,7 @@ use ::aws_smithy_http_server::body::Body;
                 ///
                 /// Constructed via [`ConsoleService::builder`].
                 pub struct ConsoleServiceBuilder<L, HttpPl, ModelPl> {
-                    approve_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, create_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, deny_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, end_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_approval: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_overview: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_proxy_health: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session_token: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, grant_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_sessions: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, new_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_approval_window: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_session_grant: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_expiry: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_services: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>,
+                    approve_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, connect_oauth_app: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, create_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, deny_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, disconnect_oauth_app: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, end_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, finish_oauth_consent: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_approval: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_overview: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_proxy_health: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session_token: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, grant_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_oauth_apps: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_sessions: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, new_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_approval_window: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_session_grant: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_expiry: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_services: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>,
                     layer: L,
                     http_plugin: HttpPl,
                     model_plugin: ModelPl,
@@ -152,6 +152,148 @@ use ::aws_smithy_http_server::body::Body;
                         S::Future: Send + 'static,
                     {
                         self.approve_proxy_request = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
+                        self
+                    }
+
+/// Sets the [`ConnectOauthApp`](crate::operation_shape::ConnectOauthApp) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::ConnectOauthAppInput) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let app = ConsoleService::builder(config)
+                    ///     .connect_oauth_app(handler)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn connect_oauth_app<HandlerType, HandlerExtractors, UpgradeExtractors>(self, handler: HandlerType) -> Self
+                    where
+                        HandlerType: ::aws_smithy_http_server::operation::Handler<crate::operation_shape::ConnectOauthApp, HandlerExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ConnectOauthApp,
+                            ::aws_smithy_http_server::operation::IntoService<crate::operation_shape::ConnectOauthApp, HandlerType>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ConnectOauthApp,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ConnectOauthApp,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::ConnectOauthApp,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::ConnectOauthApp::from_handler(handler);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.connect_oauth_app_custom(svc)
+                    }
+
+                    /// Sets the [`ConnectOauthApp`](crate::operation_shape::ConnectOauthApp) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::ConnectOauthAppInput) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let svc = ::tower::util::service_fn(handler);
+                    /// let app = ConsoleService::builder(config)
+                    ///     .connect_oauth_app_service(svc)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn connect_oauth_app_service<S, ServiceExtractors, UpgradeExtractors>(self, service: S) -> Self
+                    where
+                        S: ::aws_smithy_http_server::operation::OperationService<crate::operation_shape::ConnectOauthApp, ServiceExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ConnectOauthApp,
+                            ::aws_smithy_http_server::operation::Normalize<crate::operation_shape::ConnectOauthApp, S>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ConnectOauthApp,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ConnectOauthApp,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::ConnectOauthApp,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::ConnectOauthApp::from_service(service);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.connect_oauth_app_custom(svc)
+                    }
+
+                    /// Sets the [`ConnectOauthApp`](crate::operation_shape::ConnectOauthApp) to a custom [`Service`](tower::Service).
+                    /// not constrained by the Smithy contract.
+                    fn connect_oauth_app_custom<S>(mut self, svc: S) -> Self
+                    where
+                        S: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        S::Future: Send + 'static,
+                    {
+                        self.connect_oauth_app = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
                         self
                     }
 
@@ -439,6 +581,148 @@ use ::aws_smithy_http_server::body::Body;
                         self
                     }
 
+/// Sets the [`DisconnectOauthApp`](crate::operation_shape::DisconnectOauthApp) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::DisconnectOauthAppInput) -> Result<output::DisconnectOauthAppOutput, error::DisconnectOauthAppError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let app = ConsoleService::builder(config)
+                    ///     .disconnect_oauth_app(handler)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn disconnect_oauth_app<HandlerType, HandlerExtractors, UpgradeExtractors>(self, handler: HandlerType) -> Self
+                    where
+                        HandlerType: ::aws_smithy_http_server::operation::Handler<crate::operation_shape::DisconnectOauthApp, HandlerExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DisconnectOauthApp,
+                            ::aws_smithy_http_server::operation::IntoService<crate::operation_shape::DisconnectOauthApp, HandlerType>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DisconnectOauthApp,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DisconnectOauthApp,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::DisconnectOauthApp,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::DisconnectOauthApp::from_handler(handler);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.disconnect_oauth_app_custom(svc)
+                    }
+
+                    /// Sets the [`DisconnectOauthApp`](crate::operation_shape::DisconnectOauthApp) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::DisconnectOauthAppInput) -> Result<output::DisconnectOauthAppOutput, error::DisconnectOauthAppError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let svc = ::tower::util::service_fn(handler);
+                    /// let app = ConsoleService::builder(config)
+                    ///     .disconnect_oauth_app_service(svc)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn disconnect_oauth_app_service<S, ServiceExtractors, UpgradeExtractors>(self, service: S) -> Self
+                    where
+                        S: ::aws_smithy_http_server::operation::OperationService<crate::operation_shape::DisconnectOauthApp, ServiceExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DisconnectOauthApp,
+                            ::aws_smithy_http_server::operation::Normalize<crate::operation_shape::DisconnectOauthApp, S>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DisconnectOauthApp,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DisconnectOauthApp,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::DisconnectOauthApp,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::DisconnectOauthApp::from_service(service);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.disconnect_oauth_app_custom(svc)
+                    }
+
+                    /// Sets the [`DisconnectOauthApp`](crate::operation_shape::DisconnectOauthApp) to a custom [`Service`](tower::Service).
+                    /// not constrained by the Smithy contract.
+                    fn disconnect_oauth_app_custom<S>(mut self, svc: S) -> Self
+                    where
+                        S: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        S::Future: Send + 'static,
+                    {
+                        self.disconnect_oauth_app = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
+                        self
+                    }
+
 /// Sets the [`EndSession`](crate::operation_shape::EndSession) operation.
                     ///
                     /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
@@ -578,6 +862,148 @@ use ::aws_smithy_http_server::body::Body;
                         S::Future: Send + 'static,
                     {
                         self.end_session = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
+                        self
+                    }
+
+/// Sets the [`FinishOauthConsent`](crate::operation_shape::FinishOauthConsent) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::FinishOauthConsentInput) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let app = ConsoleService::builder(config)
+                    ///     .finish_oauth_consent(handler)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn finish_oauth_consent<HandlerType, HandlerExtractors, UpgradeExtractors>(self, handler: HandlerType) -> Self
+                    where
+                        HandlerType: ::aws_smithy_http_server::operation::Handler<crate::operation_shape::FinishOauthConsent, HandlerExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::FinishOauthConsent,
+                            ::aws_smithy_http_server::operation::IntoService<crate::operation_shape::FinishOauthConsent, HandlerType>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::FinishOauthConsent,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::FinishOauthConsent,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::FinishOauthConsent,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::FinishOauthConsent::from_handler(handler);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.finish_oauth_consent_custom(svc)
+                    }
+
+                    /// Sets the [`FinishOauthConsent`](crate::operation_shape::FinishOauthConsent) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::FinishOauthConsentInput) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let svc = ::tower::util::service_fn(handler);
+                    /// let app = ConsoleService::builder(config)
+                    ///     .finish_oauth_consent_service(svc)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn finish_oauth_consent_service<S, ServiceExtractors, UpgradeExtractors>(self, service: S) -> Self
+                    where
+                        S: ::aws_smithy_http_server::operation::OperationService<crate::operation_shape::FinishOauthConsent, ServiceExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::FinishOauthConsent,
+                            ::aws_smithy_http_server::operation::Normalize<crate::operation_shape::FinishOauthConsent, S>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::FinishOauthConsent,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::FinishOauthConsent,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::FinishOauthConsent,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::FinishOauthConsent::from_service(service);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.finish_oauth_consent_custom(svc)
+                    }
+
+                    /// Sets the [`FinishOauthConsent`](crate::operation_shape::FinishOauthConsent) to a custom [`Service`](tower::Service).
+                    /// not constrained by the Smithy contract.
+                    fn finish_oauth_consent_custom<S>(mut self, svc: S) -> Self
+                    where
+                        S: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        S::Future: Send + 'static,
+                    {
+                        self.finish_oauth_consent = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
                         self
                     }
 
@@ -1430,6 +1856,148 @@ use ::aws_smithy_http_server::body::Body;
                         S::Future: Send + 'static,
                     {
                         self.grant_session = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
+                        self
+                    }
+
+/// Sets the [`ListOauthApps`](crate::operation_shape::ListOauthApps) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::ListOauthAppsInput) -> output::ListOauthAppsOutput {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let app = ConsoleService::builder(config)
+                    ///     .list_oauth_apps(handler)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn list_oauth_apps<HandlerType, HandlerExtractors, UpgradeExtractors>(self, handler: HandlerType) -> Self
+                    where
+                        HandlerType: ::aws_smithy_http_server::operation::Handler<crate::operation_shape::ListOauthApps, HandlerExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ListOauthApps,
+                            ::aws_smithy_http_server::operation::IntoService<crate::operation_shape::ListOauthApps, HandlerType>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ListOauthApps,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ListOauthApps,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::ListOauthApps,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::ListOauthApps::from_handler(handler);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.list_oauth_apps_custom(svc)
+                    }
+
+                    /// Sets the [`ListOauthApps`](crate::operation_shape::ListOauthApps) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::ListOauthAppsInput) -> Result<output::ListOauthAppsOutput, std::convert::Infallible> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let svc = ::tower::util::service_fn(handler);
+                    /// let app = ConsoleService::builder(config)
+                    ///     .list_oauth_apps_service(svc)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn list_oauth_apps_service<S, ServiceExtractors, UpgradeExtractors>(self, service: S) -> Self
+                    where
+                        S: ::aws_smithy_http_server::operation::OperationService<crate::operation_shape::ListOauthApps, ServiceExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ListOauthApps,
+                            ::aws_smithy_http_server::operation::Normalize<crate::operation_shape::ListOauthApps, S>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ListOauthApps,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ListOauthApps,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::ListOauthApps,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::ListOauthApps::from_service(service);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.list_oauth_apps_custom(svc)
+                    }
+
+                    /// Sets the [`ListOauthApps`](crate::operation_shape::ListOauthApps) to a custom [`Service`](tower::Service).
+                    /// not constrained by the Smithy contract.
+                    fn list_oauth_apps_custom<S>(mut self, svc: S) -> Self
+                    where
+                        S: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        S::Future: Send + 'static,
+                    {
+                        self.list_oauth_apps = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
                         self
                     }
 
@@ -2298,15 +2866,19 @@ use ::aws_smithy_http_server::body::Body;
                 {
                     let mut missing_operation_names = ::std::collections::HashMap::new();
 if self.approve_proxy_request.is_none() { missing_operation_names.insert(<crate::operation_shape::ApproveProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".approve_proxy_request()"); }
+if self.connect_oauth_app.is_none() { missing_operation_names.insert(<crate::operation_shape::ConnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".connect_oauth_app()"); }
 if self.create_session.is_none() { missing_operation_names.insert(<crate::operation_shape::CreateSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".create_session()"); }
 if self.deny_proxy_request.is_none() { missing_operation_names.insert(<crate::operation_shape::DenyProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".deny_proxy_request()"); }
+if self.disconnect_oauth_app.is_none() { missing_operation_names.insert(<crate::operation_shape::DisconnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".disconnect_oauth_app()"); }
 if self.end_session.is_none() { missing_operation_names.insert(<crate::operation_shape::EndSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".end_session()"); }
+if self.finish_oauth_consent.is_none() { missing_operation_names.insert(<crate::operation_shape::FinishOauthConsent as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".finish_oauth_consent()"); }
 if self.get_approval.is_none() { missing_operation_names.insert(<crate::operation_shape::GetApproval as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".get_approval()"); }
 if self.get_overview.is_none() { missing_operation_names.insert(<crate::operation_shape::GetOverview as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".get_overview()"); }
 if self.get_proxy_health.is_none() { missing_operation_names.insert(<crate::operation_shape::GetProxyHealth as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".get_proxy_health()"); }
 if self.get_session.is_none() { missing_operation_names.insert(<crate::operation_shape::GetSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".get_session()"); }
 if self.get_session_token.is_none() { missing_operation_names.insert(<crate::operation_shape::GetSessionToken as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".get_session_token()"); }
 if self.grant_session.is_none() { missing_operation_names.insert(<crate::operation_shape::GrantSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".grant_session()"); }
+if self.list_oauth_apps.is_none() { missing_operation_names.insert(<crate::operation_shape::ListOauthApps as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".list_oauth_apps()"); }
 if self.list_sessions.is_none() { missing_operation_names.insert(<crate::operation_shape::ListSessions as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".list_sessions()"); }
 if self.new_session.is_none() { missing_operation_names.insert(<crate::operation_shape::NewSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".new_session()"); }
 if self.revoke_approval_window.is_none() { missing_operation_names.insert(<crate::operation_shape::RevokeApprovalWindow as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".revoke_approval_window()"); }
@@ -2339,15 +2911,19 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                     let schema = <ConsoleService as ::aws_smithy_http_server::service::SchemaServiceShape>::SCHEMA;
                     let svc = ::aws_smithy_http_server::schema::routing::MultiProtocolRoutingServiceBuilder::from_operation_handler_bindings_with_options(
                         schema, ::std::iter::empty(), [(<crate::operation_shape::ApproveProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.approve_proxy_request.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
+,(<crate::operation_shape::ConnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.connect_oauth_app.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::CreateSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.create_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::DenyProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.deny_proxy_request.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
+,(<crate::operation_shape::DisconnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.disconnect_oauth_app.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::EndSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.end_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
+,(<crate::operation_shape::FinishOauthConsent as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.finish_oauth_consent.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::GetApproval as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.get_approval.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::GetOverview as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.get_overview.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::GetProxyHealth as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.get_proxy_health.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::GetSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.get_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::GetSessionToken as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.get_session_token.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::GrantSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.grant_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
+,(<crate::operation_shape::ListOauthApps as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.list_oauth_apps.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::ListSessions as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.list_sessions.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::NewSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.new_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::RevokeApprovalWindow as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.revoke_approval_window.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
@@ -2418,15 +2994,19 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                     ) -> ConsoleServiceBuilder<L, HttpPl, ModelPl> {
                         ConsoleServiceBuilder {
                             approve_proxy_request: None
+, connect_oauth_app: None
 , create_session: None
 , deny_proxy_request: None
+, disconnect_oauth_app: None
 , end_session: None
+, finish_oauth_consent: None
 , get_approval: None
 , get_overview: None
 , get_proxy_health: None
 , get_session: None
 , get_session_token: None
 , grant_session: None
+, list_oauth_apps: None
 , list_sessions: None
 , new_session: None
 , revoke_approval_window: None
@@ -2449,15 +3029,19 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                     ) -> ConsoleServiceBuilder<::tower::layer::util::Identity, HttpPl, ModelPl> {
                         ConsoleServiceBuilder {
                             approve_proxy_request: None
+, connect_oauth_app: None
 , create_session: None
 , deny_proxy_request: None
+, disconnect_oauth_app: None
 , end_session: None
+, finish_oauth_consent: None
 , get_approval: None
 , get_overview: None
 , get_proxy_health: None
 , get_session: None
 , get_session_token: None
 , grant_session: None
+, list_oauth_apps: None
 , list_sessions: None
 , new_session: None
 , revoke_approval_window: None
@@ -2540,7 +3124,7 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                 #[allow(clippy::enum_variant_names)]
                 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
                 pub enum Operation {
-                    ApproveProxyRequest,CreateSession,DenyProxyRequest,EndSession,GetApproval,GetOverview,GetProxyHealth,GetSession,GetSessionToken,GrantSession,ListSessions,NewSession,RevokeApprovalWindow,RevokeSessionGrant,SetSessionExpiry,SetSessionServices
+                    ApproveProxyRequest,ConnectOauthApp,CreateSession,DenyProxyRequest,DisconnectOauthApp,EndSession,FinishOauthConsent,GetApproval,GetOverview,GetProxyHealth,GetSession,GetSessionToken,GrantSession,ListOauthApps,ListSessions,NewSession,RevokeApprovalWindow,RevokeSessionGrant,SetSessionExpiry,SetSessionServices
                 }
 
                 impl Operation {
@@ -2548,15 +3132,19 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                     pub fn shape_id(&self) -> ::aws_smithy_schema::ShapeId<'static> {
                         match self {
                             Operation::ApproveProxyRequest => crate::schema::operations::OPERATION_APPROVE_PROXY_REQUEST.shape_id().clone()
+,Operation::ConnectOauthApp => crate::schema::operations::OPERATION_CONNECT_OAUTH_APP.shape_id().clone()
 ,Operation::CreateSession => crate::schema::operations::OPERATION_CREATE_SESSION.shape_id().clone()
 ,Operation::DenyProxyRequest => crate::schema::operations::OPERATION_DENY_PROXY_REQUEST.shape_id().clone()
+,Operation::DisconnectOauthApp => crate::schema::operations::OPERATION_DISCONNECT_OAUTH_APP.shape_id().clone()
 ,Operation::EndSession => crate::schema::operations::OPERATION_END_SESSION.shape_id().clone()
+,Operation::FinishOauthConsent => crate::schema::operations::OPERATION_FINISH_OAUTH_CONSENT.shape_id().clone()
 ,Operation::GetApproval => crate::schema::operations::OPERATION_GET_APPROVAL.shape_id().clone()
 ,Operation::GetOverview => crate::schema::operations::OPERATION_GET_OVERVIEW.shape_id().clone()
 ,Operation::GetProxyHealth => crate::schema::operations::OPERATION_GET_PROXY_HEALTH.shape_id().clone()
 ,Operation::GetSession => crate::schema::operations::OPERATION_GET_SESSION.shape_id().clone()
 ,Operation::GetSessionToken => crate::schema::operations::OPERATION_GET_SESSION_TOKEN.shape_id().clone()
 ,Operation::GrantSession => crate::schema::operations::OPERATION_GRANT_SESSION.shape_id().clone()
+,Operation::ListOauthApps => crate::schema::operations::OPERATION_LIST_OAUTH_APPS.shape_id().clone()
 ,Operation::ListSessions => crate::schema::operations::OPERATION_LIST_SESSIONS.shape_id().clone()
 ,Operation::NewSession => crate::schema::operations::OPERATION_NEW_SESSION.shape_id().clone()
 ,Operation::RevokeApprovalWindow => crate::schema::operations::OPERATION_REVOKE_APPROVAL_WINDOW.shape_id().clone()
@@ -2571,6 +3159,11 @@ impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_sh
                     {
                         const VALUE: Operation = Operation::ApproveProxyRequest;
                     }
+impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::ConnectOauthApp>
+                        for ConsoleService<L>
+                    {
+                        const VALUE: Operation = Operation::ConnectOauthApp;
+                    }
 impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::CreateSession>
                         for ConsoleService<L>
                     {
@@ -2581,10 +3174,20 @@ impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_sh
                     {
                         const VALUE: Operation = Operation::DenyProxyRequest;
                     }
+impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::DisconnectOauthApp>
+                        for ConsoleService<L>
+                    {
+                        const VALUE: Operation = Operation::DisconnectOauthApp;
+                    }
 impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::EndSession>
                         for ConsoleService<L>
                     {
                         const VALUE: Operation = Operation::EndSession;
+                    }
+impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::FinishOauthConsent>
+                        for ConsoleService<L>
+                    {
+                        const VALUE: Operation = Operation::FinishOauthConsent;
                     }
 impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::GetApproval>
                         for ConsoleService<L>
@@ -2615,6 +3218,11 @@ impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_sh
                         for ConsoleService<L>
                     {
                         const VALUE: Operation = Operation::GrantSession;
+                    }
+impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::ListOauthApps>
+                        for ConsoleService<L>
+                    {
+                        const VALUE: Operation = Operation::ListOauthApps;
                     }
 impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::ListSessions>
                         for ConsoleService<L>
@@ -2856,6 +3464,15 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                             scope! { @ $ name, $ contains (ApproveProxyRequest $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
                         };
 
+                        // ConnectOauthApp match found, pop from both `member` and `not_member`
+                        (@ $ name: ident, $ contains: ident (ConnectOauthApp $($ member: ident)*) ($($ temp: ident)*) (ConnectOauthApp $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
+                        };
+                        // ConnectOauthApp match not found, pop from `not_member` into `temp` stack
+                        (@ $ name: ident, $ contains: ident (ConnectOauthApp $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains (ConnectOauthApp $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
+                        };
+
                         // CreateSession match found, pop from both `member` and `not_member`
                         (@ $ name: ident, $ contains: ident (CreateSession $($ member: ident)*) ($($ temp: ident)*) (CreateSession $($ not_member: ident)*)) => {
                             scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
@@ -2874,6 +3491,15 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                             scope! { @ $ name, $ contains (DenyProxyRequest $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
                         };
 
+                        // DisconnectOauthApp match found, pop from both `member` and `not_member`
+                        (@ $ name: ident, $ contains: ident (DisconnectOauthApp $($ member: ident)*) ($($ temp: ident)*) (DisconnectOauthApp $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
+                        };
+                        // DisconnectOauthApp match not found, pop from `not_member` into `temp` stack
+                        (@ $ name: ident, $ contains: ident (DisconnectOauthApp $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains (DisconnectOauthApp $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
+                        };
+
                         // EndSession match found, pop from both `member` and `not_member`
                         (@ $ name: ident, $ contains: ident (EndSession $($ member: ident)*) ($($ temp: ident)*) (EndSession $($ not_member: ident)*)) => {
                             scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
@@ -2881,6 +3507,15 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                         // EndSession match not found, pop from `not_member` into `temp` stack
                         (@ $ name: ident, $ contains: ident (EndSession $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
                             scope! { @ $ name, $ contains (EndSession $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
+                        };
+
+                        // FinishOauthConsent match found, pop from both `member` and `not_member`
+                        (@ $ name: ident, $ contains: ident (FinishOauthConsent $($ member: ident)*) ($($ temp: ident)*) (FinishOauthConsent $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
+                        };
+                        // FinishOauthConsent match not found, pop from `not_member` into `temp` stack
+                        (@ $ name: ident, $ contains: ident (FinishOauthConsent $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains (FinishOauthConsent $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
                         };
 
                         // GetApproval match found, pop from both `member` and `not_member`
@@ -2935,6 +3570,15 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                         // GrantSession match not found, pop from `not_member` into `temp` stack
                         (@ $ name: ident, $ contains: ident (GrantSession $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
                             scope! { @ $ name, $ contains (GrantSession $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
+                        };
+
+                        // ListOauthApps match found, pop from both `member` and `not_member`
+                        (@ $ name: ident, $ contains: ident (ListOauthApps $($ member: ident)*) ($($ temp: ident)*) (ListOauthApps $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
+                        };
+                        // ListOauthApps match not found, pop from `not_member` into `temp` stack
+                        (@ $ name: ident, $ contains: ident (ListOauthApps $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains (ListOauthApps $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
                         };
 
                         // ListSessions match found, pop from both `member` and `not_member`
@@ -3005,7 +3649,7 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                                 excludes: []
                             }
                         }
-                        scope! { @ $ name, False ($($ include)*) () (ApproveProxyRequest CreateSession DenyProxyRequest EndSession GetApproval GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetSessionExpiry SetSessionServices) }
+                        scope! { @ $ name, False ($($ include)*) () (ApproveProxyRequest ConnectOauthApp CreateSession DenyProxyRequest DisconnectOauthApp EndSession FinishOauthConsent GetApproval GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListOauthApps ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetSessionExpiry SetSessionServices) }
                     };
                     (
                         $(#[$ attrs:meta])*
@@ -3022,7 +3666,7 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                                 excludes: [$($ exclude),*]
                             }
                         }
-                        scope! { @ $ name, True ($($ exclude)*) () (ApproveProxyRequest CreateSession DenyProxyRequest EndSession GetApproval GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetSessionExpiry SetSessionServices) }
+                        scope! { @ $ name, True ($($ exclude)*) () (ApproveProxyRequest ConnectOauthApp CreateSession DenyProxyRequest DisconnectOauthApp EndSession FinishOauthConsent GetApproval GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListOauthApps ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetSessionExpiry SetSessionServices) }
                     };
                 }
 

@@ -86,6 +86,16 @@ impl SealKey {
         Zeroizing::new(format!("{KEY_PREFIX}{}", hex::encode(&raw[..])))
     }
 
+    /// Local state needs authenticity as well as secrecy: unlike `seal`,
+    /// the public key alone must not let anyone create a valid file.
+    pub(crate) fn state_cipher(&self, purpose: &[u8]) -> ChaCha20Poly1305 {
+        let mut key = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, self.0.as_bytes())
+            .expand(purpose, key.as_mut())
+            .expect("32 bytes fit in HKDF-SHA256");
+        ChaCha20Poly1305::new(Key::from_slice(&*key))
+    }
+
     pub fn public(&self) -> SealPub {
         SealPub(PublicKey::from(&self.0))
     }
@@ -475,13 +485,17 @@ fn reseal_key(io: &Io) -> Result<SealKey, Failure> {
         .creds
         .as_deref()
         .ok_or_else(|| usage("CREDENTIALS_DIRECTORY is not set; reseal reads seal_key there"))?;
-    let fd = safe_file::open_dir(dir).map_err(|e| failed(format!("CREDENTIALS_DIRECTORY: {e}")))?;
+    read_key(dir).map_err(failed)
+}
+
+pub(crate) fn read_key(dir: &Path) -> Result<SealKey, String> {
+    let fd = safe_file::open_dir(dir).map_err(|e| format!("CREDENTIALS_DIRECTORY: {e}"))?;
     match safe_file::read_in_dir(&fd, KEY_FILE, MAX_KEY_FILE)
-        .map_err(|e| failed(format!("{KEY_FILE}: {e}")))?
+        .map_err(|e| format!("{KEY_FILE}: {e}"))?
     {
-        ReadFile::Bytes(bytes) => SealKey::parse(&Zeroizing::new(bytes)).map_err(failed),
-        ReadFile::Missing => Err(failed(format!("{KEY_FILE}: missing"))),
-        ReadFile::Skip(why) => Err(failed(format!("{KEY_FILE}: refused ({why})"))),
+        ReadFile::Bytes(bytes) => SealKey::parse(&Zeroizing::new(bytes)),
+        ReadFile::Missing => Err(format!("{KEY_FILE}: missing")),
+        ReadFile::Skip(why) => Err(format!("{KEY_FILE}: refused ({why})")),
     }
 }
 

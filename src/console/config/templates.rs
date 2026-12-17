@@ -138,11 +138,19 @@ mod tests {
             assert!(crate::secrets::valid_name(name), "{name}");
             let parsed = template(name);
             assert!(
-                parsed.credential.value_file.is_none() && parsed.credential.secret.is_none(),
+                parsed.credential.value_file.is_none()
+                    && parsed.credential.secret.is_none()
+                    && parsed.credential.oauth.is_none(),
                 "{name} names a credential source"
             );
             assert!(!parsed.tools.is_empty(), "{name} has no tools");
-            for word in ["example", "localhost", "value_file", "\"secret\""] {
+            for word in [
+                "example",
+                "localhost",
+                "value_file",
+                "\"secret\"",
+                "\"oauth\"",
+            ] {
                 assert!(!json.contains(word), "{name} has {word}");
             }
             let extra = if parsed.host.is_some() {
@@ -429,7 +437,10 @@ mod tests {
         assert!(err.contains("permission"), "{err}");
 
         let err = service("github", r#","credential":{}"#).expect_err("no source");
-        assert!(err.contains("exactly one of value_file or secret"), "{err}");
+        assert!(
+            err.contains("exactly one of value_file, secret, or oauth"),
+            "{err}"
+        );
     }
 
     #[test]

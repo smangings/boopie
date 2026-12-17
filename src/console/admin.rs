@@ -1,4 +1,4 @@
-//! Admin pages for vaults, agent sessions, and proxy approvals.
+//! Admin pages for vaults, agent sessions, proxy approvals, and OAuth apps.
 //!
 //! The HTTP service is generated from `model/console.smithy`. Requests pass
 //! through the same gate as the phone page: approver header, exact `Origin`,
@@ -29,8 +29,8 @@ use super::policy::Target;
 use super::sessions::valid_id;
 use super::windows::MAX_MINUTES;
 use super::{
-    ApprovalState, ApprovalView, ApproveMode, Console, OpError, ServiceView, SessionView,
-    VaultView, WindowView,
+    ApprovalState, ApprovalView, ApproveMode, Console, OAuthAppView, OpError, ServiceView,
+    SessionView, VaultView, WindowView,
 };
 use crate::gate::{self, Approver, esc};
 use crate::permission::Permission;
@@ -59,6 +59,10 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let allow = Arc::clone(&console);
     let deny_op = Arc::clone(&console);
     let window_op = Arc::clone(&console);
+    let oauth_list = Arc::clone(&console);
+    let oauth_connect = Arc::clone(&console);
+    let oauth_finish = Arc::clone(&console);
+    let oauth_disconnect = Arc::clone(&console);
     let health = Arc::clone(&console);
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
@@ -77,6 +81,12 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
         .approve_proxy_request(move |input, ext| approve(Arc::clone(&allow), input, ext))
         .deny_proxy_request(move |input, ext| deny(Arc::clone(&deny_op), input, ext))
         .revoke_approval_window(move |input, ext| revoke_window(Arc::clone(&window_op), input, ext))
+        .list_oauth_apps(move |input, ext| oauth_page(Arc::clone(&oauth_list), input, ext))
+        .connect_oauth_app(move |input, ext| connect_oauth(Arc::clone(&oauth_connect), input, ext))
+        .finish_oauth_consent(move |input, ext| finish_oauth(Arc::clone(&oauth_finish), input, ext))
+        .disconnect_oauth_app(move |input, ext| {
+            disconnect_oauth(Arc::clone(&oauth_disconnect), input, ext)
+        })
         .get_proxy_health(move |input| healthz(Arc::clone(&health), input))
         .build()
         .expect("all ConsoleService operations registered");
@@ -579,6 +589,88 @@ fn window_binding(session: &str, service: &str, tool: &str) -> String {
     format!("session:{session}:window:{service}:{tool}")
 }
 
+async fn oauth_page(
+    console: Arc<Console>,
+    _input: input::ListOauthAppsInput,
+    Extension(approver): Extension<Approver>,
+) -> output::ListOauthAppsOutput {
+    output::ListOauthAppsOutput {
+        body: Blob::new(render_oauth(&console, &approver.email)),
+    }
+}
+
+async fn connect_oauth(
+    console: Arc<Console>,
+    input: input::ConnectOauthAppInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
+    if !valid_name(&input.id) {
+        return Err(err_not_found("Unknown OAuth app.").into());
+    }
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
+    if !console.take_csrf(
+        &form.csrf,
+        &format!("oauth:{}:connect", input.id),
+        &approver.email,
+    ) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
+        );
+    }
+    let link = console
+        .start_oauth_consent(&input.id, &approver.email)
+        .map_err(fail::<error::ConnectOauthAppError>)?;
+    Ok(output::ConnectOauthAppOutput {
+        body: Blob::new(render_consent_link(&console, &input.id, &link)),
+    })
+}
+
+async fn finish_oauth(
+    console: Arc<Console>,
+    input: input::FinishOauthConsentInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
+    console
+        .finish_oauth_consent(
+            &input.name,
+            &approver.email,
+            input.iss.as_deref(),
+            input.state.as_deref(),
+            input.code.as_deref(),
+            input.error.as_deref(),
+        )
+        .await
+        .map_err(fail::<error::FinishOauthConsentError>)?;
+    let (location, body) = redirect("/oauth");
+    Ok(output::FinishOauthConsentOutput { location, body })
+}
+
+async fn disconnect_oauth(
+    console: Arc<Console>,
+    input: input::DisconnectOauthAppInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::DisconnectOauthAppOutput, error::DisconnectOauthAppError> {
+    if !valid_name(&input.id) {
+        return Err(err_not_found("Unknown OAuth app.").into());
+    }
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
+    if !console.take_csrf(
+        &form.csrf,
+        &format!("oauth:{}:disconnect", input.id),
+        &approver.email,
+    ) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
+        );
+    }
+    console
+        .disconnect_oauth(&input.id, &approver.email)
+        .await
+        .map_err(fail::<error::DisconnectOauthAppError>)?;
+    let (location, body) = redirect("/oauth");
+    Ok(output::DisconnectOauthAppOutput { location, body })
+}
+
 fn after<E>(id: &str, result: Result<(), OpError>) -> Result<(String, Blob), E>
 where
     E: From<error::BadRequest> + From<error::InternalError>,
@@ -725,7 +817,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
-<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a></p>{body}</body></html>",
+<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/oauth\">OAuth apps</a></p>{body}</body></html>",
         esc(title)
     )
 }
@@ -1113,6 +1205,121 @@ fn render_token(console: &Console, id: &str, token: Option<&str>) -> String {
         esc(id)
     );
     page("Session token", &body)
+}
+
+fn render_oauth(console: &Console, email: &str) -> String {
+    let mut body = String::from("<h1>OAuth apps</h1>");
+    body.push_str("<p class=\"muted\">Consent once here. boopie keeps the refresh token, mints access tokens when a service call needs one, and never shows either.</p>");
+    let apps = console.oauth_apps();
+    if apps.is_empty() {
+        body.push_str("<p class=\"muted\">No OAuth apps in the trust config.</p>");
+    }
+    for app in &apps {
+        render_oauth_app(&mut body, console, app, email);
+    }
+    page("OAuth apps", &body)
+}
+
+fn render_oauth_app(body: &mut String, console: &Console, app: &OAuthAppView, email: &str) {
+    let used_by = if app.used_by.is_empty() {
+        "no service".to_string()
+    } else {
+        app.used_by.join(", ")
+    };
+    let scopes = if app.scopes.is_empty() {
+        "none".to_string()
+    } else {
+        app.scopes.join(" ")
+    };
+    let _ = write!(
+        body,
+        "<h2>{}</h2><p>Provider <code>{}</code> · scopes <code>{}</code> · used by {}</p>",
+        esc(&app.name),
+        esc(&app.provider),
+        esc(&scopes),
+        esc(&used_by)
+    );
+    let _ = write!(
+        body,
+        "<p>Register this redirect URI: <code>{}</code></p>",
+        esc(&console.oauth_redirect_uri(&app.name))
+    );
+    let connect_label = match &app.connection {
+        Some(connection) => {
+            let refreshed = connection
+                .refreshed_unix
+                .map_or_else(|| "not yet".to_string(), rfc3339);
+            let _ = write!(
+                body,
+                "<p class=\"ok\">Connected by {} on {}. Last refresh: {}. Granted scopes: <code>{}</code>.</p>",
+                esc(&connection.by),
+                esc(&rfc3339(connection.since_unix)),
+                esc(&refreshed),
+                esc(&connection.scope)
+            );
+            if connection.unsaved {
+                body.push_str("<p class=\"warn\">Refresh token not saved. Check state storage before restarting. boopie will retry automatically.</p>");
+            }
+            if connection.extra_scopes {
+                body.push_str("<p class=\"warn\">The provider granted additional scopes. Check permissions at the provider.</p>");
+            }
+            if let Some(expires) = connection.access_expires_unix {
+                let _ = write!(
+                    body,
+                    "<p class=\"muted\">The access token in memory expires {}.</p>",
+                    esc(&rfc3339(expires))
+                );
+            }
+            "Connect again"
+        }
+        None => {
+            if let Some(lost) = app.lost_unix {
+                let _ = write!(
+                    body,
+                    "<p class=\"warn\">The provider refused the refresh token on {}. Connect again.</p>",
+                    esc(&rfc3339(lost))
+                );
+            } else {
+                body.push_str("<p class=\"muted\">Not connected.</p>");
+            }
+            "Connect"
+        }
+    };
+    let _ = write!(
+        body,
+        "<form method=\"post\" action=\"/oauth/{}/connect\">{}<button type=\"submit\">{connect_label}</button></form>",
+        esc(&app.name),
+        csrf_input(console, &format!("oauth:{}:connect", app.name), email)
+    );
+    if app.connection.is_some() {
+        let _ = write!(
+            body,
+            "<form method=\"post\" action=\"/oauth/{}/disconnect\">{}<button type=\"submit\">Disconnect</button></form>\
+<p class=\"muted\">Disconnect forgets the refresh token here and requests revocation if configured. Verify revocation at the provider.</p>",
+            esc(&app.name),
+            csrf_input(console, &format!("oauth:{}:disconnect", app.name), email)
+        );
+    }
+}
+
+fn render_consent_link(console: &Console, name: &str, link: &str) -> String {
+    let provider = console
+        .oauth_apps()
+        .into_iter()
+        .find(|app| app.name == name)
+        .map(|app| app.provider)
+        .unwrap_or_default();
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        "<h1>Connect {}</h1><p>Give consent at <code>{}</code>. The provider then sends you back here. This link works once, for 10 minutes, and only for you.</p>\
+<p><a href=\"{}\">Continue to {}</a></p><p><a href=\"/oauth\">Back to OAuth apps</a></p>",
+        esc(name),
+        esc(&provider),
+        esc(link),
+        esc(&provider)
+    );
+    page("Connect", &body)
 }
 
 fn request_target(host: &str, path: &str, query: &str) -> String {

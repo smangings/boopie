@@ -3,13 +3,15 @@
 //! The admin page is the same shape of gate as the approval broker (unix
 //! socket, `X-Approver-Email`, exact `Origin`, single-use CSRF). The proxy
 //! is separate. It never forwards to a host that is not a service in the
-//! session's vault, and it reads the credential (a file, or a secret from
-//! the secret store) only after the policy says to send the request.
+//! session's vault, and it reads the credential (a file, a secret from the
+//! secret store, or an access token minted from an OAuth app's refresh
+//! token) only after the policy says to send the request.
 
 mod admin;
 mod admin_socket;
 mod agent_routes;
 mod config;
+mod oauth;
 mod placement;
 mod policy;
 mod proxy;
@@ -23,6 +25,7 @@ mod ops_tests;
 pub use admin::router;
 pub use admin_socket::{bind as bind_admin_socket, serve as serve_admin_socket};
 pub use config::TrustConfig;
+pub use oauth::{ConnectionView, OAuthAppView};
 pub use policy::Target;
 pub use proxy::serve as serve_proxy;
 pub use reload::{ReloadReport, SessionChange};
@@ -189,6 +192,8 @@ pub struct Console {
     audit: AuditFile,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    oauth: oauth::OAuthState,
+    _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
 }
 
@@ -320,7 +325,10 @@ impl Console {
         opts: OpenOpts,
     ) -> Result<std::sync::Arc<Self>, String> {
         check_origin(&opts.origin).map_err(|e| format!("BOOPIE_ORIGIN: {e}"))?;
-        check_private_dir(state)?;
+        let state_error = |e: String| format!("STATE_DIRECTORY: {e}");
+        let state_dir = crate::safe_file::open_dir(state).map_err(state_error)?;
+        crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
+        let state_lock = lock_console(&state_dir).map_err(state_error)?;
         check_credentials(&config, creds, opts.secret_store.is_some())?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -332,6 +340,7 @@ impl Console {
         let audit = AuditFile::open(state)?;
         let mut sessions = SessionStore::load(state)?;
         let changes = sessions.reconcile(&config, None)?;
+        let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
             inner: Mutex::new(Inner {
                 generation: 0,
@@ -355,8 +364,10 @@ impl Console {
             proxy_label: opts.proxy_label,
             http,
             audit,
+            _state_lock: state_lock,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
+            oauth,
             proxy_up: AtomicBool::new(false),
         };
         for (id, pruned) in changes {
@@ -379,6 +390,16 @@ impl Console {
             "start",
             json!({"origin": console.origin, "proxy": console.proxy_label}),
         );
+        for dropped in dropped {
+            console.audit(
+                "oauth_disconnect",
+                json!({"app": dropped.app, "by": "", "reason": dropped.reason, "had_token": true}),
+            );
+            console.notify_oauth(format!(
+                "Dropped {} (connected by {}): {}.",
+                dropped.app, dropped.by, dropped.reason
+            ));
+        }
         Ok(std::sync::Arc::new(console))
     }
 
@@ -1262,13 +1283,15 @@ impl Console {
     }
 
     /// The value for one forward: the file is read again, or the secret is
-    /// fetched from the secret store again. Nothing is cached, and an error
-    /// never includes the value.
+    /// fetched from the secret store again. Neither is cached. An OAuth
+    /// access token is kept in memory until shortly before it expires, then
+    /// minted again. An error never includes the value.
     pub(crate) async fn credential_value(
         &self,
         credential: &Credential,
-    ) -> Result<Zeroizing<String>, String> {
-        match &credential.source {
+        session: &str,
+    ) -> Result<std::sync::Arc<Zeroizing<String>>, String> {
+        let value = match &credential.source {
             Source::File(name) => read_credential(&self.creds, name),
             Source::SecretStore(name) => {
                 let Some(store) = &self.secret_store else {
@@ -1277,7 +1300,9 @@ impl Console {
                 let value = store.fetch(name).await?;
                 placement::check_value(value).map_err(str::to_string)
             }
-        }
+            Source::OAuth(app) => return self.oauth_access(app, session).await,
+        }?;
+        Ok(std::sync::Arc::new(value))
     }
 
     /// The forward was allowed, and nothing was sent: the value could not be
@@ -1333,6 +1358,8 @@ impl Console {
                 }),
             );
         }
+        self.oauth.housekeeping();
+        self.retry_oauth_save();
     }
 
     fn audit(&self, event: &str, fields: Value) {
@@ -1486,8 +1513,22 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
                         vault.name, service.name
                     ));
                 }
-                Source::SecretStore(_) => {}
+                Source::SecretStore(_) | Source::OAuth(_) => {}
             }
+        }
+    }
+    for app in &config.oauth_apps {
+        match &app.client_secret {
+            Some(Source::File(name)) => {
+                let _ = read_credential(creds, name)?;
+            }
+            Some(Source::SecretStore(_)) if !has_store => {
+                return Err(format!(
+                    "OAuth app {}: the client secret names a secret, and no secret store is configured",
+                    app.name
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1694,19 +1735,27 @@ fn permission_name(permission: Permission) -> &'static str {
     }
 }
 
-fn check_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .map_err(|e| format!("state directory: cannot stat ({})", e.kind()))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "state directory must not be readable by others (mode {:o}, want 0700)",
-            mode & 0o777
-        ));
+/// Keep the descriptor alive until the last console user has gone away.
+fn lock_console(dir: &std::os::fd::OwnedFd) -> Result<std::os::fd::OwnedFd, String> {
+    use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, openat};
+    let file = openat(
+        dir,
+        "console.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|_| "cannot open console.lock")?;
+    let stat = fstat(&file).map_err(|_| "cannot stat console.lock")?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file()
+        || stat.st_nlink != 1
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o077 != 0
+    {
+        return Err("console.lock must be a private regular file".into());
     }
-    Ok(())
+    flock(&file, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| "cannot lock console.lock: is another console using this state directory?")?;
+    Ok(file)
 }
 
 /// Optional ntfy pushes for approval requests. The token is the credential
