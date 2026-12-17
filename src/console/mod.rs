@@ -130,9 +130,8 @@ struct Pending {
     body_sha256: String,
     /// The one service and tool this call maps to, if it maps to one.
     target: Option<Target>,
-    /// A window or a remembered grant for `target` would cover this call:
-    /// a permission holds it, not an approval rule.
-    standing: bool,
+    /// Present only for a permission hold that supports standing approval.
+    basis: Option<String>,
     deadline: Instant,
     tx: oneshot::Sender<bool>,
 }
@@ -155,9 +154,10 @@ struct Decided {
 }
 
 struct Inner {
-    /// Swapped whole by a reload, under this lock, so one request sees one
-    /// config from its policy check to its release.
+    /// Swapped together with grants and windows under this lock.
     config: Arc<TrustConfig>,
+    /// Changed under the request lock whenever access can be withdrawn.
+    generation: u64,
     sessions: SessionStore,
     windows: Windows,
     csrf: HashMap<String, CsrfEntry>,
@@ -168,7 +168,7 @@ struct Inner {
     deny_log: HashMap<String, u64>,
 }
 
-fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
     inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -176,6 +176,9 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 
 pub struct Console {
     inner: Mutex<Inner>,
+    reload_lock: Mutex<()>,
+    #[cfg(test)]
+    after_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     config_path: Option<PathBuf>,
     creds: PathBuf,
     origin: String,
@@ -291,6 +294,9 @@ pub(crate) struct Stop {
 pub(crate) struct ForwardNow {
     pub injection: Injection,
     pub session_id: String,
+    generation: u64,
+    approved: bool,
+    via_window: bool,
 }
 
 pub(crate) struct HoldNow {
@@ -322,9 +328,13 @@ impl Console {
             .no_proxy()
             .build()
             .map_err(|_| "cannot build the HTTP client".to_string())?;
+        let audit = AuditFile::open(state)?;
+        let mut sessions = SessionStore::load(state)?;
+        let removed = sessions.reconcile(&config)?;
         let console = Self {
             inner: Mutex::new(Inner {
-                sessions: SessionStore::load(state, &config)?,
+                generation: 0,
+                sessions,
                 config: Arc::new(config),
                 windows: Windows::default(),
                 csrf: HashMap::new(),
@@ -334,17 +344,31 @@ impl Console {
                 rates: policy::Rates::default(),
                 deny_log: HashMap::new(),
             }),
+            reload_lock: Mutex::new(()),
+            #[cfg(test)]
+            after_load: Mutex::new(None),
             config_path: opts.config_path,
             creds: creds.to_path_buf(),
             origin: opts.origin,
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
             http,
-            audit: AuditFile::open(state)?,
+            audit,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
             proxy_up: AtomicBool::new(false),
         };
+        for (id, pruned) in removed {
+            for grant in pruned.grants {
+                console.audit(
+                    "grant_revoke",
+                    json!({
+                        "id": id, "service": grant.service, "tool": grant.tool,
+                        "by": "config", "why": "config_changed",
+                    }),
+                );
+            }
+        }
         console.audit(
             "start",
             json!({"origin": console.origin, "proxy": console.proxy_label}),
@@ -413,7 +437,11 @@ impl Console {
 
     pub fn approvals(&self) -> Vec<ApprovalView> {
         let inner = lock(&self.inner);
-        let mut views: Vec<ApprovalView> = inner.pending.values().map(pending_view).collect();
+        let mut views: Vec<ApprovalView> = inner
+            .pending
+            .values()
+            .map(|pending| pending_view(&inner, pending))
+            .collect();
         for item in &inner.history {
             views.push(decided_view(item));
         }
@@ -555,6 +583,7 @@ impl Console {
             service: service.to_string(),
             tool: tool.clone(),
             permission,
+            basis: None,
         };
         let closed = {
             let mut guard = lock(&self.inner);
@@ -564,6 +593,7 @@ impl Console {
                 .sessions
                 .update(id, |session| sessions::apply_grant(&config, session, grant))
                 .map_err(OpError::invalid)?;
+            inner.generation += 1;
             close_for_grant(&mut inner.windows, id, service, tool.as_deref())
         };
         self.audit(
@@ -594,6 +624,7 @@ impl Console {
                 .sessions
                 .update(id, |session| sessions::revoke_grant(session, service, tool))
                 .map_err(OpError::invalid)?;
+            inner.generation += 1;
             close_for_grant(&mut inner.windows, id, service, tool)
         };
         self.audit(
@@ -651,6 +682,7 @@ impl Console {
                     Ok(())
                 })
                 .map_err(OpError::invalid)?;
+            inner.generation += 1;
             let closed = inner
                 .windows
                 .close(|session, target, _| session == id && !listed.contains(&target.service));
@@ -666,10 +698,14 @@ impl Console {
 
     pub fn set_hours(&self, id: &str, by: &str, hours: u64) -> Result<(), OpError> {
         let now = unix_now();
-        lock(&self.inner)
-            .sessions
-            .update(id, |session| sessions::set_hours(session, hours, now))
-            .map_err(OpError::invalid)?;
+        {
+            let mut inner = lock(&self.inner);
+            inner
+                .sessions
+                .update(id, |session| sessions::set_hours(session, hours, now))
+                .map_err(OpError::invalid)?;
+            inner.generation += 1;
+        }
         self.audit(
             "session_expiry",
             json!({"id": id, "by": by, "hours": hours}),
@@ -685,6 +721,7 @@ impl Console {
                 .sessions
                 .update(id, |session| sessions::stop(session, now))
                 .map_err(OpError::invalid)?;
+            inner.generation += 1;
             inner.windows.close(|session, _, _| session == id)
         };
         self.audit("session_end", json!({"id": id, "by": by}));
@@ -725,12 +762,17 @@ impl Console {
 
     /// Close one approval window before it ends.
     pub fn revoke_window(&self, session: &str, target: &Target, by: &str) -> Result<(), OpError> {
-        let closed = lock(&self.inner)
-            .windows
-            .close(|id, have, _| id == session && have == target);
-        if closed.is_empty() {
-            return Err(OpError::invalid("no window is open for that"));
-        }
+        let closed = {
+            let mut inner = lock(&self.inner);
+            let closed = inner
+                .windows
+                .close(|id, have, _| id == session && have == target);
+            if closed.is_empty() {
+                return Err(OpError::invalid("no window is open for that"));
+            }
+            inner.generation += 1;
+            closed
+        };
         self.audit_closed(&closed, "window_revoke", by, "revoked");
         Ok(())
     }
@@ -802,8 +844,8 @@ impl Console {
                     return Err(OpError::invalid("unknown approval"));
                 };
                 let session_id = pending.session_id.clone();
-                let target = match (&pending.target, pending.standing) {
-                    (Some(target), true) => target.clone(),
+                let (target, basis) = match (&pending.target, &pending.basis) {
+                    (Some(target), Some(basis)) => (target.clone(), basis.clone()),
                     _ => {
                         return Err(OpError::invalid(
                             "this call can only be approved once: an approval rule holds it, or it does not map to one tool",
@@ -811,8 +853,20 @@ impl Console {
                     }
                 };
                 let config = Arc::clone(&inner.config);
-                let fits = inner.sessions.get(&session_id).is_some_and(|s| {
-                    s.services.contains(&target.service) && target.fits(&config, &s.vault)
+                // Recheck the session too: a later grant of never must not
+                // be overwritten by remembering an older prompt.
+                let fits = inner.sessions.get(&session_id).is_some_and(|session| {
+                    let (_, _, held) = decide_now(
+                        inner,
+                        session,
+                        &pending.method,
+                        &pending.host,
+                        &pending.path,
+                        unix_now(),
+                    );
+                    held.is_some_and(|h| {
+                        h.target.as_ref() == Some(&target) && h.basis.as_ref() == Some(&basis)
+                    })
                 });
                 if !fits {
                     return Err(OpError::invalid(
@@ -823,6 +877,7 @@ impl Console {
                     ApproveMode::Window { minutes } => {
                         let secs = u64::from(minutes) * 60;
                         let window = Window {
+                            basis,
                             until: Instant::now() + Duration::from_secs(secs),
                             until_unix: now_unix.saturating_add(secs),
                             opened_unix: now_unix,
@@ -836,6 +891,7 @@ impl Console {
                             service: target.service.clone(),
                             tool: target.tool.clone(),
                             permission: Permission::Always,
+                            basis: None,
                         };
                         inner
                             .sessions
@@ -843,6 +899,7 @@ impl Console {
                                 sessions::apply_grant(&config, session, grant)
                             })
                             .map_err(OpError::invalid)?;
+                        inner.generation += 1;
                         closed = close_for_grant(
                             &mut inner.windows,
                             &session_id,
@@ -944,7 +1001,7 @@ impl Console {
             });
         };
         let config = Arc::clone(&inner.config);
-        let (verdict, _, held) = decide_now(&config, &inner, &session, method, host, path, now);
+        let (verdict, _, held) = decide_now(&inner, &session, method, host, path, now);
         let window_until = match (&verdict, &held) {
             (Verdict::Forward(_), Some(held)) => held.window_until,
             _ => None,
@@ -956,6 +1013,7 @@ impl Console {
                 {
                     return Start::Stop(rate_stop(limit));
                 }
+                let generation = inner.generation;
                 let session_id = session.id.clone();
                 let service = injection.service.clone();
                 drop(inner);
@@ -973,6 +1031,9 @@ impl Console {
                 Start::Forward(ForwardNow {
                     injection,
                     session_id,
+                    generation,
+                    approved: false,
+                    via_window: window_until.is_some(),
                 })
             }
             Verdict::Hold(injection) => {
@@ -997,7 +1058,7 @@ impl Console {
                         decision: Decision::Busy,
                     });
                 }
-                let (target, standing) = held.map_or((None, false), |h| (h.target, h.standing));
+                let (target, basis) = held.map_or((None, None), |h| (h.target, h.basis));
                 let (tx, rx) = oneshot::channel();
                 let id = random_hex(16);
                 let body_len = body.len();
@@ -1021,7 +1082,7 @@ impl Console {
                     body_len,
                     body_sha256: body_sha256.clone(),
                     target,
-                    standing,
+                    basis,
                     deadline: Instant::now() + self.approval_wait,
                     tx,
                 };
@@ -1089,7 +1150,7 @@ impl Console {
         method: &str,
         host: &str,
         path: &str,
-    ) -> Result<Injection, Stop> {
+    ) -> Result<ForwardNow, Stop> {
         let now = unix_now();
         let mut inner = lock(&self.inner);
         let Some(session) = inner.sessions.get(session_id).cloned() else {
@@ -1121,6 +1182,7 @@ impl Console {
                 {
                     return Err(rate_stop(limit));
                 }
+                let generation = inner.generation;
                 let service = injection.service.clone();
                 drop(inner);
                 self.audit(
@@ -1134,7 +1196,13 @@ impl Console {
                         "approved": true,
                     }),
                 );
-                Ok(injection)
+                Ok(ForwardNow {
+                    injection,
+                    session_id: session_id.to_string(),
+                    generation,
+                    approved: true,
+                    via_window: false,
+                })
             }
             Verdict::Deny { status, message } => Err(Stop {
                 status,
@@ -1144,6 +1212,46 @@ impl Console {
             }),
             Verdict::RateLimited(limit) => Err(rate_stop(limit)),
         }
+    }
+
+    /// Last authorization point, after credential I/O and before dispatch.
+    /// Windows can expire even if housekeeping hasn't changed the generation.
+    fn fence(&self, forward: &ForwardNow, method: &str, path: &str) -> bool {
+        let allowed = {
+            let inner = lock(&self.inner);
+            let now = unix_now();
+            inner
+                .sessions
+                .get(&forward.session_id)
+                .is_some_and(|session| {
+                    if !session.is_open(now) {
+                        return false;
+                    }
+                    if !forward.via_window && inner.generation == forward.generation {
+                        return true;
+                    }
+                    let query = policy::Query {
+                        method,
+                        host: &forward.injection.host,
+                        path,
+                        now,
+                        approved: forward.approved,
+                        standing: false,
+                    };
+                    let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
+                    matches!(verdict, Verdict::Forward(current) if current == forward.injection)
+                })
+        };
+        if !allowed {
+            self.audit_deny(
+                &format!("{}\tchanged_before_send", forward.session_id),
+                json!({
+                    "session": forward.session_id, "service": forward.injection.service,
+                    "method": method, "path": path, "reason": "changed_before_send",
+                }),
+            );
+        }
+        allowed
     }
 
     /// The value for one forward: the file is read again, or the secret is
@@ -1199,9 +1307,13 @@ impl Console {
             let _ = inner.sessions.purge(now);
             let at = Instant::now();
             let sessions = &inner.sessions;
-            inner.windows.close(|id, _, window| {
+            let closed = inner.windows.close(|id, _, window| {
                 window.until <= at || !sessions.get(id).is_some_and(|s| s.is_open(now))
-            })
+            });
+            if !closed.is_empty() {
+                inner.generation += 1;
+            }
+            closed
         };
         for item in ended {
             self.audit(
@@ -1282,8 +1394,8 @@ fn rate_stop(limit: RateDeny) -> Stop {
 /// decided it, and, for a hold, what a standing approval would cover.
 struct Held {
     pub target: Option<Target>,
-    /// A window or a remembered grant for `target` would cover this call.
-    pub standing: bool,
+    /// The service definition a standing approval would cover, if offered.
+    pub basis: Option<String>,
     /// Set when an open window let the call through.
     pub window_until: Option<u64>,
 }
@@ -1292,7 +1404,6 @@ struct Held {
 /// open window covers comes back as a forward, with `window_until` set.
 /// Nothing is counted or held here.
 fn decide_now(
-    config: &TrustConfig,
     inner: &Inner,
     session: &Session,
     method: &str,
@@ -1300,32 +1411,51 @@ fn decide_now(
     path: &str,
     now: u64,
 ) -> (Verdict, policy::Why, Option<Held>) {
-    let query = |standing| policy::Query {
+    let query = policy::Query {
         method,
         host,
         path,
         now,
         approved: false,
-        standing,
+        standing: false,
     };
-    let (verdict, why) = policy::decide(config, session, query(false), &inner.rates);
+    decide_with_windows(inner, session, query, Some(&inner.rates))
+}
+
+fn decide_with_windows(
+    inner: &Inner,
+    session: &Session,
+    query: policy::Query<'_>,
+    rates: Option<&policy::Rates>,
+) -> (Verdict, policy::Why, Option<Held>) {
+    let config = &inner.config;
+    let (verdict, why) = policy::decide(config, session, query, rates);
     let Verdict::Hold(injection) = verdict else {
         return (verdict, why, None);
     };
     let target = policy::hold_target(config, session, &why);
-    let standing = target.is_some()
-        && matches!(
-            policy::evaluate(config, session, query(true), &inner.rates),
-            Verdict::Forward(_)
-        );
+    let basis = target.as_ref().and_then(|target| {
+        let standing = policy::Query {
+            standing: true,
+            ..query
+        };
+        match policy::decide(config, session, standing, rates).0 {
+            Verdict::Forward(_) => target.basis(config, session),
+            _ => None,
+        }
+    });
     let window_until = target
         .as_ref()
-        .filter(|_| standing)
-        .and_then(|target| inner.windows.covering(&session.id, target, Instant::now()))
+        .zip(basis.as_deref())
+        .and_then(|(target, basis)| {
+            inner
+                .windows
+                .covering(&session.id, target, basis, Instant::now())
+        })
         .map(|window| window.until_unix);
     let held = Held {
         target,
-        standing,
+        basis,
         window_until,
     };
     if window_until.is_some() {
@@ -1428,7 +1558,7 @@ fn record(
     inner.history.truncate(64);
 }
 
-fn pending_view(pending: &Pending) -> ApprovalView {
+fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
     ApprovalView {
         id: pending.id.clone(),
         session_id: pending.session_id.clone(),
@@ -1441,7 +1571,15 @@ fn pending_view(pending: &Pending) -> ApprovalView {
         body_len: pending.body_len,
         body_sha256: pending.body_sha256.clone(),
         tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
-        standing: pending.standing,
+        standing: pending.basis.as_ref().is_some_and(|basis| {
+            inner
+                .sessions
+                .get(&pending.session_id)
+                .filter(|session| session.is_open(unix_now()))
+                .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
+                .as_ref()
+                == Some(basis)
+        }),
         state: ApprovalState::Waiting,
         mode: None,
         by: String::new(),

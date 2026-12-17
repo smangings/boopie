@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::windows::Closed;
-use super::{Console, OpError, TrustConfig, check_credentials, lock, sessions};
+use super::{Console, OpError, TrustConfig, check_credentials, lock};
 
 /// What one reload took off one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ impl Console {
     /// Read the trust config file again and put it in force. `by` is who
     /// asked, for the log: `SIGHUP`, or the admin CLI's peer.
     pub fn reload(&self, by: &str) -> Result<ReloadReport, OpError> {
+        // Serialize both entry points from the first read through the audit.
+        // Do not hold the request lock while reading config or credentials.
+        let _reload = lock(&self.reload_lock);
         match self.try_reload() {
             Ok((report, closed)) => {
                 eprintln!(
@@ -81,6 +84,10 @@ impl Console {
             .as_ref()
             .ok_or_else(|| "no trust config file is set".to_string())?;
         let config = TrustConfig::load(path)?;
+        #[cfg(test)]
+        if let Some(after_load) = lock(&self.after_load).take() {
+            after_load();
+        }
         check_credentials(&config, &self.creds, self.secret_store.is_some())?;
         self.apply_config(config)
     }
@@ -90,15 +97,11 @@ impl Console {
     fn apply_config(&self, config: TrustConfig) -> Result<(ReloadReport, Vec<Closed>), String> {
         let mut guard = lock(&self.inner);
         let inner = &mut *guard;
-        let mut next = inner.sessions.list().to_vec();
         let mut changed = Vec::new();
-        for session in &mut next {
-            let pruned = sessions::prune_to_config(session, &config);
-            if pruned.is_empty() {
-                continue;
-            }
+        for (id, pruned) in inner.sessions.reconcile(&config)? {
+            let session = inner.sessions.get(&id).expect("reconcile keeps sessions");
             changed.push(SessionChange {
-                id: session.id.clone(),
+                id,
                 label: session.label.clone(),
                 removed_services: pruned.services,
                 removed_grants: pruned
@@ -111,19 +114,16 @@ impl Console {
                     .collect(),
             });
         }
-        for session in &next {
-            sessions::check_session_shape(session, &config)?;
-        }
-        if !changed.is_empty() {
-            inner.sessions.replace_all(next)?;
-        }
+        inner.generation += 1;
         let config = Arc::new(config);
         inner.config = Arc::clone(&config);
         let sessions = &inner.sessions;
-        let closed = inner.windows.close(|id, target, _| {
-            !sessions.get(id).is_some_and(|session| {
-                session.services.contains(&target.service) && target.fits(&config, &session.vault)
-            })
+        let closed = inner.windows.close(|id, target, window| {
+            sessions
+                .get(id)
+                .and_then(|session| target.basis(&config, session))
+                .as_ref()
+                != Some(&window.basis)
         });
         let report = ReloadReport {
             vaults: config

@@ -1026,7 +1026,15 @@ Rules on a service are checked in this order:
 
 Approval waits up to 3 minutes, then the request is not sent. A person
 approving does not ask again for that same call. Block, never, and the rate
-limit are checked again before it is sent.
+limit are checked again when it is released.
+
+The last access check is just before the proxy hands the request to the
+HTTP client, after it fetches and places the credential. If access was
+withdrawn or the required credential or destination changed during that
+work, the proxy returns 403 and audits `proxy_deny` with reason
+`changed_before_send`. The earlier `proxy_forward` records authorization,
+not delivery. The call already consumed its rate slot; this check does not
+count it again. Calls past this point are not cancelled.
 
 An approval can also cover later calls. Both kinds below are offered only
 when the call maps to one *target*: a service with no tools, or one tool of
@@ -1044,7 +1052,7 @@ approved once.
   held in memory and are not kept across a restart, as with the broker's.
   A window closes when it runs out, when the session ends or loses that
   service, when a grant on that service or tool changes, and when a reload
-  removes its service or tool.
+  removes or changes its service definition.
 - **Approve and remember** adds a session grant of always for that target
   (the tool, or the whole service when it has no tools), as the *Grant* form
   on the session page would. It is audited as a `grant` line that names the
@@ -1058,9 +1066,9 @@ to the page that shows it so a refresh does not create another session.
 Ending a session is final. Moving the end time (1 to 2160 hours) reopens a
 session that only expired. At most 200 sessions are stored. Closed sessions
 are removed after 7 days. A damaged or inconsistent `sessions.json` stops
-startup. The one exception is a session whose vault a reload removed: it
-lists no services and no grants, and it loads (see *Reload the trust
-config*).
+startup. Changes to the trust config are handled separately: startup and
+reload both remove obsolete services and revalidate grants before serving
+(see *Reload the trust config*).
 
 ### Credentials
 
@@ -1460,7 +1468,9 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 Every change is made by the same console code as the admin page, with the
 same checks and audit lines. `by` in those lines is `uid:<n>`, the peer's
 user. `-o` / `--output` is `json`, `table`, `tsv`, or `none`, with the same
-default as the agent commands. The wire format is one JSON line each way;
+default as the agent commands. `sessions create` rejects `-o none` before
+connecting (exit 2) so the one-time token cannot be discarded by the CLI.
+The wire format is one JSON line each way;
 see `src/admin_api.rs`.
 
 | Exit code | Meaning |
@@ -1475,7 +1485,9 @@ see `src/admin_api.rs`.
 
 `SIGHUP`, or `boopie admin reload`, reads `BOOPIE_CONFIG` again without a
 restart. With systemd, `ExecReload=/bin/kill -HUP $MAINPID` makes
-`systemctl reload boopie` do it.
+`systemctl reload boopie` do it. Both entry points share one reload lock:
+the next reload reads the file only after the previous one has finished
+and written its audit entry.
 
 1. The file is parsed and checked as at startup: every `value_file` must be
    readable, and a service that names a `secret` needs the secret store the
@@ -1487,13 +1499,30 @@ restart. With systemd, `ExecReload=/bin/kill -HUP $MAINPID` makes
    so a later reload that brings the vault back lets the operator add
    services again. `sessions.json` is saved before the new config takes over;
    if that write fails, nothing changes.
-3. The new config is in force for the next call. Approval windows whose
-   service or tool is gone are closed (`window_revoke`, `why: reload`). A
-   call already waiting for approval is checked against the new config when
-   it is approved.
+3. Windows close if their service disappears or its definition changes
+   (`window_revoke`, `why: reload`). A pending approval from the old
+   definition cannot open a window or set a grant. **Approve once** still
+   checks the call against the current policy.
 4. A `config_reload` line names who asked (`SIGHUP`, or `uid:<n>`), the
    vaults, the number of services, each session that changed with what it
    lost, and the number of windows closed.
+
+Grants and windows bind to a SHA-256 fingerprint of the resolved service:
+name, host, scheme, credential source and placement, permissions, tools and
+rules. Credential **values** are not included. Reformatting the JSON or
+rotating a value in place does not change the fingerprint.
+
+On reload or restart, a changed definition invalidates grants more permissive
+than the new target permission. For a whole-service grant, the console checks
+the service and every tool. A stale whole-service `always` is also removed
+when the service has tools: otherwise it would open unmatched paths, which
+default to `never`. Equal or stricter grants are kept and rebound.
+For example, changing a remembered tool from `approval` to `never` removes
+its `always` grant. Startup saves any changes to `sessions.json` before
+serving and logs each removed grant as `grant_revoke` with `by: config` and
+`why: config_changed`. **When upgrading**, review existing grants first:
+grants without a `basis` fingerprint are stamped on first load, so the
+console cannot detect edits made before that load.
 
 A reload changes the trust config only. The environment, the notifier, and
 the secret store are read at startup, so a trust file's first `secret` needs

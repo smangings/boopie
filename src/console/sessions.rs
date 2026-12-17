@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::config::{Permission, TrustConfig};
+use super::config::{Permission, Service, TrustConfig};
+use super::policy;
 use crate::secrets::valid_name;
 use crate::util::{ct_eq, random_hex};
 
@@ -25,6 +26,46 @@ pub struct Grant {
     pub service: String,
     pub tool: Option<String>,
     pub permission: Permission,
+    /// Absent in session files written before grants were bound to policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) basis: Option<String>,
+}
+
+impl Grant {
+    /// Never discard a restriction just because the definition changed.
+    /// A whole-service grant can override any of the tool permissions.
+    fn revalidate(&mut self, service: &Service, basis: &str) -> bool {
+        let configured = match &self.tool {
+            Some(name) => {
+                let Some(tool) = service.tools.iter().find(|tool| tool.name == *name) else {
+                    return false;
+                };
+                tool.permission
+            }
+            None => service
+                .tools
+                .iter()
+                .fold(service.permission, |p, t| p.stricter(t.permission)),
+        };
+        if let Some(previous) = &self.basis {
+            if previous == basis {
+                return true;
+            }
+            // Even when every tool says always, an unmatched call defaults
+            // to never. A stale whole-service always would open it as well.
+            if self.tool.is_none()
+                && self.permission == Permission::Always
+                && !service.tools.is_empty()
+            {
+                return false;
+            }
+            if self.permission.stricter(configured) != self.permission {
+                return false;
+            }
+        }
+        self.basis = Some(basis.to_owned());
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +104,7 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    pub fn load(dir: &Path, config: &TrustConfig) -> Result<Self, String> {
+    pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(SESSION_FILE);
         let sessions = match std::fs::read(&path) {
             Ok(bytes) => {
@@ -83,13 +124,32 @@ impl SessionStore {
                         file.version
                     ));
                 }
-                validate_loaded(&file.sessions, config)?;
+                validate_loaded(&file.sessions)?;
                 file.sessions
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{SESSION_FILE}: cannot read ({})", e.kind())),
         };
         Ok(Self { path, sessions })
+    }
+
+    /// The same transition at startup and reload. Even when no grant was
+    /// revoked, stamping a legacy or restrictive grant must reach disk.
+    pub fn reconcile(&mut self, config: &TrustConfig) -> Result<Vec<(String, Pruned)>, String> {
+        let mut next = self.sessions.clone();
+        let mut removed = Vec::new();
+        let mut bases = std::collections::HashMap::new();
+        for session in &mut next {
+            let pruned = prune_to_config(session, config, &mut bases);
+            check_session_shape(session, config)?;
+            if !pruned.is_empty() {
+                removed.push((session.id.clone(), pruned));
+            }
+        }
+        if next != self.sessions {
+            self.replace_all(next)?;
+        }
+        Ok(removed)
     }
 
     pub fn list(&self) -> &[Session] {
@@ -125,6 +185,9 @@ impl SessionStore {
         };
         let bytes =
             serde_json::to_vec_pretty(&file).map_err(|_| "sessions: cannot encode".to_string())?;
+        if bytes.len() >= 1024 * 1024 {
+            return Err(format!("{SESSION_FILE}: larger than 1 MiB"));
+        }
         let tmp = self.path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new()
@@ -148,7 +211,7 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), String> {
+fn validate_loaded(sessions: &[Session]) -> Result<(), String> {
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for session in sessions {
@@ -177,12 +240,22 @@ fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), Str
         if !hashes.insert(session.token_hash.clone()) {
             return Err(format!("{SESSION_FILE}: two sessions share a token hash"));
         }
-        check_session_shape(session, config)?;
+        // Reject an inconsistent file before pruning obsolete targets.
+        if session
+            .grants
+            .iter()
+            .any(|g| !session.services.contains(&g.service))
+        {
+            return Err(format!(
+                "{SESSION_FILE}: session {} grants an unlisted service",
+                session.id
+            ));
+        }
     }
     Ok(())
 }
 
-pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), String> {
+fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), String> {
     if session.label.is_empty() || session.started_by.is_empty() || session.ends_unix == 0 {
         return Err(format!(
             "{SESSION_FILE}: session {} is incomplete",
@@ -359,7 +432,7 @@ pub fn new_session(
 pub fn apply_grant(
     config: &TrustConfig,
     session: &mut Session,
-    grant: Grant,
+    mut grant: Grant,
 ) -> Result<(), String> {
     if session.stopped {
         return Err("this session has ended".into());
@@ -378,6 +451,7 @@ pub fn apply_grant(
     session
         .grants
         .retain(|g| !(g.service == grant.service && g.tool == grant.tool));
+    grant.basis = Some(policy::basis(service));
     session.grants.push(grant);
     Ok(())
 }
@@ -459,7 +533,11 @@ impl Pruned {
 /// that is gone. A session whose vault is gone loses everything, and stays
 /// as it was otherwise: a later reload that brings the vault back lets the
 /// operator add services again.
-pub fn prune_to_config(session: &mut Session, config: &TrustConfig) -> Pruned {
+fn prune_to_config<'a>(
+    session: &mut Session,
+    config: &'a TrustConfig,
+    bases: &mut std::collections::HashMap<(&'a str, &'a str), String>,
+) -> Pruned {
     let mut pruned = Pruned::default();
     let vault = config.vault(&session.vault);
     let (keep, gone): (Vec<String>, Vec<String>) = std::mem::take(&mut session.services)
@@ -467,21 +545,19 @@ pub fn prune_to_config(session: &mut Session, config: &TrustConfig) -> Pruned {
         .partition(|name| vault.is_some_and(|v| v.services.iter().any(|s| s.name == *name)));
     session.services = keep;
     pruned.services = gone;
-    let (keep, gone): (Vec<Grant>, Vec<Grant>) = std::mem::take(&mut session.grants)
-        .into_iter()
-        .partition(|grant| {
-            if !session.services.contains(&grant.service) {
-                return false;
+    for mut grant in std::mem::take(&mut session.grants) {
+        if let Some(vault) = vault
+            && let Some(service) = vault.services.iter().find(|s| s.name == grant.service)
+        {
+            let basis = bases
+                .entry((&vault.name, &service.name))
+                .or_insert_with(|| policy::basis(service));
+            if grant.revalidate(service, basis) {
+                session.grants.push(grant);
+                continue;
             }
-            let Some(service) = config.service(&session.vault, &grant.service) else {
-                return false;
-            };
-            grant
-                .tool
-                .as_ref()
-                .is_none_or(|tool| service.tools.iter().any(|t| t.name == *tool))
-        });
-    session.grants = keep;
-    pruned.grants = gone;
+        }
+        pruned.grants.push(grant);
+    }
     pruned
 }

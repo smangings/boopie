@@ -20,6 +20,14 @@ use super::config::{
 };
 use super::sessions::{Grant, Session};
 
+/// Hash the resolved definition, not the input JSON or the credential value.
+/// Struct fields have fixed order; tool, method and rule lists retain their order.
+pub(super) fn basis(service: &Service) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(service).expect("service has only JSON-compatible fields");
+    hex::encode(Sha256::digest(bytes))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Injection {
     pub service: String,
@@ -143,6 +151,7 @@ pub fn window_name(secs: u64) -> &'static str {
 }
 
 /// One proxy call, as the policy engine sees it.
+#[derive(Clone, Copy)]
 pub(crate) struct Query<'a> {
     pub method: &'a str,
     pub host: &'a str,
@@ -163,7 +172,7 @@ pub(crate) fn evaluate(
     query: Query<'_>,
     rates: &Rates,
 ) -> Verdict {
-    decide(config, session, query, rates).0
+    decide(config, session, query, Some(rates)).0
 }
 
 /// Which step of the order above decided a call, and what it matched.
@@ -198,12 +207,13 @@ impl Why {
 
 /// [`evaluate`], plus the step that decided. `boopie check` reads the
 /// second half; the proxy uses only the verdict. One body, so the two
-/// cannot disagree.
+/// cannot disagree. Only the pre-send check omits rates: the call already
+/// consumed its slot, which may have been the last one.
 pub(crate) fn decide(
     config: &TrustConfig,
     session: &Session,
     query: Query<'_>,
-    rates: &Rates,
+    rates: Option<&Rates>,
 ) -> (Verdict, Why) {
     let Query {
         method,
@@ -274,8 +284,9 @@ pub(crate) fn decide(
         );
     }
 
-    let rate_rules = matched_rates(&matched);
-    if let Some(limit) = rates.over_limit(&vault.name, &rate_rules, now) {
+    if let Some(rates) = rates
+        && let Some(limit) = rates.over_limit(&vault.name, &matched_rates(&matched), now)
+    {
         let why = why.at(4, "rate_limit").rule(&limit.rule);
         return (Verdict::RateLimited(limit), why);
     }
@@ -342,6 +353,13 @@ impl Target {
             Some(tool) => format!("{}/{tool}", self.service),
             None => self.service.clone(),
         }
+    }
+
+    pub(super) fn basis(&self, config: &TrustConfig, session: &Session) -> Option<String> {
+        if !session.services.contains(&self.service) || !self.fits(config, &session.vault) {
+            return None;
+        }
+        config.service(&session.vault, &self.service).map(basis)
     }
 
     /// The target still names a service in the vault, and the right kind
@@ -593,6 +611,7 @@ mod tests {
     fn grants_change_the_session_and_cannot_beat_a_block() {
         let mut session = open_session(&["example-api"], vec![]);
         session.grants.push(Grant {
+            basis: None,
             service: "example-api".into(),
             tool: Some("write".into()),
             permission: Permission::Always,
@@ -603,6 +622,7 @@ mod tests {
             Verdict::Forward(_)
         ));
         session.grants.push(Grant {
+            basis: None,
             service: "example-api".into(),
             tool: Some("read".into()),
             permission: Permission::Never,
@@ -612,6 +632,7 @@ mod tests {
             Verdict::Deny { ref message, .. } if message == "permission is never"
         ));
         session.grants.push(Grant {
+            basis: None,
             service: "example-api".into(),
             tool: None,
             permission: Permission::Always,
@@ -701,6 +722,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: None,
                 permission: Permission::Approval,
+                basis: None,
             }],
         );
         let verdict = evaluate(&cfg, &watched, at("GET", "/health", 1_500_000), &rates);
@@ -712,7 +734,7 @@ mod tests {
     }
 
     fn why(cfg: &TrustConfig, session: &Session, method: &str, path: &str, rates: &Rates) -> Why {
-        let (verdict, why) = decide(cfg, session, at(method, path, 1_500_000), rates);
+        let (verdict, why) = decide(cfg, session, at(method, path, 1_500_000), Some(rates));
         assert_eq!(
             verdict,
             evaluate(cfg, session, at(method, path, 1_500_000), rates)
@@ -770,6 +792,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: Some("read".into()),
                 permission: Permission::Never,
+                basis: None,
             }],
         );
         let w = why(&cfg, &never, "GET", "/v1/items", &rates);
@@ -781,6 +804,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: None,
                 permission: Permission::Approval,
+                basis: None,
             }],
         );
         let w = why(&cfg, &watched, "GET", "/v1/items", &rates);
@@ -792,6 +816,7 @@ mod tests {
                 service: "example-api".into(),
                 tool: Some("write".into()),
                 permission: Permission::Always,
+                basis: None,
             }],
         );
         let w = why(&cfg, &opened, "POST", "/v1/items", &rates);
@@ -821,7 +846,7 @@ mod tests {
                 approved: false,
                 standing: false,
             },
-            &rates,
+            Some(&rates),
         );
         assert_eq!((w.step, w.reason), (1, "no_service"));
         let mut ended = open_session(&["example-api"], vec![]);
@@ -855,8 +880,10 @@ mod tests {
                     service: "example-api".into(),
                     tool: None,
                     permission: Permission::Always,
+                    basis: None,
                 },
                 Grant {
+                    basis: None,
                     service: "example-api".into(),
                     tool: Some("write".into()),
                     permission: Permission::Never,

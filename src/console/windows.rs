@@ -17,6 +17,7 @@ pub const MAX_MINUTES: u32 = 120;
 
 #[derive(Clone, Debug)]
 pub struct Window {
+    pub basis: String,
     pub until: Instant,
     pub until_unix: u64,
     pub opened_unix: u64,
@@ -42,10 +43,16 @@ impl Windows {
     }
 
     /// The window that covers a call now, if one is open.
-    pub fn covering(&self, session: &str, target: &Target, now: Instant) -> Option<&Window> {
+    pub fn covering(
+        &self,
+        session: &str,
+        target: &Target,
+        basis: &str,
+        now: Instant,
+    ) -> Option<&Window> {
         self.open
             .get(&(session.to_string(), target.clone()))
-            .filter(|window| window.until > now)
+            .filter(|window| window.until > now && window.basis == basis)
     }
 
     /// Close every window `pick` chooses.
@@ -103,6 +110,7 @@ mod tests {
 
     fn window(until: Instant) -> Window {
         Window {
+            basis: "original".into(),
             until,
             until_unix: 2_000,
             opened_unix: 1_000,
@@ -121,25 +129,35 @@ mod tests {
         );
         assert!(
             windows
-                .covering("s1", &target("api", Some("write")), now)
+                .covering("s1", &target("api", Some("write")), "original", now)
                 .is_some()
         );
         assert!(
             windows
-                .covering("s2", &target("api", Some("write")), now)
+                .covering("s1", &target("api", Some("write")), "changed", now)
                 .is_none()
         );
         assert!(
             windows
-                .covering("s1", &target("api", Some("read")), now)
+                .covering("s2", &target("api", Some("write")), "original", now)
                 .is_none()
         );
-        assert!(windows.covering("s1", &target("api", None), now).is_none());
+        assert!(
+            windows
+                .covering("s1", &target("api", Some("read")), "original", now)
+                .is_none()
+        );
+        assert!(
+            windows
+                .covering("s1", &target("api", None), "original", now)
+                .is_none()
+        );
         assert!(
             windows
                 .covering(
                     "s1",
                     &target("api", Some("write")),
+                    "original",
                     now + Duration::from_secs(60)
                 )
                 .is_none()

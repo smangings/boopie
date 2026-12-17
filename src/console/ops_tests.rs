@@ -326,10 +326,10 @@ fn a_call_several_tools_match_maps_to_no_target() {
         standing: false,
     };
     let rates = policy::Rates::default();
-    let (_, both) = policy::decide(&config, &session, query("/v1/xy"), &rates);
+    let (_, both) = policy::decide(&config, &session, query("/v1/xy"), Some(&rates));
     assert_eq!(both.tools.len(), 2);
     assert_eq!(policy::hold_target(&config, &session, &both), None);
-    let (_, one) = policy::decide(&config, &session, query("/v1/ab"), &rates);
+    let (_, one) = policy::decide(&config, &session, query("/v1/ab"), Some(&rates));
     assert_eq!(
         policy::hold_target(&config, &session, &one),
         Some(Target {
@@ -353,6 +353,9 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
     assert_eq!(
         session.grants,
         vec![Grant {
+            basis: Some(policy::basis(
+                f.console.config().service("lab", "up").expect("up")
+            )),
             service: "up".into(),
             tool: Some("read".into()),
             permission: Permission::Always,
@@ -372,6 +375,9 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
     forwarded(start_on(&f, OTHER, "POST", "/y"));
     let session = f.console.session(&f.id).expect("session");
     assert!(session.grants.contains(&Grant {
+        basis: Some(policy::basis(
+            f.console.config().service("lab", "other").expect("other")
+        )),
         service: "other".into(),
         tool: None,
         permission: Permission::Always,
@@ -393,6 +399,284 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
 }
 
 // ---- reload ----------------------------------------------------------------
+
+fn session_file(f: &Fix) -> Value {
+    let bytes = std::fs::read(f.state.join("sessions.json")).expect("read sessions");
+    serde_json::from_slice(&bytes).expect("parse sessions")
+}
+
+#[test]
+fn remembered_access_cannot_survive_a_tighter_config_on_reload_or_startup() {
+    for reload_first in [true, false] {
+        let mut f = fixture(FULL);
+        let hold = held(start(&f, "GET", "/v1/a"));
+        f.console
+            .approve(&hold.approval_id, EMAIL, ApproveMode::Remember)
+            .expect("remember");
+        forwarded(start(&f, "GET", "/v1/a"));
+        let mut changed: Value = serde_json::from_str(FULL).expect("config");
+        changed["vaults"][0]["services"][0]["tools"][0]["permission"] = json!("never");
+        std::fs::write(&f.config_path, changed.to_string()).expect("change read");
+        let assert_denied = |f: &Fix| {
+            assert!(f.console.session(&f.id).expect("session").grants.is_empty());
+            let Ok(check) =
+                f.console
+                    .check_call(&f.token, "/.boopie/v1/check", "GET", HOST, "/v1/a")
+            else {
+                panic!("check failed")
+            };
+            assert_eq!((check.step, check.outcome), (8, Outcome::Deny));
+            assert!(matches!(
+                start(f, "GET", "/v1/a"),
+                Start::Stop(Stop { status: 403, .. })
+            ));
+        };
+        if reload_first {
+            let report = f.console.reload("test").expect("reload");
+            assert_eq!(report.sessions_changed[0].removed_grants, ["up/read"]);
+            assert_denied(&f);
+        }
+        drop(f.console);
+        f.console = open(&f.state, &f.creds, &f.config_path).expect("restart");
+        assert_denied(&f);
+        let stored = session_file(&f);
+        assert_eq!(stored["sessions"][0]["grants"], json!([]));
+        let log = audit(&f);
+        let revoked = events(&log, "grant_revoke");
+        if reload_first {
+            assert!(revoked.is_empty());
+        } else {
+            assert_eq!(revoked.len(), 1);
+            assert_eq!(revoked[0]["by"], "config");
+            assert_eq!(revoked[0]["why"], "config_changed");
+            assert_eq!(revoked[0]["tool"], "read");
+        }
+    }
+}
+
+#[test]
+fn legacy_grants_are_stamped_and_restrictions_survive_definition_changes() {
+    let config = FULL.replace(r#""permission":"approval""#, r#""permission":"always""#);
+    let mut f = fixture(&config);
+    for (tool, permission) in [("read", Permission::Approval), ("write", Permission::Never)] {
+        f.console
+            .grant(&f.id, EMAIL, "up", Some(tool.into()), permission)
+            .expect("grant");
+    }
+    let mut file = session_file(&f);
+    let grants = &mut file["sessions"][0]["grants"];
+    let old_basis = grants[0]
+        .as_object_mut()
+        .expect("grant")
+        .remove("basis")
+        .expect("basis");
+    std::fs::write(f.state.join("sessions.json"), file.to_string()).expect("legacy file");
+    drop(f.console);
+    f.console = open(&f.state, &f.creds, &f.config_path).expect("upgrade");
+    assert_eq!(
+        session_file(&f)["sessions"][0]["grants"][0]["basis"],
+        old_basis
+    );
+    std::fs::write(&f.config_path, config.replace("/v1/", "/v2/")).expect("change paths");
+    assert!(
+        f.console
+            .reload("test")
+            .expect("reload")
+            .sessions_changed
+            .is_empty()
+    );
+    held(start(&f, "GET", "/v2/a"));
+    assert!(matches!(
+        start(&f, "POST", "/v2/a"),
+        Start::Stop(Stop { status: 403, .. })
+    ));
+    let file = session_file(&f);
+    let basis = policy::basis(f.console.config().service("lab", "up").expect("up"));
+    assert_ne!(old_basis, basis);
+    for i in 0..2 {
+        assert_eq!(file["sessions"][0]["grants"][i]["basis"], basis);
+    }
+}
+
+#[test]
+fn a_whole_service_grant_is_checked_against_every_tool() {
+    let f = fixture(FULL);
+    f.console
+        .grant(&f.id, EMAIL, "up", None, Permission::Approval)
+        .expect("grant");
+    let mut changed: Value = serde_json::from_str(FULL).expect("config");
+    changed["vaults"][0]["services"][0]["tools"][1]["permission"] = json!("never");
+    std::fs::write(&f.config_path, changed.to_string()).expect("change write");
+    let report = f.console.reload("test").expect("reload");
+    assert_eq!(report.sessions_changed[0].removed_grants, ["up"]);
+    assert!(matches!(
+        start(&f, "POST", "/v1/a"),
+        Start::Stop(Stop { status: 403, .. })
+    ));
+}
+
+#[test]
+fn remembering_a_toolless_service_cannot_open_unmatched_paths_after_tools_are_added() {
+    let f = fixture(FULL);
+    let hold = held(start_on(&f, OTHER, "GET", "/"));
+    f.console
+        .approve(&hold.approval_id, EMAIL, ApproveMode::Remember)
+        .expect("remember");
+    let mut changed: Value = serde_json::from_str(FULL).expect("config");
+    let service = &mut changed["vaults"][0]["services"][1];
+    service["permission"] = json!("always");
+    service["tools"] = json!([{"name":"read", "path":"/read", "permission":"always"}]);
+    std::fs::write(&f.config_path, changed.to_string()).expect("add tools");
+    let report = f.console.reload("test").expect("reload");
+    assert_eq!(report.sessions_changed[0].removed_grants, ["other"]);
+    forwarded(start_on(&f, OTHER, "GET", "/read"));
+    assert!(matches!(
+        start_on(&f, OTHER, "GET", "/"),
+        Start::Stop(Stop { status: 403, .. })
+    ));
+}
+
+#[test]
+fn a_window_is_bound_to_the_definition_not_just_the_name() {
+    for (changed, host, path) in [
+        (FULL.replace("/v1/", "/v2/"), HOST, "/v2/a"),
+        (
+            FULL.replace(HOST, "new.example.com"),
+            "new.example.com",
+            "/v1/a",
+        ),
+        (FULL.replace("up.token", "other.token"), HOST, "/v1/a"),
+    ] {
+        let f = fixture(FULL);
+        let hold = held(start(&f, "GET", "/v1/a"));
+        f.console
+            .approve(&hold.approval_id, EMAIL, ApproveMode::Window { minutes: 1 })
+            .expect("window");
+        std::fs::write(&f.config_path, format!("\n{FULL}")).expect("whitespace");
+        assert_eq!(
+            f.console.reload("test").expect("unchanged").windows_closed,
+            0
+        );
+        forwarded(start(&f, "GET", "/v1/a"));
+        std::fs::write(&f.config_path, changed).expect("config");
+        assert_eq!(f.console.reload("test").expect("changed").windows_closed, 1);
+        assert!(f.console.windows().is_empty());
+        assert_eq!(events(&audit(&f), "window_revoke")[0]["why"], "reload");
+        held(start_on(&f, host, "GET", path));
+    }
+}
+
+#[test]
+fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
+    let f = fixture(FULL);
+    let hold = held(start(&f, "GET", "/v1/a"));
+    std::fs::write(&f.config_path, FULL.replace("/v1/*", "/v1/a*")).expect("change path");
+    f.console.reload("test").expect("reload");
+    assert!(
+        !f.console
+            .approval(&hold.approval_id)
+            .expect("pending")
+            .standing
+    );
+    for mode in [ApproveMode::Window { minutes: 5 }, ApproveMode::Remember] {
+        let err = f
+            .console
+            .approve(&hold.approval_id, EMAIL, mode)
+            .expect_err("stale prompt");
+        assert!(err.message().contains("trust config changed"));
+    }
+    assert!(f.console.windows().is_empty());
+    assert!(f.console.session(&f.id).expect("session").grants.is_empty());
+    f.console
+        .approve(&hold.approval_id, EMAIL, ApproveMode::Once)
+        .expect("once");
+    let Ok(permit) = f.console.release_request(&f.id, "GET", HOST, "/v1/a") else {
+        panic!("release failed")
+    };
+    f.console.set_hours(&f.id, EMAIL, 1).expect("hours");
+    assert!(f.console.fence(&permit, "GET", "/v1/a"));
+    std::fs::write(&f.config_path, FULL.replace("up.token", "other.token"))
+        .expect("change credential");
+    f.console.reload("test").expect("reload");
+    assert!(!f.console.fence(&permit, "GET", "/v1/a"));
+}
+
+#[test]
+fn remembering_an_old_prompt_cannot_replace_a_new_denial() {
+    let f = fixture(FULL);
+    let hold = held(start(&f, "GET", "/v1/a"));
+    f.console
+        .grant(&f.id, EMAIL, "up", read().tool, Permission::Never)
+        .expect("deny access");
+    f.console
+        .approve(&hold.approval_id, EMAIL, ApproveMode::Remember)
+        .expect_err("stale prompt");
+    assert!(matches!(
+        start(&f, "GET", "/v1/a"),
+        Start::Stop(Stop { status: 403, .. })
+    ));
+}
+
+#[test]
+fn the_send_check_respects_grant_revocation_without_charging_the_last_rate_slot_twice() {
+    let mut config: Value = serde_json::from_str(FULL).expect("config");
+    config["vaults"][0]["services"][0]["rules"] = json!([{
+        "name": "reads", "path": "/v1/*", "action": "rate_limit", "max_requests": 1, "window_secs": 86400
+    }]);
+    let f = fixture(&config.to_string());
+    f.console
+        .grant(&f.id, EMAIL, "up", read().tool, Permission::Always)
+        .expect("grant");
+    let permit = forwarded(start(&f, "GET", "/v1/a"));
+    f.console.set_hours(&f.id, EMAIL, 1).expect("hours");
+    assert!(f.console.fence(&permit, "GET", "/v1/a"));
+    assert!(matches!(
+        start(&f, "GET", "/v1/a"),
+        Start::Stop(Stop { status: 429, .. })
+    ));
+    f.console
+        .revoke_grant(&f.id, EMAIL, "up", Some("read"))
+        .expect("revoke");
+    assert!(!f.console.fence(&permit, "GET", "/v1/a"));
+}
+
+#[test]
+fn concurrent_reloads_read_apply_and_audit_in_sequence() {
+    use std::sync::mpsc;
+    let f = fixture(FULL);
+    let (loaded, wait_loaded) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    *lock(&f.console.after_load) = Some(Box::new(move || {
+        loaded.send(()).expect("signal load");
+        paused.recv_timeout(Duration::from_secs(5)).expect("resume");
+    }));
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| f.console.reload("first").expect("first reload"));
+        wait_loaded
+            .recv_timeout(Duration::from_secs(5))
+            .expect("loaded");
+        assert!(f.console.reload_lock.try_lock().is_err());
+        assert!(f.console.inner.try_lock().is_ok());
+        std::fs::write(&f.config_path, REDUCED).expect("new config");
+        let (started, wait_started) = mpsc::channel();
+        let console = &f.console;
+        let b = scope.spawn(move || {
+            started.send(()).expect("signal start");
+            console.reload("second").expect("second reload")
+        });
+        wait_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("started");
+        resume.send(()).expect("resume first");
+        assert_eq!(a.join().expect("first").services, 2);
+        assert_eq!(b.join().expect("second").services, 1);
+    });
+    assert_eq!(f.console.vaults()[0].services.len(), 1);
+    let log = audit(&f);
+    let reloads = events(&log, "config_reload");
+    assert_eq!(reloads[0]["by"], "first");
+    assert_eq!(reloads[1]["by"], "second");
+}
 
 #[test]
 fn a_valid_reload_drops_what_is_gone_and_is_audited() {
@@ -426,16 +710,16 @@ fn a_valid_reload_drops_what_is_gone_and_is_audited() {
             id: f.id.clone(),
             label: "agent".into(),
             removed_services: vec!["other".into()],
-            removed_grants: vec!["up/write".into(), "other".into()],
+            removed_grants: vec!["up/read".into(), "up/write".into(), "other".into()],
         }]
     );
     let session = f.console.session(&f.id).expect("session");
     assert_eq!(session.services, vec!["up".to_string()]);
-    assert_eq!(session.grants.len(), 1);
+    assert!(session.grants.is_empty());
     assert_eq!(f.console.vaults()[0].services.len(), 1);
     assert!(f.console.windows().is_empty());
-    // The new config is in force at once.
-    forwarded(start(&f, "GET", "/v1/a"));
+    // A changed service no longer carries the previous always grant.
+    held(start(&f, "GET", "/v1/a"));
     match start_on(&f, OTHER, "GET", "/x") {
         Start::Stop(stop) => assert_eq!(stop.status, 403),
         _ => panic!("a removed service is still served"),
