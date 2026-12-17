@@ -23,6 +23,7 @@ pub mod secret_protocol;
 pub mod secrets;
 pub mod socket;
 pub mod stores;
+pub mod update;
 pub mod util;
 pub mod web;
 

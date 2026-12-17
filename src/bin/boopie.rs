@@ -13,7 +13,7 @@ use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
 use aac_broker::identities::valid_env_name;
 use aac_broker::run::{self, ChildEnv};
-use aac_broker::socket;
+use aac_broker::{socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
@@ -25,6 +25,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
+       boopie update [--check] [--version VERSION] [--key FILE] [--from URL]
        boopie healthcheck     GET /healthz on BOOPIE_SOCKET (exit 0 on HTTP 200)
        boopie --version
 
@@ -50,6 +51,11 @@ seal --to PUBLIC NAME seals the value on stdin as NAME.sealed, on stdout.
 reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
 CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
 from stdin, and no command prints one.
+
+update replaces this binary, and the aac-broker beside it, with the latest
+signed release, or VERSION. SHA256SUMS must carry a valid signature from the
+release key built in (or --key FILE), and each binary must match it, before
+anything is replaced. --check only reports whether a newer release exists.
 
 exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
 5 denied. exec and run exit with the command's own code.
@@ -87,6 +93,7 @@ fn main() -> ExitCode {
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("run") => run_cmd(args, Mode::Run),
+        Some("update") => update_cmd(args),
         Some("healthcheck") => {
             if args.next().is_some() {
                 eprintln!("{USAGE}");
@@ -126,6 +133,82 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
     let ran = agent_cli::run_command(&AgentEnv::from_process(), &parsed.command, format);
     ExitCode::from(agent_cli::emit(&ran))
+}
+
+fn update_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(update::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let opts = match update::parse_args(&words) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("boopie update: {err}");
+            return ExitCode::from(update::exit::USAGE);
+        }
+    };
+    let Some(target) = update::this_target() else {
+        eprintln!(
+            "boopie update: releases are published for x86_64 and aarch64 Linux (glibc) and macOS only"
+        );
+        return ExitCode::from(update::exit::USAGE);
+    };
+    let installed = match semver::Version::parse(env!("CARGO_PKG_VERSION")) {
+        Ok(version) => version,
+        Err(_) => {
+            eprintln!("boopie update: this build's version is not a release version");
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    let key = match update::release_key(opts.key.as_deref()) {
+        Ok(key) => key,
+        Err(failure) => {
+            eprintln!("boopie update: {}", failure.message);
+            return ExitCode::from(failure.code);
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("boopie update: cannot find this binary ({})", err.kind());
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("boopie update: cannot start the runtime ({})", err.kind());
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    match runtime.block_on(update::run(&opts, &key, &exe, &installed, target)) {
+        Ok(report) => {
+            for line in &report.lines {
+                println!("{line}");
+            }
+            if !report.replaced.is_empty() {
+                eprintln!(
+                    "boopie update: restart running boopie and aac-broker services to use it"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("boopie update: {}", failure.message);
+            ExitCode::from(failure.code)
+        }
+    }
 }
 
 /// `GET /healthz` on the admin socket, for a container probe.
