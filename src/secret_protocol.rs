@@ -161,7 +161,7 @@ pub fn command_digest(args: &[impl AsRef<OsStr>]) -> Result<String, &'static str
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// A capped preview and its full character count. Make control characters
+/// A capped preview and its full character count. Make display controls
 /// visible (a newline can separate shell commands). Only the digest binds argv.
 pub fn command_line(args: &[impl AsRef<OsStr>]) -> (String, usize) {
     let mut line = String::new();
@@ -177,7 +177,7 @@ pub fn command_line(args: &[impl AsRef<OsStr>]) -> (String, usize) {
             append(' ');
         }
         for ch in arg.as_ref().to_string_lossy().chars() {
-            if ch.is_control() {
+            if crate::util::is_display_control(ch) {
                 ch.escape_default().for_each(&mut append);
             } else {
                 append(ch);
@@ -369,7 +369,7 @@ fn validate(query: &SecretQuery) -> Result<(), &'static str> {
         || query
             .line_len
             .is_some_and(|n| n.min(MAX_COMMAND_LINE) != line_len)
-        || query.line.chars().any(|c| c.is_control())
+        || query.line.chars().any(crate::util::is_display_control)
     {
         return Err("malformed secret request");
     }
@@ -724,6 +724,21 @@ mod tests {
             bundles: Vec::new(),
         };
         assert!(credential_from_listing(&never).is_err());
+    }
+
+    #[test]
+    fn command_previews_escape_display_controls_and_reject_raw_ones() {
+        for ch in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{ad}', '\u{feff}'] {
+            let mut query = release(Release::Secrets(vec![Mapping::same("FOO")]));
+            query.line = format!("a{ch}b");
+            assert!(encode(&query).is_err());
+            let (line, len) = command_line(&[&query.line]);
+            assert_eq!(line, format!("a{}b", ch.escape_unicode()));
+            assert_eq!(line.chars().count(), len);
+            query.line = line;
+            query.line_len = Some(len);
+            assert!(encode(&query).is_ok());
+        }
     }
 
     #[test]
