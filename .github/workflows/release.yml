@@ -2,8 +2,11 @@ name: Release
 
 # Builds aac-broker and boopie for each supported platform.
 #
-# - A pushed tag vX.Y.Z publishes the archives, a SHA256SUMS file, and a
-#   signed build provenance attestation as a GitHub release.
+# - A pushed tag vX.Y.Z publishes the archives, each binary on its own,
+#   SHA256SUMS over all of them, SHA256SUMS.sig (an Ed25519 signature by the
+#   release key in release/public-key.pem), and a signed build provenance
+#   attestation as a GitHub release. It then pushes the container image,
+#   built from those Linux binaries, and attests it.
 # - A manual run, or a pull request that changes this file or the Cargo
 #   manifests, builds the same archives as run artifacts and publishes nothing.
 #
@@ -86,6 +89,10 @@ jobs:
               exit 1
             fi
           fi
+          if [[ "$REF_TYPE" == tag ]] && ! grep -q 'BEGIN PUBLIC KEY' release/public-key.pem; then
+            echo "::error::release/public-key.pem has no key. Run scripts/release-keygen first (docs/releasing.md)."
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version $version"
 
@@ -158,12 +165,20 @@ jobs:
             scripts/aac-broker-run README.md LICENSE "$ARCHIVE/"
           tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
           tar -tzvf "$ARCHIVE.tar.gz"
+          # Each binary on its own too, for install.sh, boopie update, and
+          # the image. In raw/ because $ARCHIVE is already a directory here.
+          mkdir raw
+          for bin in aac-broker boopie; do
+            cp "target/$TARGET/release/$bin" "raw/$bin-v$VERSION-$TARGET"
+          done
 
       - name: Upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.ARCHIVE }}
-          path: ${{ env.ARCHIVE }}.tar.gz
+          path: |
+            ${{ env.ARCHIVE }}.tar.gz
+            raw/
           if-no-files-found: error
           retention-days: 14
 
@@ -173,11 +188,19 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    # RELEASE_SIGNING_KEY is a secret of this environment only. The
+    # environment is limited to v* tags (docs/releasing.md).
+    environment: release
     permissions:
       contents: write # create the release and upload its assets
       id-token: write # sign the provenance attestation
       attestations: write # store the attestation
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download archives
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -189,13 +212,34 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum -- *.tar.gz > SHA256SUMS
+          { sha256sum -- *.tar.gz; (cd raw && sha256sum -- *); } > SHA256SUMS
+          mv raw/* .
+          rmdir raw
           cat SHA256SUMS
+
+      - name: Sign SHA256SUMS
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_SIGNING_KEY" ]]; then
+            echo "::error::RELEASE_SIGNING_KEY is not set in the release environment."
+            exit 1
+          fi
+          # The key reaches openssl on a pipe, never a file.
+          printf '%s\n' "$RELEASE_SIGNING_KEY" |
+            openssl pkeyutl -sign -rawin -inkey /dev/stdin \
+              -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          # Installed binaries trust the committed key, so a release it does
+          # not verify would be refused by every one of them.
+          openssl pkeyutl -verify -pubin -inkey release/public-key.pem -rawin \
+            -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig
 
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          # Every archive and every binary SHA256SUMS lists.
+          subject-checksums: dist/SHA256SUMS
 
       - name: Create the release
         env:
@@ -208,5 +252,109 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+          list=$(scripts/release-assets dist)
+          mapfile -t assets <<< "$list"
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          gh release create "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+
+  image:
+    name: image ${{ matrix.arch }}
+    needs: [verify, publish]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    permissions:
+      contents: read
+      packages: write # push the image
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: boopie-v${{ needs.verify.outputs.version }}-${{ matrix.target }}
+          path: built
+
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The image copies dist/$ARCH: the same files SHA256SUMS lists.
+          mkdir -p "dist/$ARCH"
+          for bin in aac-broker boopie; do
+            cp "built/raw/$bin-v$VERSION-$TARGET" "dist/$ARCH/$bin"
+          done
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --platform "linux/$ARCH" --build-arg BINARIES=prebuilt \
+            --tag "$image:$VERSION-$ARCH" .
+          for bin in aac-broker boopie; do
+            got=$(docker run --rm --entrypoint "/usr/local/bin/$bin" "$image:$VERSION-$ARCH" --version)
+            if [[ "$got" != "$bin $VERSION" ]]; then
+              echo "::error::$bin in the image printed '$got', expected '$bin $VERSION'."
+              exit 1
+            fi
+          done
+          docker push "$image:$VERSION-$ARCH"
+
+  image-manifest:
+    name: image manifest
+    needs: [verify, image]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # push the multi-arch tag
+      id-token: write # sign the provenance attestation
+      attestations: write # store the attestation
+      artifact-metadata: write # record the attested image
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - name: Push the multi-arch tag
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tags=(--tag "$image:$VERSION")
+          # A pre-release never moves latest.
+          if [[ "$TAG" != *-* ]]; then
+            tags+=(--tag "$image:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+          digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ "$digest" != sha256:* ]]; then
+            echo "::error::No digest for $image:$VERSION."
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

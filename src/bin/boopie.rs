@@ -16,11 +16,12 @@ use aac_broker::console::{
     serve_proxy,
 };
 use aac_broker::run::{self, ChildEnv, RelayError};
+use aac_broker::{socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
-usage: boopie                 serve the console and proxy (started by systemd)
+usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
@@ -30,6 +31,8 @@ usage: boopie                 serve the console and proxy (started by systemd)
                   [--shell SH] -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
        boopie admin [--socket PATH] [-o FORMAT] <command>   (see boopie admin --help)
+       boopie update [--check] [--version VERSION] [--key FILE] [--from URL]
+       boopie healthcheck     GET /healthz on BOOPIE_SOCKET (exit 0 on HTTP 200)
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -70,6 +73,11 @@ reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
 CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
 from stdin, and no command prints one.
 
+update replaces this binary, and the aac-broker beside it, with the latest
+signed release, or VERSION. SHA256SUMS must carry a valid signature from the
+release key built in (or --key FILE), and each binary must match it, before
+anything is replaced. --check only reports whether a newer release exists.
+
 exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
 5 denied. Once the command starts, exec and run exit with its own code.
 ";
@@ -107,6 +115,14 @@ fn main() -> ExitCode {
         }
         Some("admin") => admin_cmd(args),
         Some("run") => run_cmd(args, Mode::Run),
+        Some("update") => update_cmd(args),
+        Some("healthcheck") => {
+            if args.next().is_some() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            healthcheck()
+        }
         Some("exec") => run_cmd(args, Mode::Exec),
         Some("secrets") => secrets_cmd(args),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
@@ -173,6 +189,100 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     let format = parsed.format.unwrap_or_else(Format::default_for_stdout);
     let ran = agent_cli::run_command(&AgentEnv::from_process(), &parsed.command, format);
     ExitCode::from(agent_cli::emit(&ran))
+}
+
+fn update_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(update::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let opts = match update::parse_args(&words) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("boopie update: {err}");
+            return ExitCode::from(update::exit::USAGE);
+        }
+    };
+    let Some(target) = update::this_target() else {
+        eprintln!(
+            "boopie update: releases are published for x86_64 and aarch64 Linux (glibc) and macOS only"
+        );
+        return ExitCode::from(update::exit::USAGE);
+    };
+    let installed = match semver::Version::parse(env!("CARGO_PKG_VERSION")) {
+        Ok(version) => version,
+        Err(_) => {
+            eprintln!("boopie update: this build's version is not a release version");
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    let key = match update::release_key(opts.key.as_deref()) {
+        Ok(key) => key,
+        Err(failure) => {
+            eprintln!("boopie update: {}", failure.message);
+            return ExitCode::from(failure.code);
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            eprintln!("boopie update: cannot find this binary ({})", err.kind());
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("boopie update: cannot start the runtime ({})", err.kind());
+            return ExitCode::from(update::exit::ERROR);
+        }
+    };
+    match runtime.block_on(update::run(&opts, &key, &exe, &installed, target)) {
+        Ok(report) => {
+            for line in &report.lines {
+                println!("{line}");
+            }
+            if !report.replaced.is_empty() {
+                eprintln!(
+                    "boopie update: restart running boopie and aac-broker services to use it"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("boopie update: {}", failure.message);
+            ExitCode::from(failure.code)
+        }
+    }
+}
+
+/// `GET /healthz` on the admin socket, for a container probe.
+fn healthcheck() -> ExitCode {
+    let path = match std::env::var(SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => path,
+        _ => {
+            eprintln!("boopie: {SOCKET_VAR} is not set");
+            return ExitCode::from(2);
+        }
+    };
+    match socket::check_health_for(SOCKET_VAR, &path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `boopie secrets`: what this identity may ask central boopie for.
@@ -380,13 +490,22 @@ fn serve() -> ExitCode {
     }
 }
 
+/// The admin socket to bind when no supervisor passes one in, and its mode.
+const SOCKET_VAR: &str = "BOOPIE_SOCKET";
+const SOCKET_MODE_VAR: &str = "BOOPIE_SOCKET_MODE";
+
+/// The socket from systemd, or else the unix socket `BOOPIE_SOCKET` names.
+/// Never a TCP port.
 fn take_socket() -> Result<UnixListener, String> {
     let mut fds = listenfd::ListenFd::from_env();
-    if fds.len() != 1 {
-        return Err(format!(
-            "expected exactly one socket from systemd (LISTEN_FDS), got {}; boopie never opens the admin page's socket itself",
-            fds.len()
-        ));
+    match fds.len() {
+        0 => return bind_socket(),
+        1 => {}
+        n => {
+            return Err(format!(
+                "expected one socket from systemd (LISTEN_FDS), got {n}"
+            ));
+        }
     }
     let listener = match fds.take_unix_listener(0) {
         Ok(Some(listener)) => listener,
@@ -401,6 +520,24 @@ fn take_socket() -> Result<UnixListener, String> {
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
+    Ok(listener)
+}
+
+fn bind_socket() -> Result<UnixListener, String> {
+    let path = std::env::var(SOCKET_VAR).map_err(|_| {
+        format!(
+            "no socket from systemd (LISTEN_FDS) and {SOCKET_VAR} is not set; boopie never opens a TCP admin port"
+        )
+    })?;
+    let mode = socket::parse_mode_for(
+        SOCKET_MODE_VAR,
+        std::env::var(SOCKET_MODE_VAR).ok().as_deref(),
+    )?;
+    let listener = socket::bind_socket_for(SOCKET_VAR, SOCKET_MODE_VAR, &path, mode)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| format!("cannot use the socket ({})", err.kind()))?;
+    eprintln!("boopie: listening on {path}");
     Ok(listener)
 }
 

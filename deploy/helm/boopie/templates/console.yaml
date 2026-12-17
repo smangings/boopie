@@ -1,0 +1,242 @@
+{{- if .Values.console.enabled }}
+{{- $name := printf "%s-console" (include "boopie.fullname" .) }}
+{{- $host := include "boopie.originHost" (dict "name" "console.origin" "origin" .Values.console.origin) }}
+{{- $secret := .Values.console.credentialsSecret }}
+{{- if and (not .Values.console.trust) (not .Values.console.existingTrustConfigMap) }}
+{{- fail "console.trust or console.existingTrustConfigMap is required when the console is enabled" }}
+{{- end }}
+{{- if and .Values.console.trust .Values.console.existingTrustConfigMap }}
+{{- fail "set console.trust or console.existingTrustConfigMap, not both" }}
+{{- end }}
+{{- if ne (empty .Values.console.notifier.url) (empty .Values.console.notifier.topic) }}
+{{- fail "console.notifier.url and console.notifier.topic: set both, or neither" }}
+{{- end }}
+{{- if and .Values.console.notifier.url (not (regexMatch "^https://[^/]" .Values.console.notifier.url)) }}
+{{- fail "console.notifier.url must be https://" }}
+{{- end }}
+{{- $trustMap := .Values.console.existingTrustConfigMap | default (printf "%s-trust" $name) }}
+{{- $trust := "" }}
+{{- if .Values.console.trust }}
+{{- $trust = .Values.console.trust | toPrettyJson }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $trustMap }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+data:
+  trust.json: |
+    {{- $trust | nindent 4 }}
+---
+{{- end }}
+{{- if not .Values.console.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+  annotations:
+    # Sessions and the audit log outlive an uninstall.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.console.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.console.persistence.size }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  # One console: sessions, approvals and rate limits live in this process.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "boopie.selector" (dict "root" . "component" "console") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "boopie.selector" (dict "root" . "component" "console") | nindent 8 }}
+      annotations:
+        checksum/login-gate: {{ .Values.loginGate.config | default (include "boopie.defaultGateConfig" .) | sha256sum }}
+        checksum/trust: {{ $trust | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- include "boopie.podCommon" . | nindent 6 }}
+      initContainers:
+        {{- include "boopie.prepare" (dict "root" . "private" "/run/boopie-private" "state" "/var/lib/boopie/state" "secret" $secret) | nindent 8 }}
+      containers:
+        - name: console
+          image: {{ include "boopie.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/usr/local/bin/boopie"]
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CREDENTIALS_DIRECTORY
+              value: /run/boopie-private
+            - name: STATE_DIRECTORY
+              value: /var/lib/boopie/state
+            - name: BOOPIE_SOCKET
+              value: /run/boopie/web.sock
+            - name: BOOPIE_ORIGIN
+              value: {{ .Values.console.origin | quote }}
+            - name: BOOPIE_CONFIG
+              value: /etc/boopie/trust.json
+            - name: BOOPIE_PROXY_BIND
+              # The pod's own address: the binary refuses 0.0.0.0.
+              value: {{ .Values.console.proxy.bind | default (printf "$(POD_IP):%v" .Values.console.proxy.port) | quote }}
+            {{- if .Values.console.notifier.url }}
+            - name: BOOPIE_NTFY_URL
+              value: {{ .Values.console.notifier.url | quote }}
+            - name: BOOPIE_NTFY_TOPIC
+              value: {{ .Values.console.notifier.topic | quote }}
+            {{- end }}
+            {{- with .Values.console.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: proxy
+              containerPort: {{ .Values.console.proxy.port }}
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/boopie", "healthcheck"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/boopie", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            {{- include "boopie.containerSecurity" . | nindent 12 }}
+          {{- with .Values.console.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: private
+              mountPath: /run/boopie-private
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/boopie
+            - name: socket
+              mountPath: /run/boopie
+            - name: trust
+              mountPath: /etc/boopie
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+        {{- include "boopie.loginGate" (dict "root" . "socketDir" "/run/boopie" "socket" "/run/boopie/web.sock") | nindent 8 }}
+      volumes:
+        {{- if $secret }}
+        - name: credentials
+          secret:
+            secretName: {{ $secret }}
+            defaultMode: 0440
+        {{- end }}
+        - name: private
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.console.persistence.existingClaim | default $name }}
+        - name: trust
+          configMap:
+            name: {{ $trustMap }}
+            items:
+              - key: trust.json
+                path: trust.json
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        {{- include "boopie.loginGateVolumes" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "boopie.selector" (dict "root" . "component" "console") | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# The proxy agents call services through. Plain TCP: keep it inside the
+# cluster, and restrict it with networkPolicy.proxyFrom.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-proxy" (include "boopie.fullname" .) }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "boopie.selector" (dict "root" . "component" "console") | nindent 4 }}
+  ports:
+    - name: proxy
+      port: {{ .Values.console.proxy.port }}
+      targetPort: proxy
+{{- if .Values.ingress.enabled }}
+{{- if and (not .Values.ingress.consoleTlsSecret) (ne .Values.ingress.tlsTerminatedUpstream true) }}
+{{- fail "ingress.consoleTlsSecret is required unless ingress.tlsTerminatedUpstream is true" }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.consoleTlsSecret }}
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: {{ . }}
+  {{- end }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $name }}
+                port:
+                  name: http
+{{- end }}
+{{- end }}

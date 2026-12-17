@@ -115,6 +115,8 @@ fi
 	die "$token_file is readable by others; chmod 600 it"
 IFS= read -r token <"$token_file" || true
 p64=$(printf '%64s' '' | tr ' ' '?')
+# p64 is intentionally a glob matching exactly 64 characters.
+# shellcheck disable=SC2254
 case $token in
 *_*_* | *[!0-9a-f_]*) die "$token_file is not a pairing token" ;;
 $p64"_"$p64) ;;

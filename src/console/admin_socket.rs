@@ -57,7 +57,7 @@ pub fn bind(path: &str) -> Result<std::os::unix::net::UnixListener, String> {
             meta.permissions().mode() & 0o777
         ));
     }
-    let listener = crate::socket::bind_socket_for(SOCKET_VAR, path, 0o600)?;
+    let listener = crate::socket::bind_socket_for(SOCKET_VAR, SOCKET_VAR, path, 0o600)?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("{SOCKET_VAR}: cannot use the socket ({})", e.kind()))?;

@@ -1,0 +1,11 @@
+apiVersion: v2
+name: boopie
+description: The boopie approval broker and management console, each behind a login gate
+type: application
+# The chart's own version. appVersion is the image tag it installs by default.
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/smangings/boopie
+sources:
+  - https://github.com/smangings/boopie
+kubeVersion: ">=1.25.0-0"

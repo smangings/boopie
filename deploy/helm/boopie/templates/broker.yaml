@@ -1,0 +1,186 @@
+{{- if .Values.broker.enabled }}
+{{- $name := printf "%s-broker" (include "boopie.fullname" .) }}
+{{- $host := include "boopie.originHost" (dict "name" "broker.origin" "origin" .Values.broker.origin) }}
+{{- $secret := required "broker.credentialsSecret is required: a Secret with items.json, ntfy_token, identity and psks.json" .Values.broker.credentialsSecret }}
+{{- if not (regexMatch "^https://[^/]" (.Values.broker.notifier.url | toString)) }}
+{{- fail "broker.notifier.url must be https://" }}
+{{- end }}
+{{- if not (regexMatch "^[A-Za-z0-9_-]{1,64}$" (.Values.broker.notifier.topic | toString)) }}
+{{- fail "broker.notifier.topic must be 1-64 of A-Z a-z 0-9 _ -" }}
+{{- end }}
+{{- if and .Values.broker.relayUrl (not (hasPrefix "wss://" .Values.broker.relayUrl)) }}
+{{- fail "broker.relayUrl must start with wss://" }}
+{{- end }}
+{{- if not .Values.broker.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+  annotations:
+    # The audit log and state outlive an uninstall.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.broker.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.broker.persistence.size }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  # One broker: it holds the relay connection and its state is on one volume.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "boopie.selector" (dict "root" . "component" "broker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "boopie.selector" (dict "root" . "component" "broker") | nindent 8 }}
+      annotations:
+        checksum/login-gate: {{ .Values.loginGate.config | default (include "boopie.defaultGateConfig" .) | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- include "boopie.podCommon" . | nindent 6 }}
+      initContainers:
+        {{- include "boopie.prepare" (dict "root" . "private" "/run/aac-broker-private" "state" "/var/lib/aac-broker/state" "secret" $secret) | nindent 8 }}
+      containers:
+        - name: broker
+          image: {{ include "boopie.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The binary itself, not the image entrypoint: the pod is already
+          # non-root and the prepare container did the entrypoint's setup.
+          command: ["/usr/local/bin/aac-broker"]
+          env:
+            - name: CREDENTIALS_DIRECTORY
+              value: /run/aac-broker-private
+            - name: STATE_DIRECTORY
+              value: /var/lib/aac-broker/state
+            - name: AAC_BROKER_SOCKET
+              value: /run/aac-broker/web.sock
+            - name: AAC_BROKER_ORIGIN
+              value: {{ .Values.broker.origin | quote }}
+            - name: AAC_BROKER_NTFY_URL
+              value: {{ .Values.broker.notifier.url | quote }}
+            - name: AAC_BROKER_NTFY_TOPIC
+              value: {{ .Values.broker.notifier.topic | quote }}
+            {{- with .Values.broker.relayUrl }}
+            - name: AAC_BROKER_RELAY_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.broker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/aac-broker", "healthcheck"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/aac-broker", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            {{- include "boopie.containerSecurity" . | nindent 12 }}
+          {{- with .Values.broker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: private
+              mountPath: /run/aac-broker-private
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/aac-broker
+            - name: socket
+              mountPath: /run/aac-broker
+            - name: tmp
+              mountPath: /tmp
+        {{- include "boopie.loginGate" (dict "root" . "socketDir" "/run/aac-broker" "socket" "/run/aac-broker/web.sock") | nindent 8 }}
+      volumes:
+        - name: credentials
+          secret:
+            secretName: {{ $secret }}
+            defaultMode: 0440
+        - name: private
+          emptyDir:
+            # Credentials stay in memory, never on the node's disk.
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.broker.persistence.existingClaim | default $name }}
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        {{- include "boopie.loginGateVolumes" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "boopie.selector" (dict "root" . "component" "broker") | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- if .Values.ingress.enabled }}
+{{- if and (not .Values.ingress.brokerTlsSecret) (ne .Values.ingress.tlsTerminatedUpstream true) }}
+{{- fail "ingress.brokerTlsSecret is required unless ingress.tlsTerminatedUpstream is true" }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "boopie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: broker
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.brokerTlsSecret }}
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: {{ . }}
+  {{- end }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $name }}
+                port:
+                  name: http
+{{- end }}
+{{- end }}
