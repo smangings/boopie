@@ -503,6 +503,42 @@ impl ::aws_smithy_http_server::operation::SchemaOperationShape for DenyProxyRequ
                 }
 
 
+/// Closes one approval window for the session before it ends. The form names the service and, when the window is for one tool, the tool.
+pub struct RevokeApprovalWindow;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for RevokeApprovalWindow {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::RevokeApprovalWindowInput;
+                type Output = crate::output::RevokeApprovalWindowOutput;
+                type Error = crate::error::RevokeApprovalWindowError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for RevokeApprovalWindow {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for RevokeApprovalWindow {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_REVOKE_APPROVAL_WINDOW;
+                }
+
+
 #[allow(missing_docs)] // documentation missing in model
 pub struct GetProxyHealth;
 

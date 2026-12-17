@@ -41,6 +41,7 @@ service ConsoleService {
         GetApproval,
         ApproveProxyRequest,
         DenyProxyRequest,
+        RevokeApprovalWindow,
         GetProxyHealth
     ]
 }
@@ -311,6 +312,22 @@ structure DenyProxyRequestInput with [FormRequestFields] {}
 
 @output
 structure DenyProxyRequestOutput with [SeeOtherFields] {}
+
+/// Closes one approval window for the session before it ends. The form
+/// names the service and, when the window is for one tool, the tool.
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/sessions/{id}/windows/revoke", code: 303)
+operation RevokeApprovalWindow {
+    input: RevokeApprovalWindowInput
+    output: RevokeApprovalWindowOutput
+    errors: [Forbidden, NotFound, BadRequest, InternalError]
+}
+
+@input
+structure RevokeApprovalWindowInput with [FormRequestFields] {}
+
+@output
+structure RevokeApprovalWindowOutput with [SeeOtherFields] {}
 
 @readonly
 @http(method: "GET", uri: "/healthz")

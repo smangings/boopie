@@ -7,21 +7,31 @@
 //! the secret store) only after the policy says to send the request.
 
 mod admin;
+mod admin_socket;
 mod agent_routes;
 mod config;
 mod placement;
 mod policy;
 mod proxy;
+mod reload;
 mod sessions;
+mod windows;
+
+#[cfg(test)]
+mod ops_tests;
 
 pub use admin::router;
+pub use admin_socket::{bind as bind_admin_socket, serve as serve_admin_socket};
 pub use config::TrustConfig;
+pub use policy::Target;
 pub use proxy::serve as serve_proxy;
+pub use reload::{ReloadReport, SessionChange};
+pub use windows::MAX_MINUTES as MAX_WINDOW_MINUTES;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -38,6 +48,7 @@ use crate::util::{ct_eq, random_hex, unix_now};
 use config::{Action, Credential, Permission, Source};
 use policy::{Injection, RateDeny, Verdict};
 use sessions::{Grant, Session, SessionStore};
+use windows::{Closed, Window, Windows};
 
 const MAX_PENDING: usize = 16;
 const MAX_PENDING_PER_SESSION: usize = 4;
@@ -76,6 +87,9 @@ pub struct OpenOpts {
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    /// The trust config file, read again on a reload. Without it a reload
+    /// is refused.
+    pub config_path: Option<PathBuf>,
 }
 
 impl OpenOpts {
@@ -86,6 +100,7 @@ impl OpenOpts {
             proxy_label: proxy_label.into(),
             notifier: None,
             secret_store: None,
+            config_path: None,
         }
     }
 }
@@ -113,6 +128,11 @@ struct Pending {
     query: String,
     body_len: usize,
     body_sha256: String,
+    /// The one service and tool this call maps to, if it maps to one.
+    target: Option<Target>,
+    /// A window or a remembered grant for `target` would cover this call:
+    /// a permission holds it, not an approval rule.
+    standing: bool,
     deadline: Instant,
     tx: oneshot::Sender<bool>,
 }
@@ -128,12 +148,18 @@ struct Decided {
     query: String,
     body_len: usize,
     body_sha256: String,
+    target: Option<Target>,
     outcome: &'static str,
+    mode: Option<ApproveMode>,
     by: String,
 }
 
 struct Inner {
+    /// Swapped whole by a reload, under this lock, so one request sees one
+    /// config from its policy check to its release.
+    config: Arc<TrustConfig>,
     sessions: SessionStore,
+    windows: Windows,
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
@@ -150,7 +176,7 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 
 pub struct Console {
     inner: Mutex<Inner>,
-    config: TrustConfig,
+    config_path: Option<PathBuf>,
     creds: PathBuf,
     origin: String,
     approval_wait: Duration,
@@ -193,6 +219,28 @@ pub struct VaultView {
     pub services: Vec<ServiceView>,
 }
 
+/// How a person approved a held call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApproveMode {
+    /// This call only.
+    Once,
+    /// This call, and calls to the same session, service and tool for this
+    /// many minutes (1 to [`MAX_WINDOW_MINUTES`]).
+    Window { minutes: u32 },
+    /// This call, and a session grant of always for its service and tool.
+    Remember,
+}
+
+impl ApproveMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Window { .. } => "window",
+            Self::Remember => "remember",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalState {
     Waiting,
@@ -212,9 +260,25 @@ pub struct ApprovalView {
     pub query: String,
     pub body_len: usize,
     pub body_sha256: String,
+    /// The tool this call maps to, when it maps to exactly one.
+    pub tool: Option<String>,
+    /// Approve for N minutes and Approve and remember are offered.
+    pub standing: bool,
     pub state: ApprovalState,
+    /// How it was approved, once it was.
+    pub mode: Option<ApproveMode>,
     pub by: String,
     pub secs_left: u64,
+}
+
+pub struct WindowView {
+    pub session_id: String,
+    pub session_label: String,
+    pub service: String,
+    pub tool: Option<String>,
+    pub opened_unix: u64,
+    pub until_unix: u64,
+    pub by: String,
 }
 
 pub(crate) struct Stop {
@@ -250,22 +314,7 @@ impl Console {
     ) -> Result<std::sync::Arc<Self>, String> {
         check_origin(&opts.origin).map_err(|e| format!("BOOPIE_ORIGIN: {e}"))?;
         check_private_dir(state)?;
-        for vault in &config.vaults {
-            for service in &vault.services {
-                match &service.credential.source {
-                    Source::File(name) => {
-                        let _ = read_credential(creds, name)?;
-                    }
-                    Source::SecretStore(_) if opts.secret_store.is_none() => {
-                        return Err(format!(
-                            "{}/{}: the credential names a secret, and no secret store is configured",
-                            vault.name, service.name
-                        ));
-                    }
-                    Source::SecretStore(_) => {}
-                }
-            }
-        }
+        check_credentials(&config, creds, opts.secret_store.is_some())?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -276,6 +325,8 @@ impl Console {
         let console = Self {
             inner: Mutex::new(Inner {
                 sessions: SessionStore::load(state, &config)?,
+                config: Arc::new(config),
+                windows: Windows::default(),
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
@@ -283,7 +334,7 @@ impl Console {
                 rates: policy::Rates::default(),
                 deny_log: HashMap::new(),
             }),
-            config,
+            config_path: opts.config_path,
             creds: creds.to_path_buf(),
             origin: opts.origin,
             approval_wait: opts.approval_wait,
@@ -326,7 +377,12 @@ impl Console {
     }
 
     pub fn vaults(&self) -> Vec<VaultView> {
-        self.config.vaults.iter().map(vault_view).collect()
+        self.config().vaults.iter().map(vault_view).collect()
+    }
+
+    /// The trust config in force now. A reload swaps it whole.
+    pub(crate) fn config(&self) -> Arc<TrustConfig> {
+        Arc::clone(&lock(&self.inner).config)
     }
 
     pub fn sessions(&self) -> (Vec<SessionView>, Vec<SessionView>) {
@@ -408,6 +464,8 @@ impl Console {
             && entry.issued.elapsed() < Duration::from_secs(30 * 60)
     }
 
+    /// A new session from the admin page. The token is kept for
+    /// [`Console::take_reveal`], for the person who created it.
     pub fn create_session(
         &self,
         label: &str,
@@ -416,35 +474,61 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<String, OpError> {
+        let (id, token) = self.new_session(label, by, vault, services, hours)?;
+        lock(&self.inner).reveals.insert(
+            id.clone(),
+            Reveal {
+                token,
+                email: by.to_string(),
+                issued: Instant::now(),
+            },
+        );
+        Ok(id)
+    }
+
+    /// A new session from the admin CLI. The token is returned once, here,
+    /// and is not kept.
+    pub fn create_session_with_token(
+        &self,
+        label: &str,
+        by: &str,
+        vault: &str,
+        services: &[String],
+        hours: u64,
+    ) -> Result<(String, Zeroizing<String>), OpError> {
+        self.new_session(label, by, vault, services, hours)
+    }
+
+    fn new_session(
+        &self,
+        label: &str,
+        by: &str,
+        vault: &str,
+        services: &[String],
+        hours: u64,
+    ) -> Result<(String, Zeroizing<String>), OpError> {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
-        let (session, token) =
-            sessions::new_session(&self.config, label, by, vault, services, hours, unix_now())
-                .map_err(OpError::invalid)?;
-        let id = session.id.clone();
-        let audit = json!({
-            "id": id,
-            "label": label,
-            "by": by,
-            "vault": vault,
-            "services": services,
-            "ends_unix": session.ends_unix,
-        });
-        {
+        let (id, token, audit) = {
             let mut inner = lock(&self.inner);
+            let (session, token) =
+                sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
+                    .map_err(OpError::invalid)?;
+            let id = session.id.clone();
+            let audit = json!({
+                "id": id,
+                "label": label,
+                "by": by,
+                "vault": vault,
+                "services": services,
+                "ends_unix": session.ends_unix,
+            });
             inner.sessions.insert(session).map_err(OpError::failed)?;
-            inner.reveals.insert(
-                id.clone(),
-                Reveal {
-                    token: Zeroizing::new(token),
-                    email: by.to_string(),
-                    issued: Instant::now(),
-                },
-            );
-        }
+            (id, Zeroizing::new(token), audit)
+        };
         self.audit("session_create", audit);
-        Ok(id)
+        Ok((id, token))
     }
 
     /// The session token, once, for the approver who created it.
@@ -472,23 +556,27 @@ impl Console {
             tool: tool.clone(),
             permission,
         };
-        let tool_name = tool.clone();
-        lock(&self.inner)
-            .sessions
-            .update(id, |session| {
-                sessions::apply_grant(&self.config, session, grant)
-            })
-            .map_err(OpError::invalid)?;
+        let closed = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            let config = Arc::clone(&inner.config);
+            inner
+                .sessions
+                .update(id, |session| sessions::apply_grant(&config, session, grant))
+                .map_err(OpError::invalid)?;
+            close_for_grant(&mut inner.windows, id, service, tool.as_deref())
+        };
         self.audit(
             "grant",
             json!({
                 "id": id,
                 "by": by,
                 "service": service,
-                "tool": tool_name,
+                "tool": tool,
                 "permission": permission_name(permission),
             }),
         );
+        self.audit_closed(&closed, "window_revoke", by, "grant");
         Ok(())
     }
 
@@ -499,29 +587,80 @@ impl Console {
         service: &str,
         tool: Option<&str>,
     ) -> Result<(), OpError> {
-        let owned = tool.map(str::to_string);
-        lock(&self.inner)
-            .sessions
-            .update(id, |session| sessions::revoke_grant(session, service, tool))
-            .map_err(OpError::invalid)?;
+        let closed = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            inner
+                .sessions
+                .update(id, |session| sessions::revoke_grant(session, service, tool))
+                .map_err(OpError::invalid)?;
+            close_for_grant(&mut inner.windows, id, service, tool)
+        };
         self.audit(
             "grant_revoke",
-            json!({"id": id, "by": by, "service": service, "tool": owned}),
+            json!({"id": id, "by": by, "service": service, "tool": tool}),
         );
+        self.audit_closed(&closed, "window_revoke", by, "grant");
         Ok(())
     }
 
     pub fn set_services(&self, id: &str, by: &str, services: &[String]) -> Result<(), OpError> {
-        lock(&self.inner)
-            .sessions
-            .update(id, |session| {
-                sessions::set_services(&self.config, session, services)
-            })
-            .map_err(OpError::invalid)?;
+        self.change_services(id, by, |_| Ok(services.to_vec()))
+    }
+
+    /// Add services from the session's vault. One already listed is kept.
+    pub fn add_services(&self, id: &str, by: &str, services: &[String]) -> Result<(), OpError> {
+        self.change_services(id, by, |have| {
+            let mut next = have.to_vec();
+            next.extend(services.iter().cloned());
+            Ok(next)
+        })
+    }
+
+    /// Take services off the session, with their grants and windows.
+    pub fn remove_services(&self, id: &str, by: &str, services: &[String]) -> Result<(), OpError> {
+        self.change_services(id, by, |have| {
+            if let Some(missing) = services.iter().find(|name| !have.contains(name)) {
+                return Err(format!("{missing} is not in this session"));
+            }
+            Ok(have
+                .iter()
+                .filter(|name| !services.contains(name))
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn change_services(
+        &self,
+        id: &str,
+        by: &str,
+        pick: impl FnOnce(&[String]) -> Result<Vec<String>, String>,
+    ) -> Result<(), OpError> {
+        let (listed, closed) = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            let config = Arc::clone(&inner.config);
+            let mut listed = Vec::new();
+            inner
+                .sessions
+                .update(id, |session| {
+                    let next = pick(&session.services)?;
+                    sessions::set_services(&config, session, &next)?;
+                    listed = session.services.clone();
+                    Ok(())
+                })
+                .map_err(OpError::invalid)?;
+            let closed = inner
+                .windows
+                .close(|session, target, _| session == id && !listed.contains(&target.service));
+            (listed, closed)
+        };
         self.audit(
             "session_services",
-            json!({"id": id, "by": by, "services": services}),
+            json!({"id": id, "by": by, "services": listed}),
         );
+        self.audit_closed(&closed, "window_revoke", by, "services");
         Ok(())
     }
 
@@ -540,47 +679,223 @@ impl Console {
 
     pub fn stop_session(&self, id: &str, by: &str) -> Result<(), OpError> {
         let now = unix_now();
-        lock(&self.inner)
-            .sessions
-            .update(id, |session| sessions::stop(session, now))
-            .map_err(OpError::invalid)?;
+        let closed = {
+            let mut inner = lock(&self.inner);
+            inner
+                .sessions
+                .update(id, |session| sessions::stop(session, now))
+                .map_err(OpError::invalid)?;
+            inner.windows.close(|session, _, _| session == id)
+        };
         self.audit("session_end", json!({"id": id, "by": by}));
+        self.audit_closed(&closed, "window_revoke", by, "session_end");
         Ok(())
     }
 
+    /// Open approval windows, the one that ends first first.
+    pub fn windows(&self) -> Vec<WindowView> {
+        let inner = lock(&self.inner);
+        let now = Instant::now();
+        inner
+            .windows
+            .list()
+            .into_iter()
+            .filter(|(_, _, window)| window.until > now)
+            .map(|(session_id, target, window)| WindowView {
+                session_label: inner
+                    .sessions
+                    .get(&session_id)
+                    .map(|s| s.label.clone())
+                    .unwrap_or_default(),
+                session_id,
+                service: target.service,
+                tool: target.tool,
+                opened_unix: window.opened_unix,
+                until_unix: window.until_unix,
+                by: window.by,
+            })
+            .collect()
+    }
+
+    /// Tests: let every approval window run out now.
+    #[cfg(test)]
+    pub(crate) fn end_windows_now(&self) {
+        lock(&self.inner).windows.end_all_now();
+    }
+
+    /// Close one approval window before it ends.
+    pub fn revoke_window(&self, session: &str, target: &Target, by: &str) -> Result<(), OpError> {
+        let closed = lock(&self.inner)
+            .windows
+            .close(|id, have, _| id == session && have == target);
+        if closed.is_empty() {
+            return Err(OpError::invalid("no window is open for that"));
+        }
+        self.audit_closed(&closed, "window_revoke", by, "revoked");
+        Ok(())
+    }
+
+    fn audit_closed(&self, closed: &[Closed], event: &str, by: &str, why: &str) {
+        for item in closed {
+            self.audit(
+                event,
+                json!({
+                    "session": item.session,
+                    "service": item.target.service,
+                    "tool": item.target.tool,
+                    "until": item.window.until_unix,
+                    "by": by,
+                    "why": why,
+                }),
+            );
+        }
+    }
+
+    /// Approve once (`allow`) or deny. See [`Console::approve`] for the
+    /// other ways to approve.
     pub fn decide_approval(&self, id: &str, by: &str, allow: bool) -> Result<(), OpError> {
-        let decided = {
+        if allow {
+            self.approve(id, by, ApproveMode::Once)
+        } else {
+            self.deny(id, by)
+        }
+    }
+
+    pub fn deny(&self, id: &str, by: &str) -> Result<(), OpError> {
+        let fields = {
             let mut inner = lock(&self.inner);
+            check_live(&mut inner, id, by)?;
             let Some(pending) = inner.pending.remove(id) else {
                 return Err(OpError::invalid("unknown approval"));
             };
-            if pending.deadline <= Instant::now() {
-                record(&mut inner, &pending, "timed out", by);
-                return Err(OpError::invalid("approval expired"));
-            }
-            let outcome = if allow { "approved" } else { "denied" };
-            record(&mut inner, &pending, outcome, by);
-            let _ = pending.tx.send(allow);
-            (
-                pending.session_id,
-                pending.service,
-                pending.method,
-                pending.host,
-                pending.path,
-            )
+            record(&mut inner, &pending, "denied", None, by);
+            let fields = decision_fields(id, by, &pending);
+            let _ = pending.tx.send(false);
+            fields
         };
-        self.audit(
-            if allow { "approve" } else { "deny" },
-            json!({
-                "id": id,
-                "by": by,
-                "session": decided.0,
-                "service": decided.1,
-                "method": decided.2,
-                "host": decided.3,
-                "path": decided.4,
-            }),
-        );
+        self.audit("deny", fields);
+        Ok(())
+    }
+
+    /// Release a held call. A window or a remembered grant also covers
+    /// later calls from the session to the same service and tool, and is
+    /// offered only when the call maps to one (`standing`).
+    pub fn approve(&self, id: &str, by: &str, mode: ApproveMode) -> Result<(), OpError> {
+        if let ApproveMode::Window { minutes } = mode
+            && !(1..=windows::MAX_MINUTES).contains(&minutes)
+        {
+            return Err(OpError::invalid(format!(
+                "minutes must be 1 to {}",
+                windows::MAX_MINUTES
+            )));
+        }
+        let now_unix = unix_now();
+        let (mut fields, opened, remembered, closed) = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            let mut opened = None;
+            let mut remembered = None;
+            let mut closed = Vec::new();
+            check_live(inner, id, by)?;
+            if mode != ApproveMode::Once {
+                let Some(pending) = inner.pending.get(id) else {
+                    return Err(OpError::invalid("unknown approval"));
+                };
+                let session_id = pending.session_id.clone();
+                let target = match (&pending.target, pending.standing) {
+                    (Some(target), true) => target.clone(),
+                    _ => {
+                        return Err(OpError::invalid(
+                            "this call can only be approved once: an approval rule holds it, or it does not map to one tool",
+                        ));
+                    }
+                };
+                let config = Arc::clone(&inner.config);
+                let fits = inner.sessions.get(&session_id).is_some_and(|s| {
+                    s.services.contains(&target.service) && target.fits(&config, &s.vault)
+                });
+                if !fits {
+                    return Err(OpError::invalid(
+                        "the trust config changed since this call arrived; approve it once",
+                    ));
+                }
+                match mode {
+                    ApproveMode::Window { minutes } => {
+                        let secs = u64::from(minutes) * 60;
+                        let window = Window {
+                            until: Instant::now() + Duration::from_secs(secs),
+                            until_unix: now_unix.saturating_add(secs),
+                            opened_unix: now_unix,
+                            by: by.to_string(),
+                        };
+                        opened = Some((target.clone(), window.until_unix, minutes));
+                        inner.windows.open(&session_id, target, window);
+                    }
+                    ApproveMode::Remember => {
+                        let grant = Grant {
+                            service: target.service.clone(),
+                            tool: target.tool.clone(),
+                            permission: Permission::Always,
+                        };
+                        inner
+                            .sessions
+                            .update(&session_id, |session| {
+                                sessions::apply_grant(&config, session, grant)
+                            })
+                            .map_err(OpError::invalid)?;
+                        closed = close_for_grant(
+                            &mut inner.windows,
+                            &session_id,
+                            &target.service,
+                            target.tool.as_deref(),
+                        );
+                        remembered = Some(target);
+                    }
+                    ApproveMode::Once => {}
+                }
+            }
+            let Some(pending) = inner.pending.remove(id) else {
+                return Err(OpError::invalid("unknown approval"));
+            };
+            record(inner, &pending, "approved", Some(mode), by);
+            let fields = decision_fields(id, by, &pending);
+            let _ = pending.tx.send(true);
+            (fields, opened, remembered, closed)
+        };
+        fields["mode"] = json!(mode.name());
+        if let ApproveMode::Window { minutes } = mode {
+            fields["minutes"] = json!(minutes);
+        }
+        let session = fields["session"].clone();
+        self.audit("approve", fields);
+        if let Some((target, until, minutes)) = opened {
+            self.audit(
+                "window_open",
+                json!({
+                    "session": session,
+                    "service": target.service,
+                    "tool": target.tool,
+                    "minutes": minutes,
+                    "until": until,
+                    "by": by,
+                    "approval": id,
+                }),
+            );
+        }
+        if let Some(target) = remembered {
+            self.audit(
+                "grant",
+                json!({
+                    "id": session,
+                    "by": by,
+                    "service": target.service,
+                    "tool": target.tool,
+                    "permission": "always",
+                    "approval": id,
+                }),
+            );
+        }
+        self.audit_closed(&closed, "window_revoke", by, "grant");
         Ok(())
     }
 
@@ -598,7 +913,7 @@ impl Console {
                 "host": pending.host,
                 "path": pending.path,
             });
-            record(&mut inner, &pending, "timed out", "");
+            record(&mut inner, &pending, "timed out", None, "");
             fields
         };
         self.audit("approval_timeout", fields);
@@ -628,38 +943,33 @@ impl Console {
                 decision: Decision::Unauthenticated,
             });
         };
-        let verdict = policy::evaluate(
-            &self.config,
-            &session,
-            policy::Query {
-                method,
-                host,
-                path,
-                now,
-                approved: false,
-            },
-            &inner.rates,
-        );
+        let config = Arc::clone(&inner.config);
+        let (verdict, _, held) = decide_now(&config, &inner, &session, method, host, path, now);
+        let window_until = match (&verdict, &held) {
+            (Verdict::Forward(_), Some(held)) => held.window_until,
+            _ => None,
+        };
         match verdict {
             Verdict::Forward(injection) => {
                 if let Some(limit) =
-                    commit_rate(&self.config, &mut inner, &session, method, host, path, now)
+                    commit_rate(&config, &mut inner, &session, method, host, path, now)
                 {
                     return Start::Stop(rate_stop(limit));
                 }
                 let session_id = session.id.clone();
                 let service = injection.service.clone();
                 drop(inner);
-                self.audit(
-                    "proxy_forward",
-                    json!({
-                        "session": session_id,
-                        "service": service,
-                        "method": method,
-                        "host": host,
-                        "path": path,
-                    }),
-                );
+                let mut fields = json!({
+                    "session": session_id,
+                    "service": service,
+                    "method": method,
+                    "host": host,
+                    "path": path,
+                });
+                if let Some(until) = window_until {
+                    fields["window_until"] = json!(until);
+                }
+                self.audit("proxy_forward", fields);
                 Start::Forward(ForwardNow {
                     injection,
                     session_id,
@@ -687,6 +997,7 @@ impl Console {
                         decision: Decision::Busy,
                     });
                 }
+                let (target, standing) = held.map_or((None, false), |h| (h.target, h.standing));
                 let (tx, rx) = oneshot::channel();
                 let id = random_hex(16);
                 let body_len = body.len();
@@ -709,6 +1020,8 @@ impl Console {
                     query: query.to_string(),
                     body_len,
                     body_sha256: body_sha256.clone(),
+                    target,
+                    standing,
                     deadline: Instant::now() + self.approval_wait,
                     tx,
                 };
@@ -787,8 +1100,9 @@ impl Console {
                 decision: Decision::Denied,
             });
         };
+        let config = Arc::clone(&inner.config);
         let verdict = policy::evaluate(
-            &self.config,
+            &config,
             &session,
             policy::Query {
                 method,
@@ -796,13 +1110,14 @@ impl Console {
                 path,
                 now,
                 approved: true,
+                standing: false,
             },
             &inner.rates,
         );
         match verdict {
             Verdict::Forward(injection) | Verdict::Hold(injection) => {
                 if let Some(limit) =
-                    commit_rate(&self.config, &mut inner, &session, method, host, path, now)
+                    commit_rate(&config, &mut inner, &session, method, host, path, now)
                 {
                     return Err(rate_stop(limit));
                 }
@@ -871,15 +1186,34 @@ impl Console {
 
     pub fn housekeeping(&self) {
         let now = unix_now();
-        let mut inner = lock(&self.inner);
-        inner
-            .reveals
-            .retain(|_, reveal| reveal.issued.elapsed() < Duration::from_secs(5 * 60));
-        inner.rates.prune(now);
-        if inner.deny_log.len() > 256 {
-            inner.deny_log.clear();
+        let ended = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            inner
+                .reveals
+                .retain(|_, reveal| reveal.issued.elapsed() < Duration::from_secs(5 * 60));
+            inner.rates.prune(now);
+            if inner.deny_log.len() > 256 {
+                inner.deny_log.clear();
+            }
+            let _ = inner.sessions.purge(now);
+            let at = Instant::now();
+            let sessions = &inner.sessions;
+            inner.windows.close(|id, _, window| {
+                window.until <= at || !sessions.get(id).is_some_and(|s| s.is_open(now))
+            })
+        };
+        for item in ended {
+            self.audit(
+                "window_end",
+                json!({
+                    "session": item.session,
+                    "service": item.target.service,
+                    "tool": item.target.tool,
+                    "until": item.window.until_unix,
+                }),
+            );
         }
-        let _ = inner.sessions.purge(now);
     }
 
     fn audit(&self, event: &str, fields: Value) {
@@ -889,6 +1223,11 @@ impl Console {
     }
 
     fn audit_deny(&self, key: &str, fields: Value) {
+        self.audit_throttled(key, "proxy_deny", fields);
+    }
+
+    /// At most one line a minute per key.
+    pub(crate) fn audit_throttled(&self, key: &str, event: &str, fields: Value) {
         let now = unix_now();
         let emit = {
             let mut inner = lock(&self.inner);
@@ -902,7 +1241,7 @@ impl Console {
             fresh
         };
         if emit {
-            self.audit("proxy_deny", fields);
+            self.audit(event, fields);
         }
     }
 }
@@ -939,7 +1278,134 @@ fn rate_stop(limit: RateDeny) -> Stop {
     }
 }
 
-fn record(inner: &mut Inner, pending: &Pending, outcome: &'static str, by: &str) {
+/// What one call needs from the policy now: the verdict, the step that
+/// decided it, and, for a hold, what a standing approval would cover.
+struct Held {
+    pub target: Option<Target>,
+    /// A window or a remembered grant for `target` would cover this call.
+    pub standing: bool,
+    /// Set when an open window let the call through.
+    pub window_until: Option<u64>,
+}
+
+/// The policy for one call, with approval windows applied. A hold that an
+/// open window covers comes back as a forward, with `window_until` set.
+/// Nothing is counted or held here.
+fn decide_now(
+    config: &TrustConfig,
+    inner: &Inner,
+    session: &Session,
+    method: &str,
+    host: &str,
+    path: &str,
+    now: u64,
+) -> (Verdict, policy::Why, Option<Held>) {
+    let query = |standing| policy::Query {
+        method,
+        host,
+        path,
+        now,
+        approved: false,
+        standing,
+    };
+    let (verdict, why) = policy::decide(config, session, query(false), &inner.rates);
+    let Verdict::Hold(injection) = verdict else {
+        return (verdict, why, None);
+    };
+    let target = policy::hold_target(config, session, &why);
+    let standing = target.is_some()
+        && matches!(
+            policy::evaluate(config, session, query(true), &inner.rates),
+            Verdict::Forward(_)
+        );
+    let window_until = target
+        .as_ref()
+        .filter(|_| standing)
+        .and_then(|target| inner.windows.covering(&session.id, target, Instant::now()))
+        .map(|window| window.until_unix);
+    let held = Held {
+        target,
+        standing,
+        window_until,
+    };
+    if window_until.is_some() {
+        (Verdict::Forward(injection), why, Some(held))
+    } else {
+        (Verdict::Hold(injection), why, Some(held))
+    }
+}
+
+/// Every `value_file` can be read, and a `secret` has a store to come from.
+fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Result<(), String> {
+    for vault in &config.vaults {
+        for service in &vault.services {
+            match &service.credential.source {
+                Source::File(name) => {
+                    let _ = read_credential(creds, name)?;
+                }
+                Source::SecretStore(_) if !has_store => {
+                    return Err(format!(
+                        "{}/{}: the credential names a secret, and no secret store is configured",
+                        vault.name, service.name
+                    ));
+                }
+                Source::SecretStore(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The approval is still waiting. A late one is recorded as timed out.
+fn check_live(inner: &mut Inner, id: &str, by: &str) -> Result<(), OpError> {
+    let Some(pending) = inner.pending.get(id) else {
+        return Err(OpError::invalid("unknown approval"));
+    };
+    if pending.deadline > Instant::now() {
+        return Ok(());
+    }
+    if let Some(pending) = inner.pending.remove(id) {
+        record(inner, &pending, "timed out", None, by);
+    }
+    Err(OpError::invalid("approval expired"))
+}
+
+/// A grant change on a service or tool closes the windows it touches, so
+/// the newest decision is the one in force. A grant for the whole service
+/// touches every tool's window.
+fn close_for_grant(
+    windows: &mut Windows,
+    session: &str,
+    service: &str,
+    tool: Option<&str>,
+) -> Vec<Closed> {
+    windows.close(|id, target, _| {
+        id == session
+            && target.service == service
+            && (tool.is_none() || target.tool.as_deref() == tool)
+    })
+}
+
+fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
+    json!({
+        "id": id,
+        "by": by,
+        "session": pending.session_id,
+        "service": pending.service,
+        "tool": pending.target.as_ref().and_then(|t| t.tool.clone()),
+        "method": pending.method,
+        "host": pending.host,
+        "path": pending.path,
+    })
+}
+
+fn record(
+    inner: &mut Inner,
+    pending: &Pending,
+    outcome: &'static str,
+    mode: Option<ApproveMode>,
+    by: &str,
+) {
     inner.history.insert(
         0,
         Decided {
@@ -953,7 +1419,9 @@ fn record(inner: &mut Inner, pending: &Pending, outcome: &'static str, by: &str)
             query: pending.query.clone(),
             body_len: pending.body_len,
             body_sha256: pending.body_sha256.clone(),
+            target: pending.target.clone(),
             outcome,
+            mode,
             by: by.to_string(),
         },
     );
@@ -972,7 +1440,10 @@ fn pending_view(pending: &Pending) -> ApprovalView {
         query: pending.query.clone(),
         body_len: pending.body_len,
         body_sha256: pending.body_sha256.clone(),
+        tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
+        standing: pending.standing,
         state: ApprovalState::Waiting,
+        mode: None,
         by: String::new(),
         secs_left: pending
             .deadline
@@ -998,7 +1469,10 @@ fn decided_view(item: &Decided) -> ApprovalView {
         query: item.query.clone(),
         body_len: item.body_len,
         body_sha256: item.body_sha256.clone(),
+        tool: item.target.as_ref().and_then(|t| t.tool.clone()),
+        standing: false,
         state,
+        mode: item.mode,
         by: item.by.clone(),
         secs_left: 0,
     }

@@ -183,18 +183,23 @@ fn validate_loaded(sessions: &[Session], config: &TrustConfig) -> Result<(), Str
 }
 
 pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<(), String> {
-    let Some(vault) = config.vault(&session.vault) else {
-        return Err(format!(
-            "{SESSION_FILE}: session {} names unknown vault {}",
-            session.id, session.vault
-        ));
-    };
     if session.label.is_empty() || session.started_by.is_empty() || session.ends_unix == 0 {
         return Err(format!(
             "{SESSION_FILE}: session {} is incomplete",
             session.id
         ));
     }
+    let Some(vault) = config.vault(&session.vault) else {
+        // A reload that drops a vault leaves its sessions with nothing in
+        // them. Such a session loads; one that still lists something does not.
+        if session.services.is_empty() && session.grants.is_empty() {
+            return Ok(());
+        }
+        return Err(format!(
+            "{SESSION_FILE}: session {} names unknown vault {}",
+            session.id, session.vault
+        ));
+    };
     for name in &session.services {
         if !vault.services.iter().any(|s| s.name == *name) {
             return Err(format!(
@@ -260,6 +265,17 @@ impl SessionStore {
         change(&mut next[pos])?;
         let old = self.sessions.clone();
         self.sessions = next;
+        if let Err(e) = self.save() {
+            self.sessions = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Replace every session at once, as a config reload does. Saved first,
+    /// so a failed write leaves the previous list.
+    pub fn replace_all(&mut self, next: Vec<Session>) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.sessions, next);
         if let Err(e) = self.save() {
             self.sessions = old;
             return Err(e);
@@ -423,4 +439,49 @@ pub fn stop(session: &mut Session, now: u64) -> Result<(), String> {
     session.stopped = true;
     session.closed_unix = Some(now);
     Ok(())
+}
+
+/// What a config reload took off one session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub services: Vec<String>,
+    pub grants: Vec<Grant>,
+}
+
+impl Pruned {
+    pub fn is_empty(&self) -> bool {
+        self.services.is_empty() && self.grants.is_empty()
+    }
+}
+
+/// Fit a session to a new trust config. It loses every service that is no
+/// longer in its vault, and every grant on a service it lost or on a tool
+/// that is gone. A session whose vault is gone loses everything, and stays
+/// as it was otherwise: a later reload that brings the vault back lets the
+/// operator add services again.
+pub fn prune_to_config(session: &mut Session, config: &TrustConfig) -> Pruned {
+    let mut pruned = Pruned::default();
+    let vault = config.vault(&session.vault);
+    let (keep, gone): (Vec<String>, Vec<String>) = std::mem::take(&mut session.services)
+        .into_iter()
+        .partition(|name| vault.is_some_and(|v| v.services.iter().any(|s| s.name == *name)));
+    session.services = keep;
+    pruned.services = gone;
+    let (keep, gone): (Vec<Grant>, Vec<Grant>) = std::mem::take(&mut session.grants)
+        .into_iter()
+        .partition(|grant| {
+            if !session.services.contains(&grant.service) {
+                return false;
+            }
+            let Some(service) = config.service(&session.vault, &grant.service) else {
+                return false;
+            };
+            grant
+                .tool
+                .as_ref()
+                .is_none_or(|tool| service.tools.iter().any(|t| t.name == *tool))
+        });
+    session.grants = keep;
+    pruned.grants = gone;
+    pruned
 }

@@ -1,0 +1,704 @@
+//! `boopie admin`: the console's operator commands from a terminal.
+//!
+//! Each command is one request on the operator socket (`admin_api`), so it
+//! works only for root and the user the console runs as, on the console's
+//! host. Every change goes through the same console methods, checks and
+//! audit lines as the admin page.
+//!
+//! Output is `-o/--output json|table|tsv|none`, as for the agent commands.
+//! Exit codes: 0 ok, 1 error (no console, or it could not save), 2 usage or
+//! a request the console refused, 3 not found, 5 not allowed on the socket.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+
+use crate::admin_api::{
+    ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REPLY, Reply, Request, SOCKET_VAR,
+    SessionInfo, WindowInfo,
+};
+use crate::agent_cli::{
+    Format, Ran, exit, grid, json_line, kv_table, kv_tsv, permission_text, tsv,
+};
+use crate::console::ReloadReport;
+use crate::permission::Permission;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A reload reads every credential file, so it may take a moment.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub const USAGE: &str = "\
+usage: boopie admin [--socket PATH] [-o FORMAT] <command>
+
+  sessions list
+  sessions get ID
+  sessions create [--hours N] LABEL VAULT SERVICE...
+  sessions extend ID HOURS          end time HOURS (1-2160) from now
+  sessions end ID
+  services add ID SERVICE...
+  services remove ID SERVICE...
+  grants list ID
+  grants set ID SERVICE[/TOOL] always|approval|never
+  grants revoke ID SERVICE[/TOOL]
+  approvals list
+  approvals approve ID [--minutes N | --remember]
+  approvals deny ID
+  windows list
+  windows revoke SESSION SERVICE[/TOOL]
+  reload                            read the trust config again
+
+The socket is --socket or BOOPIE_ADMIN_SOCKET. Only root and the user the
+console runs as may use it. sessions create prints the new session token
+once. approvals approve --minutes N also sends the same calls from that
+session to that service and tool for N minutes (1-120); --remember adds a
+session grant of always for them.
+
+exit codes: 0 ok, 1 error, 2 usage or refused, 3 not found, 5 not allowed.
+";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parsed {
+    pub socket: Option<String>,
+    pub format: Option<Format>,
+    pub request: Request,
+}
+
+/// Parse the words after `admin`. Options may come anywhere.
+pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
+    let mut socket = None;
+    let mut format = None;
+    let mut hours = None;
+    let mut minutes = None;
+    let mut remember = false;
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            _ => (arg, None),
+        };
+        let takes_value = matches!(
+            name,
+            "--socket" | "-o" | "--output" | "--hours" | "--minutes"
+        );
+        let value = if takes_value {
+            match inline {
+                Some(value) => Some(value.to_string()),
+                None => {
+                    i += 1;
+                    Some(
+                        args.get(i)
+                            .ok_or_else(|| format!("{name} needs a value"))?
+                            .clone(),
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        match (name, value) {
+            ("--socket", Some(value)) => set_once(&mut socket, value, "--socket")?,
+            ("-o" | "--output", Some(value)) => {
+                let parsed = Format::parse(&value).ok_or_else(|| {
+                    format!("--output must be json, table, tsv, or none, not {value}")
+                })?;
+                set_once(&mut format, parsed, "--output")?;
+            }
+            ("--hours", Some(value)) => {
+                set_once(&mut hours, number(&value, "--hours")?, "--hours")?
+            }
+            ("--minutes", Some(value)) => {
+                set_once(&mut minutes, number(&value, "--minutes")?, "--minutes")?;
+            }
+            ("--remember", None) if inline.is_none() => remember = true,
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(format!("unknown option {arg}"));
+            }
+            _ => words.push(arg.to_string()),
+        }
+        i += 1;
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let request = match words.as_slice() {
+        ["sessions", "list"] => Request::SessionsList,
+        ["sessions", "get", id] => Request::SessionGet { id: id.to_string() },
+        ["sessions", "create", label, vault, services @ ..] if !services.is_empty() => {
+            Request::SessionCreate {
+                label: label.to_string(),
+                vault: vault.to_string(),
+                services: owned(services),
+                hours: hours.unwrap_or(24),
+            }
+        }
+        ["sessions", "extend", id, h] => Request::SessionExtend {
+            id: id.to_string(),
+            hours: number(h, "HOURS")?,
+        },
+        ["sessions", "end", id] => Request::SessionEnd { id: id.to_string() },
+        ["services", "add", id, services @ ..] if !services.is_empty() => Request::ServicesAdd {
+            id: id.to_string(),
+            services: owned(services),
+        },
+        ["services", "remove", id, services @ ..] if !services.is_empty() => {
+            Request::ServicesRemove {
+                id: id.to_string(),
+                services: owned(services),
+            }
+        }
+        ["grants", "list", id] => Request::GrantsList { id: id.to_string() },
+        ["grants", "set", id, target, permission] => Request::GrantSet {
+            id: id.to_string(),
+            target: target.to_string(),
+            permission: parse_permission(permission)?,
+        },
+        ["grants", "revoke", id, target] => Request::GrantRevoke {
+            id: id.to_string(),
+            target: target.to_string(),
+        },
+        ["approvals", "list"] => Request::ApprovalsList,
+        ["approvals", "approve", id] => {
+            if minutes.is_some() && remember {
+                return Err("give --minutes or --remember, not both".into());
+            }
+            Request::ApprovalApprove {
+                id: id.to_string(),
+                minutes: minutes.map(|m| u32::try_from(m).unwrap_or(u32::MAX)),
+                remember,
+            }
+        }
+        ["approvals", "deny", id] => Request::ApprovalDeny { id: id.to_string() },
+        ["windows", "list"] => Request::WindowsList,
+        ["windows", "revoke", session, target] => Request::WindowRevoke {
+            session: session.to_string(),
+            target: target.to_string(),
+        },
+        ["reload"] => Request::Reload,
+        [] => return Err("name a command".into()),
+        _ => {
+            return Err(format!(
+                "unknown or incomplete command: {}",
+                words.join(" ")
+            ));
+        }
+    };
+    if hours.is_some() && !matches!(request, Request::SessionCreate { .. }) {
+        return Err("--hours is for sessions create".into());
+    }
+    if (minutes.is_some() || remember) && !matches!(request, Request::ApprovalApprove { .. }) {
+        return Err("--minutes and --remember are for approvals approve".into());
+    }
+    Ok(Parsed {
+        socket,
+        format,
+        request,
+    })
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("give {name} once"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn number(text: &str, name: &str) -> Result<u64, String> {
+    text.parse()
+        .map_err(|_| format!("{name} must be a whole number, not {text}"))
+}
+
+fn owned(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_string()).collect()
+}
+
+fn parse_permission(text: &str) -> Result<Permission, String> {
+    match text {
+        "always" => Ok(Permission::Always),
+        "approval" => Ok(Permission::Approval),
+        "never" => Ok(Permission::Never),
+        _ => Err(format!(
+            "a permission is always, approval, or never, not {text}"
+        )),
+    }
+}
+
+/// The socket path: `--socket`, else `BOOPIE_ADMIN_SOCKET`.
+pub fn socket_path(parsed: &Parsed) -> Result<String, String> {
+    if let Some(path) = &parsed.socket {
+        return Ok(path.clone());
+    }
+    match std::env::var(SOCKET_VAR) {
+        Ok(path) if !path.is_empty() => Ok(path),
+        _ => Err(format!("set {SOCKET_VAR} or pass --socket")),
+    }
+}
+
+/// Send one request and read the reply.
+pub fn call(socket: &Path, request: &Request) -> Result<Reply, String> {
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("cannot reach the console's admin socket ({})", e.kind()))?;
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT));
+    let mut line = serde_json::to_vec(request).map_err(|_| "cannot encode the request")?;
+    line.push(b'\n');
+    stream
+        .write_all(&line)
+        .map_err(|e| format!("cannot send the request ({})", e.kind()))?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    stream
+        .take(MAX_REPLY as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read the reply ({})", e.kind()))?;
+    if buf.len() > MAX_REPLY {
+        return Err("the reply is too long".into());
+    }
+    serde_json::from_slice(&buf).map_err(|_| "the console's reply cannot be read".to_string())
+}
+
+/// Ask the console and render the answer.
+pub fn run(socket: &Path, request: &Request, format: Format) -> Ran {
+    match call(socket, request) {
+        Ok(reply) => render(request, &reply, format),
+        Err(message) => fail(exit::ERROR, &message),
+    }
+}
+
+/// Render a reply. Split from [`run`] so it can be tested without a socket.
+pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
+    if !reply.ok {
+        let message = reply.message.as_deref().unwrap_or("the console refused");
+        let code = match reply.error {
+            Some(ErrorKind::BadRequest) => exit::USAGE,
+            Some(ErrorKind::NotFound) => exit::NOT_FOUND,
+            Some(ErrorKind::Refused) => exit::DENIED,
+            Some(ErrorKind::Failed) | None => exit::ERROR,
+        };
+        return fail(code, message);
+    }
+    let Some(result) = &reply.result else {
+        let stdout = match format {
+            Format::Json => "{}\n".to_string(),
+            Format::Table | Format::Tsv => "ok\n".to_string(),
+            Format::None => String::new(),
+        };
+        return done(stdout, String::new());
+    };
+    if format == Format::Json {
+        let stderr = if matches!(request, Request::SessionCreate { .. }) {
+            "boopie: the token is shown once. Store it where the agent runs.\n".to_string()
+        } else {
+            String::new()
+        };
+        return done(json_line(result), stderr);
+    }
+    if format == Format::None {
+        return done(String::new(), String::new());
+    }
+    let tsv_out = format == Format::Tsv;
+    let rendered = match request {
+        Request::SessionsList => decode::<Vec<SessionInfo>>(result).map(|list| {
+            let rows = session_rows(&list);
+            (
+                if tsv_out { tsv(&rows) } else { grid(&rows) },
+                String::new(),
+            )
+        }),
+        Request::SessionCreate { .. } => decode::<Created>(result).map(|created| {
+            let mut fields = session_fields(&created.session);
+            fields.push(("token", created.token.clone()));
+            (
+                if tsv_out {
+                    kv_tsv(&fields)
+                } else {
+                    kv_table(&fields)
+                },
+                "boopie: the token is shown once. Store it where the agent runs.\n".to_string(),
+            )
+        }),
+        Request::SessionGet { .. }
+        | Request::SessionExtend { .. }
+        | Request::SessionEnd { .. }
+        | Request::ServicesAdd { .. }
+        | Request::ServicesRemove { .. }
+        | Request::GrantSet { .. }
+        | Request::GrantRevoke { .. } => decode::<SessionInfo>(result).map(|session| {
+            let fields = session_fields(&session);
+            let mut out = if tsv_out {
+                kv_tsv(&fields)
+            } else {
+                kv_table(&fields)
+            };
+            if !tsv_out && !session.grants.is_empty() {
+                out.push('\n');
+                out.push_str(&grid(&grant_rows(&session.grants)));
+            }
+            (out, String::new())
+        }),
+        Request::GrantsList { .. } => decode::<Vec<GrantInfo>>(result).map(|grants| {
+            let rows = grant_rows(&grants);
+            (
+                if tsv_out { tsv(&rows) } else { grid(&rows) },
+                String::new(),
+            )
+        }),
+        Request::ApprovalsList => decode::<Vec<ApprovalInfo>>(result).map(|list| {
+            let rows = approval_rows(&list);
+            (
+                if tsv_out { tsv(&rows) } else { grid(&rows) },
+                String::new(),
+            )
+        }),
+        Request::ApprovalApprove { .. } | Request::ApprovalDeny { .. } => {
+            decode::<ApprovalInfo>(result).map(|approval| {
+                let fields = approval_fields(&approval);
+                (
+                    if tsv_out {
+                        kv_tsv(&fields)
+                    } else {
+                        kv_table(&fields)
+                    },
+                    String::new(),
+                )
+            })
+        }
+        Request::WindowsList => decode::<Vec<WindowInfo>>(result).map(|list| {
+            let rows = window_rows(&list);
+            (
+                if tsv_out { tsv(&rows) } else { grid(&rows) },
+                String::new(),
+            )
+        }),
+        Request::WindowRevoke { .. } => Ok(("ok\n".to_string(), String::new())),
+        Request::Reload => decode::<ReloadReport>(result).map(|report| {
+            let fields = vec![
+                ("vaults", list_text(&report.vaults)),
+                ("services", report.services.to_string()),
+                (
+                    "sessions_changed",
+                    report.sessions_changed.len().to_string(),
+                ),
+                ("windows_closed", report.windows_closed.to_string()),
+            ];
+            let mut out = if tsv_out {
+                kv_tsv(&fields)
+            } else {
+                kv_table(&fields)
+            };
+            if !tsv_out && !report.sessions_changed.is_empty() {
+                let mut rows = vec![vec![
+                    "SESSION".to_string(),
+                    "LABEL".into(),
+                    "REMOVED SERVICES".into(),
+                    "REMOVED GRANTS".into(),
+                ]];
+                for change in &report.sessions_changed {
+                    rows.push(vec![
+                        change.id.clone(),
+                        change.label.clone(),
+                        list_text(&change.removed_services),
+                        list_text(&change.removed_grants),
+                    ]);
+                }
+                out.push('\n');
+                out.push_str(&grid(&rows));
+            }
+            (out, String::new())
+        }),
+    };
+    match rendered {
+        Ok((stdout, stderr)) => done(stdout, stderr),
+        Err(message) => fail(exit::ERROR, &message),
+    }
+}
+
+fn decode<T: DeserializeOwned>(value: &serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(value.clone())
+        .map_err(|_| "the console's reply is not the expected shape".to_string())
+}
+
+fn done(stdout: String, stderr: String) -> Ran {
+    Ran {
+        code: exit::OK,
+        stdout,
+        stderr,
+    }
+}
+
+fn fail(code: u8, message: &str) -> Ran {
+    Ran {
+        code,
+        stdout: String::new(),
+        stderr: format!("boopie: {message}\n"),
+    }
+}
+
+fn list_text(items: &[String]) -> String {
+    if items.is_empty() {
+        "-".into()
+    } else {
+        items.join(",")
+    }
+}
+
+fn target_text(service: &str, tool: Option<&str>) -> String {
+    match tool {
+        Some(tool) => format!("{service}/{tool}"),
+        None => service.to_string(),
+    }
+}
+
+fn session_fields(session: &SessionInfo) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", session.id.clone()),
+        ("label", session.label.clone()),
+        ("state", session.state.as_str().to_string()),
+        ("vault", session.vault.clone()),
+        ("services", list_text(&session.services)),
+        ("ends", session.ends.clone()),
+        ("started_by", session.started_by.clone()),
+        ("grants", session.grants.len().to_string()),
+    ]
+}
+
+fn session_rows(list: &[SessionInfo]) -> Vec<Vec<String>> {
+    let mut rows = vec![
+        [
+            "ID",
+            "LABEL",
+            "STATE",
+            "VAULT",
+            "SERVICES",
+            "ENDS",
+            "STARTED BY",
+        ]
+        .map(str::to_string)
+        .to_vec(),
+    ];
+    for session in list {
+        rows.push(vec![
+            session.id.clone(),
+            session.label.clone(),
+            session.state.as_str().to_string(),
+            session.vault.clone(),
+            list_text(&session.services),
+            session.ends.clone(),
+            session.started_by.clone(),
+        ]);
+    }
+    rows
+}
+
+fn grant_rows(grants: &[GrantInfo]) -> Vec<Vec<String>> {
+    let mut rows = vec![
+        ["SERVICE", "TOOL", "PERMISSION"]
+            .map(str::to_string)
+            .to_vec(),
+    ];
+    for grant in grants {
+        rows.push(vec![
+            grant.service.clone(),
+            grant.tool.clone().unwrap_or_else(|| "-".into()),
+            permission_text(grant.permission),
+        ]);
+    }
+    rows
+}
+
+fn approval_fields(approval: &ApprovalInfo) -> Vec<(&'static str, String)> {
+    vec![
+        ("id", approval.id.clone()),
+        ("state", approval.state.clone()),
+        ("mode", approval.mode.clone().unwrap_or_else(|| "-".into())),
+        ("session", approval.session.clone()),
+        ("session_label", approval.session_label.clone()),
+        (
+            "target",
+            target_text(&approval.service, approval.tool.as_deref()),
+        ),
+        ("method", approval.method.clone()),
+        ("host", approval.host.clone()),
+        ("path", approval.path.clone()),
+        ("query", approval.query.clone()),
+        ("body_len", approval.body_len.to_string()),
+        ("body_sha256", approval.body_sha256.clone()),
+        ("secs_left", approval.secs_left.to_string()),
+        ("by", approval.by.clone()),
+        ("offers", list_text(&approval.offers)),
+    ]
+}
+
+fn approval_rows(list: &[ApprovalInfo]) -> Vec<Vec<String>> {
+    let mut rows = vec![
+        [
+            "ID", "STATE", "SESSION", "TARGET", "METHOD", "HOST", "PATH", "LEFT", "OFFERS", "BY",
+        ]
+        .map(str::to_string)
+        .to_vec(),
+    ];
+    for approval in list {
+        rows.push(vec![
+            approval.id.clone(),
+            approval.state.clone(),
+            approval.session_label.clone(),
+            target_text(&approval.service, approval.tool.as_deref()),
+            approval.method.clone(),
+            approval.host.clone(),
+            approval.path.clone(),
+            format!("{}s", approval.secs_left),
+            list_text(&approval.offers),
+            approval.by.clone(),
+        ]);
+    }
+    rows
+}
+
+fn window_rows(list: &[WindowInfo]) -> Vec<Vec<String>> {
+    let mut rows = vec![
+        ["SESSION", "LABEL", "TARGET", "UNTIL", "BY"]
+            .map(str::to_string)
+            .to_vec(),
+    ];
+    for window in list {
+        rows.push(vec![
+            window.session.clone(),
+            window.session_label.clone(),
+            target_text(&window.service, window.tool.as_deref()),
+            window.until.clone(),
+            window.by.clone(),
+        ]);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn commands_parse_to_one_request_each() {
+        let parsed = parse_args(&words(
+            "--socket /run/example/admin.sock sessions create --hours 4 agent agents example-api -o json",
+        ))
+        .expect("parse");
+        assert_eq!(parsed.socket.as_deref(), Some("/run/example/admin.sock"));
+        assert_eq!(parsed.format, Some(Format::Json));
+        assert_eq!(
+            parsed.request,
+            Request::SessionCreate {
+                label: "agent".into(),
+                vault: "agents".into(),
+                services: vec!["example-api".into()],
+                hours: 4,
+            }
+        );
+        let id = "a".repeat(32);
+        for (line, want) in [
+            ("sessions list".to_string(), Request::SessionsList),
+            (
+                format!("sessions extend {id} 48"),
+                Request::SessionExtend {
+                    id: id.clone(),
+                    hours: 48,
+                },
+            ),
+            (
+                format!("services remove {id} one two"),
+                Request::ServicesRemove {
+                    id: id.clone(),
+                    services: vec!["one".into(), "two".into()],
+                },
+            ),
+            (
+                format!("grants set {id} example-api/read never"),
+                Request::GrantSet {
+                    id: id.clone(),
+                    target: "example-api/read".into(),
+                    permission: Permission::Never,
+                },
+            ),
+            (
+                format!("approvals approve {id} --minutes=30"),
+                Request::ApprovalApprove {
+                    id: id.clone(),
+                    minutes: Some(30),
+                    remember: false,
+                },
+            ),
+            (
+                format!("approvals approve {id} --remember"),
+                Request::ApprovalApprove {
+                    id: id.clone(),
+                    minutes: None,
+                    remember: true,
+                },
+            ),
+            (
+                format!("windows revoke {id} example-api"),
+                Request::WindowRevoke {
+                    session: id.clone(),
+                    target: "example-api".into(),
+                },
+            ),
+            ("reload".to_string(), Request::Reload),
+        ] {
+            assert_eq!(
+                parse_args(&words(&line)).expect(&line).request,
+                want,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_commands_are_usage_errors() {
+        let id = "a".repeat(32);
+        for line in [
+            String::new(),
+            "sessions".to_string(),
+            "sessions create agent agents".to_string(),
+            format!("sessions extend {id} soon"),
+            format!("grants set {id} example-api sometimes"),
+            format!("approvals approve {id} --minutes 5 --remember"),
+            format!("approvals deny {id} --minutes 5"),
+            "sessions list --hours 3".to_string(),
+            "sessions list --force".to_string(),
+            "sessions list -o yaml".to_string(),
+            "sessions list -o json -o table".to_string(),
+        ] {
+            let args: Vec<String> = if line.is_empty() {
+                Vec::new()
+            } else {
+                words(&line)
+            };
+            assert!(parse_args(&args).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn reply_errors_map_to_exit_codes() {
+        for (kind, code) in [
+            (ErrorKind::BadRequest, exit::USAGE),
+            (ErrorKind::NotFound, exit::NOT_FOUND),
+            (ErrorKind::Refused, exit::DENIED),
+            (ErrorKind::Failed, exit::ERROR),
+        ] {
+            let ran = render(
+                &Request::SessionsList,
+                &Reply::error(kind, "no"),
+                Format::Table,
+            );
+            assert_eq!(ran.code, code);
+            assert!(ran.stdout.is_empty());
+            assert_eq!(ran.stderr, "boopie: no\n");
+        }
+    }
+}

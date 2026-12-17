@@ -151,6 +151,10 @@ pub(crate) struct Query<'a> {
     /// Set once a person has allowed a held request, so the same permission
     /// does not hold it again. Block, never, and the rate limit still apply.
     pub approved: bool,
+    /// Set when an approval window covers this call. Like `approved`, but
+    /// only for a hold that comes from a permission (steps 5 and 8): an
+    /// approval rule still asks every time.
+    pub standing: bool,
 }
 
 pub(crate) fn evaluate(
@@ -207,6 +211,7 @@ pub(crate) fn decide(
         path,
         now,
         approved,
+        standing,
     } = query;
     let why = Why {
         step: 1,
@@ -276,7 +281,7 @@ pub(crate) fn decide(
     }
 
     let injection = injection_for(service);
-    if !approved && granted == Some(Permission::Approval) {
+    if !approved && !standing && granted == Some(Permission::Approval) {
         return (
             Verdict::Hold(injection),
             why.at(5, "grant_approval").permission(Permission::Approval),
@@ -315,10 +320,60 @@ pub(crate) fn decide(
     if perm == Permission::Never {
         return (deny(403, "permission is never"), why);
     }
-    if !approved && perm == Permission::Approval {
+    if !approved && !standing && perm == Permission::Approval {
         return (Verdict::Hold(injection), why);
     }
     (Verdict::Forward(injection), why)
+}
+
+/// What one standing approval covers: a service and one of its tools, or
+/// the whole service when it has no tools. An approval window is keyed by
+/// this and the session, and "approve and remember" grants always to it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Target {
+    pub service: String,
+    pub tool: Option<String>,
+}
+
+impl Target {
+    /// `service` or `service/tool`, as the admin page and CLI write it.
+    pub fn label(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("{}/{tool}", self.service),
+            None => self.service.clone(),
+        }
+    }
+
+    /// The target still names a service in the vault, and the right kind
+    /// of tool: none when the service has no tools, else one it has.
+    pub fn fits(&self, config: &TrustConfig, vault: &str) -> bool {
+        let Some(service) = config.service(vault, &self.service) else {
+            return false;
+        };
+        match &self.tool {
+            None => service.tools.is_empty(),
+            Some(tool) => service.tools.iter().any(|t| t.name == *tool),
+        }
+    }
+}
+
+/// The target a held call maps to, when it maps to exactly one: its service
+/// has no tools, or exactly one tool matched. A call several tools match,
+/// or none, can only be approved once.
+pub(crate) fn hold_target(config: &TrustConfig, session: &Session, why: &Why) -> Option<Target> {
+    let name = why.service.as_ref()?;
+    let service = config.service(&session.vault, name)?;
+    let tool = if service.tools.is_empty() {
+        None
+    } else if let [one] = why.tools.as_slice() {
+        Some(one.clone())
+    } else {
+        return None;
+    };
+    Some(Target {
+        service: name.clone(),
+        tool,
+    })
 }
 
 /// Rate rules that matched this request, for [`Rates::commit`] after a forward.
@@ -492,6 +547,7 @@ mod tests {
             path,
             now,
             approved: false,
+            standing: false,
         }
     }
 
@@ -505,6 +561,7 @@ mod tests {
                 path,
                 now: 1_500_000,
                 approved,
+                standing: false,
             },
             rates,
         )
@@ -578,6 +635,7 @@ mod tests {
                 path: "/",
                 now: 1_500_000,
                 approved: false,
+                standing: false,
             },
             &rates,
         );
@@ -761,6 +819,7 @@ mod tests {
                 path: "/",
                 now: 1_500_000,
                 approved: false,
+                standing: false,
             },
             &rates,
         );

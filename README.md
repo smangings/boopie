@@ -23,6 +23,9 @@ Manager (`bws`) is the current implementation of that role. The console is
 under *Management console*. `boopie run` and `boopie secrets` (what an
 identity may ask for) are under *Run a command*. `boopie status`, `services`, `check`, and `exec`, which
 let an agent see its own access before it calls, are under *Agent commands*.
+`boopie admin`, the operator's commands for the console from a terminal, is
+under *Admin CLI*, and reloading the trust config without a restart under
+*Reload the trust config*.
 Credential files can be kept encrypted on disk: *Sealed credential files*.
 
 `aac run` normally needs a keypress in an `aac listen` window on one machine.
@@ -1022,6 +1025,28 @@ Approval waits up to 3 minutes, then the request is not sent. A person
 approving does not ask again for that same call. Block, never, and the rate
 limit are checked again before it is sent.
 
+An approval can also cover later calls. Both kinds below are offered only
+when the call maps to one *target*: a service with no tools, or one tool of
+a service (a call that several tools match, or none, can only be approved
+once). And both stand in only for a permission that asks (steps 5 and 8).
+An approval rule (step 6) asks every time, so a call it holds can only be
+approved once.
+
+- **Approve for N minutes** (1 to 120) opens a window keyed by session,
+  service, and tool. While it is open, a call from that session to that
+  target that would wait for approval is sent without asking. Block, never,
+  and rate limits still apply. Each call sent under a window is audited as
+  `proxy_forward` with `window_until`; none is pushed. Windows are listed on
+  the overview and on the session page, and can be revoked there. They are
+  held in memory and are not kept across a restart, as with the broker's.
+  A window closes when it runs out, when the session ends or loses that
+  service, when a grant on that service or tool changes, and when a reload
+  removes its service or tool.
+- **Approve and remember** adds a session grant of always for that target
+  (the tool, or the whole service when it has no tools), as the *Grant* form
+  on the session page would. It is audited as a `grant` line that names the
+  approval, and it is kept with the session.
+
 One session belongs to one vault and lists services from that vault. Creating
 one requires at least one service. The token is 32 random bytes, shown once
 as 64 hex characters, and only its SHA-256 is stored. It is kept in memory
@@ -1030,7 +1055,9 @@ to the page that shows it so a refresh does not create another session.
 Ending a session is final. Moving the end time (1 to 2160 hours) reopens a
 session that only expired. At most 200 sessions are stored. Closed sessions
 are removed after 7 days. A damaged or inconsistent `sessions.json` stops
-startup.
+startup. The one exception is a session whose vault a reload removed: it
+lists no services and no grants, and it loads (see *Reload the trust
+config*).
 
 ### Credentials
 
@@ -1281,10 +1308,13 @@ answers for one call.
 | 2 | `block_rule` |
 | 3 | `grant_never` |
 | 4 | `rate_limit` |
-| 5 | `grant_approval` |
+| 5 | `grant_approval`, `approval_window` |
 | 6 | `approval_rule` |
 | 7 | `allow_rule` |
-| 8 | `grant`, `tool_permission`, `service_permission`, `no_matching_tool` |
+| 8 | `grant`, `tool_permission`, `service_permission`, `no_matching_tool`, `approval_window` |
+
+`approval_window` means the call would wait for approval at that step, and
+an open approval window lets it through, so `outcome` is `allow`.
 
 `check` does not count approvals already waiting or requests in flight, so a
 call it reports as `allow` or `approval` can still get `busy`.
@@ -1357,16 +1387,115 @@ Every response goes through `src/gate.rs`, the same checks as the phone page:
 single-use CSRF token on each form, and on every response the security headers
 and CSP. Request bodies are limited to 16 KiB and must arrive within 30
 seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
-listener of its own. There is no script. Pages: an overview, the list of agent
-sessions, a new session, a session (services, grants, end time, end session),
-the one-time token, and an approval. `GET /healthz` needs no approver. It says
+listener of its own. There is no script. Pages: an overview (vaults, waiting
+approvals, open approval windows), the list of agent sessions, a new session,
+a session (services, grants, approval windows, end time, end session), the
+one-time token, and an approval. `GET /healthz` needs no approver. It says
 `proxy: yes` or `proxy: no`.
+
+The approval page has **Approve once**, **Approve for N minutes**, **Approve
+and remember**, and **Deny** (see *Trust model*). The two that cover later
+calls are shown only when they apply. All four post to the routes below,
+with the same gate and a single-use CSRF token bound to the approval and
+the approver. A window's **Revoke** form has its own token, bound to that
+session, service, and tool.
+
+| Route | Form fields |
+|---|---|
+| `POST /approvals/{id}/approve` | `csrf`, and `mode`: `once` (the default), `window` with `minutes` (1 to 120), or `remember` |
+| `POST /approvals/{id}/deny` | `csrf` |
+| `POST /sessions/{id}/windows/revoke` | `csrf`, `service`, and `tool` (empty for a whole-service window) |
 
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high
 priority with a link to its page. The text names the session, method, host,
 path, query, service, body length, and the SHA-256 of the body. It does not
 include the credential.
+
+### Admin CLI
+
+`boopie admin` runs the operator's console commands from a terminal on the
+console's host. It talks to the console over a second unix socket, the
+operator socket, which the console opens only when `BOOPIE_ADMIN_SOCKET` is
+set.
+
+How the CLI proves it is an operator: the console reads each connection's
+peer from the kernel (`SO_PEERCRED`) and serves only root and the user the
+console runs as. Anyone else gets `refused` (exit 5), and an `admin_refused`
+line is audited (at most one a minute per user). Those two users can already
+read `STATE_DIRECTORY` and the credential files, so the socket gives no one
+anything they do not hold. It does not get around the login gate: the gate's
+user (the reverse proxy's group, which can open the admin page's socket) is
+neither of them, and the operator socket is not served by the reverse proxy.
+On top of the peer check, the socket is mode 0600, in a directory that must
+belong to the console's user and be mode 0700, or the console does not start.
+With systemd, `RuntimeDirectory=boopie-admin` and `RuntimeDirectoryMode=0700`
+give it that directory.
+
+```sh
+sudo boopie admin --socket /run/boopie-admin/admin.sock sessions list
+sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin reload
+```
+
+| Command | |
+|---|---|
+| `sessions list` | Every stored session, open and closed |
+| `sessions get ID` | One session, with its services and grants |
+| `sessions create [--hours N] LABEL VAULT SERVICE...` | A new session (`--hours` defaults to 24). Prints the token once; it is not stored, and is not printed again |
+| `sessions extend ID HOURS` | Set the end time HOURS (1 to 2160) from now. Reopens a session that only expired |
+| `sessions end ID` | End the session. Final |
+| `services add ID SERVICE...`, `services remove ID SERVICE...` | Change the session's services. Removing one drops its grants and windows |
+| `grants list ID` | The session's grants |
+| `grants set ID SERVICE[/TOOL] always\|approval\|never` | Set a grant, as the session page's *Grant* form |
+| `grants revoke ID SERVICE[/TOOL]` | Remove a grant |
+| `approvals list` | Waiting approvals and the last 64 decided, with what each offers (`once`, `window`, `remember`) |
+| `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or and remember |
+| `approvals deny ID` | Deny |
+| `windows list`, `windows revoke SESSION SERVICE[/TOOL]` | Open approval windows, and closing one |
+| `reload` | Read the trust config again (see below) |
+
+Every change is made by the same console code as the admin page, with the
+same checks and audit lines. `by` in those lines is `uid:<n>`, the peer's
+user. `-o` / `--output` is `json`, `table`, `tsv`, or `none`, with the same
+default as the agent commands. The wire format is one JSON line each way;
+see `src/admin_api.rs`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | An error: the socket cannot be reached, or a change could not be saved |
+| 2 | A usage error, or a request the console refused (a bad hours value, say) |
+| 3 | Not found: no session, approval, or window has that id |
+| 5 | The socket refused this user |
+
+### Reload the trust config
+
+`SIGHUP`, or `boopie admin reload`, reads `BOOPIE_CONFIG` again without a
+restart. With systemd, `ExecReload=/bin/kill -HUP $MAINPID` makes
+`systemctl reload boopie` do it.
+
+1. The file is parsed and checked as at startup: every `value_file` must be
+   readable, and a service that names a `secret` needs the secret store the
+   console started with. On any error the old config stays in force, the
+   reason is logged, and a `config_reload_failed` line is audited.
+2. Otherwise, under the console's lock, each session loses every service
+   that is no longer in its vault, with its grants, and every grant on a tool
+   that is gone. A session whose vault is gone loses all of them; it stays,
+   so a later reload that brings the vault back lets the operator add
+   services again. `sessions.json` is saved before the new config takes over;
+   if that write fails, nothing changes.
+3. The new config is in force for the next call. Approval windows whose
+   service or tool is gone are closed (`window_revoke`, `why: reload`). A
+   call already waiting for approval is checked against the new config when
+   it is approved.
+4. A `config_reload` line names who asked (`SIGHUP`, or `uid:<n>`), the
+   vaults, the number of services, each session that changed with what it
+   lost, and the number of windows closed.
+
+A reload changes the trust config only. The environment, the notifier, and
+the secret store are read at startup, so a trust file's first `secret` needs
+a restart. With `LoadCredential`, so does a new `value_file`, because
+systemd fills `CREDENTIALS_DIRECTORY` when the service starts.
 
 ### Files and environment
 
@@ -1398,13 +1527,17 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
 | `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd |
+| `BOOPIE_ADMIN_SOCKET` | Optional. Absolute path of the operator socket for `boopie admin`, in a directory of mode 0700 that belongs to the console's user. The console binds it (mode 0600). `boopie admin` reads it too, unless given `--socket` |
 
 Audit events include session create, grant, revoke, service changes, expiry,
-end, approve, deny, approval timeout, approval request, proxy forward, proxy
-deny, and credential unavailable (after a proxy forward, when the value could
-not be read, fetched, or placed, so nothing was sent). Proxy denials are at
-most one line per key per minute. A token or a credential value is not
-written.
+end, approve (with `mode`: `once`, `window` with `minutes`, or `remember`),
+deny, approval timeout, approval request, proxy forward, proxy deny,
+credential unavailable (after a proxy forward, when the value could not be
+read, fetched, or placed, so nothing was sent), `window_open`,
+`window_revoke` (with `why`), `window_end`, `config_reload`,
+`config_reload_failed`, and `admin_refused`. Proxy denials and refused
+operator-socket users are at most one line per key per minute. A token or a
+credential value is not written.
 
 ```ini
 # boopie.socket
@@ -1428,9 +1561,14 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/boopie
+ExecReload=/bin/kill -HUP $MAINPID
 Environment=BOOPIE_ORIGIN=https://boopie.example.com
 Environment=BOOPIE_PROXY_BIND=127.0.0.1:10255
 Environment=BOOPIE_CONFIG=/etc/boopie/trust.json
+# Optional: the operator socket for boopie admin.
+Environment=BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock
+RuntimeDirectory=boopie-admin
+RuntimeDirectoryMode=0700
 User=boopie
 Group=boopie
 Restart=on-failure

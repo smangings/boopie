@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::policy::{self, Verdict, Why};
 use super::sessions::Session;
-use super::{Console, Stop, config, lock, rate_stop};
+use super::{Console, Stop, config, decide_now, lock, rate_stop};
 use crate::agent_api::{
     CheckReport, Decision, Outcome, ServiceInfo, SessionReport, SessionState, ToolInfo,
 };
@@ -23,7 +23,7 @@ impl Console {
         let session = self.session_for(token, route)?;
         let state = session_state(&session, now);
         let services = if state == SessionState::Open {
-            self.config
+            self.config()
                 .vault(&session.vault)
                 .map(|vault| {
                     vault
@@ -60,21 +60,18 @@ impl Console {
     ) -> Result<CheckReport, Stop> {
         let now = unix_now();
         let session = self.session_for(token, route)?;
-        let (verdict, why) = {
+        let (verdict, mut why, held) = {
             let inner = lock(&self.inner);
-            policy::decide(
-                &self.config,
-                &session,
-                policy::Query {
-                    method,
-                    host,
-                    path,
-                    now,
-                    approved: false,
-                },
-                &inner.rates,
-            )
+            let config = std::sync::Arc::clone(&inner.config);
+            decide_now(&config, &inner, &session, method, host, path, now)
         };
+        // An open approval window lets this call through without asking.
+        if let Some(until) = held.and_then(|held| held.window_until) {
+            why.reason = "approval_window";
+            let mut report = check_report(verdict, why, method, host, path);
+            report.message = format!("allowed by an approval window until {}", rfc3339(until));
+            return Ok(report);
+        }
         Ok(check_report(verdict, why, method, host, path))
     }
 

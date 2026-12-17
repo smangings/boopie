@@ -25,8 +25,13 @@ use serde::Deserialize;
 use tower::Service;
 use tower::util::BoxCloneService;
 
+use super::policy::Target;
 use super::sessions::valid_id;
-use super::{ApprovalState, ApprovalView, Console, OpError, ServiceView, SessionView, VaultView};
+use super::windows::MAX_MINUTES;
+use super::{
+    ApprovalState, ApprovalView, ApproveMode, Console, OpError, ServiceView, SessionView,
+    VaultView, WindowView,
+};
 use crate::gate::{self, Approver, esc};
 use crate::permission::Permission;
 use crate::secrets::valid_name;
@@ -53,6 +58,7 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let approval = Arc::clone(&console);
     let allow = Arc::clone(&console);
     let deny_op = Arc::clone(&console);
+    let window_op = Arc::clone(&console);
     let health = Arc::clone(&console);
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
@@ -70,6 +76,7 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
         .get_approval(move |input, ext| approval_page(Arc::clone(&approval), input, ext))
         .approve_proxy_request(move |input, ext| approve(Arc::clone(&allow), input, ext))
         .deny_proxy_request(move |input, ext| deny(Arc::clone(&deny_op), input, ext))
+        .revoke_approval_window(move |input, ext| revoke_window(Arc::clone(&window_op), input, ext))
         .get_proxy_health(move |input| healthz(Arc::clone(&health), input))
         .build()
         .expect("all ConsoleService operations registered");
@@ -180,10 +187,10 @@ async fn healthz(
 async fn overview_page(
     console: Arc<Console>,
     _input: input::GetOverviewInput,
-    Extension(_approver): Extension<Approver>,
+    Extension(approver): Extension<Approver>,
 ) -> output::GetOverviewOutput {
     output::GetOverviewOutput {
-        body: Blob::new(render_index(&console)),
+        body: Blob::new(render_index(&console, &approver.email)),
     }
 }
 
@@ -445,19 +452,42 @@ async fn approval_page(
     })
 }
 
+#[derive(Deserialize)]
+struct ApproveForm {
+    csrf: String,
+    /// `once` (the default), `window`, or `remember`.
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    minutes: String,
+}
+
 async fn approve(
     console: Arc<Console>,
     input: input::ApproveProxyRequestInput,
     Extension(approver): Extension<Approver>,
 ) -> Result<output::ApproveProxyRequestOutput, error::ApproveProxyRequestError> {
-    decide(
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown approval.").into());
+    }
+    let form: ApproveForm = parse_form(&approver, &input.form)?;
+    let mode = match form.mode.as_str() {
+        "" | "once" => ApproveMode::Once,
+        "remember" => ApproveMode::Remember,
+        "window" => match parse_minutes(&form.minutes) {
+            Ok(minutes) => ApproveMode::Window { minutes },
+            Err(msg) => return Err(err_bad_request(&msg).into()),
+        },
+        _ => return Err(err_bad_request("Unknown approval mode.").into()),
+    };
+    let (location, body) = decide_fields::<error::ApproveProxyRequestError>(
         &console,
         &approver.email,
         &input.id,
-        &input.form,
-        &approver,
-        true,
-    )
+        &form.csrf,
+        Some(mode),
+    )?;
+    Ok(output::ApproveProxyRequestOutput { location, body })
 }
 
 async fn deny(
@@ -465,38 +495,27 @@ async fn deny(
     input: input::DenyProxyRequestInput,
     Extension(approver): Extension<Approver>,
 ) -> Result<output::DenyProxyRequestOutput, error::DenyProxyRequestError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown approval.").into());
+    }
+    let form: CsrfForm = parse_form(&approver, &input.form)?;
     let (location, body) = decide_fields::<error::DenyProxyRequestError>(
         &console,
         &approver.email,
         &input.id,
-        &input.form,
-        &approver,
-        false,
+        &form.csrf,
+        None,
     )?;
     Ok(output::DenyProxyRequestOutput { location, body })
 }
 
-fn decide(
-    console: &Console,
-    email: &str,
-    id: &str,
-    form: &Blob,
-    approver: &Approver,
-    allow: bool,
-) -> Result<output::ApproveProxyRequestOutput, error::ApproveProxyRequestError> {
-    let (location, body) = decide_fields::<error::ApproveProxyRequestError>(
-        console, email, id, form, approver, allow,
-    )?;
-    Ok(output::ApproveProxyRequestOutput { location, body })
-}
-
+/// `mode` None denies. The CSRF token is spent before anything is decided.
 fn decide_fields<E>(
     console: &Console,
     email: &str,
     id: &str,
-    form: &Blob,
-    approver: &Approver,
-    allow: bool,
+    csrf: &str,
+    mode: Option<ApproveMode>,
 ) -> Result<(String, Blob), E>
 where
     E: From<error::BadRequest>
@@ -504,19 +523,60 @@ where
         + From<error::NotFound>
         + From<error::InternalError>,
 {
-    if !valid_id(id) {
-        return Err(err_not_found("Unknown approval.").into());
-    }
-    let parsed: CsrfForm = parse_form(approver, form)?;
-    if !console.take_csrf(&parsed.csrf, &format!("approval:{id}"), email) {
+    if !console.take_csrf(csrf, &format!("approval:{id}"), email) {
         return Err(
             err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    match console.decide_approval(id, email, allow) {
+    let result = match mode {
+        Some(mode) => console.approve(id, email, mode),
+        None => console.deny(id, email),
+    };
+    match result {
         Ok(()) => Ok(redirect(&format!("/approvals/{id}"))),
         Err(err) => Err(fail(err)),
     }
+}
+
+#[derive(Deserialize)]
+struct WindowForm {
+    csrf: String,
+    service: String,
+    #[serde(default)]
+    tool: String,
+}
+
+async fn revoke_window(
+    console: Arc<Console>,
+    input: input::RevokeApprovalWindowInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::RevokeApprovalWindowOutput, error::RevokeApprovalWindowError> {
+    if !valid_id(&input.id) {
+        return Err(err_not_found("Unknown session.").into());
+    }
+    let form: WindowForm = parse_form(&approver, &input.form)?;
+    let binding = window_binding(&input.id, &form.service, &form.tool);
+    if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        return Err(
+            err_forbidden("This form has expired or was already used. Reload the page.").into(),
+        );
+    }
+    if !valid_name(&form.service) || (!form.tool.is_empty() && !valid_name(&form.tool)) {
+        return Err(err_bad_request("Unknown service.").into());
+    }
+    let target = Target {
+        service: form.service,
+        tool: (!form.tool.is_empty()).then_some(form.tool),
+    };
+    let (location, body) = after::<error::RevokeApprovalWindowError>(
+        &input.id,
+        console.revoke_window(&input.id, &target, &approver.email),
+    )?;
+    Ok(output::RevokeApprovalWindowOutput { location, body })
+}
+
+fn window_binding(session: &str, service: &str, tool: &str) -> String {
+    format!("session:{session}:window:{service}:{tool}")
 }
 
 fn after<E>(id: &str, result: Result<(), OpError>) -> Result<(String, Blob), E>
@@ -600,6 +660,15 @@ fn parse_hours(raw: &str) -> Result<u64, String> {
     Ok(hours)
 }
 
+fn parse_minutes(raw: &str) -> Result<u32, String> {
+    let message = format!("minutes must be 1 to {MAX_MINUTES}");
+    let minutes: u32 = raw.trim().parse().map_err(|_| message.clone())?;
+    if !(1..=MAX_MINUTES).contains(&minutes) {
+        return Err(message);
+    }
+    Ok(minutes)
+}
+
 fn parse_permission(raw: &str) -> Option<Permission> {
     match raw {
         "always" => Some(Permission::Always),
@@ -668,7 +737,7 @@ fn csrf_input(console: &Console, binding: &str, email: &str) -> String {
     )
 }
 
-fn render_index(console: &Console) -> String {
+fn render_index(console: &Console, email: &str) -> String {
     let proxy = if console.proxy_up() { "yes" } else { "no" };
     let mut body = format!(
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
@@ -709,11 +778,65 @@ fn render_index(console: &Console) -> String {
         }
         body.push_str("</ul>");
     }
+    body.push_str("<h2>Approval windows</h2>");
+    render_windows(&mut body, console, &console.windows(), email, true);
     let _ = write!(
         body,
         "<p><a href=\"/session/new\">New agent session</a></p>"
     );
     page("boopie", &body)
+}
+
+/// Open windows, each with a form that closes it.
+fn render_windows(
+    body: &mut String,
+    console: &Console,
+    windows: &[WindowView],
+    email: &str,
+    with_session: bool,
+) {
+    if windows.is_empty() {
+        body.push_str("<p class=\"muted\">None open.</p>");
+        return;
+    }
+    body.push_str(if with_session {
+        "<table><tr><th>Session</th><th>Service</th><th>Tool</th><th>Until</th><th>By</th><th></th></tr>"
+    } else {
+        "<table><tr><th>Service</th><th>Tool</th><th>Until</th><th>By</th><th></th></tr>"
+    });
+    for window in windows {
+        let tool = window.tool.clone().unwrap_or_default();
+        body.push_str("<tr>");
+        if with_session {
+            let _ = write!(
+                body,
+                "<td><a href=\"/sessions/{}\">{}</a></td>",
+                esc(&window.session_id),
+                esc(&window.session_label)
+            );
+        }
+        let _ = write!(
+            body,
+            "<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/sessions/{}/windows/revoke\">{}<input type=\"hidden\" name=\"service\" value=\"{}\"><input type=\"hidden\" name=\"tool\" value=\"{}\"><button type=\"submit\">Revoke</button></form></td></tr>",
+            esc(&window.service),
+            esc(if tool.is_empty() {
+                "(whole service)"
+            } else {
+                &tool
+            }),
+            esc(&rfc3339(window.until_unix)),
+            esc(&window.by),
+            esc(&window.session_id),
+            csrf_input(
+                console,
+                &window_binding(&window.session_id, &window.service, &tool),
+                email
+            ),
+            esc(&window.service),
+            esc(&tool)
+        );
+    }
+    body.push_str("</table>");
 }
 
 fn render_vault(body: &mut String, vault: &VaultView) {
@@ -914,6 +1037,14 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
     }
     body.push_str("</select></label><label>Permission <select name=\"permission\"><option value=\"always\">Always allow</option><option value=\"approval\">Needs approval</option><option value=\"never\">Never</option></select></label><button type=\"submit\">Grant</button></form>");
 
+    body.push_str("<h2>Approval windows</h2><p class=\"muted\">While a window is open, calls to that service and tool that need approval are sent without asking. Block, never, rate limits and approval rules still apply. Windows end at a restart.</p>");
+    let windows: Vec<WindowView> = console
+        .windows()
+        .into_iter()
+        .filter(|window| window.session_id == view.id)
+        .collect();
+    render_windows(&mut body, console, &windows, email, false);
+
     body.push_str("<h2>End time</h2><form method=\"post\" action=\"");
     let _ = write!(body, "/sessions/{}/expiry\">", esc(&view.id));
     body.push_str(&csrf_input(
@@ -986,6 +1117,10 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
+    let via = match &view.tool {
+        Some(tool) => format!("{} (tool {tool})", view.service),
+        None => view.service.clone(),
+    };
     let _ = write!(
         body,
         "<h1>Approval</h1><p>{} wants <code>{} {}</code> via {}.</p>\
@@ -994,7 +1129,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         esc(&view.session_label),
         esc(&view.method),
         esc(&request_target(&view.host, &view.path, &view.query)),
-        esc(&view.service),
+        esc(&via),
         view.body_len,
         esc(&view.body_sha256),
         esc(&view.session_id)
@@ -1007,16 +1142,42 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                 view.secs_left
             );
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
+            let action = format!("/approvals/{}/approve", esc(&view.id));
             let _ = write!(
                 body,
-                "<form method=\"post\" action=\"/approvals/{}/approve\">{csrf}<button type=\"submit\">Approve</button></form>\
-<form method=\"post\" action=\"/approvals/{}/deny\">{csrf}<button type=\"submit\">Deny</button></form>",
-                esc(&view.id),
+                "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
+            );
+            if view.standing {
+                let _ = write!(
+                    body,
+                    "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"window\"><label>Approve this and the same calls to {} for <input name=\"minutes\" value=\"15\" size=\"3\" inputmode=\"numeric\" required> minutes (1 to {MAX_MINUTES})</label><button type=\"submit\">Approve for N minutes</button></form>\
+<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"remember\"><button type=\"submit\">Approve and remember</button> <span class=\"muted\">Adds a session grant of always for {}.</span></form>",
+                    esc(&via),
+                    esc(&via)
+                );
+            } else {
+                body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
+            }
+            let _ = write!(
+                body,
+                "<form method=\"post\" action=\"/approvals/{}/deny\">{csrf}<button type=\"submit\">Deny</button></form>",
                 esc(&view.id)
             );
         }
         ApprovalState::Approved => {
-            let _ = write!(body, "<p class=\"ok\">Approved by {}.</p>", esc(&view.by));
+            let how = match view.mode {
+                Some(ApproveMode::Window { minutes }) => {
+                    format!(" for this call and {minutes} minutes")
+                }
+                Some(ApproveMode::Remember) => " and remembered as a session grant".to_string(),
+                _ => String::new(),
+            };
+            let _ = write!(
+                body,
+                "<p class=\"ok\">Approved by {}{}.</p>",
+                esc(&view.by),
+                esc(&how)
+            );
         }
         ApprovalState::Denied => {
             let _ = write!(body, "<p class=\"warn\">Denied by {}.</p>", esc(&view.by));
