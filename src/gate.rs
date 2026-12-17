@@ -285,6 +285,10 @@ fn security_headers(mut resp: Response<BoxBody>) -> Response<BoxBody> {
     resp
 }
 
+// TODO: introduce a login-gate trait. This only reads the approver header a
+// proxy sets. Still missing: native OIDC in boopie, and documented
+// forward-auth setups for Authelia, Authentik, oauth2-proxy, and Caddy with
+// an OIDC plugin.
 fn approver_email(headers: &HeaderMap) -> Option<String> {
     let mut values = headers.get_all(APPROVER_HEADER).iter();
     let value = values.next()?;

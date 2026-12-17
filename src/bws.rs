@@ -21,6 +21,9 @@ const MAX_TOKEN: u64 = 4096;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+// TODO: 1Password Connect or service accounts, HashiCorp Vault or OpenBao,
+// Infisical, SOPS-encrypted files, and cloud secret managers. Bitwarden
+// Secrets Manager via `bws` is the only secret store behind this trait today.
 pub trait SecretSource: Send + Sync {
     fn fetch<'a>(
         &'a self,
