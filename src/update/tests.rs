@@ -53,6 +53,10 @@ struct Server {
 }
 
 fn serve(files: HashMap<String, Vec<u8>>) -> Server {
+    serve_with_redirect(files, None)
+}
+
+fn serve_with_redirect(files: HashMap<String, Vec<u8>>, redirect: Option<String>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!(
         "http://127.0.0.1:{}/releases",
@@ -78,6 +82,15 @@ fn serve(files: HashMap<String, Vec<u8>>) -> Server {
             }
             let path = request.split(' ').nth(1).unwrap_or("").to_owned();
             log.lock().expect("log").push(path.clone());
+            if path == "/releases/latest/download/SHA256SUMS"
+                && let Some(location) = &redirect
+            {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                continue;
+            }
             let reply = match files.get(&path) {
                 Some(body) => {
                     let mut reply = format!(
@@ -439,6 +452,99 @@ fn only_https_or_loopback_http_is_allowed() {
         releases.url(Some(&v("0.2.0")), "boopie-v0.2.0-x"),
         "https://mirror.example.com/releases/download/v0.2.0/boopie-v0.2.0-x"
     );
+}
+
+#[tokio::test]
+async fn plaintext_redirects_cannot_change_origin_or_downgrade_tls() {
+    let local = reqwest::Url::parse("http://127.0.0.1/releases").expect("local");
+    let https = reqwest::Url::parse("https://127.0.0.1/releases").expect("https");
+    assert!(!allowed_redirect(&https, &local));
+    assert!(allowed_redirect(&local, &https));
+    let other = serve(HashMap::new());
+    for location in [
+        "http://192.0.2.1/private-url".to_owned(),
+        format!("{}/private-url", other.base),
+    ] {
+        let server = serve_with_redirect(HashMap::new(), Some(location));
+        let releases = Releases::new(&server.base).expect("client");
+        let err = releases
+            .fetch(None, MANIFEST, MAX_MANIFEST)
+            .await
+            .expect_err("unsafe redirect");
+        assert!(
+            err.contains("redirect was refused") && !err.contains("private-url"),
+            "{err}"
+        );
+    }
+    assert!(other.asked.lock().expect("log").is_empty());
+    let server = serve_with_redirect(
+        HashMap::from([("/same".into(), b"ok".to_vec())]),
+        Some("/same".into()),
+    );
+    let releases = Releases::new(&server.base).expect("client");
+    assert_eq!(
+        releases
+            .fetch(None, MANIFEST, MAX_MANIFEST)
+            .await
+            .expect("same origin"),
+        b"ok"
+    );
+}
+
+fn prepare_replacements(dir: &Path) -> Vec<Replacement> {
+    installed_binaries(&dir.join("boopie"))
+        .expect("installed")
+        .into_iter()
+        .rev()
+        .map(|found| {
+            let new = stage(&found, b"new").expect("stage");
+            Replacement::prepare((found, new)).expect("backup")
+        })
+        .collect()
+}
+
+#[test]
+fn failed_second_rename_rolls_back_and_cleans_up() {
+    let dir = install_dir("rollback");
+    let mut files = prepare_replacements(&dir);
+    let blocked = dir.join("blocked");
+    std::fs::create_dir(&blocked).expect("mkdir");
+    std::fs::write(blocked.join("entry"), b"occupied").expect("write");
+    files[1].found.path = blocked;
+    let failure = commit(&mut files, &v("0.2.0")).expect_err("rename over directory");
+    assert!(failure.message.contains("rolled back aac-broker"));
+    drop(files);
+    for binary in BINARIES {
+        assert_eq!(
+            std::fs::read(dir.join(binary)).expect("read"),
+            fake_binary(binary, "0.1.0")
+        );
+    }
+    assert_eq!(dir_names(&dir), ["aac-broker", "blocked", "boopie"]);
+}
+
+#[test]
+fn a_failed_backup_leaves_both_binaries_untouched() {
+    let dir = install_dir("backup");
+    let mut found = installed_binaries(&dir.join("boopie")).expect("installed");
+    let first = found.pop().expect("broker");
+    let new = stage(&first, b"new").expect("stage");
+    let backup = Replacement::prepare((first, new)).expect("first");
+    let mut second = found.pop().expect("boopie");
+    let new = stage(&second, b"new").expect("stage");
+    second.path = dir.join("missing");
+    let failure = Replacement::prepare((second, new))
+        .err()
+        .expect("no original");
+    assert!(failure.message.contains("nothing was replaced"));
+    drop(backup);
+    assert_eq!(dir_names(&dir), ["aac-broker", "boopie"]);
+    for binary in BINARIES {
+        assert_eq!(
+            std::fs::read(dir.join(binary)).expect("read"),
+            fake_binary(binary, "0.1.0")
+        );
+    }
 }
 
 #[test]

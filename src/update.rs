@@ -402,6 +402,15 @@ pub fn allowed_url(url: &reqwest::Url) -> bool {
     }
 }
 
+// Never downgrade HTTPS. A local HTTP mirror may redirect within its own
+// origin (including port), but not to another service on the same machine.
+fn allowed_redirect(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    next.username().is_empty()
+        && next.password().is_none()
+        && allowed_url(next)
+        && (next.scheme() == "https" || previous.origin() == next.origin())
+}
+
 /// Downloads from one release base.
 pub struct Releases {
     base: String,
@@ -429,13 +438,18 @@ impl Releases {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
+            .referer(false)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= MAX_REDIRECTS {
                     attempt.error("too many redirects")
-                } else if allowed_url(attempt.url()) {
+                } else if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| allowed_redirect(previous, attempt.url()))
+                {
                     attempt.follow()
                 } else {
-                    attempt.error("redirect to a URL that is not https")
+                    attempt.error("unsafe redirect")
                 }
             }))
             .user_agent(concat!("boopie/", env!("CARGO_PKG_VERSION")))
@@ -579,8 +593,8 @@ fn installed(binary: &'static str, path: PathBuf) -> Result<Installed, String> {
     Ok(Installed { binary, path, mode })
 }
 
-/// A new binary written beside the one it replaces. Removed on drop unless
-/// it was renamed into place.
+/// A staged binary or backup link. Remove on drop unless renamed into
+/// place or deliberately kept for manual recovery.
 struct Staged {
     path: PathBuf,
     done: bool,
@@ -703,23 +717,14 @@ pub async fn run(
                 failure.message.push_str("; nothing was replaced");
                 failure
             })?;
-    // aac-broker first: if a rename fails, this boopie is still the old one
-    // and can run the update again.
+    // Replace the running updater last, so it can be retried on failure.
     staged.reverse();
-    for (found, mut file) in staged {
-        std::fs::rename(&file.path, &found.path).map_err(|e| {
-            Failure::error(format!(
-                "cannot replace {} ({}){}",
-                found.path.display(),
-                e.kind(),
-                if report.replaced.is_empty() {
-                    "; nothing was replaced"
-                } else {
-                    "; aac-broker was already replaced"
-                }
-            ))
-        })?;
-        file.done = true;
+    let mut replacements = staged
+        .into_iter()
+        .map(Replacement::prepare)
+        .collect::<Result<Vec<_>, _>>()?;
+    commit(&mut replacements, offered)?;
+    for Replacement { found, .. } in replacements {
         report.replaced.push(found.path.clone());
         report.lines.push(format!(
             "installed {} {offered} at {}",
@@ -728,6 +733,65 @@ pub async fn run(
         ));
     }
     Ok(report)
+}
+
+struct Replacement {
+    found: Installed,
+    new: Staged,
+    previous: Staged,
+}
+
+impl Replacement {
+    fn prepare((found, new): (Installed, Staged)) -> Result<Self, Failure> {
+        let path = found.path.with_file_name(format!(
+            ".{}.previous-{}",
+            found.binary,
+            crate::util::random_hex(8)
+        ));
+        std::fs::hard_link(&found.path, &path).map_err(|e| {
+            Failure::error(format!(
+                "cannot back up {} ({}); nothing was replaced",
+                found.binary,
+                e.kind()
+            ))
+        })?;
+        Ok(Self {
+            found,
+            new,
+            previous: Staged { path, done: false },
+        })
+    }
+}
+
+// All backups exist before the first rename. On failure, restore the
+// committed prefix in reverse order. Never unlink the last copy of an old
+// binary if recovery itself fails.
+fn commit(files: &mut [Replacement], offered: &Version) -> Result<(), Failure> {
+    for i in 0..files.len() {
+        let file = &mut files[i];
+        if let Err(err) = std::fs::rename(&file.new.path, &file.found.path) {
+            let mut message = format!(
+                "cannot replace {} ({}); original retained",
+                file.found.binary,
+                err.kind()
+            );
+            for old in files[..i].iter_mut().rev() {
+                old.previous.done = true;
+                match std::fs::rename(&old.previous.path, &old.found.path) {
+                    Ok(()) => message.push_str(&format!("; rolled back {}", old.found.binary)),
+                    Err(e) => message.push_str(&format!(
+                        "; rollback failed ({}): {} remains at {offered}; original saved at {}",
+                        e.kind(),
+                        old.found.path.display(),
+                        old.previous.path.display()
+                    )),
+                }
+            }
+            return Err(Failure::error(message));
+        }
+        file.new.done = true;
+    }
+    Ok(())
 }
 
 /// Download, check, write and run each binary to replace. Nothing is renamed.
