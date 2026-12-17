@@ -831,10 +831,27 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     let _ = write!(
         b,
         "</td></tr>\
-<tr><th>Command</th><td><code>{}</code></td></tr>\
+<tr><th>Command (client-reported)</th><td><code>{}</code>",
+        esc(&view.command_line),
+    );
+    let shown = view.command_line.chars().count();
+    match view.command_line_len {
+        Some(total) if total > shown => {
+            let _ = write!(
+                b,
+                "<br><strong>Command truncated: showing {shown} of {total} characters.</strong>"
+            );
+        }
+        None if shown >= crate::secret_protocol::MAX_COMMAND_LINE => {
+            b.push_str("<br><strong>Command may be truncated: full length unknown.</strong>");
+        }
+        _ => {}
+    }
+    let _ = write!(
+        b,
+        "</td></tr>\
 <tr><th>Digest</th><td><code>{}</code></td></tr>\
 <tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
-        esc(&view.command_line),
         esc(&view.command_sha256),
         esc(&view.status),
     );

@@ -296,9 +296,8 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
                 return ExitCode::from(code);
             }
         };
-        let line = aac_broker::secret_protocol::command_line(argv);
         let values =
-            match runtime.block_on(run::fetch_secrets(proxy, &pairing, release, &digest, &line)) {
+            match runtime.block_on(run::fetch_secrets(proxy, &pairing, release, &digest, argv)) {
                 Ok(values) => values,
                 Err(err) => {
                     eprintln!("boopie: {}", err.message());

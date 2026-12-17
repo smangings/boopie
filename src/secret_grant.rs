@@ -49,6 +49,7 @@ pub struct GrantView {
     pub secrets: Vec<Mapping>,
     pub command_sha256: String,
     pub command_line: String,
+    pub command_line_len: Option<usize>,
     pub status: String,
     pub secs_left: u64,
     pub by: String,
@@ -82,7 +83,7 @@ pub enum Submit {
     Pending(String),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
     version: u32,
     id: String,
@@ -97,6 +98,8 @@ struct Stored {
     bundle: Option<String>,
     command_sha256: String,
     command_line: String,
+    #[serde(default)]
+    command_line_len: Option<usize>,
     nonce: String,
     created_unix: u64,
     expires_unix: u64,
@@ -123,11 +126,9 @@ impl Stored {
 
 struct Waiter {
     reply: oneshot::Sender<CredentialRequestReply>,
-    hash: String,
-    secrets: Vec<Mapping>,
-    bundle: Option<String>,
-    cmd: String,
-    nonce: String,
+    // Keep the entire original, including the identity used at the release
+    // gate, the expiry and the preview shown to the approver.
+    original: Stored,
 }
 
 struct NonceRec {
@@ -356,9 +357,10 @@ impl SecretService {
             } else {
                 secrets.iter().map(|m| m.env.clone()).collect()
             },
-            bundle: bundle.clone(),
+            bundle,
             command_sha256: query.cmd.clone(),
             command_line: query.line.clone(),
+            command_line_len: query.line_len,
             nonce: query.nonce.clone(),
             created_unix: now,
             expires_unix: now.saturating_add(EXPIRY_SECS),
@@ -372,11 +374,7 @@ impl SecretService {
             id.clone(),
             Waiter {
                 reply,
-                hash: identity.hash.clone(),
-                secrets,
-                bundle,
-                cmd: query.cmd.clone(),
-                nonce: query.nonce.clone(),
+                original: grant,
             },
         );
         self.notifier.send(Push {
@@ -428,12 +426,7 @@ impl SecretService {
                 let _ = self.write_grant(&grant);
                 return Decision::Failed;
             };
-            let bound = waiter.hash == grant.credential_hash
-                && waiter.secrets == grant.secrets()
-                && waiter.bundle == grant.bundle
-                && waiter.cmd == grant.command_sha256
-                && waiter.nonce == grant.nonce;
-            if !bound {
+            if waiter.original != grant {
                 grant.status = "denied".into();
                 grant.by = "binding".into();
                 let _ = self.write_grant(&grant);
@@ -458,7 +451,7 @@ impl SecretService {
                 return Decision::Failed;
             }
             Job {
-                secrets: waiter.secrets,
+                secrets: waiter.original.secrets(),
                 identity,
                 reply: waiter.reply,
             }
@@ -683,6 +676,7 @@ fn to_view(grant: &Stored, now: u64) -> GrantView {
         secrets: grant.secrets(),
         command_sha256: grant.command_sha256.clone(),
         command_line: grant.command_line.clone(),
+        command_line_len: grant.command_line_len,
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
@@ -976,6 +970,7 @@ mod tests {
             nonce: nonce.into(),
             id_hash: hash.into(),
             line: "my-tool".into(),
+            line_len: None,
         };
         CredentialQuery::Id(secret_protocol::encode(&q).expect("encode"))
     }
@@ -1232,6 +1227,39 @@ mod tests {
             tx,
         );
         assert!(!rx.blocking_recv().expect("other identity").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn changing_the_command_identity_or_expiry_invalidates_the_grant() {
+        let w = world();
+        for (field, nonce) in [
+            ("command_line", "21"),
+            ("identity", "22"),
+            ("command_sha256", "23"),
+            ("expires_unix", "24"),
+        ] {
+            let (submit, rx) = ask_release(
+                &w,
+                Release::Bundle("deploy".into()),
+                CMD_A,
+                &nonce.repeat(16),
+            );
+            let Submit::Pending(id) = submit else {
+                panic!("pending")
+            };
+            let mut grant = w.svc.read_grant(&id).expect("grant");
+            match field {
+                "command_line" => grant.command_line = "different".into(),
+                "identity" => grant.identity = "identity-b".into(),
+                "command_sha256" => grant.command_sha256 = CMD_B.into(),
+                "expires_unix" => grant.expires_unix += 1,
+                _ => unreachable!(),
+            }
+            w.svc.write_grant(&grant).expect("rewrite");
+            assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed);
+            assert!(!rx.blocking_recv().expect("refused").approved);
+        }
         assert!(w.source.calls.lock().expect("calls").is_empty());
     }
 
@@ -1582,6 +1610,32 @@ mod tests {
         assert_eq!(w.svc.approve(&id, "approver@example.com"), Decision::Done);
         assert!(!rx.blocking_recv().expect("refused").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn mappings_and_bundles_check_the_gate_before_fetch_and_at_send() {
+        let mapped = Release::Secrets(vec![Mapping {
+            env: "TOKEN".into(),
+            secret: "FOO".into(),
+        }]);
+        for release in [mapped, Release::Bundle("fast".into())] {
+            for deny_before_fetch in [true, false] {
+                let w = world();
+                let store = Arc::clone(&w.source);
+                w.svc.set_release_gate(Arc::new(move |name, send| {
+                    assert_eq!(name, "identity-a");
+                    if deny_before_fetch || !store.calls.lock().expect("calls").is_empty() {
+                        return false;
+                    }
+                    send();
+                    true
+                }));
+                let (_, rx) = ask_release(&w, release.clone(), CMD_A, &"23".repeat(16));
+                let reply = rx.blocking_recv().expect("denied");
+                assert!(!reply.approved && reply.credential.is_none());
+                assert_eq!(w.source.calls.lock().expect("calls").is_empty(), deny_before_fetch);
+            }
+        }
     }
 
     #[test]

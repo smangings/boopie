@@ -72,6 +72,8 @@ pub struct SecretQuery {
     pub id_hash: String,
     /// Length-capped command line for the approver. Not a substitute for `cmd`.
     pub line: String,
+    /// Full display length in characters, if reported by the client.
+    pub line_len: Option<usize>,
 }
 
 /// Ask for this identity's grants: names and permissions, never values.
@@ -102,6 +104,8 @@ struct Wire {
     id_hash: String,
     #[serde(default)]
     line: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line_len: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,35 +160,30 @@ pub fn command_digest(args: &[impl AsRef<OsStr>]) -> Result<String, &'static str
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// A display form of `args`, capped at [`MAX_COMMAND_LINE`] characters.
-/// Control characters are dropped. The digest is what the grant binds.
-pub fn command_line(args: &[impl AsRef<OsStr>]) -> String {
-    let mut out = String::new();
-    for arg in args {
-        let piece: String = arg
-            .as_ref()
-            .to_string_lossy()
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        if piece.is_empty() {
-            continue;
+/// A capped preview and its full character count. Make control characters
+/// visible (a newline can separate shell commands). Only the digest binds argv.
+pub fn command_line(args: &[impl AsRef<OsStr>]) -> (String, usize) {
+    let mut line = String::new();
+    let mut len = 0;
+    let mut append = |ch| {
+        if len < MAX_COMMAND_LINE {
+            line.push(ch);
         }
-        if !out.is_empty() {
-            out.push(' ');
+        len += 1;
+    };
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            append(' ');
         }
-        for ch in piece.chars() {
-            if out.chars().count() >= MAX_COMMAND_LINE {
-                return out;
+        for ch in arg.as_ref().to_string_lossy().chars() {
+            if ch.is_control() {
+                ch.escape_default().for_each(&mut append);
+            } else {
+                append(ch);
             }
-            out.push(ch);
         }
     }
-    if out.is_empty() {
-        "command".into()
-    } else {
-        out
-    }
+    (line, len)
 }
 
 pub fn is_secret_query(query: &CredentialQuery) -> bool {
@@ -219,6 +218,7 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
         nonce: query.nonce.clone(),
         id_hash: query.id_hash.clone(),
         line: query.line.clone(),
+        line_len: query.line_len,
     };
     let bytes = serde_json::to_vec(&wire).map_err(|_| "encode")?;
     if bytes.len() > 2048 {
@@ -284,6 +284,7 @@ pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
         nonce: wire.nonce,
         id_hash: wire.id_hash,
         line: wire.line,
+        line_len: wire.line_len,
     };
     validate(&query)?;
     Ok(query)
@@ -341,7 +342,11 @@ fn validate(query: &SecretQuery) -> Result<(), &'static str> {
         return Err("malformed secret request");
     }
     let line_len = query.line.chars().count();
-    if line_len == 0 || line_len > MAX_COMMAND_LINE || query.line.chars().any(|c| c.is_control()) {
+    if line_len == 0
+        || line_len > MAX_COMMAND_LINE
+        || query.line_len.is_some_and(|n| n.min(MAX_COMMAND_LINE) != line_len)
+        || query.line.chars().any(|c| c.is_control())
+    {
         return Err("malformed secret request");
     }
     Ok(())
@@ -494,6 +499,7 @@ mod tests {
             nonce: "cd".repeat(16),
             id_hash: "ef".repeat(32),
             line: "tool --once".into(),
+            line_len: None,
         }
     }
 
@@ -651,13 +657,13 @@ mod tests {
         let b = command_digest(&["tool", "two"]).expect("b");
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
-        let line = command_line(&["tool", "one"]);
-        assert_eq!(line, "tool one");
-        assert!(
-            command_line(&["x".repeat(MAX_COMMAND_LINE + 40)])
-                .chars()
-                .count()
-                <= MAX_COMMAND_LINE
-        );
+        assert_eq!(command_line(&["tool", "one"]), ("tool one".into(), 8));
+        assert_eq!(command_line(&["a\nb"]), ("a\\nb".into(), 4));
+        let (line, len) = command_line(&["é".repeat(MAX_COMMAND_LINE + 40)]);
+        assert_eq!(line.chars().count(), MAX_COMMAND_LINE);
+        assert_eq!(len, MAX_COMMAND_LINE + 40);
+        let mut query = release(Release::Secrets(vec![Mapping::same("FOO")]));
+        query.line_len = Some(len);
+        assert!(encode(&query).is_err(), "inconsistent preview length");
     }
 }

@@ -866,8 +866,14 @@ is the current implementation of that role. `always` releases.
 with no grant, refuses the whole request and fetches nothing. The approval
 page shows each variable and the secret it holds. The approval is bound to
 that identity, those exact secrets and the variables they are set as, and
-that command digest. It expires, and it is single use. The client writes the
-values only into the command's environment.
+that command digest. It expires after 100 seconds and is single use. The
+client writes the values only into the command's environment.
+
+The approval page shows a **client-reported** preview, not a verified command.
+It warns when only the first 200 characters are shown. For the command, the
+digest alone binds the full argument list. Anyone who can read the identity
+credential can write a different client, report a misleading command and use
+the returned values elsewhere. Keep the credential out of untrusted hands.
 
 A value given with `--secret` can be leaked by the command: it is in that
 process's environment. Prefer a short-lived, narrow secret. Prefer the proxy
@@ -899,7 +905,8 @@ names only the bundle. The bundle's permission is the strictest of its
 members' and its own, and one approval covers the whole set. The approval
 page shows the bundle name and each variable with the secret it holds. The
 approval is bound to the bundle, its members, and the command digest, as
-for `--secret`. Give one `--bundle`, and not with `--secret`.
+for `--secret`. Give one `--bundle`, and not with `--secret`. An `always`
+bundle gives the credential holder standing access to every member.
 
 ### A clean environment, and a shell
 
@@ -913,7 +920,8 @@ for `--secret`. Give one `--bundle`, and not with `--secret`.
   directly, with no shell. The command digest is taken over what runs (`SH`,
   `-c`, and the string), so an approval for a shell command does not cover the
   same words run without that shell or through another one.
-- Both work with `exec` too.
+- Both work with `exec` too. Bare program and shell names are looked up on
+  `PATH`, even with `--no-inherit-env`. Use absolute paths if that matters.
 
 ### List what you may ask for
 

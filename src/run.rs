@@ -286,14 +286,17 @@ pub async fn fetch_secrets(
     pairing: &Pairing,
     release: &Release,
     cmd: &str,
-    line: &str,
+    argv: &[OsString],
 ) -> Result<Vec<(String, Zeroizing<String>)>, RelayError> {
+    let (line, len) = secret_protocol::command_line(argv);
     let query = SecretQuery {
         release: release.clone(),
         cmd: cmd.to_owned(),
         nonce: random_hex(16),
         id_hash: pairing.hash.clone(),
-        line: line.to_owned(),
+        line,
+        // At the cap, distinguish an exact fit from an older client's preview.
+        line_len: (len >= secret_protocol::MAX_COMMAND_LINE).then_some(len),
     };
     let encoded = secret_protocol::encode(&query)
         .map_err(|_| "cannot build the secret request".to_string())?;

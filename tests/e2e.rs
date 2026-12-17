@@ -634,12 +634,13 @@ mod secret_release {
         assert!(store.calls.lock().expect("calls").is_empty());
 
         // --secret VAR=NAME: always, so released at once, as VAR.
-        let cmd = run::command_line_digest(&["tool".into()]).expect("digest");
+        let tool = ["tool".into()];
+        let cmd = run::command_line_digest(&tool).expect("digest");
         let mapped = Release::Secrets(vec![Mapping {
             env: "NPM_CONFIG_TOKEN".into(),
             secret: "NPM_TOKEN".into(),
         }]);
-        let values = run::fetch_secrets(Box::new(hub.client()), &pairing, &mapped, &cmd, "tool")
+        let values = run::fetch_secrets(Box::new(hub.client()), &pairing, &mapped, &cmd, &tool)
             .await
             .expect("mapped");
         assert_eq!(values.len(), 1);
@@ -650,14 +651,20 @@ mod secret_release {
         let calls = store.calls.lock().expect("calls").len();
         let never = Release::Secrets(vec![Mapping::same("OLD_KEY")]);
         let refused =
-            run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, "tool").await;
+            run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
         assert_eq!(refused.err(), Some(RelayError::Denied));
         assert_eq!(store.calls.lock().expect("calls").len(), calls);
 
         // --bundle deploy: one member needs approval, so the whole bundle
         // waits for one approval on the page, which shows the mapping.
-        let line = "deploy.sh --prod";
-        let argv: Vec<std::ffi::OsString> = vec!["deploy.sh".into(), "--prod".into()];
+        let script = format!("deploy.sh --prod #{}", "x".repeat(1006));
+        assert_eq!(script.len(), 1024);
+        let argv = run::parse_run_args(
+            &["--shell", "/bin/sh", "--", &script].map(std::ffi::OsString::from),
+            true,
+        )
+        .expect("shell")
+        .argv;
         let bundle_cmd = run::command_line_digest(&argv).expect("digest");
         let client = hub.client();
         let waiting = tokio::spawn(async move {
@@ -666,7 +673,7 @@ mod secret_release {
                 &pairing,
                 &Release::Bundle("deploy".into()),
                 &bundle_cmd,
-                line,
+                &argv,
             )
             .await
         });
@@ -677,7 +684,9 @@ mod secret_release {
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("<strong>deploy</strong>"), "{html}");
         assert!(html.contains("<code>NPM_CONFIG_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
-        assert!(html.contains("deploy.sh --prod"));
+        assert!(html.contains("/bin/sh -c deploy.sh --prod"));
+        assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
+        assert!(!html.contains(&script));
         assert!(!html.contains(NPM_VALUE) && !html.contains(DEPLOY_VALUE));
         let at = html
             .find(&format!("action=\"/g/{id}/approve\""))
