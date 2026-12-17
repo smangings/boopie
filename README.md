@@ -17,10 +17,11 @@ here: the approval broker for
 [Bitwarden Agent Access](https://github.com/bitwarden/agent-access), the
 `boopie` management console (sessions, a trust model, and a proxy that
 attaches credentials), and `boopie run`, which starts a command with a
-session and, when asked, one secret fetched from the secret store after
-approval. Bitwarden Secrets Manager (`bws`) is the current implementation
-of that role. The console is under *Management console*. `boopie run` is
-under *Run a command*. `boopie status`, `services`, `check`, and `exec`, which
+session and, when asked, secrets fetched from the secret store after
+approval: named ones, or a bundle under one approval. Bitwarden Secrets
+Manager (`bws`) is the current implementation of that role. The console is
+under *Management console*. `boopie run` and `boopie secrets` (what an
+identity may ask for) are under *Run a command*. `boopie status`, `services`, `check`, and `exec`, which
 let an agent see its own access before it calls, are under *Agent commands*.
 Credential files can be kept encrypted on disk: *Sealed credential files*.
 
@@ -446,6 +447,34 @@ identity credential can take the named secret from any machine, with no phone
 prompt. The file stores hashes and grants only. A field carrying the pairing
 secret is rejected.
 
+An identity may also have `bundles`: named sets of its granted secrets that
+`boopie run --bundle NAME` asks for under one approval. A member is a secret
+name, set as a variable of the same name, or `{"env": "VAR", "secret":
+"NAME"}` to set it as `VAR`.
+
+```json
+{"version": 1, "identities": [{
+  "name": "ci",
+  "credential_hash": "<sha-256 of the pairing secret>",
+  "grants": [
+    {"secret": "NPM_TOKEN", "permission": "always"},
+    {"secret": "DEPLOY_KEY", "permission": "approval"}
+  ],
+  "bundles": [
+    {"name": "deploy", "secrets": [{"env": "NPM_CONFIG_TOKEN", "secret": "NPM_TOKEN"}, "DEPLOY_KEY"]}
+  ]
+}]}
+```
+
+- A bundle's permission is the strictest of its members' grants: one
+  `approval` member makes it `approval`, and one `never` member makes it
+  `never`. An optional `permission` on the bundle can make it stricter still,
+  never looser. `deploy` above needs approval.
+- Every member must be a secret the identity has a grant for. A bundle names
+  each variable once, and has 1 to 16 members. An identity has at most 16
+  bundles. Bundle names are 1-64 of `A-Z a-z 0-9 . _ -` and start with a
+  letter or digit.
+
 The directory that holds this file does not have to be mode 0700. The file
 itself must be a regular file, owned by the broker, with no group or other
 permission.
@@ -753,17 +782,22 @@ emptying the deny-list.
 
 Each audit line has `ts` (UTC), `unix`, `event` and the event's fields: `start`,
 `stop`, `relay_up`, `relay_down`, `pairing`, `request`, `approve`, `deny`,
-`auto_release`, `release` (the SDK sent the item), `deny_sent`, `expire`,
+`auto_release`, `release` (the SDK sent the item), `secret_list` (the SDK
+sent a `boopie secrets` listing, which holds names only), `deny_sent`, `expire`,
 `window_open`, `window_revoke`, `window_end`, `deny_list_add`,
 `deny_list_remove`, `throttled`. Fingerprints are written as four 16-character
 groups joined by `:`, so the log holds no 64-hex run. No credential value, PSK,
 identity key, token or environment is ever logged, pushed or shown.
 
-Refusals (`deny` lines the broker writes without anyone deciding, and
-`deny_sent`) are rate-limited per (fingerprint, reason): the first is written,
-then at most one `throttled` line a minute with `of`, `why`, `count`, `first` and
-`last`; a count still owed when a flood stops is written by the 15 s
-housekeeping. Past 64 such keys at once, refusals share one key per reason.
+An approved reply is logged as `secret_list` only when both the query and
+the sent credential ID identify a listing; all other approvals log a `release`.
+
+Listings (`secret_list`) and refusals (`deny` lines the broker writes without
+anyone deciding, and `deny_sent`) are rate-limited per fingerprint and reason:
+the first is written, then at most one `throttled` line a minute with `of`,
+`why`, `count`, `first` and `last`. A count still owed when a flood stops is
+written by the 15 s housekeeping. Past 64 such keys at once, events share
+one key per reason.
 Requests, decisions, releases, expiries, windows, pairings and deny-list changes
 are never throttled.
 
@@ -780,7 +814,7 @@ how fast that goes depends on how fast the relay delivers handshakes.
 
 ## Run a command
 
-`boopie run` starts a command. With no `--secret`, the command receives a
+`boopie run` starts a command. With no `--secret` or `--bundle`, the command receives a
 boopie session token and `HTTP_PROXY` / `http_proxy` pointed at the console
 proxy. It does not receive an upstream credential. That proxy path is the
 one where the command never holds the secret.
@@ -799,17 +833,18 @@ Instead of `BOOPIE_SESSION_FILE`, the token may be in `BOOPIE_SESSION`, the
 variable `boopie run` sets on its command, so a nested `boopie run` or
 `boopie exec` works. The file wins when both are set.
 
-`boopie exec -- <command>` is `boopie run` with no `--secret`, and refuses
-`--secret`. It is kept as its own word because it promises something `run`
-does not: the command gets the proxy and the session token, and never a
+`boopie exec -- <command>` is `boopie run` with no `--secret` or `--bundle`,
+and refuses both. It is kept as its own word because it promises something
+`run` does not: the command gets the proxy and the session token, and never a
 secret value. An agent's configuration can be limited to `exec`. It is the
 same word as OneCLI's.
 
 Once the command starts, `run` and `exec` exit with its code. A command
 killed by a signal exits 128 plus the signal number. A command that does
 not exist exits 127, and one that cannot be run exits 126. Before the command
-starts, `boopie` exits 2 for a usage error or a missing session, and 1 for
-other errors.
+starts, `boopie` exits 2 for a usage error or a missing session, 5 when central
+boopie refuses the secret request (no grant, `never`, a deny-listed identity,
+or an approver who denies it or does not answer), and 1 for other errors.
 
 ```sh
 BOOPIE_RELAY_URL=wss://relay.example/ \
@@ -817,20 +852,36 @@ BOOPIE_IDENTITY_FILE=/run/user/token \
   boopie run --secret API_TOKEN -- my-tool --once
 ```
 
-`--secret NAME` asks central boopie for that one value. `NAME` becomes an
-environment variable on the command. The client's only credential is the
-identity pairing token. The client key is derived from that token, so each
+`--secret NAME` asks central boopie for that value, set as variable `NAME` on
+the command. `--secret VAR=NAME` sets secret `NAME` as variable `VAR`
+instead, for a tool that expects another name, such as
+`--secret GH_TOKEN=GITHUB_TOKEN`. Each variable is set once; one secret may be
+set as two variables. Give up to 16 `--secret` options. The client's only
+credential is the identity pairing token. The client key is derived from that token, so each
 run of the same credential presents the same fingerprint. It sends that, the
 names, and a SHA-256 of the
 command line (arguments joined by NUL) over the same relay as `aac run`.
+Plain names use version 1 of the release request. A different variable name
+or a bundle requires version 2, so an older broker refuses the request before
+fetching anything. Upgrade central boopie first.
+
 Central boopie compares the credential hash, applies the grants, and only
-then fetches those names from the secret store. Bitwarden Secrets Manager
+then fetches those names from the secret store. Several names are one
+request: the strictest of their permissions decides it, so one `approval`
+name puts the whole request behind one approval. Bitwarden Secrets Manager
 is the current implementation of that role. `always` releases.
 `approval` pushes the page URL (`/g/{id}`) and waits. `never`, or a name
 with no grant, refuses the whole request and fetches nothing. The approval
-is bound to that identity, those exact names, and that command digest. It
-expires, and it is single use. The client writes the value only into the
-command's environment.
+page shows each variable and the secret it holds. The approval is bound to
+that identity, those exact secrets and the variables they are set as, and
+that command digest. It expires after 100 seconds and is single use. The
+client writes the values only into the command's environment.
+
+The approval page shows a **client-reported** preview, not a verified command.
+It warns when only the first 200 characters are shown. For the command, the
+digest alone binds the full argument list. Anyone who can read the identity
+credential can write a different client, report a misleading command and use
+the returned values elsewhere. Keep the credential out of untrusted hands.
 
 A value given with `--secret` can be leaked by the command: it is in that
 process's environment. Prefer a short-lived, narrow secret. Prefer the proxy
@@ -840,13 +891,83 @@ A stolen identity credential works from another machine, and only within
 that identity's grants. `approval` still needs a phone approval.
 `always` does not.
 
-The command's environment does not include `BWS_ACCESS_TOKEN`,
-`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE`, or
-`AAC_TOKEN`.
+`HTTP_PROXY`, `http_proxy`, `BOOPIE_SESSION` and `PATH` are reserved. Neither
+`--secret` nor a bundle can set them. If a secret has one of these names,
+map it to a different variable.
+
+The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
+`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE` or
+`AAC_TOKEN` from the parent. Explicit grants can still deliver secrets as
+`BWS_ACCESS_TOKEN` or `AAC_TOKEN`.
 
 There is no Postgres secret store. A released secret is fetched from the
 secret store for that one request. Bitwarden Secrets Manager is the current
 implementation of that role.
+
+### Bundles
+
+```sh
+BOOPIE_RELAY_URL=wss://relay.example/ \
+BOOPIE_IDENTITY_FILE=/run/user/token \
+  boopie run --bundle deploy -- ./deploy.sh --prod
+```
+
+`--bundle NAME` asks for a bundle from the identity's grants (see
+`BOOPIE_IDENTITIES_FILE`). Central boopie looks up its members, so the client
+names only the bundle. The bundle's permission is the strictest of its
+members' and its own, and one approval covers the whole set. The approval
+page shows the bundle name and each variable with the secret it holds. The
+approval is bound to the bundle, its members, and the command digest, as
+for `--secret`. Give one `--bundle`, and not with `--secret`. An `always`
+bundle gives the credential holder standing access to every member.
+
+### A clean environment, and a shell
+
+- `--no-inherit-env` starts the command with only `PATH` and the variables
+  boopie sets: `HTTP_PROXY`, `http_proxy` and `BOOPIE_SESSION` when there is
+  a session, and the released secrets. Nothing else in boopie's environment
+  reaches the command.
+- `--shell SH` runs the one string after `--` as `SH -c STRING`, for pipes and
+  redirections: `boopie run --shell /bin/sh --secret API_TOKEN -- 'my-tool
+  --once | tee out.log'`. Without it, boopie runs the command's arguments
+  directly, with no shell. The command digest is taken over what runs (`SH`,
+  `-c`, and the string), so an approval for a shell command does not cover the
+  same words run without that shell or through another one.
+- Both work with `exec` too. Bare program and shell names are looked up on
+  `PATH`, even with `--no-inherit-env`. Use absolute paths if that matters.
+
+### List what you may ask for
+
+```sh
+BOOPIE_RELAY_URL=wss://relay.example/ \
+BOOPIE_IDENTITY_FILE=/run/user/token \
+  boopie secrets [-o FORMAT]
+```
+
+`boopie secrets` asks central boopie, over the relay, which secrets and
+bundles this identity has grants for, with each one's permission (`always`
+or `approval`). It never shows a value: central boopie answers from the
+grants alone, fetches nothing from the secret store, and sends no push.
+`never` grants, and bundles that are `never`, are left out because they
+cannot be requested. The audit log records it as `secret_list`.
+
+`-o` / `--output` is `json`, `table`, `tsv`, or `none`, as for the agent
+commands: a table at a terminal, JSON when piped.
+
+- JSON is an object: `secrets`, an array of `name` and `permission`; and
+  `bundles`, an array of `name`, `permission`, and `secrets` (each `env` and
+  `secret`).
+- The table lists secrets, then bundles with one row per variable.
+- TSV has the header `kind name permission variable secret`. A secret's line
+  has `kind` `secret` and `-` in the last two columns. Each bundle variable
+  has its own line, with `kind` `bundle`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK |
+| 1 | An error: the relay, the pairing, or a reply that cannot be read |
+| 2 | A usage error, or `BOOPIE_RELAY_URL` or `BOOPIE_IDENTITY_FILE` is not set |
+| 5 | Central boopie refused: an unknown or deny-listed identity |
 
 ## Management console
 
@@ -1220,7 +1341,7 @@ to stderr in every format.
 | 1 | An error: the proxy does not answer, or its reply cannot be read |
 | 2 | A usage error, or no usable session: not set up, refused, expired, or ended |
 | 3 | Not found: `services NAME` names a service that is not in the session |
-| 5 | Denied: `check` reports `deny` or `rate_limited` |
+| 5 | Denied: `check` reports `deny` or `rate_limited`. For `secrets`, `run --secret`, and `run --bundle`, central boopie refused |
 
 `run` and `exec` exit with the command's own code (see *Run a command*).
 

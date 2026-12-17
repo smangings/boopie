@@ -11,8 +11,7 @@ use std::time::Duration;
 use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
-use aac_broker::identities::valid_env_name;
-use aac_broker::run::{self, ChildEnv};
+use aac_broker::run::{self, ChildEnv, RelayError};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
@@ -21,8 +20,10 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
-       boopie exec -- <command> [args]
-       boopie run [--secret NAME]... -- <command> [args]
+       boopie secrets [-o FORMAT]
+       boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
+       boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
+                  [--shell SH] -- <command> [args]
        boopie seal-key | seal-pub | seal | reseal
        boopie --version
 
@@ -32,12 +33,23 @@ call. check sends nothing and asks nobody. They never print the session
 token or a credential. FORMAT is json, table, tsv, or none: a table at a
 terminal, JSON when piped.
 
+secrets asks central boopie which secrets and bundles this identity may
+request, with each one's permission (always or approval). It never shows a
+value. It needs BOOPIE_RELAY_URL and BOOPIE_IDENTITY_FILE, as run --secret
+does.
+
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. It never fetches a secret, so the command holds no
-service credential. run with no --secret does the same.
+service credential. run with no --secret or --bundle does the same.
 
---secret NAME asks central boopie for that one value. NAME is the environment
-variable set on the command. The value is not written to disk.
+--secret NAME asks central boopie for that value, set as variable NAME on
+the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
+a bundle from this identity's grants: one approval covers all of it. The
+values are not written to disk.
+
+--no-inherit-env gives the command only PATH and the variables boopie sets.
+--shell SH runs the one string after -- as SH -c STRING. The approval is
+bound to that full command.
 
 The session is BOOPIE_PROXY_URL with BOOPIE_SESSION_FILE, or BOOPIE_SESSION
 (which run and exec set on the command).
@@ -50,7 +62,7 @@ CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
 from stdin, and no command prints one.
 
 exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
-5 denied. exec and run exit with the command's own code.
+5 denied. Once the command starts, exec and run exit with its own code.
 ";
 
 fn main() -> ExitCode {
@@ -86,6 +98,7 @@ fn main() -> ExitCode {
         }
         Some("run") => run_cmd(args, Mode::Run),
         Some("exec") => run_cmd(args, Mode::Exec),
+        Some("secrets") => secrets_cmd(args),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
         _ => {
             eprintln!("{USAGE}");
@@ -119,53 +132,118 @@ fn agent_cmd(name: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     ExitCode::from(agent_cli::emit(&ran))
 }
 
+/// `boopie secrets`: what this identity may ask central boopie for.
+fn secrets_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let mut words = Vec::new();
+    for arg in args {
+        let Some(word) = arg.to_str() else {
+            eprintln!("boopie: arguments must be UTF-8");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        };
+        if word == "--help" || word == "-h" {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        words.push(word.to_owned());
+    }
+    let format = match agent_cli::parse_output_only("secrets", &words) {
+        Ok(format) => format.unwrap_or_else(Format::default_for_stdout),
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    let relay = match Relay::from_env() {
+        Ok(relay) => relay,
+        Err((code, err)) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(code);
+        }
+    };
+    let Relay {
+        pairing,
+        proxy,
+        runtime,
+    } = relay;
+    match runtime.block_on(run::list_secrets(proxy, &pairing)) {
+        Ok(listing) => {
+            print!("{}", agent_cli::render_listing(&listing, format));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("boopie: {}", err.message());
+            ExitCode::from(relay_exit(&err))
+        }
+    }
+}
+
+fn relay_exit(err: &RelayError) -> u8 {
+    match err {
+        RelayError::Denied => agent_cli::exit::DENIED,
+        RelayError::Failed(_) => agent_cli::exit::ERROR,
+    }
+}
+
+/// What a request to central boopie needs: the identity credential, the
+/// relay, and a runtime to wait on it.
+struct Relay {
+    pairing: run::Pairing,
+    proxy: Box<dyn ProxyClient>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Relay {
+    fn from_env() -> Result<Self, (u8, String)> {
+        let path = match std::env::var(run::identity_file_var()) {
+            Ok(path) if !path.is_empty() => path,
+            _ => {
+                return Err((
+                    agent_cli::exit::USAGE,
+                    format!("{} is not set", run::identity_file_var()),
+                ));
+            }
+        };
+        let pairing =
+            run::read_pairing(Path::new(&path)).map_err(|e| (agent_cli::exit::ERROR, e))?;
+        let proxy = run::proxy_from_env().map_err(|e| (agent_cli::exit::USAGE, e))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                (
+                    agent_cli::exit::ERROR,
+                    format!("cannot start the runtime ({})", err.kind()),
+                )
+            })?;
+        Ok(Self {
+            pairing,
+            proxy: Box::new(proxy),
+            runtime,
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Run,
-    /// `run` with no `--secret`: the proxy path only.
+    /// `run` with no `--secret` or `--bundle`: the proxy path only.
     Exec,
 }
 
 fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
     let args: Vec<OsString> = args.collect();
-    let mut names = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let Some(flag) = args[i].to_str() else {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        };
-        if flag == "--" {
-            i += 1;
-            break;
-        }
-        if flag == "--secret" && mode == Mode::Exec {
-            eprintln!("boopie: exec never fetches a secret; use boopie run --secret");
+    if args.first().is_some_and(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match run::parse_run_args(&args, mode == Mode::Run) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("boopie: {err}\n\n{USAGE}");
             return ExitCode::from(2);
         }
-        if flag == "--secret" {
-            i += 1;
-            let Some(name) = args.get(i).and_then(|s| s.to_str()) else {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            };
-            if !valid_env_name(name) || names.iter().any(|n: &String| n == name) {
-                eprintln!("boopie: --secret needs a distinct environment variable name");
-                return ExitCode::from(2);
-            }
-            names.push(name.to_owned());
-            i += 1;
-            continue;
-        }
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
-    let saw_dd = args[..i].last().is_some_and(|a| a == "--");
-    if !saw_dd || i >= args.len() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
-    let argv = &args[i..];
+    };
+    let argv = &parsed.argv;
     let digest = match run::command_line_digest(argv) {
         Ok(digest) => digest,
         Err(err) => {
@@ -178,6 +256,7 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
         proxy: None,
         session: None,
         secrets: Vec::new(),
+        inherit_env: parsed.inherit_env,
     };
     let env = AgentEnv::from_process();
     match (&env.proxy_url, agent_cli::read_token(&env)) {
@@ -193,7 +272,7 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
             eprintln!("boopie: {err}");
             return ExitCode::from(2);
         }
-        (None, _) if !names.is_empty() && env.session_file.is_none() => {}
+        (None, _) if parsed.release.is_some() && env.session_file.is_none() => {}
         _ => {
             eprintln!(
                 "boopie: set {} and {} (or {})",
@@ -205,46 +284,24 @@ fn run_cmd(args: impl Iterator<Item = OsString>, mode: Mode) -> ExitCode {
         }
     }
 
-    if !names.is_empty() {
-        let path = match std::env::var(run::identity_file_var()) {
-            Ok(path) if !path.is_empty() => path,
-            _ => {
-                eprintln!("boopie: {} is not set", run::identity_file_var());
-                return ExitCode::from(2);
-            }
-        };
-        let pairing = match run::read_pairing(Path::new(&path)) {
-            Ok(pairing) => pairing,
-            Err(err) => {
+    if let Some(release) = &parsed.release {
+        let Relay {
+            pairing,
+            proxy,
+            runtime,
+        } = match Relay::from_env() {
+            Ok(relay) => relay,
+            Err((code, err)) => {
                 eprintln!("boopie: {err}");
-                return ExitCode::FAILURE;
+                return ExitCode::from(code);
             }
         };
-        let proxy = match run::proxy_from_env() {
-            Ok(proxy) => proxy,
-            Err(err) => {
-                eprintln!("boopie: {err}");
-                return ExitCode::from(2);
-            }
-        };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                eprintln!("boopie: cannot start the runtime ({})", err.kind());
-                return ExitCode::FAILURE;
-            }
-        };
-        let proxy: Box<dyn ProxyClient> = Box::new(proxy);
-        let line = aac_broker::secret_protocol::command_line(argv);
         let values =
-            match runtime.block_on(run::fetch_secrets(proxy, &pairing, &names, &digest, &line)) {
+            match runtime.block_on(run::fetch_secrets(proxy, &pairing, release, &digest, argv)) {
                 Ok(values) => values,
                 Err(err) => {
-                    eprintln!("boopie: {err}");
-                    return ExitCode::FAILURE;
+                    eprintln!("boopie: {}", err.message());
+                    return ExitCode::from(relay_exit(&err));
                 }
             };
         drop(pairing);

@@ -617,3 +617,69 @@ fn relative_times_read_naturally() {
     assert_eq!(relative(1_000, 1_000 + 120), "2m ago");
     assert_eq!(relative(1_000 + 90_000, 1_000), "in 1d 1h");
 }
+
+#[test]
+fn a_listing_prints_names_permissions_and_variables_in_every_format() {
+    use crate::secret_protocol::{ListedBundle, ListedSecret, Mapping};
+    let listing = Listing {
+        secrets: vec![
+            ListedSecret {
+                name: "NPM_TOKEN".into(),
+                permission: Permission::Always,
+            },
+            ListedSecret {
+                name: "DEPLOY_KEY".into(),
+                permission: Permission::Approval,
+            },
+        ],
+        bundles: vec![ListedBundle {
+            name: "deploy".into(),
+            permission: Permission::Approval,
+            secrets: vec![
+                Mapping {
+                    env: "NPM_CONFIG_TOKEN".into(),
+                    secret: "NPM_TOKEN".into(),
+                },
+                Mapping::same("DEPLOY_KEY"),
+            ],
+        }],
+    };
+    let json: serde_json::Value =
+        serde_json::from_str(&render_listing(&listing, Format::Json)).expect("json");
+    assert_eq!(json["secrets"][0]["name"], "NPM_TOKEN");
+    assert_eq!(json["secrets"][1]["permission"], "approval");
+    assert_eq!(json["bundles"][0]["secrets"][0]["env"], "NPM_CONFIG_TOKEN");
+
+    let table = render_listing(&listing, Format::Table);
+    assert!(table.starts_with("SECRET"));
+    assert!(table.contains("BUNDLE"));
+    assert!(table.lines().any(|l| l.split_whitespace().eq([
+        "deploy",
+        "approval",
+        "NPM_CONFIG_TOKEN",
+        "NPM_TOKEN"
+    ])));
+
+    let tsv = render_listing(&listing, Format::Tsv);
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(lines[0], "kind\tname\tpermission\tvariable\tsecret");
+    assert_eq!(lines[1], "secret\tNPM_TOKEN\talways\t-\t-");
+    assert_eq!(
+        lines[3],
+        "bundle\tdeploy\tapproval\tNPM_CONFIG_TOKEN\tNPM_TOKEN"
+    );
+    assert_eq!(lines.len(), 5);
+    assert!(render_listing(&listing, Format::None).is_empty());
+
+    // No bundles: one table, no empty second one.
+    let only = Listing {
+        secrets: listing.secrets.clone(),
+        bundles: Vec::new(),
+    };
+    assert!(!render_listing(&only, Format::Table).contains("BUNDLE"));
+    assert_eq!(
+        parse_output_only("secrets", &["-o".into(), "tsv".into()]),
+        Ok(Some(Format::Tsv))
+    );
+    assert!(parse_output_only("secrets", &["NAME".into()]).is_err());
+}

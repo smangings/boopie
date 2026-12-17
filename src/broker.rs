@@ -54,8 +54,8 @@ const MAX_KEPT_REQUESTS: usize = 500;
 const MAX_CSRF: usize = 2_000;
 /// At the cap, tokens are evicted down to this many.
 const CSRF_EVICT_TO: usize = MAX_CSRF * 9 / 10;
-/// Refusal lines: at most one per (fingerprint, reason) per period. Past
-/// `THROTTLE_KEYS` keys (a requester minting fingerprints), refusals share
+/// Refusals and listings: at most one per (fingerprint, reason) per period.
+/// Past `THROTTLE_KEYS` keys (a requester minting fingerprints), they share
 /// one key per reason, so a fingerprint-rotating flood is bounded too.
 const THROTTLE_PERIOD: Duration = Duration::from_secs(60);
 const THROTTLE_KEYS: usize = 64;
@@ -207,8 +207,13 @@ struct CsrfEntry {
 
 /// (fingerprint, PSK name, item).
 type WindowKey = (IdentityFingerprint, String, String);
-/// (fingerprint, refusal reason); `None` is the shared overflow key.
-type ThrottleKey = (Option<IdentityFingerprint>, &'static str);
+/// Keep the event for summaries written later by housekeeping.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ThrottleKey {
+    fp: Option<IdentityFingerprint>, // None for shared overflow
+    why: &'static str,
+    event: &'static str,
+}
 
 struct Inner {
     queue: VecDeque<Seen>,
@@ -532,31 +537,46 @@ impl Broker {
         });
     }
 
-    /// The SDK reports a reply it sent over the relay.
-    /// A release is always written; a sent deny echoes a refusal, a page
-    /// deny or an expiry already written, so it is throttled like refusals.
-    pub fn on_sent(&self, approved: bool, fp: &IdentityFingerprint, request_id: &str) {
-        let fields =
-            json!({"request_id": clean_text(request_id, 128), "fingerprint": fp_grouped(fp)});
-        if approved {
-            let _ = self.audit("release", fields);
+    /// Classify each SDK send independently of the number or order of replies
+    /// in flight. A requester-controlled query alone must never hide a release.
+    fn on_sent(
+        &self,
+        approved: bool,
+        fp: &IdentityFingerprint,
+        request_id: &str,
+        query: &CredentialQuery,
+        credential_id: Option<&str>,
+    ) {
+        let request_id = clean_text(request_id, 128);
+        let fields = json!({"request_id": request_id, "fingerprint": fp_grouped(fp)});
+        if !approved {
+            self.audit_limited(Some(fp), "deny_sent", "deny_sent", fields);
+        } else if secret_protocol::is_list_query(query)
+            && credential_id == Some(secret_protocol::LIST_CREDENTIAL_ID)
+        {
+            self.audit_limited(Some(fp), "secret_list", "secret_list", fields);
         } else {
-            self.audit_refusal(Some(fp), "deny_sent", "deny_sent", fields);
+            let _ = self.audit("release", fields);
         }
     }
 
-    /// Write a refusal line through the throttle: the first per
-    /// (fingerprint, reason), then one `throttled` summary per period.
-    fn audit_refusal(
+    /// Write the first listing or refusal per fingerprint and reason,
+    /// then one `throttled` summary per period.
+    fn audit_limited(
         &self,
         fp: Option<&IdentityFingerprint>,
         why: &'static str,
-        event: &str,
+        event: &'static str,
         fields: serde_json::Value,
     ) {
+        let key = ThrottleKey {
+            fp: fp.copied(),
+            why,
+            event,
+        };
         let (key, verdict) = lock(&self.inner).throttle.check(
-            (fp.copied(), why),
-            (None, why),
+            key,
+            ThrottleKey { fp: None, ..key },
             Instant::now(),
             unix_now(),
         );
@@ -569,18 +589,18 @@ impl Broker {
                 count,
                 first_unix,
                 last_unix,
-            } => self.audit_throttled(&key, event, count, first_unix, last_unix),
+            } => self.audit_throttled(&key, count, first_unix, last_unix),
         }
     }
 
-    fn audit_throttled(&self, key: &ThrottleKey, event: &str, count: u64, first: u64, last: u64) {
+    fn audit_throttled(&self, key: &ThrottleKey, count: u64, first: u64, last: u64) {
         let fingerprint = key
-            .0
+            .fp
             .as_ref()
             .map_or_else(|| "(many)".to_owned(), fp_grouped);
         let _ = self.audit(
             "throttled",
-            json!({"of": event, "why": key.1, "fingerprint": fingerprint,
+            json!({"of": key.event, "why": key.why, "fingerprint": fingerprint,
                    "count": count, "first": first, "last": last}),
         );
     }
@@ -609,7 +629,7 @@ impl Broker {
                 "request from {} denied: no matching request ID",
                 fp_short(&fp)
             );
-            self.audit_refusal(
+            self.audit_limited(
                 Some(&fp),
                 "request ID correlation failed",
                 "deny",
@@ -819,7 +839,7 @@ impl Broker {
             fp_short(&seen.fp),
             r.why
         );
-        self.audit_refusal(
+        self.audit_limited(
             Some(&seen.fp),
             r.why,
             "deny",
@@ -1452,14 +1472,9 @@ impl Broker {
                 .retain(|_, e| now.saturating_duration_since(e.issued) < csrf_ttl);
             inner.throttle.flush(now)
         };
-        // Refusals left out of a flood that has since stopped.
+        // Summarise a flood that has since stopped.
         for o in owed {
-            let event = if o.key.1 == "deny_sent" {
-                "deny_sent"
-            } else {
-                "deny"
-            };
-            self.audit_throttled(&o.key, event, o.count, o.first_unix, o.last_unix);
+            self.audit_throttled(&o.key, o.count, o.first_unix, o.last_unix);
         }
         for (fp, item, requester) in ended {
             let _ = self.audit(
@@ -1582,17 +1597,21 @@ impl AuditLog for Hook {
             AuditEvent::CredentialApproved {
                 remote_identity,
                 request_id,
+                query,
+                credential_id,
                 ..
-            } => {
-                self.0.on_sent(true, remote_identity, request_id);
-            }
+            } => self
+                .0
+                .on_sent(true, remote_identity, request_id, query, credential_id),
             AuditEvent::CredentialDenied {
                 remote_identity,
                 request_id,
+                query,
+                credential_id,
                 ..
-            } => {
-                self.0.on_sent(false, remote_identity, request_id);
-            }
+            } => self
+                .0
+                .on_sent(false, remote_identity, request_id, query, credential_id),
             AuditEvent::SessionRefreshed { remote_identity } => {
                 eprintln!("session refreshed for {}", fp_short(remote_identity));
             }

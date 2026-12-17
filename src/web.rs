@@ -657,7 +657,7 @@ denied from any fingerprint. Rotating the PSK is the real revoke.</p>\
                     b,
                     "<tr><td>{}</td><td>{}</td><td><a href=\"/g/{id}\">Open</a></td></tr>",
                     esc(&grant.identity),
-                    esc(&grant.names.join(", ")),
+                    esc(&grant.summary()),
                     id = esc(&grant.id),
                 );
             }
@@ -805,14 +805,53 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     let _ = write!(b, "<h1>Secret grant for {}</h1>", esc(&view.identity));
     let _ = write!(
         b,
-        "<table><tr><th>Identity</th><td>{}</td></tr>\
-<tr><th>Secrets</th><td>{}</td></tr>\
-<tr><th>Command</th><td><code>{}</code></td></tr>\
+        "<table><tr><th>Identity</th><td>{}</td></tr>",
+        esc(&view.identity)
+    );
+    if let Some(bundle) = &view.bundle {
+        let _ = write!(
+            b,
+            "<tr><th>Bundle</th><td><strong>{}</strong></td></tr>",
+            esc(bundle)
+        );
+    }
+    // Each variable the command gets, and the secret it holds.
+    b.push_str("<tr><th>Variables</th><td>");
+    for (i, mapping) in view.secrets.iter().enumerate() {
+        if i > 0 {
+            b.push_str("<br>");
+        }
+        let _ = write!(
+            b,
+            "<code>{}</code> from secret <code>{}</code>",
+            esc(&mapping.env),
+            esc(&mapping.secret)
+        );
+    }
+    let _ = write!(
+        b,
+        "</td></tr>\
+<tr><th>Command (client-reported)</th><td><code>{}</code>",
+        esc(&view.command_line),
+    );
+    let shown = view.command_line.chars().count();
+    match view.command_line_len {
+        Some(total) if total > shown => {
+            let _ = write!(
+                b,
+                "<br><strong>Command truncated: showing {shown} of {total} characters.</strong>"
+            );
+        }
+        None if shown >= crate::secret_protocol::MAX_COMMAND_LINE => {
+            b.push_str("<br><strong>Command may be truncated: full length unknown.</strong>");
+        }
+        _ => {}
+    }
+    let _ = write!(
+        b,
+        "</td></tr>\
 <tr><th>Digest</th><td><code>{}</code></td></tr>\
 <tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
-        esc(&view.identity),
-        esc(&view.names.join(", ")),
-        esc(&view.command_line),
         esc(&view.command_sha256),
         esc(&view.status),
     );
@@ -822,7 +861,7 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
             b,
             "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
 <p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
-<p class=\"muted\">{left} s left. One approval covers only these names and this command.</p>",
+<p class=\"muted\">{left} s left. One approval covers only these secrets, set as these variables, and this command.</p>",
             id = esc(&view.id),
             csrf = csrf_input(broker, &binding, email),
             csrf2 = csrf_input(broker, &binding, email),

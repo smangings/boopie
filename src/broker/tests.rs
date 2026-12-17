@@ -602,7 +602,14 @@ async fn audit_log_and_pushes_hold_no_secret_and_no_hex_runs() {
     assert_eq!(outcome(&mut rx), Some(true));
     drop(ask(&f.broker, fp(0xab), "mac", &reason_id("again")));
     drop(ask(&f.broker, fp(0xab), "mac", "unknown::x"));
-    f.broker.on_sent(true, &fp(0xab), "req-x");
+    approved_event(
+        &Hook(Arc::clone(&f.broker)),
+        &fp(0xab),
+        "req-x",
+        &CredentialQuery::Id(ITEM.into()),
+        Some(ITEM),
+    )
+    .await;
     f.broker.deny_list_add(&fp(0xab), EMAIL).expect("deny-list");
     let log = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit log");
     assert!(!log.contains(&f.secret));
@@ -736,6 +743,154 @@ async fn deny_listed_psk_name_is_refused_under_a_new_fingerprint() {
     assert_eq!(f.broker.deny_list_remove(&fp(3), EMAIL), Ok(false));
 }
 
+async fn approved_event(
+    hook: &Hook,
+    remote_identity: &IdentityFingerprint,
+    request_id: &str,
+    query: &CredentialQuery,
+    credential_id: Option<&str>,
+) {
+    hook.write(AuditEvent::CredentialApproved {
+        query,
+        domain: None,
+        remote_identity,
+        request_id,
+        credential_id,
+        fields: ap_client::CredentialFieldSet {
+            has_password: true,
+            ..Default::default()
+        },
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn listing_flood_is_summarised_without_hiding_releases() {
+    use crate::identities::{Identity, IdentityGrant};
+    use crate::permission::Permission;
+    use crate::secret_grant::SecretService;
+    use crate::secret_protocol::{ListQuery, Mapping, Release, SecretQuery};
+    use zeroize::Zeroizing;
+
+    struct Store;
+    impl crate::bws::SecretSource for Store {
+        fn fetch<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>>
+        {
+            assert_eq!(name, "TOKEN");
+            Box::pin(async { Ok(Zeroizing::new("test-value".into())) })
+        }
+    }
+
+    let f = fixture();
+    let hook = Hook(Arc::clone(&f.broker));
+    let hash = "ab".repeat(32);
+    let identity = Identity {
+        name: "client".into(),
+        hash: hash.clone(),
+        grants: vec![IdentityGrant {
+            secret: "TOKEN".into(),
+            permission: Permission::Always,
+        }],
+        bundles: vec![],
+    };
+    let service = SecretService::open(
+        &f.dir,
+        vec![identity],
+        Arc::new(Store),
+        f.push.clone(),
+        ORIGIN,
+    )
+    .expect("secret service");
+    f.broker.set_identity_names(["client".into()]);
+    f.broker.set_secret_service(service);
+    let query = CredentialQuery::Id(
+        secret_protocol::encode_list(&ListQuery {
+            id_hash: hash.clone(),
+        })
+        .expect("listing"),
+    );
+    // Delay every send hook until more than the old 64-entry queue can hold.
+    let mut pending = Vec::new();
+    for n in 0..100 {
+        let id = format!("listing-{n}");
+        let reply = ask_query(&f.broker, fp(1), "client", query.clone(), &id)
+            .await
+            .expect("listing reply");
+        assert!(reply.approved);
+        pending.push((id, reply.credential_id));
+    }
+    for (n, (id, credential_id)) in pending.into_iter().enumerate() {
+        approved_event(&hook, &fp(1), &id, &query, credential_id.as_deref()).await;
+        if n == 25 || n == 75 {
+            let release = CredentialQuery::Id(
+                secret_protocol::encode(&SecretQuery {
+                    release: Release::Secrets(vec![Mapping::same("TOKEN")]),
+                    cmd: "cd".repeat(32),
+                    nonce: format!("{n:032x}"),
+                    id_hash: hash.clone(),
+                    line: "tool".into(),
+                    line_len: None,
+                })
+                .expect("release"),
+            );
+            let id = format!("release-{n}");
+            let reply = ask_query(&f.broker, fp(1), "client", release.clone(), &id)
+                .await
+                .expect("release reply");
+            assert!(reply.approved);
+            approved_event(&hook, &fp(1), &id, &release, reply.credential_id.as_deref()).await;
+        }
+    }
+    let releases = lines_where(&f.dir, "event", "release");
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0]["request_id"], "release-25");
+    assert_eq!(releases[1]["request_id"], "release-75");
+    assert_eq!(lines_where(&f.dir, "event", "secret_list").len(), 1);
+    advance(THROTTLE_PERIOD).await;
+    f.broker.housekeeping();
+    f.broker.housekeeping();
+    let summaries = lines_where(&f.dir, "event", "throttled");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0]["of"], "secret_list");
+    assert_eq!(summaries[0]["why"], "secret_list");
+    assert_eq!(summaries[0]["fingerprint"], fp_grouped(&fp(1)));
+    assert_eq!(summaries[0]["count"], 99);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_matching_listing_events_are_throttled() {
+    use crate::secret_protocol::{LIST_CREDENTIAL_ID, LIST_PREFIX, PREFIX};
+    let f = fixture();
+    let hook = Hook(Arc::clone(&f.broker));
+    let listing = CredentialQuery::Id(format!("{LIST_PREFIX}query"));
+    let release = CredentialQuery::Id(format!("{PREFIX}query"));
+    for (id, query, credential_id) in [
+        ("wrong-item", &listing, Some("boopie-secret")),
+        ("wrong-query", &release, Some(LIST_CREDENTIAL_ID)),
+        ("missing-item", &listing, None),
+    ] {
+        approved_event(&hook, &fp(1), id, query, credential_id).await;
+    }
+    assert_eq!(lines_where(&f.dir, "event", "release").len(), 3);
+    assert!(lines_where(&f.dir, "event", "secret_list").is_empty());
+    for who in [fp(1), fp(2)] {
+        approved_event(&hook, &who, "listing", &listing, Some(LIST_CREDENTIAL_ID)).await;
+    }
+    assert_eq!(lines_where(&f.dir, "event", "secret_list").len(), 2);
+    hook.write(AuditEvent::CredentialDenied {
+        remote_identity: &fp(1),
+        request_id: "denied-listing",
+        query: &listing,
+        domain: None,
+        credential_id: Some(LIST_CREDENTIAL_ID),
+    })
+    .await;
+    assert_eq!(lines_where(&f.dir, "event", "deny_sent").len(), 1);
+}
+
 /// A looping requester can't rotate the history out: refusals are one line
 /// per (fingerprint, reason) per minute plus a summary; requests are not.
 #[tokio::test(start_paused = true)]
@@ -745,9 +900,9 @@ async fn refusal_flood_is_throttled_but_requests_are_not() {
     for n in 0..300 {
         let q = CredentialQuery::Id(format!("no-such-item::loop {n}"));
         let rid = format!("req-loop-{n}");
-        let mut rx = ask_query(&f.broker, loud, "beta", q, &rid);
+        let mut rx = ask_query(&f.broker, loud, "beta", q.clone(), &rid);
         assert_eq!(outcome(&mut rx), Some(false), "still denied: {n}");
-        f.broker.on_sent(false, &loud, &rid);
+        f.broker.on_sent(false, &loud, &rid, &q, None);
         if n % 100 == 0 {
             // Requests are never throttled.
             let _rx = ask(&f.broker, loud, "beta", &reason_id(&format!("real {n}")));
