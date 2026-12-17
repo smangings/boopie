@@ -17,6 +17,7 @@ pub mod push;
 pub mod relay;
 pub mod run;
 pub mod safe_file;
+pub mod sealed;
 pub mod secret_grant;
 pub mod secret_protocol;
 pub mod secrets;

@@ -454,6 +454,7 @@ impl RawCredential {
                         "{label}.value_file: must be a file name, not a path"
                     ));
                 }
+                crate::sealed::check_name(&file).map_err(|e| format!("{label}.value_file: {e}"))?;
                 Source::File(file)
             }
             (None, Some(name)) => {
@@ -958,6 +959,13 @@ mod tests {
     fn rejects_unknown_fields_paths_and_duplicate_hosts() {
         let err = TrustConfig::parse(br#"{"vaults":[{"name":"a","services":[{"name":"s","host":"api.example.com","scheme":"https","credential":{"header":"authorization","prefix":"Bearer ","value_file":"../x"},"permission":"always"}]}]}"#).expect_err("bad config");
         assert!(err.contains("value_file"), "{err}");
+        for name in ["seal_key", "tok.sealed"] {
+            let json = format!(
+                r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{{"header":"authorization","value_file":"{name}"}},"permission":"always"}}]}}]}}"#
+            );
+            let err = TrustConfig::parse(json.as_bytes()).expect_err(name);
+            assert!(err.contains("value_file"), "{name}: {err}");
+        }
 
         let err = TrustConfig::parse(br#"{"vaults":[{"name":"a","password":"no"}]}"#)
             .expect_err("bad config");

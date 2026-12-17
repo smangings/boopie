@@ -23,6 +23,7 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
+       boopie seal-key | seal-pub | seal | reseal
        boopie --version
 
 status, services and check ask the proxy about this session: its state,
@@ -40,6 +41,13 @@ variable set on the command. The value is not written to disk.
 
 The session is BOOPIE_PROXY_URL with BOOPIE_SESSION_FILE, or BOOPIE_SESSION
 (which run and exec set on the command).
+
+seal-key prints a new unseal key (private on stdout, public on stderr).
+seal-pub prints the public key of the private key on stdin.
+seal --to PUBLIC NAME seals the value on stdin as NAME.sealed, on stdout.
+reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
+CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
+from stdin, and no command prints one.
 
 exit codes: 0 ok, 1 error, 2 usage or session needed, 3 not found,
 5 denied. exec and run exit with the command's own code.
@@ -63,6 +71,18 @@ fn main() -> ExitCode {
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Some(name) if aac_broker::sealed::is_command(name) => {
+            let name = name.to_owned();
+            let mut words = Vec::new();
+            for arg in args {
+                let Some(word) = arg.to_str() else {
+                    eprintln!("boopie: arguments must be UTF-8");
+                    return ExitCode::from(2);
+                };
+                words.push(word.to_owned());
+            }
+            ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("run") => run_cmd(args, Mode::Run),
         Some("exec") => run_cmd(args, Mode::Exec),

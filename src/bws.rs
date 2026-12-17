@@ -85,13 +85,24 @@ impl BwsSource {
         Self::new(PathBuf::from(bin), token, project, server_url)
     }
 
+    /// `bws_token` at `path`, or `bws_token.sealed` beside it.
     pub fn read_token(path: &Path) -> Result<Zeroizing<String>, String> {
-        let bytes = match safe_file::read_path(path, MAX_TOKEN)? {
-            ReadFile::Bytes(bytes) => bytes,
-            ReadFile::Missing => return Err("bws_token: missing".into()),
-            ReadFile::Skip(why) => return Err(format!("bws_token: refused ({why})")),
+        let sealed = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => crate::sealed::read_if_sealed(dir, name)?,
+            _ => None,
         };
-        let mut text = String::from_utf8(bytes).map_err(|_| "bws_token: not UTF-8".to_string())?;
+        let bytes = match sealed {
+            Some(bytes) => bytes,
+            None => match safe_file::read_path(path, MAX_TOKEN)? {
+                ReadFile::Bytes(bytes) => Zeroizing::new(bytes),
+                ReadFile::Missing => return Err("bws_token: missing".into()),
+                ReadFile::Skip(why) => return Err(format!("bws_token: refused ({why})")),
+            },
+        };
+        crate::sealed::refuse_sealed_text("bws_token", &bytes)?;
+        let mut text = Zeroizing::new(
+            String::from_utf8(bytes.to_vec()).map_err(|_| "bws_token: not UTF-8".to_string())?,
+        );
         if text.ends_with('\n') {
             text.pop();
         }
@@ -99,7 +110,7 @@ impl BwsSource {
             text.pop();
         }
         check_token(&text)?;
-        Ok(Zeroizing::new(text))
+        Ok(text)
     }
 }
 
@@ -339,6 +350,28 @@ printf '%s' '[{{"key":"FOO","value":"s3cret","id":"1"}}]'
         let value = source.fetch("FOO").await.expect("fetch");
         assert_eq!(value.as_str(), "s3cret");
         assert!(!value.contains("canary-token"));
+    }
+
+    #[test]
+    fn the_token_file_may_be_sealed() {
+        let dir = temp_dir("bws-sealed");
+        let token = format!("0.{}", crate::util::random_hex(16));
+        let key = crate::sealed::SealKey::generate();
+        crate::testutil::seal_file(&dir, &key, "bws_token", format!("{token}\n").as_bytes());
+        let read = BwsSource::read_token(&dir.join("bws_token")).expect("sealed token");
+        assert_eq!(read.as_str(), token);
+
+        crate::testutil::write_private(&dir.join("bws_token"), token.as_bytes());
+        let both = BwsSource::read_token(&dir.join("bws_token")).expect_err("both");
+        assert!(both.contains("both exist"), "{both}");
+        assert!(!both.contains(&token), "{both}");
+        std::fs::remove_file(dir.join("bws_token.sealed")).expect("rm");
+        assert_eq!(
+            BwsSource::read_token(&dir.join("bws_token"))
+                .expect("plain")
+                .as_str(),
+            token
+        );
     }
 
     #[test]

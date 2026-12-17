@@ -1093,29 +1093,45 @@ pub fn ntfy_notifier(
     Ok(std::sync::Arc::new(ntfy))
 }
 
+/// A credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.
+/// Read again on each call. Both are held to the same text rules.
 pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
     use std::os::unix::fs::PermissionsExt;
-    if !crate::secrets::valid_name(name) {
+    if !crate::secrets::valid_name(name) || name == crate::sealed::KEY_FILE {
         return Err(format!("{name}: not a credential file name"));
     }
-    let path = dir.join(name);
-    let meta =
-        std::fs::metadata(&path).map_err(|e| format!("{name}: cannot stat ({})", e.kind()))?;
-    if !meta.is_file() {
-        return Err(format!("{name}: not a file"));
-    }
-    let mode = meta.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "{name}: must not be readable by group or others (mode {:o})",
-            mode & 0o777
-        ));
-    }
-    if meta.len() == 0 || meta.len() > 4096 {
+    let bytes = match crate::sealed::read_if_sealed(dir, name)? {
+        Some(bytes) => bytes,
+        None => {
+            let path = dir.join(name);
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("{name}: cannot stat ({})", e.kind()))?;
+            if !meta.is_file() {
+                return Err(format!("{name}: not a file"));
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{name}: must not be readable by group or others (mode {:o})",
+                    mode & 0o777
+                ));
+            }
+            if meta.len() == 0 || meta.len() > 4096 {
+                return Err(format!("{name}: must be 1 to 4096 bytes"));
+            }
+            let bytes = std::fs::read(&path)
+                .map(Zeroizing::new)
+                .map_err(|e| format!("{name}: cannot read ({})", e.kind()))?;
+            crate::sealed::refuse_sealed_text(name, &bytes)?;
+            bytes
+        }
+    };
+    if bytes.is_empty() || bytes.len() > 4096 {
         return Err(format!("{name}: must be 1 to 4096 bytes"));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("{name}: cannot read ({})", e.kind()))?;
-    let mut text = String::from_utf8(bytes).map_err(|_| format!("{name}: must be text"))?;
+    let mut text = Zeroizing::new(
+        String::from_utf8(bytes.to_vec()).map_err(|_| format!("{name}: must be text"))?,
+    );
     if text.ends_with('\n') {
         text.pop();
         if text.ends_with('\r') {
@@ -1127,5 +1143,5 @@ pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String
             "{name}: must be visible ASCII, with at most one trailing newline"
         ));
     }
-    Ok(Zeroizing::new(text))
+    Ok(text)
 }

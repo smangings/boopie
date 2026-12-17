@@ -696,3 +696,190 @@ mod agent_commands {
         );
     }
 }
+
+// ---- sealed credential files: sealed by the real commands, read by the console ----
+
+mod sealing {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::{Command, Output, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    use aac_broker::console::{Console, OpenOpts, TrustConfig, serve_proxy};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::temp_dir;
+
+    const VALUE: &str = "e2e-sealed-credential-canary";
+
+    fn piped(bin: &str, args: &[&str], creds: Option<&Path>, stdin: &[u8]) -> Output {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("CREDENTIALS_DIRECTORY");
+        if let Some(dir) = creds {
+            cmd.env("CREDENTIALS_DIRECTORY", dir);
+        }
+        let mut child = cmd.spawn().expect("spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin)
+            .expect("write stdin");
+        child.wait_with_output().expect("wait")
+    }
+
+    fn ok(out: &Output) -> String {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout.clone()).expect("utf-8")
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .expect("file");
+        file.write_all(bytes).expect("write");
+    }
+
+    #[tokio::test]
+    async fn sealed_by_the_commands_then_injected_by_the_proxy() {
+        let broker = env!("CARGO_BIN_EXE_aac-broker");
+        let boopie = env!("CARGO_BIN_EXE_boopie");
+        let creds = temp_dir("e2e-sealed-creds");
+        let mut outputs = Vec::new();
+
+        let first = piped(broker, &["seal-key"], None, b"");
+        let first_key = ok(&first);
+        let first_pub = String::from_utf8_lossy(&first.stderr).trim().to_owned();
+        let sealed = piped(
+            boopie,
+            &["seal", "--to", &first_pub, "up.token"],
+            None,
+            format!("{VALUE}\n").as_bytes(),
+        );
+        let sealed_text = ok(&sealed);
+        write_private(&creds.join("seal_key"), first_key.as_bytes());
+
+        // Move it to a second key, as a key rotation does.
+        let second = piped(boopie, &["seal-key"], None, b"");
+        let second_key = ok(&second);
+        let second_pub = String::from_utf8_lossy(&second.stderr).trim().to_owned();
+        let derived = piped(broker, &["seal-pub"], None, second_key.as_bytes());
+        assert_eq!(ok(&derived).trim(), second_pub);
+        let moved = piped(
+            broker,
+            &["reseal", "--to", &second_pub, "up.token"],
+            Some(&creds),
+            sealed_text.as_bytes(),
+        );
+        let moved_text = ok(&moved);
+        write_private(&creds.join("seal_key"), second_key.as_bytes());
+        write_private(&creds.join("up.token.sealed"), moved_text.as_bytes());
+        outputs.extend([first, sealed, second, derived, moved]);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("upstream");
+        let port = upstream.local_addr().expect("addr").port();
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                record.lock().expect("seen").extend_from_slice(&buf[..n]);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let config = TrustConfig::parse(
+            format!(
+                r#"{{"vaults":[{{"name":"lab","services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http",
+                "credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},
+                "permission":"always"}}]}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("config");
+        let state = temp_dir("e2e-sealed-state");
+        let console = Console::open(
+            config,
+            &state,
+            &creds,
+            OpenOpts::new("https://boopie.example.com", "127.0.0.1:9"),
+        )
+        .expect("console opens the sealed file");
+        let id = console
+            .create_session("agent", "approver@example.com", "lab", &["up".into()], 1)
+            .expect("session");
+        let token = console
+            .take_reveal(&id, "approver@example.com")
+            .expect("token");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy");
+        let proxy = listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move { serve_proxy(console, listener).await });
+
+        let mut sock = tokio::net::TcpStream::connect(proxy)
+            .await
+            .expect("connect");
+        sock.write_all(
+            format!(
+                "GET http://127.0.0.1:{port}/v1/items HTTP/1.1\r\nHost: ignored.example\r\nProxy-Authorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("request");
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.expect("response");
+        let resp = String::from_utf8_lossy(&resp);
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        let upstream_saw = String::from_utf8(seen.lock().expect("seen").clone()).expect("utf-8");
+        assert!(
+            upstream_saw
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {VALUE}").to_ascii_lowercase()),
+            "{upstream_saw}"
+        );
+        assert!(!upstream_saw.contains("boopie-sealed"), "{upstream_saw}");
+
+        let key_hex = |key: &str| key.trim().rsplit_once(':').expect("key").1.to_owned();
+        let secrets = [VALUE.to_owned(), key_hex(&first_key), key_hex(&second_key)];
+        for out in &outputs {
+            for secret in &secrets {
+                assert!(
+                    !String::from_utf8_lossy(&out.stderr).contains(secret.as_str()),
+                    "a secret reached stderr"
+                );
+            }
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains(VALUE),
+                "the value reached stdout"
+            );
+        }
+        let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+        for secret in &secrets {
+            assert!(
+                !audit.contains(secret.as_str()),
+                "a secret reached the audit log"
+            );
+        }
+        assert!(!resp.contains(VALUE), "the value reached the agent");
+    }
+}

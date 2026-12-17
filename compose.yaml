@@ -21,6 +21,11 @@ services:
       AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:-wss://ap.lesspassword.dev}"
       # Caddy below is in this group, so it can open the 0660 socket.
       AAC_BROKER_SOCKET_GID: "1000"
+      # Sealed credential files (<name>.sealed in ./secrets) need the unseal
+      # key. Keep it out of ./secrets: see docs/self-hosting.md.
+      # AAC_BROKER_SEAL_KEY_FILE: /run/secrets/seal_key
+    # secrets:
+    #   - seal_key
     volumes:
       - ./secrets:/credentials:ro
       - aac-broker-state:/var/lib/aac-broker
@@ -92,3 +97,8 @@ volumes:
   caddy-data:
   caddy-config:
   postgres-data:
+
+# The unseal key, decrypted at boot to a tmpfs on the host.
+# secrets:
+#   seal_key:
+#     file: /run/boopie-seal/seal_key

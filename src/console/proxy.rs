@@ -1159,6 +1159,7 @@ mod tests {
         token: String,
         port: u16,
         creds: std::path::PathBuf,
+        state: std::path::PathBuf,
         id: String,
     }
 
@@ -1253,11 +1254,16 @@ mod tests {
     }
 
     async fn running(wait: Duration) -> Running {
+        running_with(wait, |creds| write_secret(creds, "up.token", "file-token")).await
+    }
+
+    /// `setup` puts `up.token` (or `up.token.sealed`) in the credentials directory.
+    async fn running_with(wait: Duration, setup: impl FnOnce(&std::path::Path)) -> Running {
         let hits = Arc::new(AtomicUsize::new(0));
         let port = spawn_upstream(Arc::clone(&hits)).await;
         let state = temp_dir("boopie-proxy-state");
         let creds = temp_dir("boopie-proxy-creds");
-        write_secret(&creds, "up.token", "file-token");
+        setup(&creds);
         let json = format!(
             r#"{{"vaults":[{{"name":"lab","services":[{{"name":"up","host":"127.0.0.1:{port}","scheme":"http","credential":{{"header":"authorization","prefix":"Bearer ","value_file":"up.token"}},"permission":"always","rules":[{{"name":"no-admin","path":"/admin/*","action":"block"}},{{"name":"writes","methods":["POST"],"path":"/*","action":"approval"}},{{"name":"slow","methods":["GET"],"path":"/slow/*","action":"rate_limit","max_requests":1,"window_secs":86400}}]}}]}}]}}"#
         );
@@ -1284,6 +1290,7 @@ mod tests {
             token,
             port,
             creds,
+            state,
             id,
         }
     }
@@ -1315,6 +1322,68 @@ mod tests {
             run.token
         );
         raw(run.proxy, &request).await
+    }
+
+    #[tokio::test]
+    async fn a_sealed_value_file_is_opened_on_each_request_and_shown_nowhere() {
+        use crate::sealed::{KEY_FILE, SealKey};
+        use crate::testutil::seal_file;
+
+        let key = SealKey::generate();
+        let value = format!("sealed-file-{}", crate::util::random_hex(8));
+        let encoded = key.encode();
+        let (_, key_hex) = encoded.rsplit_once(':').expect("key text");
+
+        // Without seal_key the console does not start, and says which file.
+        let creds = temp_dir("boopie-sealed-nokey");
+        seal_file(&creds, &key, "up.token", value.as_bytes());
+        std::fs::remove_file(creds.join(KEY_FILE)).expect("rm key");
+        let config = TrustConfig::parse(br#"{"vaults":[{"name":"lab","services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"always"}]}]}"#).expect("config");
+        let refused = Console::open(
+            config,
+            &temp_dir("boopie-sealed-nokey-state"),
+            &creds,
+            OpenOpts::new("https://boopie.example.com", "127.0.0.1:9"),
+        )
+        .err()
+        .expect("no seal_key");
+        assert!(refused.contains("seal_key: missing"), "{refused}");
+        assert!(!refused.contains(&value), "{refused}");
+
+        let run = running_with(Duration::from_secs(3), |creds| {
+            seal_file(creds, &key, "up.token", value.as_bytes());
+        })
+        .await;
+        let ok = call(&run, "GET", "/v1/items", "").await;
+        assert!(ok.starts_with("HTTP/1.1 200 "), "{ok}");
+        assert!(ok.contains(&format!("auth=Bearer {value}\n")), "{ok}");
+        assert!(
+            !ok.contains("boopie-sealed"),
+            "the sealed text went upstream: {ok}"
+        );
+
+        // The key moves and the file is not resealed yet: nothing is sent.
+        let other = SealKey::generate();
+        crate::testutil::write_private(&run.creds.join(KEY_FILE), other.encode().as_bytes());
+        let stale = call(&run, "GET", "/v1/items", "").await;
+        assert!(stale.starts_with("HTTP/1.1 502 "), "{stale}");
+        assert_eq!(decision(&stale).as_deref(), Some("credential_unavailable"));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1, "no upstream call");
+
+        // Resealed for the new key: the next request works, with no restart.
+        seal_file(&run.creds, &other, "up.token", value.as_bytes());
+        let again = call(&run, "GET", "/v1/items", "").await;
+        assert!(again.contains(&format!("auth=Bearer {value}\n")), "{again}");
+
+        let audit =
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit log");
+        assert!(audit.contains("\"credential_unavailable\""), "{audit}");
+        let encoded_other = other.encode();
+        let (_, other_hex) = encoded_other.rsplit_once(':').expect("key text");
+        for secret in [value.as_str(), key_hex, other_hex] {
+            assert!(!audit.contains(secret), "a secret reached the audit log");
+            assert!(!stale.contains(secret), "a secret reached an error body");
+        }
     }
 
     #[tokio::test]
@@ -1615,7 +1684,14 @@ X-HTTP-Method-Override: PUT\r\nX-Original-URL: /admin/root\r\nX-Rewrite-URL: /ad
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let state = temp_dir("boopie-placement-state");
         let creds = temp_dir("boopie-placement-creds");
-        write_secret(&creds, "basic.password", BASIC_VALUE);
+        // Sealed, so the page, push, and audit checks below cover a sealed
+        // file too. `running` keeps a plain one.
+        crate::testutil::seal_file(
+            &creds,
+            &crate::sealed::SealKey::generate(),
+            "basic.password",
+            format!("{BASIC_VALUE}\n").as_bytes(),
+        );
         let store = Arc::new(FakeStore {
             values: [
                 ("HDR_KEY", HEADER_VALUE),

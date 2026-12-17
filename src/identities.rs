@@ -12,6 +12,7 @@ use std::path::Path;
 use ap_client::Psk;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::permission::Permission;
 use crate::safe_file::{self, ReadFile};
@@ -65,7 +66,14 @@ pub fn load(path: Option<&OsStr>, creds: &Path) -> Result<Option<Loaded>, String
     };
     let path = Path::new(path);
     let identities = parse_identities(&read_required(path)?)?;
-    let psks = parse_psk_file(&read_required(&creds.join(PSK_FILE))?)?;
+    let psks = match crate::sealed::read_if_sealed(creds, PSK_FILE)? {
+        Some(bytes) => parse_psk_file(&bytes)?,
+        None => {
+            let bytes = Zeroizing::new(read_required(&creds.join(PSK_FILE))?);
+            crate::sealed::refuse_sealed_text(PSK_FILE, &bytes)?;
+            parse_psk_file(&bytes)?
+        }
+    };
     bind(identities, psks).map(Some)
 }
 
@@ -331,5 +339,26 @@ mod tests {
         assert!(match_identity(&loaded.identities, "ci", &hash).is_ok());
         assert!(match_identity(&loaded.identities, "other", &hash).is_err());
         assert!(match_identity(&loaded.identities, "ci", &"ab".repeat(32)).is_err());
+
+        // The pairing secrets may be sealed instead.
+        std::fs::remove_file(creds.join(PSK_FILE)).expect("rm");
+        let key = crate::sealed::SealKey::generate();
+        crate::testutil::seal_file(
+            &creds,
+            &key,
+            PSK_FILE,
+            format!(r#"{{"ci":"{hex}"}}"#).as_bytes(),
+        );
+        let sealed = load(Some(id_path.as_os_str()), &creds)
+            .expect("load sealed")
+            .expect("some");
+        assert!(sealed.psks[0].psk == psk);
+        std::fs::remove_file(creds.join(crate::sealed::KEY_FILE)).expect("rm key");
+        let err = match load(Some(id_path.as_os_str()), &creds) {
+            Ok(_) => panic!("opened without seal_key"),
+            Err(err) => err,
+        };
+        assert!(err.contains("seal_key: missing"), "{err}");
+        assert!(!err.contains(&hex), "{err}");
     }
 }

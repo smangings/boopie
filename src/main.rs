@@ -22,7 +22,14 @@ use serde_json::json;
 const USAGE: &str = "\
 usage: aac-broker                 serve
        aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
-       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)";
+       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)
+       aac-broker seal-key        new unseal key: private key on stdout, public key on stderr
+       aac-broker seal-pub        public key of the private key on stdin
+       aac-broker seal --to PUBLIC NAME
+                                  seal the value on stdin: NAME.sealed on stdout
+       aac-broker reseal --to PUBLIC NAME
+                                  open NAME.sealed on stdin with seal_key in
+                                  CREDENTIALS_DIRECTORY, seal it again for PUBLIC";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,6 +42,10 @@ fn main() -> ExitCode {
         [] => serve(),
         ["init-identity"] => init_identity(),
         ["healthcheck"] => healthcheck(),
+        [name, rest @ ..] if aac_broker::sealed::is_command(name) => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            ExitCode::from(aac_broker::sealed::command("aac-broker", name, &rest))
+        }
         ["--version"] => {
             println!("aac-broker {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
