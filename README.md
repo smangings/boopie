@@ -746,7 +746,6 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `secret-nonces.json` | Recent nonces and identity hashes for secret requests |
-| `window-records.json` | Last snapshot of window metadata for recovery, never read to authorize a release |
 | `deny-list.json` | Deny-listed fingerprints and PSK names, when and by whom |
 | `pairings.json` | Paired fingerprints with their PSK name, first and last seen. The newest 256 rows are kept. |
 
@@ -790,7 +789,7 @@ broker and console. Neither command needs `CREDENTIALS_DIRECTORY`.
 aac-broker state export [--to FILE]
 boopie state export [--to FILE]
 aac-broker state import FILE [--dry-run] [--sha256 HEX]
-boopie state import FILE [--dry-run] [--sha256 HEX] [--open-sessions]
+boopie state import FILE [--dry-run] [--sha256 HEX]
 ```
 
 For example, with the paths and service user supplied by the operator:
@@ -810,7 +809,8 @@ backup private and protect its integrity. It contains token and identity
 hashes, fingerprints, PSK names, approver identities and policy metadata.
 It does **not** copy secret values, tokens, keys, pending grants, audit logs,
 locks, trust configuration or credential files. Back up configuration and
-credentials separately. Never put secrets in labels or other metadata.
+credentials separately. Labels and other free text are copied as written;
+never put secrets in them.
 
 **Import** needs the service stopped (`broker.lock` or `console.lock`), and
 for the console, `BOOPIE_CONFIG` pointing to the current trust file. Use a
@@ -818,27 +818,25 @@ trusted backup owned by the service user, mode 0600, without links or `..`
 in the path. Limits are 8 MiB for the broker and 2 MiB for the console.
 `--sha256` compares against the digest you saved; a digest stored with an
 untrusted file is not proof of origin. `--dry-run` validates the merge and
-prints counts and the sessions that would be open, without changing state.
+prints counts without changing state. For sessions, `imported_ended` counts
+new history rows; `open_before` and `open_after` show that access is unchanged.
 
 - Denials are combined. Current pairings win; the newest missing rows fill
   remaining slots up to 256. Recent replay IDs and nonces are merged for 24 h,
   retaining current entries first (16 nonces per identity). A combined replay
   set over 50,000 is refused. A backup cannot recover changes made after it.
-- **Window records are historical only.** Export and import retain unexpired
-  records (fingerprint, PSK name, item, approver, original expiry). The broker
-  replaces this inventory when windows change. A restart or restore always
-  starts with **no active windows**: a file must never authorize release.
-  Approve a new request to open a new window.
-- Existing sessions win, including ended ones. Missing sessions are imported
-  **ended**. Only `--open-sessions` keeps missing, still-open sessions live,
-  with the original end time and grants. This can restore access to a token
-  revoked since backup if the local record is gone. Preview with both flags
-  first. Invalid vaults, services, tools, duplicate hashes, more than 200
-  sessions or a merged `sessions.json` over 1 MiB fail the import.
+- **Approval windows stay in memory.** They are neither exported nor imported.
+  After a restart or restore, approve a new request to open a window.
+- **Imported sessions are history only.** Existing sessions are unchanged.
+  Missing sessions are always imported ended, even on a fresh host: an old
+  backup cannot tell whether a token was revoked later. Create new sessions
+  to issue fresh tokens after recovery. Invalid vaults, services, tools,
+  duplicate hashes, more than 200 sessions or a merged `sessions.json` over
+  1 MiB fail the import.
 
 After validation, import records `state_import` in `audit.log` (planned counts,
-export time, grouped digest and whether open sessions were allowed) before
-writing state. The audit entry records the attempt, not completion. Each file
+export time and grouped digest) before writing state. The audit entry records
+an attempt, not completion. Each file
 is replaced atomically, not the whole directory. If a write fails, check the
 reported files, fix the error and repeat the import before restarting.
 

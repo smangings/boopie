@@ -169,10 +169,6 @@ struct RawItem {
     fields: Entries<String>,
 }
 
-pub(crate) fn valid_item_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
 /// `items.json`: `{"<item id>": {"label": "...", "fields": {"password": "..."}}}`,
 /// exactly one entry.
 pub fn parse_items(bytes: &[u8]) -> Result<Item, String> {
@@ -188,7 +184,8 @@ pub fn parse_items(bytes: &[u8]) -> Result<Item, String> {
     let Some((id, raw)) = entries.pop() else {
         return Err(format!("{ITEMS_FILE}: empty"));
     };
-    if !valid_item_id(&id) {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
         return Err(format!(
             "{ITEMS_FILE}: item ID must be 1-64 letters, digits or '-'"
         ));

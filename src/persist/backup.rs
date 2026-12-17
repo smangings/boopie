@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::{
     DENY_FILE, DenyFile, MAX_PAIRINGS, MAX_REPLAY, MAX_REQUEST_ID, PAIRINGS_FILE, PairingsFile,
-    REPLAY_FILE, ReplayEntry, ReplayFile, WINDOW_FILE, WindowRecord, keep_newest,
+    REPLAY_FILE, ReplayEntry, ReplayFile, keep_newest,
 };
 use crate::config::REPLAY_WINDOW_SECS;
 use crate::secret_grant::{MAX_NONCE_BYTES, NONCE_FILE, NONCE_PER_IDENTITY, NONCE_WINDOW};
@@ -25,7 +25,6 @@ pub(crate) struct BrokerState {
     pairings: PairingsFile,
     replay: ReplayFile,
     nonces: NonceFile,
-    window_records: Vec<WindowRecord>,
 }
 
 impl BrokerState {
@@ -35,7 +34,6 @@ impl BrokerState {
             pairings: read(dir, PAIRINGS_FILE, MAX_BYTES)?,
             replay: read(dir, REPLAY_FILE, MAX_BYTES)?,
             nonces: read(dir, NONCE_FILE, MAX_NONCE_BYTES)?,
-            window_records: read(dir, WINDOW_FILE, MAX_BYTES)?,
         };
         Self::default().merge(files)
     }
@@ -46,17 +44,6 @@ impl BrokerState {
         self.pairings.merge(incoming.pairings)?;
         self.replay.merge(incoming.replay, now)?;
         self.nonces.merge(incoming.nonces, now)?;
-        self.window_records.extend(incoming.window_records);
-        let mut windows = HashSet::new();
-        for w in &self.window_records {
-            if !is_hex(&w.fp, 64) || !valid_name(&w.name) || !crate::secrets::valid_item_id(&w.item)
-            {
-                return Err("invalid window record".into());
-            }
-        }
-        self.window_records.retain(|w| {
-            w.until_unix > now && windows.insert((w.fp.clone(), w.name.clone(), w.item.clone()))
-        });
         Ok(self)
     }
 }
@@ -181,13 +168,11 @@ impl BrokerState {
             "denied_names": merged.deny_list.psk_names.len(),
             "pairings": merged.pairings.pairings.len(),
             "replay": merged.replay.entries.len(), "nonces": merged.nonces.entries.len(),
-            "window_records": merged.window_records.len(), "open_windows": 0,
         });
         plan.stage(DENY_FILE, &merged.deny_list, MAX_BYTES)?;
         plan.stage(REPLAY_FILE, &merged.replay, MAX_BYTES)?;
         plan.stage(NONCE_FILE, &merged.nonces, MAX_NONCE_BYTES)?;
         plan.stage(PAIRINGS_FILE, &merged.pairings, MAX_BYTES)?;
-        plan.stage(WINDOW_FILE, &merged.window_records, MAX_BYTES)?;
         Ok(plan)
     }
 }

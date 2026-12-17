@@ -105,43 +105,34 @@ impl SessionFile {
         self,
         dir: &std::os::fd::OwnedFd,
         config: &TrustConfig,
-        open: bool,
     ) -> Result<crate::state_backup::Plan, String> {
         use serde_json::json;
         self.validate_backup(Some(config))?;
         let mut current = Self::snapshot(dir)?;
         let now = crate::util::unix_now();
+        let previous = current.sessions.len();
+        let open_before = current.sessions.iter().filter(|s| s.is_open(now)).count();
         for mut row in self.sessions {
             // Never change an existing session, even if the backup has more
             // grants, a later end time, or predates an explicit stop.
             if current.sessions.iter().any(|s| s.id == row.id) {
                 continue;
             }
-            if open && row.is_open(now) {
-                if row.ends_unix > now.saturating_add(MAX_HOURS * 3600) {
-                    return Err("restored session exceeds maximum lifetime".into());
-                }
-            } else if !row.stopped {
-                stop(&mut row, now)?;
-            }
+            // Absence is not proof of access: a revoked session may have
+            // been purged since export, or this may be a fresh host.
+            row.stopped = true;
+            row.closed_unix = Some(now);
             current.sessions.push(row);
         }
         // Recheck the combined file: distinct ids can still share a token hash.
         current.validate_backup(Some(config))?;
-        let active: Vec<_> = current
-            .sessions
-            .iter()
-            .filter(|s| s.is_open(now))
-            .map(|s| {
-                json!({
-                    "id": s.id, "label": s.label, "started_by": s.started_by,
-                    "vault": s.vault, "ends_unix": s.ends_unix,
-                })
-            })
-            .collect();
         let mut plan = crate::state_backup::Plan::default();
-        plan.summary = json!({"sessions": current.sessions.len(), "open": active.len()});
-        plan.open_sessions = serde_json::Value::Array(active);
+        plan.summary = json!({
+            "sessions": current.sessions.len(),
+            "imported_ended": current.sessions.len() - previous,
+            "open_before": open_before,
+            "open_after": current.sessions.iter().filter(|s| s.is_open(now)).count(),
+        });
         plan.stage_bytes(SESSION_FILE, current.encode()?);
         Ok(plan)
     }

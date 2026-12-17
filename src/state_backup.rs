@@ -42,7 +42,6 @@ struct Backup<T> {
 #[derive(Default)]
 struct Options<'a> {
     dry_run: bool,
-    open_sessions: bool,
     sha256: Option<&'a str>,
 }
 
@@ -51,8 +50,8 @@ enum Command<'a> {
     Import(&'a str, Options<'a>),
 }
 
-impl Role {
-    fn parse<'a>(self, args: &[&'a str]) -> Option<Command<'a>> {
+impl<'a> Command<'a> {
+    fn parse(args: &[&'a str]) -> Option<Self> {
         match args {
             ["export"] => Some(Command::Export(None)),
             ["export", "--to", file] => Some(Command::Export(Some(file))),
@@ -62,9 +61,6 @@ impl Role {
                 while let Some(&flag) = flags.next() {
                     match flag {
                         "--dry-run" if !opts.dry_run => opts.dry_run = true,
-                        "--open-sessions" if self == Self::Console && !opts.open_sessions => {
-                            opts.open_sessions = true
-                        }
                         "--sha256" if opts.sha256.is_none() => opts.sha256 = Some(flags.next()?),
                         _ => return None,
                     }
@@ -74,16 +70,13 @@ impl Role {
             _ => None,
         }
     }
+}
 
+impl Role {
     pub fn command(self, args: &[&str]) -> ExitCode {
-        let Some(cmd) = self.parse(args) else {
-            let extra = if self == Self::Console {
-                " [--open-sessions]"
-            } else {
-                ""
-            };
+        let Some(cmd) = Command::parse(args) else {
             eprintln!(
-                "usage: state export [--to FILE] | state import FILE [--dry-run] [--sha256 HEX]{extra}"
+                "usage: state export [--to FILE] | state import FILE [--dry-run] [--sha256 HEX]"
             );
             return ExitCode::from(2);
         };
@@ -142,17 +135,14 @@ impl Role {
                     .try_exists()
                     .map_err(|_| "cannot check lock")?;
                 if !existing && !opts.dry_run {
-                    self.prepare(&dir, &bytes, opts.open_sessions)?;
+                    self.prepare(&dir, &bytes)?;
                 }
                 let _guard = (existing || !opts.dry_run)
                     .then(|| safe_file::lock_state(&path, lock))
                     .transpose()?;
-                let (mut plan, exported) = self.prepare(&dir, &bytes, opts.open_sessions)?;
+                let (mut plan, exported) = self.prepare(&dir, &bytes)?;
                 if opts.dry_run {
                     plan.summary["dry_run"] = json!(true);
-                    if self == Self::Console {
-                        plan.summary["open_sessions"] = plan.open_sessions;
-                    }
                 } else {
                     // Record the authorized attempt before changing access. Keep
                     // the audit log free of bare 64-hex strings and row data.
@@ -164,7 +154,7 @@ impl Role {
                         "state_import",
                         json!({
                             "kind": self, "exported_unix": exported, "sha256": grouped,
-                            "counts": plan.summary, "allow_open": opts.open_sessions,
+                            "counts": plan.summary,
                         }),
                     )?;
                     plan.commit(&dir)?;
@@ -175,7 +165,7 @@ impl Role {
         }
     }
 
-    fn prepare(self, dir: &OwnedFd, bytes: &[u8], open: bool) -> Result<(Plan, u64), String> {
+    fn prepare(self, dir: &OwnedFd, bytes: &[u8]) -> Result<(Plan, u64), String> {
         match self {
             Self::Broker => {
                 let backup = self.decode::<BrokerState>(bytes)?;
@@ -186,10 +176,7 @@ impl Role {
                 let config = std::env::var_os("BOOPIE_CONFIG").ok_or("BOOPIE_CONFIG is not set")?;
                 let trust = console::TrustConfig::load(Path::new(&config))
                     .map_err(|_| "cannot load trust configuration")?;
-                Ok((
-                    backup.state.restore(dir, &trust, open)?,
-                    backup.exported_unix,
-                ))
+                Ok((backup.state.restore(dir, &trust)?, backup.exported_unix))
             }
         }
     }
@@ -275,7 +262,6 @@ pub(crate) fn read<T: DeserializeOwned + Default>(
 #[derive(Default)]
 pub(crate) struct Plan {
     pub summary: Value,
-    pub open_sessions: Value,
     files: Vec<(&'static str, Vec<u8>)>,
 }
 
@@ -306,5 +292,56 @@ impl Plan {
             written.push(name);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::console::sessions::{SessionStore, new_session, stop};
+    use crate::testutil::temp_dir;
+
+    #[test]
+    fn a_backup_cannot_reactivate_a_token_after_purge_or_on_a_fresh_host() {
+        let trust =
+            console::TrustConfig::parse(include_bytes!("../examples/trust.json")).expect("trust");
+        let src = temp_dir("purged");
+        let now = unix_now();
+        let (session, token) = new_session(
+            &trust,
+            "test",
+            "approver",
+            "agents",
+            &["example-api".into()],
+            30 * 24,
+            now,
+        )
+        .expect("session");
+        let id = session.id.clone();
+        let mut store = SessionStore::load(&src, &trust).expect("store");
+        store.insert(session).expect("insert");
+        let bytes = Role::Console
+            .export(&safe_file::open_dir(&src).expect("source"))
+            .expect("backup");
+        let later = now + 8 * 24 * 3600;
+        assert!(store.find_token(&token).expect("live").is_open(later));
+        store.update(&id, |s| stop(s, now)).expect("stop");
+        assert!(store.purge(later).expect("purge"));
+        assert!(store.find_token(&token).is_none());
+
+        for path in [src, temp_dir("fresh")] {
+            let dir = safe_file::open_dir(&path).expect("destination");
+            let backup = Role::Console.decode::<SessionFile>(&bytes).expect("decode");
+            backup
+                .state
+                .restore(&dir, &trust)
+                .expect("merge")
+                .commit(&dir)
+                .expect("commit");
+            let restored = SessionStore::load(&path, &trust).expect("reload");
+            let row = restored.find_token(&token).expect("history");
+            assert!(row.stopped && row.closed_unix.is_some());
+            assert!(!row.is_open(later));
+        }
     }
 }

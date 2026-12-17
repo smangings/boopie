@@ -12,19 +12,6 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod backup;
 
-pub(crate) const WINDOW_FILE: &str = "window-records.json";
-
-/// Historical metadata, never a release authorization.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct WindowRecord {
-    pub fp: String,
-    pub name: String,
-    pub item: String,
-    pub until_unix: u64,
-    pub by: String,
-}
-
 pub const REPLAY_FILE: &str = "replay.json";
 pub const DENY_FILE: &str = "deny-list.json";
 pub const PAIRINGS_FILE: &str = "pairings.json";

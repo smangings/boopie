@@ -87,8 +87,8 @@ fn get(path: &str) -> http::Request<Empty<Bytes>> {
         .expect("request")
 }
 
-#[tokio::test]
-async fn broker_round_trip_preserves_protections_but_a_window_record_is_not_an_approval() {
+#[tokio::test(start_paused = true)]
+async fn broker_round_trip_preserves_protections_but_excludes_windows() {
     let src = dir();
     let dst = dir();
     let creds = src.join("creds");
@@ -130,8 +130,16 @@ async fn broker_round_trip_preserves_protections_but_a_window_record_is_not_an_a
     };
     let broker = open(&src);
     let rx = ask(&broker, "request");
+    let files = || {
+        fs::read_dir(&src)
+            .expect("state")
+            .map(|e| e.expect("entry").file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = files();
     let id = &broker.overview().requests[0].id;
     assert_eq!(broker.approve(id, APPROVER, Some(5)), Decision::Done);
+    assert_eq!(files(), before);
     assert!(rx.await.expect("reply").approved);
     assert_eq!(broker.overview().windows.len(), 1);
     broker
@@ -152,10 +160,36 @@ async fn broker_round_trip_preserves_protections_but_a_window_record_is_not_an_a
     run(BROKER, &src, &["export", "--to", file], false, &[]);
     assert_eq!(read(&backup), text);
     run(BROKER, &src, &["import", file], false, &[]);
+    let before = files();
     assert!(broker.revoke_window(&fp, "item", APPROVER));
-    let out = run(BROKER, &src, &["export"], true, &[]);
-    let revoked: Value = serde_json::from_slice(&out.stdout).expect("export");
-    assert_eq!(revoked["state"]["window_records"], json!([]));
+    assert_eq!(files(), before);
+    let rx = ask(&broker, "another");
+    let req = broker
+        .overview()
+        .requests
+        .into_iter()
+        .find(|r| r.status == aac_broker::broker::Status::Waiting)
+        .expect("waiting");
+    assert_eq!(broker.approve(&req.id, APPROVER, Some(1)), Decision::Done);
+    assert!(rx.await.expect("reply").approved);
+    assert_eq!(broker.overview().windows.len(), 1);
+    assert_eq!(files(), before);
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    broker.housekeeping();
+    assert!(broker.overview().windows.is_empty());
+    assert_eq!(files(), before);
+
+    let snapshot: Value = serde_json::from_str(&text).expect("backup");
+    for key in ["windows", "window_records"] {
+        assert!(snapshot.get(key).is_none());
+        assert!(snapshot["state"].get(key).is_none());
+        let mut bad = snapshot.clone();
+        bad["state"][key] = json!([]);
+        write(&backup, &bad.to_string());
+        run(BROKER, &dst, &["import", file], false, &[]);
+        assert_eq!(fs::read_dir(&dst).expect("empty").count(), 0);
+    }
+    write(&backup, &text);
 
     run(BROKER, &dst, &["import", file, "--dry-run"], true, &[]);
     assert_eq!(fs::read_dir(&dst).expect("empty").count(), 0);
@@ -166,7 +200,7 @@ async fn broker_round_trip_preserves_protections_but_a_window_record_is_not_an_a
         true,
         &[],
     );
-    assert!(read(&dst.join("window-records.json")).contains(&util::fp_hex(&fp)));
+    assert!(!dst.join("window-records.json").exists());
     assert_eq!(
         serde_json::from_str::<Value>(&read(&dst.join("secret-nonces.json"))).expect("nonce")["entries"]
             [0],
@@ -250,8 +284,29 @@ fn broker_merge_keeps_local_denials_psk_bindings_and_replay_entries() {
     assert_eq!(log, read(&dst.join("audit.log")));
 }
 
+#[test]
+fn console_lock_lasts_until_the_console_is_dropped() {
+    let state = dir();
+    let creds = dir();
+    write(&creds.join("api.token"), MARKER);
+    let open = || {
+        Console::open(
+            TrustConfig::parse(TRUST.as_bytes()).expect("config"),
+            &state,
+            &creds,
+            OpenOpts::new(ORIGIN, "proxy"),
+        )
+    };
+    let first = open().expect("first console");
+    let error = open().err().expect("second console must be refused");
+    assert!(error.contains("console.lock"));
+    assert!(!error.contains(MARKER));
+    drop(first);
+    open().expect("console restarts after lock release");
+}
+
 #[tokio::test]
-async fn sessions_are_ended_by_default_and_local_stops_always_win() {
+async fn imported_sessions_are_history_only_and_local_sessions_are_unchanged() {
     let src = dir();
     let creds = dir();
     write(&creds.join("api.token"), MARKER);
@@ -267,7 +322,6 @@ async fn sessions_are_ended_by_default_and_local_stops_always_win() {
         )
     };
     let console = open(&src).expect("console");
-    assert!(open(&src).is_err());
     let id = console
         .create_session("test", APPROVER, "agents", &["api".into()], 2)
         .expect("session");
@@ -284,31 +338,43 @@ async fn sessions_are_ended_by_default_and_local_stops_always_win() {
     run(CONSOLE, &src, &["import", file], false, markers);
     console.stop_session(&id, APPROVER).expect("stop");
     drop(console);
-    let closed = dir();
+    let fresh = dir();
+    let rejected = run(
+        CONSOLE,
+        &fresh,
+        &["import", file, "--open-sessions"],
+        false,
+        markers,
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    assert_eq!(fs::read_dir(&fresh).expect("empty").count(), 0);
+
     let live = dir();
-    for (state, allow, expected) in [
-        (&closed, false, false),
-        (&live, true, true),
-        (&src, true, false),
-    ] {
+    let local = open(&live)
+        .expect("local console")
+        .create_session("local", APPROVER, "agents", &["api".into()], 2)
+        .expect("local session");
+    for (state, imported, active) in [(&fresh, 1, 0), (&live, 1, 1), (&src, 0, 0)] {
         write(&state.join("trust.json"), TRUST);
-        let mut args = vec!["import", file];
-        if allow {
-            args.push("--open-sessions");
-        }
-        args.push("--dry-run");
-        let preview = run(CONSOLE, state, &args, true, markers);
+        let preview = run(
+            CONSOLE,
+            state,
+            &["import", file, "--dry-run"],
+            true,
+            markers,
+        );
         let summary: Value = serde_json::from_slice(&preview.stdout).expect("preview");
-        assert_eq!(summary["open"], usize::from(expected));
-        if expected {
-            assert_eq!(summary["open_sessions"][0]["id"], id);
-        }
-        args.pop();
-        run(CONSOLE, state, &args, true, markers);
+        assert_eq!(summary["imported_ended"], imported);
+        assert_eq!(summary["open_before"], active);
+        assert_eq!(summary["open_after"], active);
+        assert!(!String::from_utf8_lossy(&preview.stdout).contains(&id));
+        run(CONSOLE, state, &["import", file], true, markers);
         let console = open(state).expect("restored");
         let session = console.session(&id).expect("session");
-        assert_eq!(session.open, expected);
-        assert_eq!(session.stopped, !expected);
+        assert!(!session.open && session.stopped);
+        if state == &live {
+            assert!(console.session(&local).expect("existing").open);
+        }
         assert!(console.take_reveal(&id, APPROVER).is_none());
         let response = console::router(console)
             .oneshot(get(&format!("/sessions/{id}")))
@@ -354,26 +420,14 @@ async fn sessions_are_ended_by_default_and_local_stops_always_win() {
         let mut bad = original.clone();
         bad["state"]["sessions"][0][key] = value;
         write(&backup, &bad.to_string());
-        run(
-            CONSOLE,
-            &live,
-            &["import", file, "--open-sessions"],
-            false,
-            markers,
-        );
+        run(CONSOLE, &live, &["import", file], false, markers);
     }
     let mut expired = original.clone();
     expired["state"]["sessions"][0]["ends_unix"] = json!(1);
     write(&backup, &expired.to_string());
     let other = dir();
     write(&other.join("trust.json"), TRUST);
-    run(
-        CONSOLE,
-        &other,
-        &["import", file, "--open-sessions"],
-        true,
-        markers,
-    );
+    run(CONSOLE, &other, &["import", file], true, markers);
     assert!(
         open(&other)
             .expect("expired")

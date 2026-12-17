@@ -216,7 +216,6 @@ struct Inner {
     pairings: Pairings,
     requests: HashMap<String, Arc<Request>>,
     windows: HashMap<WindowKey, Window>,
-    state_dir: std::os::fd::OwnedFd,
     csrf: HashMap<String, CsrfEntry>,
     throttle: Throttle<ThrottleKey>,
 }
@@ -246,33 +245,7 @@ impl Inner {
                 true
             }
         });
-        if !closed.is_empty() {
-            self.snapshot_windows();
-        }
         closed
-    }
-
-    /// Recovery inventory only. Never read it back into the release path:
-    /// a file, even a genuine old snapshot, cannot stand in for a tap.
-    fn snapshot_windows(&self) {
-        use crate::persist::{WINDOW_FILE, WindowRecord};
-        let records: Vec<_> = self
-            .windows
-            .iter()
-            .map(|((fp, name, item), w)| WindowRecord {
-                fp: fp_hex(fp),
-                name: name.clone(),
-                item: item.clone(),
-                until_unix: w.until_unix,
-                by: w.by.clone(),
-            })
-            .collect();
-        if let Ok(bytes) = serde_json::to_vec(&records)
-            && crate::safe_file::write_in_dir(&self.state_dir, WINDOW_FILE, &bytes).is_ok()
-        {
-            return;
-        }
-        eprintln!("cannot update window inventory");
     }
 }
 
@@ -370,7 +343,6 @@ impl Broker {
             pairings: Pairings::load(state_dir)?,
             requests: HashMap::new(),
             windows: HashMap::new(),
-            state_dir: crate::safe_file::open_dir(state_dir)?,
             csrf: HashMap::new(),
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
         };
@@ -1059,7 +1031,6 @@ impl Broker {
                     by: by.to_owned(),
                 },
             );
-            inner.snapshot_windows();
             (m, until_unix)
         });
         drop(inner);
@@ -1424,9 +1395,6 @@ impl Broker {
                     false
                 }
             });
-            if !ended.is_empty() {
-                inner.snapshot_windows();
-            }
             inner.requests.retain(|_, r| {
                 r.is_waiting() || now.saturating_duration_since(r.received_at) < keep
             });

@@ -24,7 +24,7 @@ usage: boopie                 serve the console and proxy (started by systemd)
        boopie exec -- <command> [args]
        boopie run [--secret NAME]... -- <command> [args]
        boopie state export [--to FILE]
-       boopie state import FILE [--dry-run] [--sha256 HEX] [--open-sessions]
+       boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
        boopie --version
 
