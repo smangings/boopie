@@ -17,6 +17,7 @@ use super::chain::{self, Entry, Head, Record};
 use super::{AuditFile, KEEP, MAX_LINE, digest, log_name, regular};
 use crate::safe_file::{self, ReadFile};
 
+mod syslog;
 #[cfg(test)]
 mod tests;
 
