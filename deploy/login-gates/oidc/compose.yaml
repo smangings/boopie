@@ -34,8 +34,9 @@ services:
       - --cookie-secure=true
       - --cookie-httponly=true
       - --cookie-samesite=lax
-      - --cookie-expire=12h
-      - --cookie-refresh=1h
+      # A fixed server-side lifetime, not a sliding session.
+      - --cookie-expire=1h
+      - --cookie-refresh=0
       - --upstream=static://202
       - --set-xauthrequest=true
       - --reverse-proxy=false

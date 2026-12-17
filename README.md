@@ -67,7 +67,11 @@ What the broker is built to prevent:
     and the reverse proxy when the socket's group is the proxy's group. Another
     local user, or another container that does not have the socket mounted,
     cannot reach the page around the login gate.
-  - The proxy injects `X-Approver-Email` from the session.
+  - The proxy injects `X-Approver-Email` from the session. The optional
+    [OIDC gate](docs/self-hosting.md#oidc-forward-auth) checks the allowlist
+    on each request. Its signed cookie expires one hour after login, with
+    no refresh. The next request goes back through the issuer. This may be
+    just a redirect, but a full login must finish before the request expires.
   - Every state change is a POST with an exact `Origin` match,
     `Sec-Fetch-Site: same-origin` and a single-use CSRF token bound to the
     request and the approver.
@@ -95,6 +99,16 @@ What the broker is built to prevent:
     approval windows close.
 - **Your existing `aac listen` keeps working.** `aac-broker-run` gives `aac` its
   own `HOME`, so plain `aac run` still reaches your usual listener.
+
+The OIDC gate does not contact the issuer on every request:
+
+| Event | Effect on existing OIDC sessions |
+|---|---|
+| Address removed from `approvers` and `login` recreated | Denied on the next request. |
+| Account disabled and new logins refused by the issuer | Access can continue until expiry, at most one hour. |
+| Issuer outage | No new logins; access ends within one hour. |
+| Cookie stolen | Server rejects replay after the original hour, regardless of browser expiry. |
+| `cookie_secret` rotated and `login` recreated | All existing sessions invalidated immediately. |
 
 Out of scope:
 
@@ -260,9 +274,12 @@ setup. Keep gate keys in `gate-secrets/`, never in `.env` or broker credentials.
   are enabled. `TS_STATE_DIR` is on `gate-state` and holds node keys;
   `gate-sock` shares only `gate.sock` with Caddy. No host ports.
 
-Run `tests/login-gates/run` with Docker Compose, Python 3 and OpenSSL. Its
-`compose.yaml` and `check.py` use a disposable project, a local issuer and a
-recording broker socket. It simulates Serve, not the tailnet.
+Run `tests/login-gates/run` on Linux with Docker Compose, Python 3 and OpenSSL.
+Its `config.py` checks the shipped settings and generates a test override
+that shortens OIDC expiry to 12 seconds. The test `compose.yaml` and `check.py`
+use a disposable project, a local issuer and a recording broker socket. They
+simulate Serve at the socket and separately check failed enrollment logs with
+networking disabled, a synthetic key and a short `TS_EXTRA_ARGS` timeout.
 
 ### Broker identity
 

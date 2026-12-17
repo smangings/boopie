@@ -300,19 +300,36 @@ rejects `false` but a missing verification claim isn't proof of ownership.
 
 Trust Caddy's local CA on the phone as above. oauth2-proxy listens only
 inside Caddy's network namespace. Caddy sends a bodyless GET to `/oauth2/auth`
-before forwarding the original request. The Caddyfile expands `forward_auth`
-so renewed `Set-Cookie` fields go back to the browser, not the broker. Only
-an accepted check with `X-Auth-Request-Email` sets `X-Approver-Email`. A 401
+before forwarding the original request. The expanded `forward_auth` accepts
+only a 202 with `X-Auth-Request-Email` to set `X-Approver-Email`. Never add
+trusted IPs, skip-auth rules or bearer-token bypasses: even trusting loopback
+would trust **every** request Caddy sends to the login service. A 401
 starts login at `/oauth2/start` with a local return path, not the query or
 POST body. Reopen the page before submitting again after a login.
 
-The secure, HTTP-only `__Host-approvals` cookie has `SameSite=Lax`, a 12-hour
-lifetime and a one-hour refresh interval. Refresh depends on issuer support
-and can extend a session. This isn't a revocation deadline: existing sessions
-can outlive an issuer outage or account change. `/oauth2/sign_out` clears the
-browser session, not the issuer login or a stolen cookie. To revoke access,
-remove the address and recreate `login` with `up -d --force-recreate login`
-using the same two files. Rotate the cookie key to invalidate all sessions.
+The secure, HTTP-only `__Host-approvals` cookie has `SameSite=Lax` and a
+**fixed one-hour lifetime** (`--cookie-expire=1h`, `--cookie-refresh=0`).
+The server checks the signed timestamp on every request. Activity never
+extends it. The first request after expiry goes back through the issuer. If
+its own session is still active, this can be just a redirect. Otherwise the
+approver has to finish signing in before the pending request expires.
+
+| Event | When access stops |
+|---|---|
+| Remove an address from `approvers` and recreate `login` | Next request, even with an otherwise valid cookie. |
+| Issuer disables an account and refuses new logins | At session expiry, within one hour. |
+| Issuer unavailable | No new logins; existing sessions expire within one hour. |
+| Stolen cookie, even if the client ignores `Expires` | At most one hour from issuance, not from theft. |
+| Rotate `cookie_secret` and recreate `login` | All existing cookies are invalid immediately. |
+
+An outage or account change alone **doesn't** block an existing session
+within that window. `/oauth2/sign_out` clears the browser cookie, not the
+issuer session or a stolen copy. For immediate revocation, edit the allowlist
+or rotate the key, then load the new file:
+
+```sh
+docker compose -f compose.yaml -f deploy/login-gates/oidc/compose.yaml up -d --no-deps --force-recreate login
+```
 
 **Verify:** In a fresh browser, `/healthz` works and `/` requires login. A
 forged `X-Approver-Email` or `X-Auth-Request-Email` must not change that.

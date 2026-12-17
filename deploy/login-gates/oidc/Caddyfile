@@ -31,8 +31,8 @@ https://{$AAC_BROKER_HOST} {
 			}
 		}
 
-		# Expanded forward_auth: copy_headers alone would lose refreshed
-		# Set-Cookie fields. Only the auth check sees the session cookie.
+		# Expanded forward_auth: require a 202 and an email. The check
+		# cannot renew the session or pass cookies to the broker.
 		reverse_proxy 127.0.0.1:4180 {
 			method GET
 			rewrite /oauth2/auth?
@@ -41,9 +41,6 @@ https://{$AAC_BROKER_HOST} {
 				header X-Auth-Request-Email *
 			}
 			handle_response @ok {
-				copy_response_headers {
-					include Set-Cookie
-				}
 				request_header X-Approver-Email {rp.header.X-Auth-Request-Email}
 			}
 			@anonymous status 401
