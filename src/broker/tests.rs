@@ -135,6 +135,84 @@ fn has_hex_run(s: &str, n: usize) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
+async fn metrics_count_final_decisions_without_identity_or_request_data() {
+    let f = fixture();
+    let b = &f.broker;
+    let before = crate::metrics::tests::series(&b.render_metrics(0), &[]);
+    b.set_relay_up(true);
+    b.set_relay_up(true);
+    assert!(b.render_metrics(0).contains("aac_broker_relay_up 1\n"));
+    b.set_relay_up(false);
+    let request = || ask(b, fp(5), "private-psk", &reason_id("private reason"));
+    let mut first = request();
+    assert!(
+        b.render_metrics(0)
+            .contains("aac_broker_requests_waiting 1\n")
+    );
+    let id = &waiting(b)[0];
+    assert_eq!(b.deny(id, EMAIL), Decision::Done);
+    assert_eq!(b.deny(id, EMAIL), Decision::AlreadyDecided);
+    assert_eq!(outcome(&mut first), Some(false));
+    let mut late = request();
+    advance(Duration::from_secs(101)).await;
+    settle().await;
+    assert_eq!(outcome(&mut late), Some(false));
+    let mut allowed = request();
+    assert_eq!(b.approve(&waiting(b)[0], EMAIL, Some(1)), Decision::Done);
+    assert_eq!(outcome(&mut allowed), Some(true));
+    assert_eq!(outcome(&mut request()), Some(true));
+    for _ in 0..2 {
+        assert_eq!(
+            outcome(&mut ask(b, fp(5), "private-psk", ITEM)),
+            Some(false)
+        );
+    }
+    b.on_sent(
+        true,
+        &fp(5),
+        "private-id",
+        &CredentialQuery::Id(ITEM.to_owned()),
+        Some("private-item-id"),
+    );
+    let text = b.render_metrics(0);
+    assert_eq!(before, crate::metrics::tests::series(&text, &[]));
+    for value in [
+        "private-psk",
+        "private reason",
+        "private-id",
+        ITEM,
+        "example item",
+        EMAIL,
+        id,
+        &f.secret,
+        &fp_hex(&fp(5)),
+        &fp_grouped(&fp(5)),
+    ] {
+        assert!(!text.contains(value));
+    }
+    for sample in [
+        "relay_up 0",
+        "relay_transitions_total{state=\"up\"} 1",
+        "relay_transitions_total{state=\"down\"} 1",
+        "requests_waiting 0",
+        "windows_open 1",
+        "approval_wait_seconds_count 3",
+        "refusals_total{reason=\"no_reason\"} 2",
+        "releases_total{outcome=\"sent\"} 1",
+    ] {
+        assert!(text.contains(&format!("aac_broker_{sample}\n")), "{sample}");
+    }
+    for outcome in ["approved", "denied", "expired", "auto_released"] {
+        assert!(
+            text.contains(&format!(
+                "aac_broker_requests_total{{outcome=\"{outcome}\"}} 1\n"
+            )),
+            "{outcome}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn expiry_race_tap_at_100s_plus_minus_1() {
     for (secs, released) in [(99, true), (100, false), (101, false)] {
         let f = fixture();

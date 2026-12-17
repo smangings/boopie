@@ -14,6 +14,7 @@ pub mod config_cli;
 pub mod console;
 pub mod gate;
 pub mod identities;
+pub mod metrics;
 pub mod permission;
 pub mod persist;
 pub mod push;

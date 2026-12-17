@@ -73,8 +73,9 @@ This section is the approval broker. The management console is further down.
 What the broker is built to prevent:
 
 - **Only your login session can approve.**
-  - The page is served on a unix socket. The broker opens no TCP port, so the
-    page is reachable only by a process that can open that socket: the broker,
+  - The page is served only on a unix socket. The broker opens no TCP port
+    unless you enable [metrics](#metrics), which never serves the page.
+    The page is reachable only by a process that can open that socket: the broker,
     and the reverse proxy when the socket's group is the proxy's group. Another
     local user, or another container that does not have the socket mounted,
     cannot reach the page around the login gate.
@@ -267,10 +268,10 @@ client tests are separate; see *Client SDKs*.
 
 ## How to run it
 
-The broker listens on a unix socket and never opens a TCP port. Run the image
-below, the Helm chart, or the release binaries under the systemd units further
-down. Either way it needs the four credential files, a state directory of mode
-0700, and the environment under *Running*.
+The broker listens on a unix socket. Only optional metrics use TCP. Run the
+image below, the Helm chart, or the release binaries under the systemd units
+further down. Either way it needs the four credential files, a state directory
+of mode 0700, and the environment under *Running*.
 
 ### Container
 
@@ -292,8 +293,8 @@ email and password hash come from `caddy.env` (copy `.env.example` and
 0700, and not committed) with the four files from *Credential files*:
 `items.json`, `ntfy_token`, `identity`, `psks.json`. The directory is mounted
 read-only at `/credentials`. Also put `postgres_password` in that directory:
-one line, the database password, mode 0400. The entrypoint copies only the
-four broker files, so that password is not one of them.
+one line, the database password, mode 0400. The entrypoint copies broker
+credentials (including `metrics_token` when enabled), not that password.
 
 | Mount | In the container | Purpose |
 |---|---|---|
@@ -313,7 +314,7 @@ The image sets `CREDENTIALS_DIRECTORY`, `STATE_DIRECTORY` and
 `AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC` and, to use your own relay,
 `AAC_BROKER_RELAY_URL`.
 
-The entrypoint copies the four broker files to `/run/aac-broker-private`
+The entrypoint copies broker credentials to `/run/aac-broker-private`
 only when that path is a tmpfs. It empties the directory first, then
 installs each file mode 0400, owned by uid 65532. The mount at
 `/credentials` is not modified. The copy lives in that tmpfs, so it is not
@@ -451,6 +452,8 @@ Group=aac-broker
 Restart=on-failure
 LoadCredential=items.json:/var/lib/aac-broker-secrets/items.json
 LoadCredential=ntfy_token:/var/lib/aac-broker-secrets/ntfy_token
+# Environment=AAC_BROKER_METRICS_BIND=127.0.0.1:9465
+# LoadCredential=metrics_token:/var/lib/aac-broker-secrets/metrics_token
 LoadCredential=identity:/run/secrets/aac-broker-identity
 LoadCredential=psks.json:/run/secrets/aac-broker-psks
 StateDirectory=aac-broker
@@ -523,7 +526,8 @@ not contain `..`, and must not be symlinks.
 
 | Input | What |
 |---|---|
-| Socket | Either `LISTEN_FDS=1` (one inherited unix stream socket; `AAC_BROKER_SOCKET` is then ignored) or `AAC_BROKER_SOCKET` (an absolute path this process binds). Any other `LISTEN_FDS` count is an error. A leftover socket is replaced only when nothing is listening on it. A socket that accepts a connection stops startup. A symlink or any other file is left alone and startup fails. The parent directory must already exist. There is no TCP listener. |
+| Socket | Either `LISTEN_FDS=1` (one inherited unix stream socket; `AAC_BROKER_SOCKET` is then ignored) or `AAC_BROKER_SOCKET` (an absolute path this process binds). Any other `LISTEN_FDS` count is an error. A leftover socket is replaced only when nothing is listening on it. A socket that accepts a connection stops startup. A symlink or any other file is left alone and startup fails. The parent directory must already exist. This listener never serves TCP. |
+| `AAC_BROKER_METRICS_BIND` | Optional separate `ip:port` for [metrics](#metrics). Requires `metrics_token`. |
 | `AAC_BROKER_SOCKET_MODE` | Optional octal mode for a socket this process binds, from 600 to 666, no execute bit. Default 660. Ignored when a socket is inherited. The proxy must use `AAC_BROKER_SOCKET_GID` rather than a mode that lets other users connect. |
 | `AAC_BROKER_SOCKET_GID` | Optional. Read by the container entrypoint, not by the binary: the proxy's numeric group id. The socket directory becomes setgid to that group. |
 | `AAC_BROKER_SEAL_KEY_FILE` | Optional. Read by the container entrypoint, not by the binary: an absolute path to the unseal key, copied into the private tmpfs as `seal_key`. |
@@ -2230,6 +2234,7 @@ them it does not start. A trust file with no `secret` does not read either.
 |---|---|
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
+| `BOOPIE_METRICS_BIND` | Optional separate `ip:port` for [metrics](#metrics). Requires `metrics_token`. |
 | `BOOPIE_CONFIG` | Path to the trust JSON. `boopie config` reads it when `--config` is not given |
 | `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock`, `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
@@ -2278,6 +2283,8 @@ ExecStart=/usr/local/bin/boopie
 ExecReload=/bin/kill -HUP $MAINPID
 Environment=BOOPIE_ORIGIN=https://boopie.example.com
 Environment=BOOPIE_PROXY_BIND=127.0.0.1:10255
+# Environment=BOOPIE_METRICS_BIND=127.0.0.1:9464
+# LoadCredential=metrics_token:/var/lib/boopie-secrets/metrics_token
 Environment=BOOPIE_CONFIG=/etc/boopie/trust.json
 # Optional: the operator socket for boopie admin.
 Environment=BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock
@@ -2458,6 +2465,78 @@ traffic in memory so the test can check the exact token, gate credential and
 released value against requests, responses, printed output, pushes, both audit
 logs and stored sessions. Only the authorization header and the one-time token
 page may carry their respective credentials. CI runs all three.
+
+## Metrics
+
+Metrics are off by default. To enable Prometheus scrapes, set
+`BOOPIE_METRICS_BIND` for the console or `AAC_BROKER_METRICS_BIND` for the
+broker to a specific `ip:port`. Use different ports if running both.
+Neither the admin sockets nor the agent proxy serves these metrics.
+
+1. Give each process its own random bearer token in
+   `$CREDENTIALS_DIRECTORY/metrics_token` (mode 0400 or 0600), or use
+   `metrics_token.sealed` and `seal_key` as in [sealed credential files](#sealed-credential-files).
+   Use at least 32 visible ASCII characters, no spaces, optionally one final
+   newline. Never reuse a session or service credential. Startup fails on a
+   wildcard bind, missing or invalid token, or group or other file access.
+2. Restart to enable or rotate. The listener retains only the token's SHA-256.
+   Keep the port on loopback or a private encrypted network: this is **plain
+   HTTP**. Anyone who can read traffic can copy the token and see activity,
+   including vault and service names. Do not publish the port or put it behind
+   the public login gate.
+3. Scrape `GET /metrics` with `Authorization: Bearer <token>` and no body
+   or query. Give the scraper a private copy of the plaintext token, not the
+   credentials directory. For example, with `BOOPIE_METRICS_BIND=127.0.0.1:9464`:
+
+```yaml
+scrape_configs:
+  - job_name: boopie
+    static_configs:
+      - targets: ['127.0.0.1:9464']
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/metrics_token
+```
+
+Scrapes return Prometheus text 0.0.4, cached in memory for one second. The
+listener accepts four concurrent scrapes (503 when full), at most 8 KiB of
+headers in five seconds and one request per connection. Missing or invalid
+credentials get 401. The start audit entry includes the bind address, not
+the token. Scrapes do not produce audit entries or notifications.
+
+Counters and histograms reset on restart. Labels come from fixed sets, the
+build version and the first 256 configured vault/service pairs at startup;
+a config reload adds none. Additional pairs share `vault="_other",service="_other"`. No request host,
+method, path, query, header, free text, identity, session identifier, secret
+name or credential becomes a label. Use non-sensitive vault and service names.
+
+| Console metric | Type and meaning |
+|---|---|
+| `boopie_proxy_requests_total` | Counter by final `outcome`: `forwarded` or an `X-Boopie-Decision` (including `rate_limited`). Only matched calls have `vault` and `service`. Includes proxy refusals, not successful agent reports. |
+| `boopie_upstream_responses_total` | Counter by `vault`, `service` and response `class` (`2xx` through `5xx`, `other`) |
+| `boopie_upstream_duration_seconds` | Histogram by `vault`, `service`, from send through body read or failure |
+| `boopie_credential_fetch_duration_seconds` | Histogram by `source` (`file`, `secret_store`, `oauth`; an OAuth access token is timed whether it comes from memory or is minted) |
+| `boopie_approvals_total` | Counter by `outcome` (`requested`, `approved`, `denied`, `timed_out`) |
+| `boopie_approval_wait_seconds` | Histogram from hold to decision or timeout |
+| `boopie_approvals_pending`, `boopie_approvals_pending_limit` | Gauges of waiting approvals and capacity |
+| `boopie_proxy_in_flight`, `boopie_proxy_in_flight_limit`, `boopie_proxy_up` | Gauges of occupied slots, capacity and listener state (1 when up) |
+| `boopie_sessions` | Gauge by `state` (`open`, `expired`, `ended`) |
+
+| Broker metric | Type and meaning |
+|---|---|
+| `aac_broker_relay_up`, `aac_broker_relay_transitions_total` | Connected gauge (1 when up) and counter by new `state` (`up`, `down`) |
+| `aac_broker_requests_total` | Item decision counter by `outcome` (`approved`, `denied`, `auto_released`, `expired`, `refused`) |
+| `aac_broker_refusals_total` | Counter by `reason` (`search`, `unknown_item`, `no_reason`, `replay`, `deny_listed`, `renamed`, `busy`, `identity_credential`, `other`) |
+| `aac_broker_releases_total` | Relay reply counter by `outcome` (`sent`, `deny_sent`) |
+| `aac_broker_approval_wait_seconds` | Histogram from receipt to decision or expiry for waiting item requests |
+| `aac_broker_requests_waiting`, `aac_broker_requests_waiting_limit` | Gauges of waiting item requests and capacity |
+| `aac_broker_windows_open`, `aac_broker_pairings`, `aac_broker_deny_list_entries` | Gauges of active windows, pairings and deny-list entries |
+| `aac_broker_secret_requests_total` | Grant event counter by `outcome` (`held`, `approved`, `denied`, `expired`, `released`, `refused`). One request can be held, approved and then released. |
+| `aac_broker_secret_grants_pending` | Gauge of live grant waiters |
+
+Both expose `process_start_time_seconds`, a `build_info{version}` gauge
+and a `metrics_refused_total` counter of rejected scrapes. The last two use
+the process prefix (`boopie_` or `aac_broker_`).
 
 ## License
 

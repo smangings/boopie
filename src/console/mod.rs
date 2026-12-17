@@ -12,6 +12,7 @@ mod admin_socket;
 mod agent_routes;
 mod config;
 mod oauth;
+mod metrics;
 mod placement;
 mod policy;
 pub mod policy_cases;
@@ -92,6 +93,7 @@ pub struct OpenOpts {
     pub origin: String,
     pub approval_wait: Duration,
     pub proxy_label: String,
+    pub metrics_bind: Option<std::net::SocketAddr>,
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
@@ -106,6 +108,7 @@ impl OpenOpts {
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
+            metrics_bind: None,
             notifier: None,
             secret_store: None,
             config_path: None,
@@ -199,6 +202,10 @@ pub struct Console {
     oauth: oauth::OAuthState,
     _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
+    proxy_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Set when the console serves metrics, so no service may send its token.
+    metrics_on: bool,
+    metrics: metrics::Metrics,
 }
 
 pub struct SessionView {
@@ -347,6 +354,8 @@ impl Console {
         crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
         let state_lock = lock_console(&state_dir).map_err(state_error)?;
         check_credentials(&config, creds, opts.secret_store.is_some())?;
+        check_metrics_token(&config, opts.metrics_bind.is_some())?;
+        let metrics = metrics::Metrics::new(&config);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
@@ -375,6 +384,9 @@ impl Console {
             #[cfg(test)]
             after_load: Mutex::new(None),
             config_path: opts.config_path,
+            metrics,
+            metrics_on: opts.metrics_bind.is_some(),
+            proxy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(metrics::PROXY_LIMIT)),
             creds: creds.to_path_buf(),
             origin: opts.origin,
             approval_wait: opts.approval_wait,
@@ -405,7 +417,7 @@ impl Console {
         }
         console.audit(
             "start",
-            json!({"origin": console.origin, "proxy": console.proxy_label}),
+            json!({"origin": console.origin, "proxy": console.proxy_label, "metrics": opts.metrics_bind}),
         );
         for dropped in dropped {
             console.audit(
@@ -853,13 +865,19 @@ impl Console {
         }
     }
 
+    fn count_outcome(&self, pending: &Pending, outcome: &str) {
+        self.metrics
+            .settled(&pending.deadline, self.approval_wait, outcome);
+    }
+
     pub fn deny(&self, id: &str, by: &str) -> Result<(), OpError> {
         let fields = {
             let mut inner = lock(&self.inner);
-            check_live(&mut inner, id, by)?;
+            check_live(&self.metrics, self.approval_wait, &mut inner, id, by)?;
             let Some(pending) = inner.pending.remove(id) else {
                 return Err(OpError::invalid("unknown approval"));
             };
+            self.count_outcome(&pending, "denied");
             record(&mut inner, &pending, "denied", None, by);
             let fields = decision_fields(id, by, &pending);
             let _ = pending.tx.send(false);
@@ -888,7 +906,7 @@ impl Console {
             let mut opened = None;
             let mut remembered = None;
             let mut closed = Vec::new();
-            check_live(inner, id, by)?;
+            check_live(&self.metrics, self.approval_wait, inner, id, by)?;
             if mode != ApproveMode::Once {
                 let Some(pending) = inner.pending.get(id) else {
                     return Err(OpError::invalid("unknown approval"));
@@ -964,6 +982,7 @@ impl Console {
             let Some(pending) = inner.pending.remove(id) else {
                 return Err(OpError::invalid("unknown approval"));
             };
+            self.count_outcome(&pending, "approved");
             record(inner, &pending, "approved", Some(mode), by);
             let fields = decision_fields(id, by, &pending);
             let _ = pending.tx.send(true);
@@ -1020,12 +1039,14 @@ impl Console {
                 "host": pending.host,
                 "path": pending.path,
             });
+            self.count_outcome(&pending, "timed out");
             record(&mut inner, &pending, "timed out", None, "");
             fields
         };
         self.audit("approval_timeout", fields);
     }
 
+    #[cfg(test)]
     pub(crate) fn start_request(
         &self,
         token: &str,
@@ -1034,6 +1055,41 @@ impl Console {
         path: &str,
         client_query: &str,
         body: &[u8],
+    ) -> Start {
+        let mut matched = None;
+        self.start_inner(token, method, host, path, client_query, body, &mut matched)
+    }
+
+    /// [`Console::start_request`], and the series the call's outcome is
+    /// counted in: its vault and service, once the policy names one.
+    fn start_metered(
+        &self,
+        token: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        client_query: &str,
+        body: &[u8],
+    ) -> (Start, &metrics::ServiceMetrics) {
+        let mut matched = None;
+        let start = self.start_inner(token, method, host, path, client_query, body, &mut matched);
+        let series = match &matched {
+            Some((vault, service)) => self.metrics.matched(vault, service.as_deref()),
+            None => &self.metrics.unmatched,
+        };
+        (start, series)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        &self,
+        token: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        client_query: &str,
+        body: &[u8],
+        matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
         let now = unix_now();
         let mut inner = lock(&self.inner);
@@ -1061,6 +1117,7 @@ impl Console {
             standing: false,
         };
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
+        *matched = Some((session.vault.clone(), why.service.clone()));
         let window_until = match (&verdict, &held) {
             (Verdict::Forward(_), Some(held)) => held.window_until,
             _ => None,
@@ -1147,6 +1204,7 @@ impl Console {
                 };
                 let session_id = session.id.clone();
                 inner.pending.insert(id.clone(), pending);
+                self.metrics.requested.inc();
                 drop(inner);
                 if let Some(notifier) = &self.notifier {
                     // Keep the full target on the gated approval page, not in the push.
@@ -1317,6 +1375,12 @@ impl Console {
         credential: &Credential,
         session: &str,
     ) -> Result<std::sync::Arc<Zeroizing<String>>, String> {
+        let histogram = match credential.source {
+            Source::File(_) => &self.metrics.file,
+            Source::SecretStore(_) => &self.metrics.store,
+            Source::OAuth(_) => &self.metrics.oauth,
+        };
+        let _timer = histogram.timer();
         let value = match &credential.source {
             Source::File(name) => read_credential(&self.creds, name),
             Source::SecretStore(name) => {
@@ -1644,7 +1708,13 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
 }
 
 /// The approval is still waiting. A late one is recorded as timed out.
-fn check_live(inner: &mut Inner, id: &str, by: &str) -> Result<(), OpError> {
+fn check_live(
+    metrics: &metrics::Metrics,
+    wait: Duration,
+    inner: &mut Inner,
+    id: &str,
+    by: &str,
+) -> Result<(), OpError> {
     let Some(pending) = inner.pending.get(id) else {
         return Err(OpError::invalid("unknown approval"));
     };
@@ -1652,9 +1722,28 @@ fn check_live(inner: &mut Inner, id: &str, by: &str) -> Result<(), OpError> {
         return Ok(());
     }
     if let Some(pending) = inner.pending.remove(id) {
+        metrics.settled(&pending.deadline, wait, "timed out");
         record(inner, &pending, "timed out", None, by);
     }
     Err(OpError::invalid("approval expired"))
+}
+
+/// `metrics_token` is the scrape credential. It cannot also be sent upstream.
+fn check_metrics_token(config: &TrustConfig, metrics_on: bool) -> Result<(), String> {
+    let named = |source: &Source| matches!(source, Source::File(name) if name == "metrics_token");
+    let used = config
+        .vaults
+        .iter()
+        .flat_map(|vault| &vault.services)
+        .any(|service| named(&service.credential.source))
+        || config
+            .oauth_apps
+            .iter()
+            .any(|app| app.client_secret.as_ref().is_some_and(named));
+    if metrics_on && used {
+        return Err("metrics_token cannot also be a service credential".into());
+    }
+    Ok(())
 }
 
 /// A grant change on a service or tool closes the windows it touches, so
