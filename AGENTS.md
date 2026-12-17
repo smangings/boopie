@@ -27,7 +27,7 @@ able to take another.
 
 | Role | What it does | Example implementation |
 |---|---|---|
-| Notifier | Delivers an approval prompt with a link | ntfy |
+| Notifier | Delivers an approval prompt with a link | ntfy, a Slack incoming webhook |
 | Login gate | Authenticates the approver and sets the approver header | Any reverse proxy with basic auth or forward-auth, such as Caddy with an OIDC provider |
 | Secret store | Holds secrets that boopie fetches on demand | Bitwarden Secrets Manager |
 | Relay | Carries requester traffic to the broker | The Agent Access relay |

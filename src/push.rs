@@ -1,11 +1,29 @@
-//! Pushes to ntfy. Plain text only (the iOS app shows Markdown raw), and
-//! never a credential value: the text is the requester's name, the item label
-//! and the reason.
+//! The notifier role: pushes that tell the approver something happened, with
+//! a link to the page. Never a credential value: the text is the requester's
+//! name, the item or service, and the reason.
+//!
+//! Each implementation ([`Ntfy`], [`Slack`]) delivers one push at a time
+//! through [`Deliver`]. [`FanOut`] is the [`Notifier`] the broker and the
+//! console hold: it queues each push for every configured implementation, so
+//! a slow or failing one never blocks another, or the request path.
 
 use std::sync::Mutex;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+
+mod fanout;
+mod settings;
+mod slack;
+#[cfg(test)]
+mod test_server;
+
+pub use fanout::FanOut;
+pub use settings::{NotifierSettings, SlackOptions, Vars};
+pub use slack::Slack;
+
+/// Longest any implementation waits for one push.
+pub const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
@@ -23,10 +41,121 @@ pub struct Push {
 }
 
 // TODO: Gotify, Pushover, Apprise, Matrix, email/SMTP, and a generic webhook.
-// ntfy is the only notifier behind this trait today.
+// ntfy and Slack are the implementations behind this role today.
 pub trait Notifier: Send + Sync {
     /// Queue a push. Never blocks and never fails the caller.
     fn send(&self, push: Push);
+}
+
+/// Why one delivery failed. Shown in logs, so it never holds a URL, a token
+/// or a response body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Any non-success status but 429. `code` is a short error code from the
+    /// body (`[a-z_]`, at most 64), when the server sent one.
+    Status {
+        status: u16,
+        code: Option<String>,
+    },
+    /// 429, with the server's `Retry-After` when it sent one.
+    RateLimited(Option<Duration>),
+    Timeout,
+    Connect,
+    Other,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { status, code: None } => write!(f, "answered {status}"),
+            Self::Status {
+                status,
+                code: Some(code),
+            } => write!(f, "answered {status} ({code})"),
+            Self::RateLimited(_) => f.write_str("answered 429 (rate limited)"),
+            Self::Timeout => f.write_str("timed out"),
+            Self::Connect => f.write_str("cannot connect"),
+            Self::Other => f.write_str("failed"),
+        }
+    }
+}
+
+/// One notifier implementation. [`FanOut`] calls it from a queue worker,
+/// never from the request or approval path.
+#[async_trait::async_trait]
+pub trait Deliver: Send + Sync {
+    /// The implementation's name for logs, such as `ntfy`. Never a URL.
+    fn name(&self) -> &'static str;
+    async fn deliver(&self, push: &Push) -> Result<(), Failure>;
+}
+
+/// The HTTP client every implementation uses: HTTPS only, no redirects, and
+/// [`DELIVERY_TIMEOUT`].
+fn https_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(DELIVERY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .build()
+        .map_err(|_| "cannot build the HTTP client".to_string())
+}
+
+/// Send `req` and turn the outcome into a [`Failure`]. reqwest's own errors
+/// name the URL, so none of them is kept.
+async fn post(req: reqwest::RequestBuilder) -> Result<(), Failure> {
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            Failure::Timeout
+        } else if e.is_connect() {
+            Failure::Connect
+        } else {
+            Failure::Other
+        }
+    })?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status.as_u16() == 429 {
+        let after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        return Err(Failure::RateLimited(after));
+    }
+    let code = short_body(resp).await.and_then(|body| error_code(&body));
+    Err(Failure::Status {
+        status: status.as_u16(),
+        code,
+    })
+}
+
+/// The body when it is at most [`MAX_CODE`] bytes of UTF-8. A longer one is
+/// not read to the end.
+async fn short_body(mut resp: reqwest::Response) -> Option<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        buf.extend_from_slice(&chunk);
+        if buf.len() > MAX_CODE + 2 {
+            return None;
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Longest error code kept from a response body.
+const MAX_CODE: usize = 64;
+
+/// A body that is only a short error code, such as `no_service`. Anything
+/// else is dropped, so a log line can't carry what the server echoed.
+fn error_code(body: &str) -> Option<String> {
+    let body = body.trim();
+    (!body.is_empty()
+        && body.len() <= MAX_CODE
+        && body.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    .then(|| body.to_owned())
 }
 
 pub struct Ntfy {
@@ -37,21 +166,30 @@ pub struct Ntfy {
 
 impl Ntfy {
     pub fn new(url: &str, token: &str) -> Result<Self, String> {
+        Self::with_client(url, token, https_client()?)
+    }
+
+    fn with_client(url: &str, token: &str, client: reqwest::Client) -> Result<Self, String> {
         let value = zeroize::Zeroizing::new(format!("Bearer {token}"));
         let mut auth = HeaderValue::from_str(&value)
             .map_err(|_| "ntfy token is not a valid header value".to_string())?;
         auth.set_sensitive(true);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(true)
-            .build()
-            .map_err(|_| "cannot build the HTTP client".to_string())?;
         Ok(Self {
             client,
             url: url.to_owned(),
             auth,
         })
+    }
+
+    /// For tests that serve plain HTTP on loopback.
+    #[cfg(test)]
+    pub(crate) fn for_tests(url: &str, token: &str) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(DELIVERY_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        Self::with_client(url, token, client).expect("ntfy")
     }
 
     fn headers(&self, push: &Push) -> HeaderMap {
@@ -96,22 +234,19 @@ fn ascii(s: &str) -> String {
         .collect()
 }
 
-impl Notifier for Ntfy {
-    fn send(&self, push: Push) {
+#[async_trait::async_trait]
+impl Deliver for Ntfy {
+    fn name(&self) -> &'static str {
+        "ntfy"
+    }
+
+    async fn deliver(&self, push: &Push) -> Result<(), Failure> {
         let req = self
             .client
             .post(&self.url)
-            .headers(self.headers(&push))
-            .body(push.body);
-        tokio::spawn(async move {
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {}
-                Ok(resp) => eprintln!("push failed: ntfy answered {}", resp.status().as_u16()),
-                Err(e) if e.is_timeout() => eprintln!("push failed: timed out"),
-                Err(e) if e.is_connect() => eprintln!("push failed: cannot connect"),
-                Err(_) => eprintln!("push failed"),
-            }
-        });
+            .headers(self.headers(push))
+            .body(push.body.clone());
+        post(req).await
     }
 }
 
@@ -138,6 +273,7 @@ impl Notifier for Recorder {
 
 #[cfg(test)]
 mod tests {
+    use super::test_server::Server;
     use super::*;
 
     #[test]
@@ -160,5 +296,65 @@ mod tests {
     #[test]
     fn rejects_token_that_is_not_a_header_value() {
         assert!(Ntfy::new("https://ntfy.example/t", "bad\ntoken").is_err());
+    }
+
+    #[test]
+    fn only_a_bare_error_code_is_kept_from_a_body() {
+        assert_eq!(error_code("no_service\n").as_deref(), Some("no_service"));
+        assert_eq!(error_code(""), None);
+        assert_eq!(error_code("https://example.com/x"), None);
+        assert_eq!(error_code("Invalid token"), None);
+        assert_eq!(error_code(&"a".repeat(65)), None);
+    }
+
+    #[test]
+    fn failures_read_without_urls() {
+        let shown = [
+            Failure::Status {
+                status: 404,
+                code: Some("no_service".into()),
+            },
+            Failure::Status {
+                status: 500,
+                code: None,
+            },
+            Failure::RateLimited(Some(Duration::from_secs(3))),
+            Failure::Timeout,
+            Failure::Connect,
+            Failure::Other,
+        ]
+        .map(|f| f.to_string());
+        assert_eq!(
+            shown,
+            [
+                "answered 404 (no_service)",
+                "answered 500",
+                "answered 429 (rate limited)",
+                "timed out",
+                "cannot connect",
+                "failed",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ntfy_posts_plain_text_with_its_headers() {
+        let server = Server::start(200).await;
+        let ntfy = Ntfy::for_tests(&server.url("/approvals"), "tk_test");
+        ntfy.deliver(&Push {
+            title: "Approve mac?".into(),
+            body: "mac requests example item.".into(),
+            priority: Priority::High,
+            click: Some("https://aac.example.com/r/abc".into()),
+        })
+        .await
+        .expect("delivered");
+        let seen = server.requests();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].head.starts_with("POST /approvals "));
+        let head = seen[0].head.to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer tk_test"));
+        assert!(head.contains("x-priority: high"));
+        assert_eq!(seen[0].body, "mac requests example item.");
     }
 }

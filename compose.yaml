@@ -1,7 +1,8 @@
 # Example stack. Hostnames come from .env (see .env.example). The approver
 # email and password hash come from caddy.env (see caddy.env.example). Put
-# the four broker credential files and postgres_password in ./secrets; that
-# directory is not part of this repository.
+# the broker credential files (items.json, identity, psks.json, and one per
+# notifier) and postgres_password in ./secrets; that directory is not part
+# of this repository.
 #
 # Caddy is the login gate in front of the broker's unix socket. The broker
 # and Postgres publish no host ports.
@@ -16,8 +17,10 @@ services:
       # .env. A real .env replaces them. The approver hash is not here:
       # Compose would treat `$` in it as a variable.
       AAC_BROKER_ORIGIN: "https://${AAC_BROKER_HOST:-aac.example.com}"
+      AAC_BROKER_NOTIFIERS: "${AAC_BROKER_NOTIFIERS:-ntfy}"
       AAC_BROKER_NTFY_URL: "${AAC_BROKER_NTFY_URL:-https://ntfy.example.com}"
       AAC_BROKER_NTFY_TOPIC: "${AAC_BROKER_NTFY_TOPIC:-approvals}"
+      AAC_BROKER_SLACK_MENTION: "${AAC_BROKER_SLACK_MENTION:-}"
       AAC_BROKER_RELAY_URL: "${AAC_BROKER_RELAY_URL:-wss://ap.lesspassword.dev}"
       # Caddy below is in this group, so it can open the 0660 socket.
       AAC_BROKER_SOCKET_GID: "1000"

@@ -151,11 +151,21 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 		# Each file may be sealed instead (<name>.sealed). Both are copied
 		# when both exist, and the broker refuses to start, so a stale plain
 		# copy is not used by mistake. A required file with neither fails here.
-		for name in items.json ntfy_token identity psks.json; do
+		for name in items.json identity psks.json; do
 			if [ -e "$cred/$name.sealed" ]; then
 				copy_in "$cred/$name.sealed" "$name.sealed"
 			fi
 			if [ -e "$cred/$name" ] || [ ! -e "$cred/$name.sealed" ]; then
+				copy_in "$cred/$name" "$name"
+			fi
+		done
+		# The broker requires a credential for each listed notifier only.
+		# Copy both forms if present, so conflicting files fail closed.
+		for name in ntfy_token ntfy_token.sealed slack_webhook_url slack_webhook_url.sealed; do
+			if [ -L "$cred/$name" ]; then
+				printf 'aac-broker: refusing symlinked %s\n' "$name" >&2
+				exit 1
+			elif [ -e "$cred/$name" ]; then
 				copy_in "$cred/$name" "$name"
 			fi
 		done

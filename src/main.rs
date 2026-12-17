@@ -187,7 +187,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     // Before the credentials, so a missing setting is reported first.
     let Endpoints {
         origin,
-        ntfy_topic_url,
+        notifiers,
         relay_url: relay,
     } = Endpoints::from_lookup(|k| std::env::var(k).ok())?;
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
@@ -204,12 +204,15 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     }
     let Secrets {
         item,
-        ntfy_token,
         identity,
         mut psks,
     } = secrets::load(&creds)?;
-    let notifier: Arc<dyn Notifier> = Arc::new(push::Ntfy::new(&ntfy_topic_url, &ntfy_token)?);
-    drop(ntfy_token);
+    let notifiers = push::FanOut::new(notifiers.build(
+        || secrets::load_ntfy_token(&creds),
+        || secrets::load_slack_webhook_url(&creds),
+    )?);
+    let notifier_names = notifiers.names().join(", ");
+    let notifier: Arc<dyn Notifier> = Arc::new(notifiers);
 
     let loaded = identities::load(std::env::var_os(identities::FILE_VAR).as_deref(), &creds)?;
     let identities = match loaded {
@@ -260,7 +263,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let listener = open_listener(inherited)?;
     broker.audit("start", start)?;
     eprintln!(
-        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, relay {relay}",
+        "aac-broker {} started: fingerprint {}, item {item_label}, PSKs {}, secret identities {identity_count}, notifiers {notifier_names}, relay {relay}",
         env!("CARGO_PKG_VERSION"),
         fp_short(&own_fp),
         psk_names.join(", ")

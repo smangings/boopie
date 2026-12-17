@@ -24,7 +24,8 @@ You need:
 - Docker with Compose v2
 - A hostname that resolves to this host on every device that will open an
   approval link, including your phone
-- An ntfy server you run, reached over HTTPS, and a token for one topic
+- A notifier for approval pushes: an ntfy server you run, reached over HTTPS,
+  with a token for one topic; a Slack incoming webhook; or both
 - The `aac` CLI on each machine that requests approval
 
 Credential shapes, pairing rules, and the page's routes are in the
@@ -47,7 +48,7 @@ in the host (443 when there is none). `AAC_BROKER_PORT` is published on
 the host and forwarded to that same port inside the container. Leave it
 at 443 when the host has no port. When the host is `aac.example.com:8443`,
 set `AAC_BROKER_PORT=8443`. If `.env` is absent, Compose uses the
-example host, ntfy server, topic, and relay.
+example host, notifier, ntfy server, topic, and relay.
 
 `AAC_APPROVER_EMAIL` and `AAC_APPROVER_HASH` go in `caddy.env`, not `.env`.
 Compose reads `.env` while filling in `compose.yaml`. A bcrypt hash is
@@ -57,8 +58,11 @@ on the terminal with part of the hash. Caddy then gets a short hash and
 every login is rejected. `caddy.env` is loaded with `format: raw`, which
 leaves those `$` signs alone. Caddy has no approver until that file exists.
 
+`AAC_BROKER_NOTIFIERS` names where pushes go: `ntfy`, `slack`, or
+`ntfy,slack`. It defaults to `ntfy`. See *Notifiers* below.
 `AAC_BROKER_NTFY_URL` is your ntfy server (`https://`, no trailing slash).
-`AAC_BROKER_NTFY_TOPIC` is the topic. `AAC_BROKER_RELAY_URL` must start with
+`AAC_BROKER_NTFY_TOPIC` is the topic. Both are needed only when ntfy is
+listed. `AAC_BROKER_RELAY_URL` must start with
 `wss://`. The example uses `wss://ap.lesspassword.dev`, the relay `aac` uses.
 Replace it when the broker and every requester use a relay you run. An empty
 value is not the same as leaving it unset: the broker rejects `""`.
@@ -76,7 +80,7 @@ docker run --rm -it caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36
 
 ## Secrets
 
-`secrets/` is mode `0700` and is not committed. The four broker files are
+`secrets/` is mode `0700` and is not committed. The broker files are
 mounted read-only at `/credentials`. The entrypoint does not change that
 mount. It copies them to `/run/aac-broker-private` only when that path is a
 tmpfs. It empties the directory first, then installs each file mode `0400`,
@@ -94,7 +98,8 @@ binary is already built. Otherwise the script builds the image and runs
 Docker's log. Do not allocate a terminal for that command: stdout must not
 be a tty, or the broker refuses to print the key.
 
-Then write the two files the script cannot invent.
+Then write the files the script cannot invent: `items.json`, and the
+credential of each notifier you listed.
 
 `secrets/items.json`, exactly one item. Replace the item id, the label, and
 the secret. The id is what a requester passes to `aac-broker-run`.
@@ -103,14 +108,20 @@ the secret. The id is what a requester passes to `aac-broker-run`.
 {"5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37": {"label": "example item", "fields": {"password": "<secret>"}}}
 ```
 
-`secrets/ntfy_token`, one line, the ntfy access token for that topic.
+`secrets/ntfy_token`, one line, the ntfy access token for that topic, when
+ntfy is a notifier.
+
+`secrets/slack_webhook_url`, one line, the Slack incoming webhook URL, when
+Slack is a notifier. Mode `600`.
 
 ```sh
 ./deploy/init-secrets.sh
 ```
 
-Run it again after writing `items.json` and `ntfy_token` if the first run
-stopped to ask for them. The script prints the broker fingerprint.
+The script asks for the notifier files that `AAC_BROKER_NOTIFIERS` names, read
+from the environment or from `.env` (default `ntfy`). Run it again after
+writing `items.json` and those files if the first run stopped to ask for
+them. The script prints the broker fingerprint.
 `secrets/laptop.token` is `<psk hex>_<fingerprint>`. Copy that file to the
 requester only. Deleting `secrets/identity` and generating another changes
 the fingerprint, and every existing token stops working.
@@ -199,7 +210,7 @@ docker compose up -d --build
 
 | Service | Published port | Reaches |
 |---|---|---|
-| `aac-broker` | none | Its unix socket, ntfy, and the relay. Not Postgres. |
+| `aac-broker` | none | Its unix socket, its notifiers (ntfy, Slack), and the relay. Not Postgres. |
 | `caddy` | `AAC_BROKER_PORT` (443 by default) | `aac-broker-sock` (`/run/aac-broker/web.sock`) |
 | `postgres` | none | Other containers in this file, at `postgres:5432` |
 
@@ -312,17 +323,61 @@ page and in the push. Approve or deny from the phone. The link in the push is
 Rotating that requester means a new line in `secrets/psks.json` and a restart
 of the broker. Removing the old PSK is the revoke.
 
-## ntfy
+## Notifiers
 
-The broker will not start without `AAC_BROKER_NTFY_URL`, a topic, and
-`secrets/ntfy_token`. Pushes are plain text: requester name, item label, and
-reason. They do not contain the secret. Run ntfy yourself. Pointing the broker
-at a public ntfy server would send those approval notices, and the link, to
-whoever runs it.
+Each push goes to every notifier in `AAC_BROKER_NOTIFIERS`, and the broker
+needs at least one. Pushes name the requester, the item label, and the
+reason, with a link to the page. They do not contain the secret. A notifier
+that fails or is slow does not stop the others, and does not hold up a
+request: each has its own small queue and timeout.
+
+| `AAC_BROKER_NOTIFIERS` | Needs |
+|---|---|
+| unset, or `ntfy` | `AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC`, `secrets/ntfy_token` |
+| `slack` | `secrets/slack_webhook_url` |
+| `ntfy,slack` | All of the above |
+
+The settings and files of a notifier that is not listed are ignored. Restart
+the broker after changing any of them.
+
+### ntfy
+
+Pushes are plain text. Run ntfy yourself. Pointing the broker at a public
+ntfy server would send those approval notices, and the link, to whoever runs
+it.
 
 Create a user, a token, and write access to the topic, then put the token in
 `secrets/ntfy_token` and restart the broker. The ntfy docs cover `ntfy user`,
 `ntfy token`, and `ntfy access`.
+
+### Slack
+
+Pushes are Slack messages with an **Open** button that links to the page.
+Approve and deny on the page as before. Slack has no approve or deny button,
+because that would need a public endpoint for Slack to call.
+
+1. Create a Slack app for your workspace, turn on **Incoming Webhooks**, and
+   add a webhook for the channel approvals should go to. Use a private channel
+   that only approvers are in. Leave **Interactivity** off.
+2. Write the webhook URL to `secrets/slack_webhook_url`, one line, mode `600`.
+   It looks like `https://hooks.slack.com/services/...`. Anyone with that URL
+   can post to the channel, so treat it as a secret. Do not put it in `.env`.
+3. Set `AAC_BROKER_NOTIFIERS=slack` in `.env`, or `ntfy,slack` to keep ntfy as
+   well, and restart the broker.
+
+High-priority pushes (new requests, reminders, denials the broker made
+itself, and new pairings) start with `:rotating_light:`. Set `AAC_BROKER_SLACK_MENTION=here` to
+add `@here` to them as well. Text a requester controls, such as the reason, is
+escaped, so it cannot mention anyone or add a link.
+
+Requester names, item labels, reasons, and the page link pass through Slack's
+servers. If that is not acceptable for your deployment, use ntfy alone.
+
+Slack rate-limits webhooks. When it answers 429, the broker waits for the
+`Retry-After` it sends (at most 30 s) and tries that push once more. Failures
+are logged as `push failed: slack ...` with the status only, never the URL. A
+`404 (no_service)` or `403` means the webhook was removed or revoked: write a
+new one to `secrets/slack_webhook_url` and restart.
 
 ## Relay
 

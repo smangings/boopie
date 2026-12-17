@@ -1,5 +1,6 @@
-//! The four credential files in `$CREDENTIALS_DIRECTORY` (a container mount,
-//! or systemd `LoadCredential`). Each may be sealed instead (see `sealed`).
+//! The broker's credential files in `$CREDENTIALS_DIRECTORY` (a container
+//! mount, or systemd `LoadCredential`): three it always needs, and one for
+//! each notifier it uses. Each may be sealed instead (see `sealed`).
 //!
 //! Every parser here fails closed and never puts file content in an error:
 //! serde's own messages can quote the offending value, so only the line and
@@ -16,6 +17,7 @@ use zeroize::Zeroizing;
 
 pub const ITEMS_FILE: &str = "items.json";
 pub const NTFY_TOKEN_FILE: &str = "ntfy_token";
+pub const SLACK_WEBHOOK_FILE: &str = "slack_webhook_url";
 pub const IDENTITY_FILE: &str = "identity";
 pub const PSKS_FILE: &str = "psks.json";
 
@@ -88,23 +90,32 @@ pub struct NamedPsk {
 
 pub struct Secrets {
     pub item: Item,
-    pub ntfy_token: Zeroizing<String>,
     pub identity: IdentityKeyPair,
     pub psks: Vec<NamedPsk>,
 }
 
-/// Read and check all four files. Any missing or malformed file is an error.
+/// Read and check the three files every broker needs. Any missing or
+/// malformed file is an error. Notifier credentials are read on their own,
+/// only for the notifiers in use.
 pub fn load(dir: &Path) -> Result<Secrets, String> {
     let item = parse_items(&read(dir, ITEMS_FILE)?)?;
-    let ntfy_token = parse_ntfy_token(&read(dir, NTFY_TOKEN_FILE)?)?;
     let identity = parse_identity(&read(dir, IDENTITY_FILE)?)?;
     let psks = parse_psks(&read(dir, PSKS_FILE)?)?;
     Ok(Secrets {
         item,
-        ntfy_token,
         identity,
         psks,
     })
+}
+
+/// `ntfy_token`, when ntfy is a notifier.
+pub fn load_ntfy_token(dir: &Path) -> Result<Zeroizing<String>, String> {
+    parse_ntfy_token(&read(dir, NTFY_TOKEN_FILE)?)
+}
+
+/// `slack_webhook_url`, when Slack is a notifier.
+pub fn load_slack_webhook_url(dir: &Path) -> Result<Zeroizing<String>, String> {
+    parse_slack_webhook_url(&read(dir, SLACK_WEBHOOK_FILE)?)
 }
 
 /// One credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.
@@ -247,6 +258,21 @@ pub fn parse_ntfy_token(bytes: &[u8]) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(s.to_owned()))
 }
 
+/// `slack_webhook_url`: the incoming webhook's URL, one line of 1-2048
+/// visible ASCII characters, one trailing newline allowed. Its shape
+/// (`https://`, no user info) is checked where the notifier is built.
+pub fn parse_slack_webhook_url(bytes: &[u8]) -> Result<Zeroizing<String>, String> {
+    let s = std::str::from_utf8(bytes).map_err(|_| format!("{SLACK_WEBHOOK_FILE}: not UTF-8"))?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    let s = s.strip_suffix('\r').unwrap_or(s);
+    if s.is_empty() || s.len() > 2048 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{SLACK_WEBHOOK_FILE}: must be one line of 1-2048 visible ASCII characters"
+        ));
+    }
+    Ok(Zeroizing::new(s.to_owned()))
+}
+
 /// `identity`: lowercase hex of the COSE-encoded Ed25519 key, as
 /// `aac-broker init-identity` prints it. Surrounding whitespace is ignored.
 pub fn parse_identity(bytes: &[u8]) -> Result<IdentityKeyPair, String> {
@@ -365,6 +391,50 @@ mod tests {
     }
 
     #[test]
+    fn slack_webhook_url_rules() {
+        let url = "https://hooks.example.com/services/T0/B0/SECRET";
+        for bytes in [format!("{url}\n"), format!("{url}\r\n"), url.to_string()] {
+            assert_eq!(
+                parse_slack_webhook_url(bytes.as_bytes())
+                    .expect("ok")
+                    .as_str(),
+                url
+            );
+        }
+        for bad in [
+            String::new(),
+            "\n".into(),
+            format!("{url} x"),
+            format!("{url}\n\n"),
+            format!("{url}\x00"),
+            format!("https://hooks.example.com/{}", "x".repeat(2048)),
+        ] {
+            let err = parse_slack_webhook_url(bad.as_bytes()).expect_err("bad");
+            assert!(err.starts_with("slack_webhook_url: "), "{err}");
+            assert!(!err.contains("SECRET") && !err.contains("hooks"), "{err}");
+        }
+    }
+
+    #[test]
+    fn notifier_files_are_read_only_when_asked_for() {
+        let dir = crate::testutil::temp_dir("notifier-files");
+        assert_eq!(
+            load_slack_webhook_url(&dir).err().as_deref(),
+            Some("slack_webhook_url: missing")
+        );
+        assert_eq!(
+            load_ntfy_token(&dir).err().as_deref(),
+            Some("ntfy_token: missing")
+        );
+        std::fs::write(
+            dir.join(SLACK_WEBHOOK_FILE),
+            "https://hooks.example.com/services/T0/B0/x\n",
+        )
+        .expect("write");
+        assert!(load_slack_webhook_url(&dir).is_ok());
+    }
+
+    #[test]
     fn ntfy_token_rules() {
         assert_eq!(
             parse_ntfy_token(b"tk_abc\n").expect("ok").as_str(),
@@ -423,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn all_four_files_may_be_sealed_and_errors_name_the_file_only() {
+    fn credential_files_may_be_sealed_and_errors_name_the_file_only() {
         use crate::sealed::SealKey;
         use crate::testutil::{seal_file, temp_dir, write_private};
 
@@ -439,6 +509,8 @@ mod tests {
         let psks = format!(r#"{{"mac": "{}"}}"#, psk.to_hex());
         seal_file(&dir, &key, ITEMS_FILE, items.as_bytes());
         seal_file(&dir, &key, NTFY_TOKEN_FILE, format!("{ntfy}\n").as_bytes());
+        let webhook = format!("https://hooks.example.com/{}", crate::util::random_hex(16));
+        seal_file(&dir, &key, SLACK_WEBHOOK_FILE, webhook.as_bytes());
         seal_file(
             &dir,
             &key,
@@ -458,7 +530,8 @@ mod tests {
                 .map(|s| s.as_str()),
             Some(secret.as_str())
         );
-        assert_eq!(loaded.ntfy_token.as_str(), ntfy);
+        assert_eq!(load_ntfy_token(&dir).unwrap().as_str(), ntfy);
+        assert_eq!(load_slack_webhook_url(&dir).unwrap().as_str(), webhook);
         assert_eq!(
             loaded.identity.identity().fingerprint(),
             identity.identity().fingerprint()
@@ -476,7 +549,7 @@ mod tests {
         std::fs::rename(dir.join("items.json.sealed"), dir.join("ntfy_token.sealed"))
             .expect("rename");
         seal_file(&dir, &key, ITEMS_FILE, items.as_bytes());
-        let renamed = load(&dir).err().expect("renamed");
+        let renamed = load_ntfy_token(&dir).expect_err("renamed");
         assert!(
             renamed.starts_with("ntfy_token.sealed: does not open"),
             "{renamed}"
@@ -497,8 +570,9 @@ mod tests {
         let encoded = key.encode();
         let (_, key_hex) = encoded.rsplit_once(':').expect("key text");
         let key_hex = key_hex.to_owned();
-        for err in [err, renamed, rotated] {
-            for value in [&secret, &ntfy, &psk.to_hex(), &key_hex] {
+        let webhook_err = load_slack_webhook_url(&dir).expect_err("other key");
+        for err in [err, renamed, rotated, webhook_err] {
+            for value in [&secret, &ntfy, &webhook, &psk.to_hex(), &key_hex] {
                 assert!(
                     !err.contains(value.as_str()),
                     "an error holds a value: {err}"

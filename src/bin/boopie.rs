@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
-use aac_broker::console::{Console, OpenOpts, TrustConfig, ntfy_notifier, router, serve_proxy};
+use aac_broker::console::{Console, OpenOpts, TrustConfig, notifier, router, serve_proxy};
 use aac_broker::identities::valid_env_name;
+use aac_broker::push::{NotifierSettings, Vars};
 use aac_broker::run::{self, ChildEnv};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
@@ -351,21 +352,14 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
-    match (
-        std::env::var("BOOPIE_NTFY_URL"),
-        std::env::var("BOOPIE_NTFY_TOPIC"),
-    ) {
-        (Ok(url), Ok(topic)) if !url.is_empty() && !topic.is_empty() => {
-            opts.notifier = Some(ntfy_notifier(&creds, &url, &topic)?);
-        }
-        (Ok(url), _) if !url.is_empty() => {
-            return Err("BOOPIE_NTFY_TOPIC is not set".into());
-        }
-        (_, Ok(topic)) if !topic.is_empty() => {
-            return Err("BOOPIE_NTFY_URL is not set".into());
-        }
-        _ => {}
-    }
+    let notifiers =
+        NotifierSettings::from_lookup(&Vars::CONSOLE, false, |k| std::env::var(k).ok())?;
+    opts.notifier = notifier(&creds, &notifiers)?;
+    let notifier_names = if notifiers.is_empty() {
+        "(none)".to_string()
+    } else {
+        notifiers.names().join(", ")
+    };
     if config.uses_secret_store() {
         opts.secret_store = Some(secret_store(&creds)?);
     }
@@ -381,7 +375,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
             .join(", ")
     };
     eprintln!(
-        "boopie {} started: origin {}, proxy {bind}, vaults {listed}",
+        "boopie {} started: origin {}, proxy {bind}, vaults {listed}, notifiers {notifier_names}",
         env!("CARGO_PKG_VERSION"),
         console.origin(),
     );

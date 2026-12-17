@@ -28,8 +28,9 @@ Credential files can be kept encrypted on disk: *Sealed credential files*.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
 copy of **one** vault item and releases it to a paired `aac run` only after
 someone approves the request on a web page behind your login gate. Each request
-is pushed to [ntfy](https://ntfy.sh) with a link to that page. The broker has no
-vault, no `bw` and no Bitwarden login.
+is pushed through a notifier, [ntfy](https://ntfy.sh), a Slack incoming
+webhook, or both, with a link to that page. The broker has no vault, no `bw`
+and no Bitwarden login.
 
 It does not replace `aac listen`. It adds a remote route alongside it.
 
@@ -74,12 +75,13 @@ What the broker is built to prevent:
 - **A late tap releases nothing.** A request expires 100 s after it arrives,
   which is below `aac run`'s 120 s timeout. The expiry takes the same lock as a
   tap, so an approval after the requester gave up is a no-op.
-- **No secret at rest outside its credential files.** The item, the ntfy token,
-  the identity key and the PSKs are files in the credentials directory (a
-  container mount, or systemd `LoadCredential`). Each can be sealed, so the
-  copy on disk is ciphertext (see *Sealed credential files*). None of them is
-  baked into the image or passed as an environment variable. None of them
-  appears in the journal, the audit log or a push, and neither the broker nor
+- **No secret at rest outside its credential files.** The item, the notifier
+  credentials (the ntfy token, the Slack webhook URL), the identity key and the
+  PSKs are files in the credentials directory (a container mount, or systemd
+  `LoadCredential`). Each can be sealed, so the copy on disk is ciphertext
+  (see *Sealed credential files*). None of them is baked into the image or
+  passed as an environment variable. None of them appears in the journal,
+  the audit log or a push, and neither the broker nor
   `aac-broker-run` prints a PSK, token or key.
 - **One item only.** `items.json` holds exactly one item. The broker denies at
   once, pushes and logs each of these:
@@ -162,9 +164,9 @@ scripts/regen-server
 ## How to run it
 
 The broker listens on a unix socket and never opens a TCP port. Run the image
-below, or the systemd units further down. Either way it needs the four
-credential files, a state directory of mode 0700, and the environment under
-*Running*.
+below, or the systemd units further down. Either way it needs its credential
+files (three, plus one for each notifier), a state directory of mode 0700, and
+the environment under *Running*.
 
 ### Container
 
@@ -181,15 +183,16 @@ docker compose up -d --build
 email and password hash come from `caddy.env` (copy `.env.example` and
 `caddy.env.example`; the steps are in
 [docs/self-hosting.md](docs/self-hosting.md)). Create `./secrets` (mode
-0700, and not committed) with the four files from *Credential files*:
-`items.json`, `ntfy_token`, `identity`, `psks.json`. The directory is mounted
-read-only at `/credentials`. Also put `postgres_password` in that directory:
-one line, the database password, mode 0400. The entrypoint copies only the
-four broker files, so that password is not one of them.
+0700, and not committed) with the files from *Credential files*:
+`items.json`, `identity`, `psks.json`, and the credential of each notifier
+(`ntfy_token`, `slack_webhook_url`). The directory is mounted read-only at
+`/credentials`. Also put `postgres_password` in that directory: one line, the
+database password, mode 0400. The entrypoint copies only the broker files, so
+that password is not one of them.
 
 | Mount | In the container | Purpose |
 |---|---|---|
-| `./secrets` (read-only) | `/credentials` | The four credential files. The image does not change their ownership. |
+| `./secrets` (read-only) | `/credentials` | The broker's credential files. The image does not change their ownership. |
 | `aac-broker-state` | `/var/lib/aac-broker` | Audit log and state. Mode 0700. Not shared with the proxy. |
 | `aac-broker-sock` | `/run/aac-broker` | `web.sock`. Share this volume with the reverse proxy and nothing else. |
 
@@ -201,11 +204,12 @@ the `postgres-data` volume at `/var/lib/postgresql`. `aac-broker` does not
 connect to Postgres. Its audit log and state stay in `aac-broker-state`.
 
 The image sets `CREDENTIALS_DIRECTORY`, `STATE_DIRECTORY` and
-`AAC_BROKER_SOCKET` to those paths. You still set `AAC_BROKER_ORIGIN`,
-`AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC` and, to use your own relay,
+`AAC_BROKER_SOCKET` to those paths. You still set `AAC_BROKER_ORIGIN`, the
+notifier settings (`AAC_BROKER_NOTIFIERS`, and `AAC_BROKER_NTFY_URL` and
+`AAC_BROKER_NTFY_TOPIC` for ntfy) and, to use your own relay,
 `AAC_BROKER_RELAY_URL`.
 
-The entrypoint copies the four broker files to `/run/aac-broker-private`
+The entrypoint copies the broker files to `/run/aac-broker-private`
 only when that path is a tmpfs. It empties the directory first, then
 installs each file mode 0400, owned by uid 65532. The mount at
 `/credentials` is not modified. The copy lives in that tmpfs, so it is not
@@ -302,6 +306,9 @@ LoadCredential=items.json:/var/lib/aac-broker-secrets/items.json
 LoadCredential=ntfy_token:/var/lib/aac-broker-secrets/ntfy_token
 LoadCredential=identity:/run/secrets/aac-broker-identity
 LoadCredential=psks.json:/run/secrets/aac-broker-psks
+# For Slack as well as ntfy (or AAC_BROKER_NOTIFIERS=slack for Slack alone):
+#Environment=AAC_BROKER_NOTIFIERS=ntfy,slack
+#LoadCredential=slack_webhook_url:/var/lib/aac-broker-secrets/slack_webhook_url
 StateDirectory=aac-broker
 StateDirectoryMode=0700
 UMask=0077
@@ -376,15 +383,17 @@ not contain `..`, and must not be symlinks.
 | `AAC_BROKER_SOCKET_MODE` | Optional octal mode for a socket this process binds, from 600 to 666, no execute bit. Default 660. Ignored when a socket is inherited. The proxy must use `AAC_BROKER_SOCKET_GID` rather than a mode that lets other users connect. |
 | `AAC_BROKER_SOCKET_GID` | Optional. Read by the container entrypoint, not by the binary: the proxy's numeric group id. The socket directory becomes setgid to that group. |
 | `AAC_BROKER_SEAL_KEY_FILE` | Optional. Read by the container entrypoint, not by the binary: an absolute path to the unseal key, copied into the private tmpfs as `seal_key`. |
-| `$CREDENTIALS_DIRECTORY` | One directory with the four files below. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
+| `$CREDENTIALS_DIRECTORY` | One directory with the files below: `items.json`, `identity`, `psks.json`, and the credential of each notifier in use. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
 | `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
-| `AAC_BROKER_NTFY_URL` | Required. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
-| `AAC_BROKER_NTFY_TOPIC` | Required. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
+| `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, or `ntfy,slack`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
+| `AAC_BROKER_NTFY_URL` | Required when ntfy is a notifier. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
+| `AAC_BROKER_NTFY_TOPIC` | Required when ntfy is a notifier. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
+| `AAC_BROKER_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes. Unset or empty, nobody is mentioned. |
 | `AAC_BROKER_RELAY_URL` | Optional, must start with `wss://`. Default `wss://ap.lesspassword.dev`, the same relay `aac` uses. |
 
-There are no built-in defaults for the page or ntfy: a missing or malformed
-value stops the broker with an error naming the variable.
+There are no built-in defaults for the page or a notifier: a missing or
+malformed value stops the broker with an error naming the variable.
 
 Startup and errors go to stderr (the container log, or the journal) without
 secrets or long hex runs.
@@ -406,8 +415,19 @@ characters; field names are any of `username`, `password`, `totp`, `uri`,
 
 #### `ntfy_token`
 
-The raw ntfy access token, one line (a trailing newline is fine), 1-256 visible
-ASCII characters. Sent as `Authorization: Bearer <token>`.
+When ntfy is a notifier. The raw ntfy access token, one line (a trailing
+newline is fine), 1-256 visible ASCII characters. Sent as
+`Authorization: Bearer <token>`.
+
+#### `slack_webhook_url`
+
+When Slack is a notifier. The incoming webhook's URL, one line (a trailing
+newline is fine), 1-2048 visible ASCII characters. It must start with
+`https://`, and must not carry a user name, a password or a `#fragment`. The
+host is not fixed. A Slack webhook is `https://hooks.slack.com/services/...`.
+Anyone holding the URL can post to that channel, so it is a credential: it is
+never an environment variable, and it is not logged, pushed or shown. Errors
+about it say what is wrong without quoting it.
 
 #### `identity`
 
@@ -478,8 +498,8 @@ and variables when a service in its trust file names a `secret`.
 
 Any credential file in `CREDENTIALS_DIRECTORY` can be kept sealed: encrypted
 on disk, and opened in memory each time it is read. Put `<name>.sealed` in
-place of `<name>`. That covers all six broker files, and the console's
-`value_file` names, `ntfy_token`, and `bws_token`. Nothing else changes: the
+place of `<name>`. That covers all broker files, and the console's
+`value_file` names, `ntfy_token`, `slack_webhook_url`, and `bws_token`. Nothing else changes: the
 trust file still names `value_file: "example-api.token"`, and the directory
 holds `example-api.token.sealed`.
 
@@ -730,11 +750,35 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 
 ### Pushes
 
-Plain text to `$AAC_BROKER_NTFY_URL/$AAC_BROKER_NTFY_TOPIC`, with `X-Click`
-and a `view` action to the request's page. The text names the requester, the
-item label and the reason, never a value. High priority for new requests,
-reminders, denials made by the broker and new pairings; default for approvals,
-releases under a window, expiries and page actions.
+Every push goes to each notifier in `AAC_BROKER_NOTIFIERS`. The text names
+the requester, the item label and the reason, never a value. High priority
+for new requests, reminders, denials made by the broker and new pairings;
+default for approvals, releases under a window, expiries and page actions.
+
+| Notifier | What is sent |
+|---|---|
+| `ntfy` | Plain text to `$AAC_BROKER_NTFY_URL/$AAC_BROKER_NTFY_TOPIC`, with `X-Click` and a `view` action to the request's page, and the priority as `X-Priority`. |
+| `slack` | A Block Kit message to the webhook in `slack_webhook_url`: the title in bold and the text, then an **Open** button that links to the request's page. High priority starts with `:rotating_light:`, and with `@here` too when `AAC_BROKER_SLACK_MENTION=here`. |
+
+Approval stays on the page behind the login gate. A Slack message has no
+approve or deny button, because Slack would need a public endpoint to call
+back. Leave interactivity off on the Slack app.
+
+In a Slack message, `&`, `<` and `>` are escaped in the title and the text,
+which holds everything a requester controls. A reason such as `<!channel>` or
+`<https://example.com|docs>` shows as typed and is not a mention or a link.
+The text is sent with `verbatim`, so Slack does not turn bare names or URLs
+into links either, and link previews are off. The title is cut at 150
+characters and the text at 2500.
+
+Sending never blocks a request or an approval. Each notifier has its own queue
+of 32 pushes and one sender. When a queue is full, that notifier drops the
+push, and the others still get it. Each send times out after 10 s. A 429
+(Slack rate-limits webhooks) pauses that sender for the server's
+`Retry-After`, at most 30 s, then the push is tried once more. Failures are
+logged by notifier name and status, such as
+`push failed: slack answered 404 (no_service)`, never with the URL or a
+token.
 
 ### State and audit log
 
@@ -1236,17 +1280,22 @@ sessions, a new session, a session (services, grants, end time, end session),
 the one-time token, and an approval. `GET /healthz` needs no approver. It says
 `proxy: yes` or `proxy: no`.
 
-Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
-a credential file named `ntfy_token`. A new approval is pushed at high
-priority with a link to its page. The text names the session, method, host,
-path, query, service, body length, and the SHA-256 of the body. It does not
-include the credential.
+Optional pushes, through the same notifiers as the broker (see *Pushes*):
+ntfy, Slack, or both. With `BOOPIE_NOTIFIERS` unset, ntfy is on when
+`BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC` are both set, with a credential file
+named `ntfy_token`, and the console is quiet when neither is, as before. For
+Slack, set `BOOPIE_NOTIFIERS=slack` (or `ntfy,slack`) and provide a credential
+file named `slack_webhook_url`. A new approval is pushed at high priority with
+a link to its page. The text names the session, method, host, path, query,
+service, body length, and the SHA-256 of the body. It does not include the
+credential.
 
 ### Files and environment
 
 Credential files are the `value_file` names in the trust file, plus
-`ntfy_token` when ntfy is on, and `bws_token` when a service names a
-`secret`. They are separate from the broker's item, identity, and PSK files.
+`ntfy_token` when ntfy is on, `slack_webhook_url` when Slack is on, and
+`bws_token` when a service names a `secret`. They are separate from the
+broker's item, identity, and PSK files.
 Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
 *Sealed credential files*). A sealed value file is opened again on each
 request, and all of them are opened once at startup, so a missing key or a
@@ -1268,7 +1317,9 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_CONFIG` | Path to the trust JSON |
 | `STATE_DIRECTORY` | One directory, mode 0700. Holds `sessions.json` and `audit.log` |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
-| `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither |
+| `BOOPIE_NOTIFIERS` | Optional. `ntfy`, `slack`, or `ntfy,slack`, as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
+| `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither. Both are required when `BOOPIE_NOTIFIERS` lists `ntfy` |
+| `BOOPIE_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes |
 | `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
 | `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd |
@@ -1310,6 +1361,9 @@ Group=boopie
 Restart=on-failure
 LoadCredential=example-api.token:/var/lib/boopie-secrets/example-api.token
 LoadCredential=example-reports.password:/var/lib/boopie-secrets/example-reports.password
+# Only to push approvals to Slack:
+#Environment=BOOPIE_NOTIFIERS=slack
+#LoadCredential=slack_webhook_url:/var/lib/boopie-secrets/slack_webhook_url
 # Only when a service names a secret:
 LoadCredential=bws_token:/var/lib/boopie-secrets/bws_token
 Environment=BOOPIE_BWS_PROJECT=5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37
