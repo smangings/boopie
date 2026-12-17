@@ -581,7 +581,7 @@ mod secret_release {
                 .values
                 .get(name)
                 .map(|v| Zeroizing::new((*v).to_owned()))
-                .ok_or_else(|| "missing".to_string());
+                .ok_or_else(|| format!("store-error-canary: {NPM_VALUE}"));
             Box::pin(async move { got })
         }
     }
@@ -614,8 +614,39 @@ mod secret_release {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    // Run the real broker/client exchange with captured logs. The approved
+    // output is deliberately directed to a private buffer, not the test log.
     #[tokio::test]
-    async fn listing_a_mapping_and_an_approved_bundle_over_the_relay() {
+    async fn secret_relay_logs_are_value_and_token_free() {
+        if let Ok(token) = std::env::var("TEST_PAIRING_CANARY") {
+            secret_relay_exchange(Psk::from_hex(&token).expect("psk")).await;
+            return;
+        }
+        let token = Psk::generate().to_hex();
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "secret_release::secret_relay_logs_are_value_and_token_free",
+                "--nocapture",
+            ])
+            .env("TEST_PAIRING_CANARY", &token)
+            .output()
+            .expect("run exchange");
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
+                assert!(!text.contains(marker), "secret in relay logs");
+            }
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    async fn secret_relay_exchange(ci: Psk) {
         let dir = temp_dir("e2e-secrets");
         let item = secrets::parse_items(
             format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
@@ -623,7 +654,6 @@ mod secret_release {
         )
         .expect("items");
         let mac = Psk::generate();
-        let ci = Psk::generate();
         let psks = secrets::parse_psks(
             format!(r#"{{"mac": "{}", "ci": "{}"}}"#, mac.to_hex(), ci.to_hex()).as_bytes(),
         )
@@ -644,6 +674,7 @@ mod secret_release {
         let grant = |secret: &str, permission| IdentityGrant {
             secret: secret.into(),
             permission,
+            readable: secret != "DEPLOY_KEY",
         };
         let identity = Identity {
             name: "ci".into(),
@@ -652,6 +683,7 @@ mod secret_release {
                 grant("NPM_TOKEN", Permission::Always),
                 grant("DEPLOY_KEY", Permission::Approval),
                 grant("OLD_KEY", Permission::Never),
+                grant("UNAVAILABLE", Permission::Approval),
             ],
             bundles: vec![Bundle {
                 name: "deploy".into(),
@@ -681,6 +713,7 @@ mod secret_release {
             ORIGIN,
         )
         .expect("secret service");
+        svc.set_release_gate(broker.release_gate());
         broker.set_secret_service(Arc::clone(&svc));
         let hub = Hub::default();
         let factory: relay::ProxyFactory = {
@@ -718,7 +751,8 @@ mod secret_release {
             names,
             [
                 ("NPM_TOKEN", Permission::Always),
-                ("DEPLOY_KEY", Permission::Approval)
+                ("DEPLOY_KEY", Permission::Approval),
+                ("UNAVAILABLE", Permission::Approval)
             ]
         );
         assert_eq!(listing.bundles.len(), 1);
@@ -747,6 +781,93 @@ mod secret_release {
             run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
         assert_eq!(refused.err(), Some(RelayError::Denied));
         assert_eq!(store.calls.lock().expect("calls").len(), calls);
+
+        // An ordinary run grant, a never grant and an absent grant are not
+        // stdout permissions. No output, push, or fetch on these paths.
+        push.take();
+        for name in ["DEPLOY_KEY", "OLD_KEY", "UNKNOWN"] {
+            let mut output = Vec::new();
+            let result =
+                run::read_secret(Box::new(hub.client()), &pairing, name, &mut output).await;
+            assert_eq!(result, Err(RelayError::Denied));
+            assert!(output.is_empty());
+        }
+        assert!(push.take().is_empty());
+        assert_eq!(store.calls.lock().expect("calls").len(), calls);
+
+        // Even the always grant needs a new approval each time.
+        let mut seen = Vec::new();
+        let token = ci.to_hex();
+        let clean = |text: &str| {
+            for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
+                assert!(!text.contains(marker), "secret outside stdout");
+            }
+        };
+        for (name, action) in [
+            ("NPM_TOKEN", "approve"),
+            ("NPM_TOKEN", "deny"),
+            ("NPM_TOKEN", "approve"),
+            ("UNAVAILABLE", "approve"),
+        ] {
+            let before = store.calls.lock().expect("calls").len();
+            let mut output = Vec::new();
+            let read = run::read_secret(Box::new(hub.client()), &pairing, name, &mut output);
+            let (result, ()) = tokio::join!(read, async {
+                wait_for("pending read", || !svc.list_pending().is_empty()).await;
+                let id = svc.list_pending().remove(0).id;
+                assert!(!seen.contains(&id));
+                seen.push(id.clone());
+                let pushes = push.take();
+                assert_eq!(pushes.len(), 1);
+                clean(&format!("{pushes:?}"));
+                assert!(pushes[0].title.contains("Value goes to stdout"));
+                assert_eq!(pushes[0].body, format!("{ORIGIN}/g/{id}"));
+                assert_eq!(pushes[0].click.as_ref(), Some(&pushes[0].body));
+                clean(
+                    &std::fs::read_to_string(dir.join(format!("secret-grants/{id}.json")))
+                        .expect("grant"),
+                );
+                let (_, index) = page(&broker, "/", None).await;
+                clean(&index);
+                assert!(index.contains(&format!("Read {name} to stdout")));
+                let (status, html) = page(&broker, &format!("/g/{id}"), None).await;
+                assert_eq!(status, StatusCode::OK);
+                clean(&html);
+                assert!(
+                    html.contains("Value goes to stdout")
+                        && html.contains(name)
+                        && html.contains("<td>ci</td>")
+                );
+                assert!(!html.contains("Command") && !html.contains("Variables"));
+                let uri = format!("/g/{id}/{action}");
+                let (_, form) = html.split_once(&format!("action=\"{uri}\"")).expect("form");
+                let csrf = form
+                    .split_once("name=\"csrf\" value=\"")
+                    .expect("csrf")
+                    .1
+                    .split('"')
+                    .next()
+                    .expect("value");
+                assert_eq!(store.calls.lock().expect("calls").len(), before);
+                let (status, body) = page(&broker, &uri, Some(format!("csrf={csrf}"))).await;
+                clean(&body);
+                assert_eq!(status, StatusCode::SEE_OTHER);
+            });
+            assert_eq!(
+                store.calls.lock().expect("calls").len(),
+                before + usize::from(action == "approve")
+            );
+            if action == "approve" && name != "UNAVAILABLE" {
+                result.expect("approved read");
+                assert_eq!(output, NPM_VALUE.as_bytes());
+            } else {
+                let err = result.expect_err("denied read");
+                clean(&err.message());
+                assert_eq!(err, RelayError::Denied);
+                assert!(output.is_empty());
+            }
+        }
+        clean(&std::fs::read_to_string(dir.join("secret-nonces.json")).expect("nonces"));
 
         // --bundle deploy: one member needs approval, so the whole bundle
         // waits for one approval on the page, which shows the mapping.
@@ -814,14 +935,39 @@ mod secret_release {
         );
 
         let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
-        for value in [NPM_VALUE, DEPLOY_VALUE] {
-            assert!(!audit.contains(value), "the audit log holds a value");
+        clean(&audit);
+        let rows: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|s| serde_json::from_str(s).expect("audit"))
+            .collect();
+        let decisions: Vec<_> = rows
+            .iter()
+            .filter(|r| r["event"] == "secret_read" && r["outcome"] != "pending")
+            .collect();
+        assert_eq!(decisions.len(), 4);
+        for (row, (name, outcome)) in decisions.iter().zip([
+            ("NPM_TOKEN", "approved"),
+            ("NPM_TOKEN", "denied"),
+            ("NPM_TOKEN", "approved"),
+            ("UNAVAILABLE", "approved"),
+        ]) {
+            assert_eq!(row["outcome"], outcome);
+            assert_eq!(row["by"], EMAIL);
+            assert_eq!(row["identity"], "ci");
+            assert_eq!(row["secret"], name);
+            let sent = rows.iter().any(|r| {
+                r["event"] == "release"
+                    && r["operation"] == "secret_read"
+                    && r["destination"] == "stdout"
+                    && r["request_id"] == row["request_id"]
+            });
+            assert_eq!(sent, outcome == "approved" && name != "UNAVAILABLE");
         }
-        // The listing is not audited as a release; the two releases are.
+        // Two stdout reads and two environment releases; the listing is neither.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
         assert_eq!(count("secret_list"), 1, "{events:?}");
-        assert_eq!(count("release"), 2, "{events:?}");
+        assert_eq!(count("release"), 4, "{events:?}");
     }
 }
 
@@ -888,6 +1034,26 @@ mod agent_commands {
                 String::from_utf8_lossy(&out.stderr)
             )
         })
+    }
+
+    #[tokio::test]
+    async fn secret_read_usage_and_pairing_errors_print_no_input() {
+        let marker = "token-canary";
+        let path = temp_dir("invalid-pairing").join("pairing");
+        write_private(&path, marker);
+        let env = [("BOOPIE_IDENTITY_FILE", path.to_str().expect("path"))];
+        for (args, code) in [
+            (&["secret", "read"][..], 2),
+            (&["secret", "read", "A=B"], 2),
+            (&["secret", "read", "A", marker], 2),
+            (&["secret", "read", "A", "-o", "json"], 2),
+            (&["secret", "read", "A"], 1),
+        ] {
+            let output = boopie(args, &env).await;
+            assert_eq!(output.status.code(), Some(code));
+            assert!(output.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(marker));
+        }
     }
 
     #[tokio::test]

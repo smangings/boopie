@@ -43,7 +43,7 @@ tokio = { version = "1.36", features = ["rt-multi-thread", "macros", "net", "syn
 tokio-native-tls = "0.3"
 tower = { version = "0.5", features = ["util"] }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
-zeroize = "1.8"
+zeroize = { version = "1.8", features = ["serde"] }
 
 [dev-dependencies]
 ap-noise = "=0.11.0"

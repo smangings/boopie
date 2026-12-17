@@ -808,6 +808,45 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
         "<table><tr><th>Identity</th><td>{}</td></tr>",
         esc(&view.identity)
     );
+    let scope = if let Some(name) = &view.read {
+        let _ = write!(
+            b,
+            "<tr><th>Secret</th><td><code>{}</code></td></tr>\
+<tr><th>Destination</th><td><strong>Value goes to stdout</strong></td></tr>",
+            esc(name)
+        );
+        "One approval covers only this read. The requester can capture the value."
+    } else {
+        render_command_grant(&mut b, view);
+        "One approval covers only these secrets, set as these variables, and this command."
+    };
+    let _ = write!(
+        b,
+        "<tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
+        esc(&view.status)
+    );
+    if view.status == "pending" {
+        let binding = grant_binding(&view.id);
+        let _ = write!(
+            b,
+            "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
+<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
+<p class=\"muted\">{left} s left. {scope}</p>",
+            id = esc(&view.id),
+            csrf = csrf_input(broker, &binding, email),
+            csrf2 = csrf_input(broker, &binding, email),
+            left = view.secs_left,
+        );
+    }
+    let _ = write!(
+        b,
+        "<p><a href=\"/\">All requests</a> · signed in as {}</p>",
+        esc(email)
+    );
+    page("Secret grant", &b)
+}
+
+fn render_command_grant(b: &mut String, view: &crate::secret_grant::GrantView) {
     if let Some(bundle) = &view.bundle {
         let _ = write!(
             b,
@@ -850,30 +889,9 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     let _ = write!(
         b,
         "</td></tr>\
-<tr><th>Digest</th><td><code>{}</code></td></tr>\
-<tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
+<tr><th>Digest</th><td><code>{}</code></td></tr>",
         esc(&view.command_sha256),
-        esc(&view.status),
     );
-    if view.status == "pending" {
-        let binding = grant_binding(&view.id);
-        let _ = write!(
-            b,
-            "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
-<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
-<p class=\"muted\">{left} s left. One approval covers only these secrets, set as these variables, and this command.</p>",
-            id = esc(&view.id),
-            csrf = csrf_input(broker, &binding, email),
-            csrf2 = csrf_input(broker, &binding, email),
-            left = view.secs_left,
-        );
-    }
-    let _ = write!(
-        b,
-        "<p><a href=\"/\">All requests</a> · signed in as {}</p>",
-        esc(email)
-    );
-    page("Secret grant", &b)
 }
 
 fn html(status: StatusCode, body: String) -> Response<BoxBody> {

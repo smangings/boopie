@@ -906,6 +906,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         grants: vec![IdentityGrant {
             secret: "TOKEN".into(),
             permission: Permission::Always,
+            readable: false,
         }],
         bundles: vec![],
     };

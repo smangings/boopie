@@ -1,4 +1,4 @@
-//! Identity records for `boopie run --secret`.
+//! Identity records for `boopie run --secret`, `secrets` and `secret read`.
 //!
 //! `BOOPIE_IDENTITIES_FILE` stores names, SHA-256 hashes, and grants. It does
 //! not store the pairing secret. That secret lives in `identity_psks.json` in
@@ -36,6 +36,8 @@ const VERSION: u32 = 1;
 pub struct IdentityGrant {
     pub secret: String,
     pub permission: Permission,
+    /// Opt in to requesting a one-time stdout disclosure, never automatic.
+    pub readable: bool,
 }
 
 /// Secrets released together. Every member is a secret this identity has a
@@ -62,6 +64,12 @@ impl Identity {
             .iter()
             .find(|grant| grant.secret == secret)
             .map(|grant| grant.permission)
+    }
+
+    pub fn may_request_read(&self, secret: &str) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.secret == secret && grant.readable && grant.permission != Permission::Never
+        })
     }
 
     pub fn bundle(&self, name: &str) -> Option<&Bundle> {
@@ -187,6 +195,8 @@ struct RawGrant {
     /// Omitted grants are `approval`, not `always`.
     #[serde(default)]
     permission: Option<Permission>,
+    #[serde(default)]
+    readable: bool,
 }
 
 fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
@@ -246,6 +256,7 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
             grants.push(IdentityGrant {
                 secret: grant.secret,
                 permission: grant.permission.unwrap_or(Permission::Approval),
+                readable: grant.readable,
             });
         }
         let bundles = parse_bundles(raw.bundles, &grants)?;
@@ -500,6 +511,30 @@ mod tests {
     const GRANTS: &str = r#"[{"secret":"NPM_TOKEN","permission":"always"},
         {"secret":"DEPLOY_KEY","permission":"approval"},
         {"secret":"OLD_KEY","permission":"never"}]"#;
+
+    #[test]
+    fn stdout_requires_a_boolean_opt_in_and_never_still_wins() {
+        let id = parse_one(
+            r#"[
+            {"secret":"DEFAULT","permission":"always"},
+            {"secret":"OFF","readable":false},
+            {"secret":"BLOCKED","permission":"never","readable":true},
+            {"secret":"ON","readable":true},
+            {"secret":"AUTO","permission":"always","readable":true}
+        ]"#,
+            "[]",
+        )
+        .expect("grants");
+        for name in ["DEFAULT", "OFF", "BLOCKED", "ABSENT"] {
+            assert!(!id.may_request_read(name));
+        }
+        assert!(id.may_request_read("ON") && id.may_request_read("AUTO"));
+        assert_eq!(id.permission("AUTO"), Some(Permission::Always));
+        for bad in ["1", "null", r#""token-canary""#, "true,\"readable\":false"] {
+            let grant = format!(r#"[{{"secret":"KEY","readable":{bad}}}]"#);
+            assert!(parse_one(&grant, "[]").is_err_and(|e| !e.contains("token-canary")));
+        }
+    }
 
     #[test]
     fn a_bundle_is_as_strict_as_its_strictest_member() {

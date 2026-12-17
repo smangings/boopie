@@ -517,10 +517,17 @@ impl Broker {
         credential_id: Option<&str>,
     ) {
         let request_id = clean_text(request_id, 128);
-        let fields = json!({"request_id": request_id, "fingerprint": fp_grouped(fp)});
+        let mut fields = json!({"request_id": request_id, "fingerprint": fp_grouped(fp)});
+        let read = secret_protocol::is_read_query(query)
+            && (!approved || credential_id == Some(secret_protocol::READ_CREDENTIAL_ID));
+        if read {
+            fields["operation"] = json!("secret_read");
+            fields["destination"] = json!("stdout");
+        }
         if !approved {
             self.metrics.deny_sent.inc();
-            self.audit_limited(Some(fp), "deny_sent", "deny_sent", fields);
+            let reason = if read { "secret_read" } else { "deny_sent" };
+            self.audit_limited(Some(fp), reason, "deny_sent", fields);
         } else if secret_protocol::is_list_query(query)
             && credential_id == Some(secret_protocol::LIST_CREDENTIAL_ID)
         {
@@ -1541,7 +1548,12 @@ impl Broker {
             let _ = reply.send(deny_reply());
             return;
         };
-        svc.handle(&name, &query, reply);
+        let audit =
+            secret_protocol::is_read_query(&query).then(|| crate::secret_grant::ReadAudit {
+                log: Arc::clone(&self.audit),
+                request_id: seen.request_id.clone(),
+            });
+        svc.handle_request(&name, &query, reply, audit);
     }
 
     /// Requests still waiting, for the shutdown log line.

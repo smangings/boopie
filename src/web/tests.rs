@@ -723,6 +723,7 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
     let view = crate::secret_grant::GrantView {
         id: "0123456789abcdef0123456789abcdef".into(),
         identity: "identity-a".into(),
+        read: None,
         bundle: None,
         secrets: vec![crate::secret_protocol::Mapping::same("FOO")],
         command_sha256: digest.clone(),
@@ -753,6 +754,7 @@ fn the_grant_page_shows_the_bundle_and_each_variable() {
     let view = crate::secret_grant::GrantView {
         id: "0123456789abcdef0123456789abcdef".into(),
         identity: "identity-a".into(),
+        read: None,
         bundle: Some("deploy".into()),
         secrets: vec![
             Mapping::same("NPM_TOKEN"),
