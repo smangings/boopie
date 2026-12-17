@@ -9,6 +9,7 @@ pub mod agent_cli;
 pub mod audit;
 pub mod broker;
 pub mod bws;
+pub mod canary;
 pub mod config;
 pub mod config_cli;
 pub mod console;

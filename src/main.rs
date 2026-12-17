@@ -270,7 +270,14 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         let token = BwsSource::read_token(&creds.join("bws_token"))?;
         let source = BwsSource::from_env(token)?;
         let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
-        let svc = SecretService::open(&state, identities, source, notifier, &origin)?;
+        let svc = SecretService::open(
+            &state,
+            identities,
+            source,
+            notifier,
+            &origin,
+            Some(broker.canary_response(None)),
+        )?;
         svc.set_release_gate(broker.release_gate());
         broker.set_secret_service(svc);
     }

@@ -240,6 +240,7 @@ fn check_table(path: &str, summary: &ConfigSummary) -> String {
             let source = match service.credential.source {
                 "file" => "file",
                 "oauth" => "oauth",
+                "canary" => "canary",
                 _ => "secret",
             };
             rows.push(vec![

@@ -49,6 +49,7 @@ use crate::admin_api::GrantInfo;
 use crate::agent_api::Decision;
 use crate::audit::AuditFile;
 use crate::bws::SecretSource;
+use crate::canary::{self, Hit};
 use crate::config::check_origin;
 use crate::push::{FanOut, Notifier, NotifierSettings, Priority, Push};
 use crate::util::{ct_eq, random_hex, unix_now};
@@ -97,6 +98,8 @@ pub struct OpenOpts {
     pub metrics_bind: Option<std::net::SocketAddr>,
     pub audit_sinks: crate::audit::Sinks,
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
+    /// Idempotent kill switch activation for canary services.
+    pub activate: Option<canary::Activate>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     /// The trust config file, read again on a reload. Without it a reload
@@ -113,6 +116,7 @@ impl OpenOpts {
             metrics_bind: None,
             audit_sinks: Default::default(),
             notifier: None,
+            activate: None,
             secret_store: None,
             config_path: None,
         }
@@ -200,6 +204,7 @@ pub struct Console {
     proxy_label: String,
     http: reqwest::Client,
     audit: std::sync::Arc<AuditFile>,
+    canaries: Option<canary::Response>,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     oauth: oauth::OAuthState,
@@ -366,7 +371,12 @@ impl Console {
             .no_proxy()
             .build()
             .map_err(|_| "cannot build the HTTP client".to_string())?;
-        let audit = AuditFile::open(state)?;
+        let audit = Arc::new(AuditFile::open(state)?);
+        let canaries = opts
+            .notifier
+            .as_ref()
+            .map(|notifier| canary::Response::new(audit.clone(), notifier.clone(), opts.activate));
+        check_canaries(&config, canaries.as_ref())?;
         let mut sessions = SessionStore::load(state)?;
         let changes = sessions.reconcile(&config, None)?;
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
@@ -395,7 +405,8 @@ impl Console {
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
             http,
-            audit: std::sync::Arc::new(audit),
+            audit,
+            canaries,
             _state_lock: state_lock,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
@@ -1252,6 +1263,20 @@ impl Console {
             }
             Verdict::Deny { status, message } => {
                 drop(inner);
+                // The canary event replaces the usual refusal audit, which
+                // would include the caller's URL and throttle repeat hits.
+                if let Some(action) = why.canary {
+                    if let (Some(response), Some(service)) = (&self.canaries, &why.service) {
+                        response.fire(
+                            action,
+                            Hit::Service {
+                                session: &session.id,
+                                service,
+                            },
+                        );
+                    }
+                    return Start::Stop(deny_stop(status, message));
+                }
                 Start::Stop(self.refusal(
                     &session.id,
                     query,
@@ -1318,6 +1343,11 @@ impl Console {
                     approved: true,
                     via_window: false,
                 })
+            }
+            // A reload can turn a pending request's service into a decoy.
+            // Refuse the recheck without reporting a new live attempt.
+            Verdict::Deny { status, message } if why.canary.is_some() => {
+                Err(deny_stop(status, message))
             }
             Verdict::Deny { status, message } => {
                 Err(self.refusal(session_id, query, Some(&why), deny_stop(status, message)))
@@ -1681,11 +1711,26 @@ fn decide_with_windows(
     }
 }
 
+fn check_canaries(config: &TrustConfig, response: Option<&canary::Response>) -> Result<(), String> {
+    let actions = config
+        .vaults
+        .iter()
+        .flat_map(|vault| &vault.services)
+        .filter_map(|service| match service.auth {
+            config::ServiceAuth::Canary(action) => Some(action),
+            config::ServiceAuth::Credential(_) => None,
+        });
+    canary::Response::check(response, actions)
+}
+
 /// Every `value_file` can be read, and a `secret` has a store to come from.
 fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Result<(), String> {
     for vault in &config.vaults {
         for service in &vault.services {
-            match &service.credential.source {
+            let Some(credential) = service.credential() else {
+                continue;
+            };
+            match &credential.source {
                 Source::File(name) => {
                     let _ = read_credential(creds, name)?;
                 }
@@ -1744,7 +1789,8 @@ fn check_metrics_token(config: &TrustConfig, metrics_on: bool) -> Result<(), Str
         .vaults
         .iter()
         .flat_map(|vault| &vault.services)
-        .any(|service| named(&service.credential.source))
+        .filter_map(config::Service::credential)
+        .any(|credential| named(&credential.source))
         || config
             .oauth_apps
             .iter()

@@ -77,9 +77,10 @@ pub(super) fn apply(service: &mut RawService, label: &str) -> Result<(), String>
         }
         service.host.get_or_insert(default);
     }
-    if !service.credential.has_placement() {
+    if let Some(to) = &mut service.credential
+        && !to.has_placement()
+    {
         let from = template.credential;
-        let to = &mut service.credential;
         to.placement = from.placement;
         to.header = from.header;
         to.prefix = from.prefix;
@@ -159,7 +160,10 @@ mod tests {
                 r#","host":"api.example.com""#
             };
             let service = service(name, extra).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(service.credential.source, Source::File("tok".into()));
+            assert_eq!(
+                service.credential().expect("credential").source,
+                Source::File("tok".into())
+            );
             assert_eq!(service.permission, Permission::Approval);
             assert_eq!(service.tools.len(), parsed.tools.len(), "{name}");
         }
@@ -286,7 +290,11 @@ mod tests {
                 let svc = with_permission(name, permission, extra).expect(name);
                 assert_eq!(svc.host, host, "{name} parsed host");
                 assert_eq!(svc.scheme, "https", "{name}");
-                assert_eq!(svc.credential.placement, placement, "{name}");
+                assert_eq!(
+                    svc.credential().expect("credential").placement,
+                    placement,
+                    "{name}"
+                );
                 assert_eq!(svc.tools.len(), tools.len(), "{name}");
                 for (tool, &(id, methods, path, default)) in svc.tools.iter().zip(&tools) {
                     assert_eq!(tool.name, id, "{name}");
@@ -330,7 +338,7 @@ mod tests {
         assert_eq!(github.host, "api.github.com");
         assert_eq!(github.scheme, "https");
         assert_eq!(
-            github.credential.placement,
+            github.credential().expect("credential").placement,
             Placement::Header {
                 name: "authorization".into(),
                 prefix: "Bearer ".into(),
@@ -343,11 +351,11 @@ mod tests {
         let telegram =
             service("telegram", r#","credential":{"secret":"BOT_TOKEN"}"#).expect("telegram");
         assert_eq!(
-            telegram.credential.source,
+            telegram.credential().expect("credential").source,
             Source::SecretStore("BOT_TOKEN".into())
         );
         assert_eq!(
-            telegram.credential.placement,
+            telegram.credential().expect("credential").placement,
             Placement::PathTemplate {
                 before: "/bot".into(),
                 after: String::new(),
@@ -388,7 +396,7 @@ mod tests {
         )
         .expect("own placement");
         assert_eq!(
-            own_placement.credential.placement,
+            own_placement.credential().expect("credential").placement,
             Placement::Header {
                 name: "authorization".into(),
                 prefix: "token ".into(),
@@ -415,7 +423,7 @@ mod tests {
         )
         .expect("query");
         assert_eq!(
-            query.credential.placement,
+            query.credential().expect("credential").placement,
             Placement::Query {
                 param: "access_token".into()
             }

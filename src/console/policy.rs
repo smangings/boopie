@@ -2,6 +2,7 @@
 //!
 //! Order, first match wins:
 //! 1. The session is open, its vault has the host, and the session lists that service.
+//!    A canary always denies here, before rules, grants, or approval windows.
 //! 2. A block rule denies. A grant cannot override it.
 //! 3. A session grant of never denies.
 //! 4. A matching rate limit that is already spent denies, before anyone is asked.
@@ -221,6 +222,8 @@ pub(crate) fn evaluate(
 /// `reason` is one word per way a step can decide; see the README.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Why {
+    /// Internal only. The live proxy reports a hit; checks and rechecks never do.
+    pub canary: Option<crate::canary::Canary>,
     pub step: u8,
     pub reason: &'static str,
     pub service: Option<String>,
@@ -286,6 +289,7 @@ fn decide_inner<'a>(
         standing,
     } = query;
     let why = Why {
+        canary: None,
         step: 1,
         reason: "session_ended",
         service: None,
@@ -320,6 +324,18 @@ fn decide_inner<'a>(
             why.at(1, "service_not_in_session"),
         );
     }
+
+    let credential = match &service.auth {
+        super::config::ServiceAuth::Credential(credential) => credential,
+        super::config::ServiceAuth::Canary(action) => {
+            why.canary = Some(*action);
+            return (
+                deny(403, "permission is never"),
+                why.at(8, "service_permission")
+                    .permission(Permission::Never),
+            );
+        }
+    };
 
     let matched = matched_rules(config, vault, service, method, path);
     if let Some(hit) = matched
@@ -366,7 +382,13 @@ fn decide_inner<'a>(
     let allow = matched
         .iter()
         .find(|hit| hit.scope == RuleScope::Service && matches!(hit.rule.action, Action::Allow));
-    let injection = injection_for(service);
+    let injection = Injection {
+        service: service.name.clone(),
+        scheme: service.scheme.clone(),
+        host: service.host.clone(),
+        credential: credential.clone(),
+        scrub_patterns: service.scrub_patterns,
+    };
     if !approved
         && !standing
         && (granted == Some(Permission::Approval) || floor == Some(Permission::Approval))
@@ -637,16 +659,6 @@ fn bound_grant<'a>(
         .grants
         .iter()
         .find(|g| g.tool.as_deref() == tool && g.bound_to(service))
-}
-
-fn injection_for(service: &Service) -> Injection {
-    Injection {
-        service: service.name.clone(),
-        scheme: service.scheme.clone(),
-        host: service.host.clone(),
-        credential: service.credential.clone(),
-        scrub_patterns: service.scrub_patterns,
-    }
 }
 
 fn deny(status: u16, message: impl Into<String>) -> Verdict {

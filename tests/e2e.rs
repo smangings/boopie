@@ -644,6 +644,7 @@ mod secret_release {
         let grant = |secret: &str, permission| IdentityGrant {
             secret: secret.into(),
             permission,
+            canary: None,
         };
         let identity = Identity {
             name: "ci".into(),
@@ -652,6 +653,10 @@ mod secret_release {
                 grant("NPM_TOKEN", Permission::Always),
                 grant("DEPLOY_KEY", Permission::Approval),
                 grant("OLD_KEY", Permission::Never),
+                IdentityGrant {
+                    canary: Some(aac_broker::canary::Canary::Alert),
+                    ..grant("ARCHIVE_KEY", Permission::Always)
+                },
             ],
             bundles: vec![Bundle {
                 name: "deploy".into(),
@@ -679,6 +684,7 @@ mod secret_release {
             Arc::clone(&store) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
             ORIGIN,
+            Some(broker.canary_response(None)),
         )
         .expect("secret service");
         broker.set_secret_service(Arc::clone(&svc));
@@ -718,7 +724,8 @@ mod secret_release {
             names,
             [
                 ("NPM_TOKEN", Permission::Always),
-                ("DEPLOY_KEY", Permission::Approval)
+                ("DEPLOY_KEY", Permission::Approval),
+                ("ARCHIVE_KEY", Permission::Always)
             ]
         );
         assert_eq!(listing.bundles.len(), 1);
@@ -747,6 +754,37 @@ mod secret_release {
             run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
         assert_eq!(refused.err(), Some(RelayError::Denied));
         assert_eq!(store.calls.lock().expect("calls").len(), calls);
+
+        // A decoy denies the entire set before even the ordinary member is fetched.
+        push.take();
+        let decoy = Release::Secrets(vec![
+            Mapping::same("NPM_TOKEN"),
+            Mapping::same("ARCHIVE_KEY"),
+        ]);
+        let private = ["private-command-sentinel".into()];
+        let digest = run::command_line_digest(&private).expect("digest");
+        let error = run::fetch_secrets(Box::new(hub.client()), &pairing, &decoy, &digest, &private)
+            .await
+            .err();
+        assert_eq!(error, Some(RelayError::Denied));
+        assert_eq!(store.calls.lock().expect("calls").len(), calls);
+        assert!(svc.list_pending().is_empty());
+        let alerts = push.take();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].priority, aac_broker::push::Priority::High);
+        assert!(alerts[0].click.is_none());
+        let (_, index) = page(&broker, "/", None).await;
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
+        let shown = format!("{alerts:?}{error:?}{index}{log}");
+        for value in [
+            NPM_VALUE,
+            DEPLOY_VALUE,
+            &ci.to_hex(),
+            "private-command-sentinel",
+            &digest,
+        ] {
+            assert!(!shown.contains(value), "private request data escaped");
+        }
 
         // --bundle deploy: one member needs approval, so the whole bundle
         // waits for one approval on the page, which shows the mapping.
@@ -821,6 +859,7 @@ mod secret_release {
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
         assert_eq!(count("secret_list"), 1, "{events:?}");
+        assert_eq!(count("canary"), 1, "{events:?}");
         assert_eq!(count("release"), 2, "{events:?}");
     }
 }

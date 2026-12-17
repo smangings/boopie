@@ -61,7 +61,7 @@ pub struct ServiceSummary {
     pub credential: CredentialName,
 }
 
-/// `source` is `file` or `secret_store`; `name` is the file or secret name.
+/// A credential source and name, or `canary` and its action for a decoy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CredentialName {
     pub source: &'static str,
@@ -80,17 +80,28 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                 .services
                 .iter()
                 .map(|service| {
-                    let credential = &service.credential;
-                    let name = match &credential.source {
-                        Source::File(name) => {
-                            files.push(name.clone());
-                            name.clone()
+                    let (source, name) = match &service.auth {
+                        super::config::ServiceAuth::Canary(action) => (
+                            "canary",
+                            match action {
+                                crate::canary::Canary::Alert => "alert".into(),
+                                crate::canary::Canary::Kill => "kill".into(),
+                            },
+                        ),
+                        super::config::ServiceAuth::Credential(credential) => {
+                            let name = match &credential.source {
+                                Source::File(name) => {
+                                    files.push(name.clone());
+                                    name.clone()
+                                }
+                                Source::SecretStore(name) => {
+                                    secrets.push(name.clone());
+                                    name.clone()
+                                }
+                                Source::OAuth(app) => app.clone(),
+                            };
+                            (credential.source_kind(), name)
                         }
-                        Source::SecretStore(name) => {
-                            secrets.push(name.clone());
-                            name.clone()
-                        }
-                        Source::OAuth(app) => app.clone(),
                     };
                     ServiceSummary {
                         name: service.name.clone(),
@@ -99,10 +110,7 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                         permission: service.permission,
                         tools: service.tools.len(),
                         rules: service.rules.len(),
-                        credential: CredentialName {
-                            source: credential.source_kind(),
-                            name,
-                        },
+                        credential: CredentialName { source, name },
                     }
                 })
                 .collect(),

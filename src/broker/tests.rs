@@ -906,6 +906,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         grants: vec![IdentityGrant {
             secret: "TOKEN".into(),
             permission: Permission::Always,
+            canary: None,
         }],
         bundles: vec![],
     };
@@ -915,6 +916,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         Arc::new(Store),
         f.push.clone(),
         ORIGIN,
+        Some(f.broker.canary_response(None)),
     )
     .expect("secret service");
     f.broker.set_identity_names(["client".into()]);

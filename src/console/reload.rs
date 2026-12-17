@@ -91,6 +91,7 @@ impl Console {
         if let Some(after_load) = lock(&self.after_load).take() {
             after_load();
         }
+        super::check_canaries(&config, self.canaries.as_ref())?;
         check_credentials(&config, &self.creds, self.secret_store.is_some())?;
         super::check_metrics_token(&config, self.metrics_on)?;
         let previous = self.config();

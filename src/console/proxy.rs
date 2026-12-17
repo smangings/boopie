@@ -1726,6 +1726,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
         opts.approval_wait = wait;
+        opts.config_path = Some(state.join("trust.json"));
         let push = Arc::new(Recorder::default());
         opts.notifier = Some(push.clone());
         let console = Console::open(config, &state, &creds, opts).expect("console");
@@ -3966,6 +3967,102 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             run.port, run.token
         );
         raw(run.proxy, &request).await
+    }
+
+    #[tokio::test]
+    async fn canaries_alert_on_both_live_routes_but_not_on_preview_or_recheck() {
+        use crate::console::{ApproveMode, policy_cases};
+        use crate::permission::Permission;
+        let run = running(Duration::from_secs(3)).await;
+        let console = &run.console;
+        let host = console.config().vaults[0].services[0].host.clone();
+        console
+            .grant(&run.id, "operator", "up", None, Permission::Approval)
+            .expect("approval");
+        let held = match console.start_request(&run.token, "GET", &host, "/write", "", b"") {
+            crate::console::Start::Hold(hold) => hold,
+            _ => panic!("expected ordinary approval"),
+        };
+        console
+            .approve(
+                &held.approval_id,
+                "operator",
+                ApproveMode::Window { minutes: 5 },
+            )
+            .expect("approve");
+        assert_eq!(console.windows().len(), 1);
+        run.push.take();
+        let config = serde_json::json!({"vaults":[{"name":"lab","services":[{
+            "name":"up", "host":host, "scheme":"http", "permission":"always", "canary":"alert",
+            "rules":[{"name":"allow","path":"*","action":"allow"}]
+        }]}]});
+        let path = run.state.join("trust.json");
+        std::fs::write(&path, config.to_string()).expect("write");
+        let reload = console.reload("operator").expect("reload");
+        assert_eq!(reload.windows_closed, 1);
+        let summary = policy_cases::summarize(&console.config());
+        assert!(summary.credential_files.is_empty() && summary.secrets.is_empty());
+        assert_eq!(summary.vaults[0].services[0].credential.source, "canary");
+        console
+            .grant(&run.id, "operator", "up", None, Permission::Always)
+            .expect("override");
+        std::fs::write(&path, config.to_string().replace("alert", "kill")).expect("write");
+        assert!(console.reload("operator").is_err(), "unwired kill");
+        assert!(
+            console
+                .release_request(&run.id, "GET", &host, "/write")
+                .is_err()
+        );
+        let listing = route(&run, "GET", "/.boopie/v1/session", Some(&run.token), "").await;
+        assert!(listing.contains(r#""name":"up""#));
+        let check = format!(r#"{{"method":"GET","url":"http://{host}/"}}"#);
+        let preview = route(&run, "POST", CHECK_ROUTE, Some(&run.token), &check).await;
+        assert!(preview.contains(r#""outcome":"deny""#));
+        assert!(!listing.contains("canary") && !preview.contains("canary"));
+        let cases = serde_json::json!({
+            "session": {"vault": "lab"},
+            "cases": [{"method": "GET", "url": format!("http://{host}/"), "expect": "deny"}]
+        });
+        assert_eq!(
+            policy_cases::run_cases(&console.config(), cases.to_string().as_bytes())
+                .expect("cases")
+                .passed,
+            1
+        );
+        assert!(run.push.take().is_empty());
+        let target = "/private-path-sentinel?key=private-query-sentinel";
+        let extra = "X-Key: private-header-sentinel\r\n";
+        let responses = [
+            call(&run, "GET", target, extra).await,
+            reverse(&run, "GET", target, extra).await,
+        ];
+        for response in &responses {
+            assert!(response.starts_with("HTTP/1.1 403 "));
+            assert_eq!(decision(response).as_deref(), Some("denied"));
+            assert!(!response.contains("canary"));
+        }
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(console.approvals().len(), 1, "only the original approval");
+        let pushes = run.push.take();
+        assert_eq!(pushes.len(), 2);
+        assert!(
+            pushes
+                .iter()
+                .all(|p| p.priority == crate::push::Priority::High && p.click.is_none())
+        );
+        let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+        assert_eq!(audit.matches(r#""event":"canary""#).count(), 2);
+        let index = admin_page(console, "/").await;
+        let shown = format!("{pushes:?}{audit}{responses:?}{index}{listing}{preview}");
+        for value in [
+            &run.token[..],
+            "file-token",
+            "private-path-sentinel",
+            "private-query-sentinel",
+            "private-header-sentinel",
+        ] {
+            assert!(!shown.contains(value));
+        }
     }
 
     #[tokio::test]

@@ -678,7 +678,8 @@ a secret and a permission: `always`, `approval`, or `never`. An omitted
 permission is `approval`. `always` is standing access: anyone who holds that
 identity credential can take the named secret from any machine, with no phone
 prompt. The file stores hashes and grants only. A field carrying the pairing
-secret is rejected.
+secret is rejected. For a decoy grant that always denies and alerts, see
+[Canary grants and services](#canary-grants-and-services).
 
 An identity may also have `bundles`: named sets of its granted secrets that
 `boopie run --bundle NAME` asks for under one approval. A member is a secret
@@ -1422,6 +1423,42 @@ taken from that project. Three differences matter:
   settings. `CONNECT` and `https://` targets are refused. boopie dials the
   scheme configured for that service, which may be `https`.
 
+### Canary grants and services
+
+A canary is a decoy, not a credential. Choose a name that no legitimate
+command uses. Add `canary` to a grant in `BOOPIE_IDENTITIES_FILE`:
+
+```json
+{"secret":"ARCHIVE_KEY", "permission":"approval", "canary":"alert"}
+```
+
+Or use `canary` **instead of** `credential` on a service in `BOOPIE_CONFIG`:
+
+```json
+{"name":"archive", "host":"<unused host>", "scheme":"https", "permission":"approval", "canary":"alert"}
+```
+
+- Omit `canary` for normal access. Agent listings show the configured names
+  and permissions, not the canary flag. Listing, `boopie check` and policy
+  tests do not trigger alerts. A policy preview shows an ordinary denial.
+- A fresh authenticated request for a decoy grant denies the **whole set**
+  before approval or fetch. This includes bundles and `--secret VAR=NAME`:
+  the secret name counts, not the variable. No store entry is needed for
+  the decoy. Restart the broker after changing grants.
+- On either proxy route, a call from an open session that includes the
+  decoy service is denied before rules, grants or windows. It never goes
+  upstream. Reloading the trust file rechecks the notifier and closes
+  windows whose service definition changed.
+- `alert` queues one high-priority push per attempt and records a `canary`
+  audit event with the identity or session ID, the matched name, action and
+  switch outcome. Keep names non-sensitive. Delivery is best effort; a
+  notifier outage or audit failure never permits access. The console refuses
+  canaries without a configured notifier.
+- `kill` also requests a pause through the kill switch. It takes precedence
+  over `alert` in a mixed request. Startup or reload rejects `kill` without
+  a connected switch; the standalone binaries in this revision have no
+  switch connected. A failed pause is reported, never treated as success.
+
 ### Trust model
 
 `BOOPIE_CONFIG` is the path to a JSON file. There is no built-in path.
@@ -1430,7 +1467,7 @@ check` checks a trust file without starting boopie, and `boopie config test`
 runs calls through its policy (see *Policy tests*).
 
 A vault is a box of services. A service is one host, a scheme (`http` or
-`https`), one credential (see *Credentials*), and a permission. A service can
+`https`), one credential (or a canary), and a permission. A service can
 take its host, scheme, credential placement, and tools from a built-in
 template (see *Service templates*). An optional `scrub_patterns` (default
 `true`) says whether well-known token formats are replaced in the service's
@@ -1489,6 +1526,7 @@ explicitly or omit `methods` to cover every method.
 A call is checked in this order. The first step that decides wins:
 
 1. The session is open, the vault has the host, and the session lists the service.
+   A canary service always denies here.
 2. A block rule denies. A grant cannot override it.
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
@@ -2182,7 +2220,8 @@ laptop and in CI.
 - `boopie config check` validates the trust file (up to 256 KiB) with the
   console's parser. It lists each service with
   its host, scheme, permission, number of tools and rules, and where its
-  credential comes from: a file name or a secret name, never a value. It ends
+  credential comes from: a file, secret or OAuth app name, never a value.
+  For a decoy it lists `canary` and its action instead. It ends
   with the credential files startup will read, and the secrets it will need
   the secret store for. A service made from a template is listed as the
   template fills it in.
@@ -2194,7 +2233,8 @@ laptop and in CI.
 **A valid trust file does not guarantee startup.** Neither command checks
 that each `value_file` exists, has the right permissions, can be unsealed
 if sealed, and contains 1–4096 bytes of visible ASCII after trimming a
-trailing newline. Neither checks that the secret store is configured or
+trailing newline. Neither checks that canaries have a notifier and any
+required switch, that the secret store is configured or
 that `sessions.json` still matches. Removing a vault, service or tool that a
 stored session references can stop the console from starting.
 
