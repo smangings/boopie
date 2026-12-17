@@ -25,9 +25,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 
 use super::config::canonical_host;
+use super::metrics::ServiceMetrics;
 use super::placement;
 use super::policy::Injection;
 use super::{Console, HoldNow, Start, Stop};
@@ -47,7 +47,7 @@ pub(crate) const REVERSE_PREFIX: &str = "/r/";
 
 pub async fn serve(console: Arc<Console>, listener: TcpListener) {
     console.set_proxy_up(true);
-    let slots = Arc::new(Semaphore::new(64));
+    let slots = &console.proxy_slots;
     loop {
         let sock = match listener.accept().await {
             Ok((sock, _)) => sock,
@@ -62,14 +62,19 @@ pub async fn serve(console: Arc<Console>, listener: TcpListener) {
             Ok(permit) => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle(console, sock).await {
+                    if let Err(err) = handle(&console, sock).await {
                         eprintln!("{}", log_line(&err));
                     }
                 });
             }
             Err(_) => {
                 tokio::spawn(async move {
-                    let _ = write_text(sock, 503, "too many requests", None, Decision::Busy).await;
+                    let client = Client {
+                        stream: sock,
+                        series: &console.metrics.unmatched,
+                    };
+                    let _ =
+                        write_text(client, 503, "too many requests", None, Decision::Busy).await;
                 });
             }
         }
@@ -82,8 +87,20 @@ fn log_line(err: &str) -> String {
     format!("boopie proxy: {}", crate::util::scrub_hex_runs(err))
 }
 
-async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String> {
-    let head_buf = match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock)).await {
+// One response per connection. Record the final decision at the writer,
+// not at policy evaluation (an approval or a forward can still fail).
+struct Client<'a> {
+    stream: TcpStream,
+    series: &'a ServiceMetrics,
+}
+
+async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
+    let mut sock = Client {
+        stream,
+        series: &console.metrics.unmatched,
+    };
+    let head_buf = match tokio::time::timeout(HEADER_DEADLINE, read_headers(&mut sock.stream)).await
+    {
         Ok(Ok(buf)) => buf,
         Ok(Err(HeadRead::TooLarge)) => {
             write_text(
@@ -122,7 +139,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
     };
     let body = match tokio::time::timeout(
         BODY_DEADLINE,
-        read_body(&mut sock, rest, parsed.content_length),
+        read_body(&mut sock.stream, rest, parsed.content_length),
     )
     .await
     {
@@ -139,7 +156,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
     let (host, path, query) = match parsed.target {
         Target::Service { host, path, query } => (host, path, query),
         Target::Proxy { path } => {
-            return agent_route(&console, sock, &parsed.method, &path, &parsed.token, &body).await;
+            return agent_route(console, sock, &parsed.method, &path, &parsed.token, &body).await;
         }
     };
     let request = Request {
@@ -159,7 +176,7 @@ async fn handle(console: Arc<Console>, mut sock: TcpStream) -> Result<(), String
 /// connects to a service.
 async fn agent_route(
     console: &Console,
-    sock: TcpStream,
+    sock: Client<'_>,
     method: &str,
     path: &str,
     token: &str,
@@ -306,12 +323,12 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn dispatch(
-    console: Arc<Console>,
-    mut sock: TcpStream,
+async fn dispatch<'a>(
+    console: &'a Console,
+    mut sock: Client<'a>,
     request: Request,
 ) -> Result<(), String> {
-    let start = console.start_request(
+    let (start, series) = console.start_request(
         &request.token,
         &request.method,
         &request.host,
@@ -319,6 +336,7 @@ async fn dispatch(
         &request.query,
         &request.body,
     );
+    sock.series = series;
     let Request {
         via,
         method,
@@ -333,7 +351,7 @@ async fn dispatch(
         Start::Stop(stop) => write_stop(sock, &stop, via).await,
         Start::Forward(forward_now) => {
             forward(
-                &console,
+                console,
                 &mut sock,
                 Upstream {
                     via,
@@ -375,7 +393,7 @@ async fn dispatch(
             match console.release_request(&session_id, &method, &host, &path) {
                 Ok(injection) => {
                     forward(
-                        &console,
+                        console,
                         &mut sock,
                         Upstream {
                             via,
@@ -409,7 +427,7 @@ struct Upstream<'a> {
 
 async fn forward(
     console: &Console,
-    sock: &mut TcpStream,
+    sock: &mut Client<'_>,
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
     let Upstream {
@@ -485,25 +503,34 @@ async fn forward(
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
     }
-    let mut response = match builder.send().await {
-        Ok(response) => response,
-        Err(_) => {
-            return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
-                .await;
+    let result = {
+        let _timer = sock.series.duration.timer();
+        read_upstream(builder, via, injection, sock.series).await
+    };
+    let (status, headers, body) = match result {
+        Ok(reply) => reply,
+        Err(message) => {
+            return write_text_ref(sock, 502, message, None, Decision::UpstreamError).await;
         }
     };
+    sock.series.forwarded.inc();
+    let reason = status.canonical_reason().unwrap_or("OK");
+    write_response(&mut sock.stream, status.as_u16(), reason, &headers, &body).await
+}
+
+async fn read_upstream(
+    builder: reqwest::RequestBuilder,
+    via: Via,
+    injection: &Injection,
+    series: &ServiceMetrics,
+) -> Result<(http::StatusCode, Vec<(String, String)>, Vec<u8>), &'static str> {
+    let mut response = builder.send().await.map_err(|_| "upstream failed")?;
+    series.response(response.status().as_u16());
     if response
         .content_length()
         .is_some_and(|n| n > MAX_BODY as u64)
     {
-        return write_text_ref(
-            sock,
-            502,
-            "upstream response is too large",
-            None,
-            Decision::UpstreamError,
-        )
-        .await;
+        return Err("upstream response is too large");
     }
     let status = response.status();
     let mut out_headers = Vec::new();
@@ -528,14 +555,7 @@ async fn forward(
         };
         out_headers.push((name.to_string(), value));
         if out_headers.len() > MAX_HEADERS {
-            return write_text_ref(
-                sock,
-                502,
-                "upstream response is too large",
-                None,
-                Decision::UpstreamError,
-            )
-            .await;
+            return Err("upstream response is too large");
         }
     }
     let mut bytes = Vec::new();
@@ -543,26 +563,15 @@ async fn forward(
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-                    return write_text_ref(
-                        sock,
-                        502,
-                        "upstream response is too large",
-                        None,
-                        Decision::UpstreamError,
-                    )
-                    .await;
+                    return Err("upstream response is too large");
                 }
                 bytes.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(_) => {
-                return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
-                    .await;
-            }
+            Err(_) => return Err("upstream failed"),
         }
     }
-    let reason = status.canonical_reason().unwrap_or("OK");
-    write_response(sock, status.as_u16(), reason, &out_headers, &bytes).await
+    Ok((status, out_headers, bytes))
 }
 
 /// Where a redirect from the service sends a `/r/` client: back through
@@ -733,7 +742,7 @@ fn parse_head(head: &str) -> Result<Head, &'static str> {
         }
         return Err("method is not accepted");
     }
-    let (target, via) = if target.starts_with(ROUTE_PREFIX) {
+    let (target, via) = if target.starts_with(ROUTE_PREFIX) || target == "/metrics" {
         if target.len() > 64 || !target.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("no such proxy route");
         }
@@ -1030,7 +1039,7 @@ async fn read_body(
     Ok(got)
 }
 
-async fn write_stop(sock: TcpStream, stop: &Stop, via: Via) -> Result<(), String> {
+async fn write_stop(sock: Client<'_>, stop: &Stop, via: Via) -> Result<(), String> {
     write_text(
         sock,
         via.status(stop.status),
@@ -1041,17 +1050,17 @@ async fn write_stop(sock: TcpStream, stop: &Stop, via: Via) -> Result<(), String
     .await
 }
 
-async fn write_json<T: serde::Serialize>(mut sock: TcpStream, value: &T) -> Result<(), String> {
+async fn write_json<T: serde::Serialize>(mut sock: Client<'_>, value: &T) -> Result<(), String> {
     let body = serde_json::to_vec(value).map_err(|_| "cannot encode the reply".to_string())?;
     let headers = [
         ("content-type".to_string(), "application/json".to_string()),
         ("cache-control".to_string(), "no-store".to_string()),
     ];
-    write_response(&mut sock, 200, "OK", &headers, &body).await
+    write_response(&mut sock.stream, 200, "OK", &headers, &body).await
 }
 
 async fn write_text(
-    mut sock: TcpStream,
+    mut sock: Client<'_>,
     status: u16,
     message: &str,
     retry_after: Option<u64>,
@@ -1062,12 +1071,13 @@ async fn write_text(
 
 /// A response the proxy writes itself, so it always says why.
 async fn write_text_ref(
-    sock: &mut TcpStream,
+    sock: &mut Client<'_>,
     status: u16,
     message: &str,
     retry_after: Option<u64>,
     decision: Decision,
 ) -> Result<(), String> {
+    sock.series.decision(decision);
     let mut headers = vec![
         (
             "content-type".to_string(),
@@ -1084,7 +1094,14 @@ async fn write_text_ref(
     if status == 401 {
         headers.push(("www-authenticate".to_string(), "Bearer".to_string()));
     }
-    write_response(sock, status, reason(status), &headers, message.as_bytes()).await
+    write_response(
+        &mut sock.stream,
+        status,
+        reason(status),
+        &headers,
+        message.as_bytes(),
+    )
+    .await
 }
 
 async fn write_response(
@@ -1800,6 +1817,10 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(resp.contains("approval timed out"), "{resp}");
         assert_eq!(decision(&resp).as_deref(), Some("approval_timeout"));
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        let metrics = run.console.render_metrics(0);
+        assert!(metrics.contains("boopie_approvals_total{outcome=\"timed_out\"} 1\n"));
+        assert!(metrics.contains("service=\"up\",outcome=\"approval_timeout\"} 1\n"));
+        assert!(metrics.contains("boopie_approval_wait_seconds_count 1\n"));
     }
 
     #[tokio::test]
@@ -1829,6 +1850,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         }
         let approval = found.expect("approval waiting");
         assert_eq!(approval.query, "q=1");
+        assert!(
+            run.console
+                .render_metrics(0)
+                .contains("boopie_approvals_pending 1\n")
+        );
         assert_eq!(approval.body_len, 5);
         assert_eq!(
             approval.body_sha256,
@@ -1840,6 +1866,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let resp = task.await.expect("task");
         assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
         assert_eq!(decision(&resp).as_deref(), Some("approval_denied"));
+        let metrics = run.console.render_metrics(0);
+        assert!(metrics.contains("boopie_approvals_pending 0\n"));
+        assert!(metrics.contains("boopie_approvals_total{outcome=\"denied\"} 1\n"));
+        assert!(metrics.contains("service=\"up\",outcome=\"approval_denied\"} 1\n"));
+        assert!(!metrics.contains(&approval.body_sha256));
     }
 
     #[tokio::test]
@@ -1875,6 +1906,11 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(extra.starts_with("HTTP/1.1 503 "), "{extra}");
         assert!(extra.contains("this session"), "{extra}");
         assert_eq!(decision(&extra).as_deref(), Some("busy"));
+        assert!(
+            run.console
+                .render_metrics(0)
+                .contains("service=\"up\",outcome=\"busy\"} 1\n")
+        );
         for approval in run.console.approvals() {
             if approval.state == crate::console::ApprovalState::Waiting {
                 run.console
@@ -2284,6 +2320,32 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         }
         shown.push(admin_page(&run.console, "/").await);
         shown.push(audit_text(&run));
+        let metrics = run.console.render_metrics(0);
+        assert!(metrics.contains("boopie_approvals_total{outcome=\"approved\"} 2\n"));
+        assert!(
+            metrics.contains("boopie_credential_fetch_duration_seconds_count{source=\"file\"} 1\n")
+        );
+        assert!(metrics.contains(
+            "boopie_credential_fetch_duration_seconds_count{source=\"secret_store\"} 4\n"
+        ));
+        for value in [
+            "/v1/search",
+            "?q=1",
+            "api_key",
+            "client-copy",
+            "127.0.0.1",
+            "HDR_KEY",
+            "basic.password",
+            "a@example.com",
+            "agent",
+            &run.token,
+            &approval.session_id,
+            &crate::console::body_sha256(run.token.as_bytes()),
+        ] {
+            assert!(!metrics.contains(value));
+        }
+        crate::metrics::tests::series(&metrics, &["hdr", "qry", "bot", "basic", "gone", "bad"]);
+        shown.push(metrics);
         for form in value_forms() {
             for text in &shown {
                 assert!(!text.contains(&form), "{form} was shown: {text}");
@@ -2333,6 +2395,24 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn request_data_cannot_add_series_or_reach_the_metrics_route() {
+        let run = running(Duration::from_secs(3)).await;
+        let keys = || crate::metrics::tests::series(&run.console.render_metrics(0), &["up"]);
+        let before = keys();
+        let resp = route(&run, "GET", "/metrics", Some(&run.token), "").await;
+        assert!(resp.starts_with("HTTP/1.1 404 "));
+        assert_eq!(decision(&resp).as_deref(), Some("not_found"));
+        for i in 0..1000 {
+            let unique = crate::util::random_hex(8);
+            let path = format!("http://{unique}.example.com/{unique}?q={unique}");
+            let method = if i % 2 == 0 { "GET" } else { &unique };
+            let resp = route(&run, method, &path, Some(&run.token), "").await;
+            assert!(decision(&resp).is_some());
+        }
+        assert_eq!(keys(), before);
+    }
+
+    #[tokio::test]
     async fn every_refusal_the_proxy_writes_says_why() {
         let run = running(Duration::from_secs(3)).await;
         let none = raw(
@@ -2375,6 +2455,18 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             Some("credential_unavailable")
         );
 
+        let metrics = run.console.render_metrics(0);
+        for outcome in ["forwarded", "rate_limited", "credential_unavailable"] {
+            assert!(metrics.contains(&format!("boopie_proxy_requests_total{{vault=\"lab\",service=\"up\",outcome=\"{outcome}\"}} 1\n")));
+        }
+        assert!(
+            metrics.contains(
+                "boopie_upstream_duration_seconds_count{vault=\"lab\",service=\"up\"} 1\n"
+            )
+        );
+        assert!(metrics.contains(
+            "boopie_upstream_responses_total{vault=\"lab\",service=\"up\",class=\"2xx\"} 1\n"
+        ));
         let unknown = route(&run, "GET", "/.boopie/v1/nothing", Some(&run.token), "").await;
         assert!(unknown.starts_with("HTTP/1.1 404 "), "{unknown}");
         assert_eq!(decision(&unknown).as_deref(), Some("not_found"));

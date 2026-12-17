@@ -25,6 +25,7 @@ hkdf = "0.12.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+httparse = "1"
 listenfd = "1"
 rand = "0.8.6"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }

@@ -9,6 +9,7 @@
 mod admin;
 mod agent_routes;
 mod config;
+mod metrics;
 mod placement;
 mod policy;
 mod proxy;
@@ -73,6 +74,7 @@ pub struct OpenOpts {
     pub origin: String,
     pub approval_wait: Duration,
     pub proxy_label: String,
+    pub metrics_bind: Option<std::net::SocketAddr>,
     pub notifier: Option<std::sync::Arc<dyn Notifier>>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
@@ -84,6 +86,7 @@ impl OpenOpts {
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
+            metrics_bind: None,
             notifier: None,
             secret_store: None,
         }
@@ -160,6 +163,8 @@ pub struct Console {
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
     proxy_up: AtomicBool,
+    proxy_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    metrics: metrics::Metrics,
 }
 
 pub struct SessionView {
@@ -254,6 +259,9 @@ impl Console {
             for service in &vault.services {
                 match &service.credential.source {
                     Source::File(name) => {
+                        if opts.metrics_bind.is_some() && name == "metrics_token" {
+                            return Err("metrics_token cannot also be a service credential".into());
+                        }
                         let _ = read_credential(creds, name)?;
                     }
                     Source::SecretStore(_) if opts.secret_store.is_none() => {
@@ -283,6 +291,8 @@ impl Console {
                 rates: policy::Rates::default(),
                 deny_log: HashMap::new(),
             }),
+            metrics: metrics::Metrics::new(&config),
+            proxy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(metrics::PROXY_LIMIT)),
             config,
             creds: creds.to_path_buf(),
             origin: opts.origin,
@@ -296,7 +306,7 @@ impl Console {
         };
         console.audit(
             "start",
-            json!({"origin": console.origin, "proxy": console.proxy_label}),
+            json!({"origin": console.origin, "proxy": console.proxy_label, "metrics": opts.metrics_bind}),
         );
         Ok(std::sync::Arc::new(console))
     }
@@ -554,11 +564,21 @@ impl Console {
             let Some(pending) = inner.pending.remove(id) else {
                 return Err(OpError::invalid("unknown approval"));
             };
+            self.metrics
+                .wait
+                .observe((pending.deadline - self.approval_wait).elapsed());
             if pending.deadline <= Instant::now() {
+                self.metrics.timed_out.inc();
                 record(&mut inner, &pending, "timed out", by);
                 return Err(OpError::invalid("approval expired"));
             }
-            let outcome = if allow { "approved" } else { "denied" };
+            let outcome = if allow {
+                self.metrics.approved.inc();
+                "approved"
+            } else {
+                self.metrics.denied.inc();
+                "denied"
+            };
             record(&mut inner, &pending, outcome, by);
             let _ = pending.tx.send(allow);
             (
@@ -598,13 +618,17 @@ impl Console {
                 "host": pending.host,
                 "path": pending.path,
             });
+            self.metrics
+                .wait
+                .observe((pending.deadline - self.approval_wait).elapsed());
+            self.metrics.timed_out.inc();
             record(&mut inner, &pending, "timed out", "");
             fields
         };
         self.audit("approval_timeout", fields);
     }
 
-    pub(crate) fn start_request(
+    fn start_request(
         &self,
         token: &str,
         method: &str,
@@ -612,7 +636,7 @@ impl Console {
         path: &str,
         query: &str,
         body: &[u8],
-    ) -> Start {
+    ) -> (Start, &metrics::ServiceMetrics) {
         let now = unix_now();
         let mut inner = lock(&self.inner);
         let Some(session) = inner.sessions.find_token(token).cloned() else {
@@ -621,14 +645,17 @@ impl Console {
                 "anon\tsession refused",
                 json!({"method": method, "host": host, "path": path, "message": "session refused"}),
             );
-            return Start::Stop(Stop {
-                status: 407,
-                message: "session refused".into(),
-                retry_after: None,
-                decision: Decision::Unauthenticated,
-            });
+            return (
+                Start::Stop(Stop {
+                    status: 407,
+                    message: "session refused".into(),
+                    retry_after: None,
+                    decision: Decision::Unauthenticated,
+                }),
+                &self.metrics.unmatched,
+            );
         };
-        let verdict = policy::evaluate(
+        let (verdict, why) = policy::decide(
             &self.config,
             &session,
             policy::Query {
@@ -640,12 +667,13 @@ impl Console {
             },
             &inner.rates,
         );
-        match verdict {
+        let series = self.metrics.matched(&session.vault, why.service.as_deref());
+        let start = match verdict {
             Verdict::Forward(injection) => {
                 if let Some(limit) =
                     commit_rate(&self.config, &mut inner, &session, method, host, path, now)
                 {
-                    return Start::Stop(rate_stop(limit));
+                    return (Start::Stop(rate_stop(limit)), series);
                 }
                 let session_id = session.id.clone();
                 let service = injection.service.clone();
@@ -671,21 +699,22 @@ impl Console {
                     .values()
                     .filter(|pending| pending.session_id == session.id)
                     .count();
-                if session_waiting >= MAX_PENDING_PER_SESSION {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting for this session".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
-                }
-                if inner.pending.len() >= MAX_PENDING {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
+                if session_waiting >= MAX_PENDING_PER_SESSION || inner.pending.len() >= MAX_PENDING
+                {
+                    let message = if session_waiting >= MAX_PENDING_PER_SESSION {
+                        "too many approvals are already waiting for this session"
+                    } else {
+                        "too many approvals are already waiting"
+                    };
+                    return (
+                        Start::Stop(Stop {
+                            status: 503,
+                            message: message.into(),
+                            retry_after: None,
+                            decision: Decision::Busy,
+                        }),
+                        series,
+                    );
                 }
                 let (tx, rx) = oneshot::channel();
                 let id = random_hex(16);
@@ -723,6 +752,7 @@ impl Console {
                 };
                 let session_id = session.id.clone();
                 inner.pending.insert(id.clone(), pending);
+                self.metrics.requested.inc();
                 drop(inner);
                 if let Some(notifier) = &self.notifier {
                     notifier.send(push);
@@ -765,7 +795,8 @@ impl Console {
                 })
             }
             Verdict::RateLimited(limit) => Start::Stop(rate_stop(limit)),
-        }
+        };
+        (start, series)
     }
 
     /// A person already approved this call. Block, never, and the rate limit
@@ -838,6 +869,11 @@ impl Console {
         &self,
         credential: &Credential,
     ) -> Result<Zeroizing<String>, String> {
+        let histogram = match credential.source {
+            Source::File(_) => &self.metrics.file,
+            Source::SecretStore(_) => &self.metrics.store,
+        };
+        let _timer = histogram.timer();
         match &credential.source {
             Source::File(name) => read_credential(&self.creds, name),
             Source::SecretStore(name) => {

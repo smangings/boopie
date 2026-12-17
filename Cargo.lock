@@ -21,6 +21,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httparse",
  "listenfd",
  "rand 0.8.8",
  "reqwest",

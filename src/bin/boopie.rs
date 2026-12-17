@@ -350,7 +350,9 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let state = env_dir("STATE_DIRECTORY")?;
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
+    let metrics = aac_broker::metrics::Endpoint::from_env("BOOPIE_METRICS_BIND", &creds).await?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
+    opts.metrics_bind = metrics.address();
     match (
         std::env::var("BOOPIE_NTFY_URL"),
         std::env::var("BOOPIE_NTFY_TOPIC"),
@@ -381,9 +383,10 @@ async fn run(listener: UnixListener) -> Result<(), String> {
             .join(", ")
     };
     eprintln!(
-        "boopie {} started: origin {}, proxy {bind}, vaults {listed}",
+        "boopie {} started: origin {}, proxy {bind}, vaults {listed}, metrics {:?}",
         env!("CARGO_PKG_VERSION"),
         console.origin(),
+        metrics.address(),
     );
 
     let listener = tokio::net::UnixListener::from_std(listener)
@@ -413,7 +416,9 @@ async fn run(listener: UnixListener) -> Result<(), String> {
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|err| format!("cannot watch SIGTERM ({})", err.kind()))?;
+    let metrics_console = console.clone();
     let result = tokio::select! {
+        _ = metrics.serve(move |refused| metrics_console.render_metrics(refused)) => Err("metrics stopped".to_string()),
         web = &mut web_task => match web {
             Ok(Ok(())) => Err("admin server stopped".to_string()),
             Ok(Err(err)) => Err(format!("admin server failed ({})", err.kind())),
