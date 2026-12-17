@@ -887,9 +887,7 @@ impl Console {
     }
 
     fn audit(&self, event: &str, fields: Value) {
-        if let Err(e) = self.audit.write(event, fields) {
-            eprintln!("boopie audit: {e}");
-        }
+        let _ = self.audit.write(event, fields);
     }
 
     fn audit_deny(&self, key: &str, fields: Value) {

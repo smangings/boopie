@@ -141,7 +141,7 @@ pub(super) enum Repair {
 }
 
 impl Repair {
-    pub fn fields(self, failed: u64) -> (&'static str, Value) {
+    pub fn fields(&self, failed: u64) -> (&'static str, Value) {
         match self {
             Self::Start(why) => ("chain_start", serde_json::json!({"why":why})),
             Self::Resume(why, torn) => (

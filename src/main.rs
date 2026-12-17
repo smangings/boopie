@@ -23,7 +23,7 @@ const USAGE: &str = "\
 usage: aac-broker                 serve
        aac-broker audit-verify [DIR|-]  verify retained audit files or stdin
        aac-broker init-identity   new identity key: hex on stdout, fingerprint on stderr
-       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (exit 0 on HTTP 200)
+       aac-broker healthcheck     GET /healthz on AAC_BROKER_SOCKET (HTTP 200, audit writable)
        aac-broker seal-key        new unseal key: private key on stdout, public key on stderr
        aac-broker seal-pub        public key of the private key on stdin
        aac-broker seal --to PUBLIC NAME

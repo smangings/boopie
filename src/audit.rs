@@ -6,14 +6,14 @@
 mod chain;
 mod sink;
 pub use chain::verify_command;
-use chain::{Head, digest};
+use chain::{Head, Repair, digest};
 pub use sink::Sinks;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::hash::Hash;
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tokio::sync::watch;
@@ -43,6 +43,10 @@ struct Inner {
     max_bytes: u64,
     generation: i64,
     head: Head,
+    failed: u64,
+    pending: Option<Repair>,
+    #[cfg(test)]
+    fail_after: Option<usize>,
 }
 
 fn log_name(n: u32) -> String {
@@ -92,6 +96,10 @@ impl AuditFile {
                 max_bytes,
                 generation: 0,
                 head,
+                failed: 0,
+                pending: None,
+                #[cfg(test)]
+                fail_after: None,
             }),
             _lock: lock,
             initial,
@@ -104,8 +112,112 @@ impl AuditFile {
         Ok(audit)
     }
 
-    /// Append one line: `{"ts": …, "unix": …, "event": …, …fields}`.
+    pub(crate) fn health(&self) -> &'static str {
+        if self.inner.lock().is_ok_and(|inner| inner.failed == 0) {
+            "audit writable: yes\n"
+        } else {
+            "audit writable: no\n"
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_append(&self, after: usize) {
+        self.inner.lock().expect("lock").fail_after = Some(after);
+    }
+
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
+        let was_writable = inner.failed == 0;
+        let previous = inner.head.seq;
+        let result = inner.recover().and_then(|()| inner.append(event, fields));
+        if result.is_err() {
+            inner.file = None;
+            inner.failed = inner.failed.saturating_add(1);
+        }
+        if was_writable != result.is_ok() {
+            match &result {
+                Ok(()) => eprintln!("audit writable: yes"),
+                Err(e) => eprintln!("audit writable: no ({e})"),
+            }
+        }
+        if previous != inner.head.seq {
+            self.changed.send_replace(inner.head.seq);
+        }
+        result
+    }
+}
+
+impl Inner {
+    // Never advance the head on a failed write. Keep the recovery evidence
+    // until its own record lands, even if that append fails or rotates too.
+    fn recover(&mut self) -> Result<(), String> {
+        if self.file.is_none() {
+            self.file = Some(regular(&self.path, true).map_err(|_| "audit: reopen failed")?);
+        }
+        let file = self.file.as_mut().ok_or("audit: log not open")?;
+        let meta = file.metadata().map_err(|_| "audit: stat failed")?;
+        if meta.nlink() != 1 {
+            return Err("audit: log replaced".into());
+        }
+        let len = meta.len();
+        if len != self.size {
+            let extra = len.saturating_sub(self.size);
+            // On shrink or excessive growth only the last byte is needed.
+            let count = if extra == 0 || extra > MAX_LINE as u64 {
+                len.min(1)
+            } else {
+                extra
+            };
+            let mut tail = vec![0; count as usize];
+            if len != 0 {
+                file.read_exact_at(&mut tail, len - count)
+                    .map_err(|_| "audit: cannot read tail")?;
+            }
+            let delimiter = len != 0 && !tail.ends_with(b"\n");
+            if delimiter {
+                file.write_all(b"\n")
+                    .map_err(|_| "audit: cannot delimit tail")?;
+            }
+            self.size = len + u64::from(delimiter);
+            if extra == 0 {
+                eprintln!("audit: log shrank; verify against an independent copy");
+                self.pending = Some(Repair::Resume("shrunk", vec![]));
+            } else if extra > MAX_LINE as u64 {
+                self.pending = Some(Repair::Start("unlinked"));
+            } else {
+                let why = if self.failed == 0 {
+                    "foreign"
+                } else {
+                    "write_error"
+                };
+                let repair = self
+                    .pending
+                    .get_or_insert_with(|| Repair::Resume(why, vec![]));
+                if let Repair::Resume(_, torn) = repair {
+                    let fragments = tail.strip_suffix(b"\n").unwrap_or(&tail);
+                    for part in fragments.split(|b| *b == b'\n') {
+                        if torn.len() == chain::MAX_HELD {
+                            *repair = Repair::Start("unlinked");
+                            break;
+                        }
+                        torn.push(digest(part));
+                    }
+                }
+            }
+        }
+        if self.failed > 0 && self.pending.is_none() {
+            self.pending = Some(Repair::Resume("write_error", vec![]));
+        }
+        if let Some(repair) = &self.pending {
+            let (event, fields) = repair.fields(self.failed);
+            self.append(event, fields)?;
+            self.pending = None;
+            self.failed = 0;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, event: &str, fields: Value) -> Result<(), String> {
         let now = unix_now();
         let mut obj = match fields {
             Value::Object(extra) => extra,
@@ -114,44 +226,37 @@ impl AuditFile {
         obj.insert("ts".into(), Value::String(rfc3339(now)));
         obj.insert("unix".into(), Value::from(now));
         obj.insert("event".into(), Value::String(event.to_owned()));
-        let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
-        let seq = inner
+        let seq = self
             .head
             .seq
             .checked_add(1)
             .ok_or("audit: sequence exhausted")?;
         obj.insert("seq".into(), seq.into());
-        obj.insert("prev".into(), inner.head.hash.clone().into());
+        obj.insert("prev".into(), self.head.hash.clone().into());
         let mut line = serde_json::to_vec(&obj).map_err(|_| "audit: cannot encode")?;
         if line.len() > MAX_LINE {
             return Err("audit: line too large".into());
         }
         let hash = digest(&line);
         line.push(b'\n');
-        if inner.size + line.len() as u64 > inner.max_bytes && inner.size > 0 {
-            inner.rotate()?;
+        if self.size + line.len() as u64 > self.max_bytes && self.size > 0 {
+            self.rotate()?;
         }
-        let file = match inner.file.as_mut() {
-            Some(f) => f,
-            None => return Err("audit: log not open".into()),
-        };
-        if let Err(e) = file.write_all(&line) {
-            // Don't concatenate another record onto a possible partial write.
-            // Reopening will delimit and recover the torn tail.
-            inner.file = None;
-            return Err(format!("audit: write failed ({})", e.kind()));
+        let file = self.file.as_mut().ok_or("audit: log not open")?;
+        #[cfg(test)]
+        if let Some(after) = self.fail_after.take() {
+            file.write_all(&line[..after]).expect("test partial write");
+            return Err("audit: simulated write error".into());
         }
-        inner.size += line.len() as u64;
-        inner.head = Head { seq, hash };
-        self.changed.send_replace(seq);
+        file.write_all(&line)
+            .map_err(|e| format!("audit: write failed ({})", e.kind()))?;
+        self.size += line.len() as u64;
+        self.head = Head { seq, hash };
         Ok(())
     }
-}
 
-impl Inner {
     fn rotate(&mut self) -> Result<(), String> {
         self.file = None;
-        self.generation += 1;
         let name = |n| self.path.with_file_name(log_name(n));
         let _ = std::fs::remove_file(name(KEEP));
         for n in (1..KEEP).rev() {
@@ -163,8 +268,9 @@ impl Inner {
         }
         std::fs::rename(&self.path, name(1))
             .map_err(|e| format!("audit: rotate failed ({})", e.kind()))?;
-        self.file = Some(regular(&self.path, true).map_err(|_| "audit: reopen failed")?);
+        self.generation += 1;
         self.size = 0;
+        self.file = Some(regular(&self.path, true).map_err(|_| "audit: reopen failed")?);
         Ok(())
     }
 }

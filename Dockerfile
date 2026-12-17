@@ -43,7 +43,7 @@ VOLUME ["/var/lib/aac-broker", "/run/aac-broker"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
-# 200 means the process is serving. "relay connected: no" is still 200.
+# Require HTTP 200 and a writable audit log. Relay downtime alone is OK.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]
 

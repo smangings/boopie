@@ -594,6 +594,21 @@ async fn csrf_tokens_are_single_use_and_bound() {
 }
 
 #[tokio::test]
+async fn failed_window_append_denies_once_then_recovers_without_restart() {
+    let f = fixture();
+    let mut first = ask(&f.broker, fp(1), "mac", &reason_id("open"));
+    let id = waiting(&f.broker).pop().expect("waiting");
+    assert_eq!(f.broker.approve(&id, EMAIL, Some(5)), Decision::Done);
+    assert_eq!(outcome(&mut first), Some(true));
+    f.broker.fail_next_audit();
+    let mut denied = ask(&f.broker, fp(1), "mac", &reason_id("failed"));
+    assert_eq!(outcome(&mut denied), Some(false));
+    let mut next = ask(&f.broker, fp(1), "mac", &reason_id("retry"));
+    assert_eq!(outcome(&mut next), Some(true));
+    assert!(f.broker.audit_health().contains("yes"));
+}
+
+#[tokio::test]
 async fn audit_log_and_pushes_hold_no_secret_and_no_hex_runs() {
     let f = fixture();
     let creds = crate::testutil::temp_dir("audit-creds");

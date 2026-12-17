@@ -230,8 +230,9 @@ files into the Caddy container.
 
 Check the broker. `relay connected: no` means the process is up and the relay
 is not; the broker keeps retrying. `yes` means the relay connection is held.
-The image health check treats either as healthy, so a relay outage does not
-restart the process and drop approvals that are still waiting.
+The image health check tolerates either relay state but requires `audit
+writable: yes`. If the last local write failed, check disk space and file
+permissions; the next write retries automatically.
 
 ```sh
 docker compose exec aac-broker healthcheck.sh
@@ -239,7 +240,7 @@ docker compose exec aac-broker healthcheck.sh
 
 Open `https://<AAC_BROKER_HOST>/`. The browser asks for the basic-auth user.
 A request that does not go through that login gets no `X-Approver-Email` and
-is refused. `/healthz` stays open and only reports the relay.
+is refused. `/healthz` stays open and reports relay and local audit status.
 
 ## Optional audit sinks
 

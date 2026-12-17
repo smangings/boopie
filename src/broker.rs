@@ -478,11 +478,16 @@ impl Broker {
     }
 
     pub fn audit(&self, event: &str, fields: serde_json::Value) -> Result<(), String> {
-        let r = self.audit.write(event, fields);
-        if let Err(e) = &r {
-            eprintln!("{e}");
-        }
-        r
+        self.audit.write(event, fields)
+    }
+
+    pub(crate) fn audit_health(&self) -> &'static str {
+        self.audit.health()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_audit(&self) {
+        self.audit.fail_next_append(5);
     }
 
     pub fn relay_up(&self) -> bool {

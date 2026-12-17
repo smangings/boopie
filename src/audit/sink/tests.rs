@@ -145,6 +145,12 @@ async fn breaks_are_a_barrier_before_delivery_and_checkpoint() {
                 .expect("read")
                 .contains("sink_break")
         );
+        // If even the local evidence cannot be written, neither the sink
+        // nor its durable cursor may get past the accepted prefix.
+        log.fail_next_append(0);
+        assert_eq!(w.step().await, Err(SinkError::Queue));
+        assert_eq!(checkpoint(), after);
+        assert_eq!(fake.received.lock().expect("lock").len() as u64, after);
         fake.fail.store(true, Ordering::SeqCst);
         assert_eq!(w.step().await, Err(SinkError::Status(503)));
         let local = fs::read_to_string(&path).expect("read");
@@ -167,7 +173,7 @@ async fn breaks_are_a_barrier_before_delivery_and_checkpoint() {
         if kind == "edit" {
             assert!(received.contains("altered"));
         }
-        assert_eq!(checkpoint(), 6);
+        assert_eq!(checkpoint(), 7); // recovery marker and sink_break
     }
 }
 

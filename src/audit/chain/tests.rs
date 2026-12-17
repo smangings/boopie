@@ -130,6 +130,68 @@ fn recovery_commits_to_every_fragment_even_across_rotation() {
 }
 
 #[test]
+fn retry_after_failed_write_preserves_partial_bytes_and_counts_failures() {
+    for n in [0, 7] {
+        let dir = temp_dir("retry-write");
+        let log = AuditFile::open(&dir).expect("open");
+        log.fail_next_append(n);
+        assert!(log.write("request", json!({})).is_err());
+        assert!(log.health().contains("no"));
+        log.write("request", json!({})).expect("recovered");
+        assert!(log.health().contains("yes"));
+        let summary = verify(&dir).expect("chain");
+        assert!(
+            summary.contains(&format!("torn {} failed 1", usize::from(n != 0))),
+            "{summary}"
+        );
+        let raw = fs::read_to_string(dir.join(AUDIT_FILE)).expect("read");
+        assert!(raw.contains("write_error"));
+    }
+    let dir = temp_dir("repeated-failure");
+    let log = AuditFile::open(&dir).expect("open");
+    for _ in 0..2 {
+        log.fail_next_append(4);
+        assert!(log.write("request", json!({})).is_err());
+    }
+    log.write("request", json!({})).expect("recovered");
+    assert!(verify(&dir).expect("chain").contains("torn 2 failed 2"));
+}
+
+#[test]
+fn foreign_bytes_are_vouched_but_shrinkage_breaks_the_chain() {
+    let dir = temp_dir("foreign");
+    let path = dir.join(AUDIT_FILE);
+    let log = AuditFile::open(&dir).expect("open");
+    let mut other = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open");
+    other.write_all(b"fragment\nsecond").expect("append");
+    log.write("request", json!({})).expect("write");
+    assert!(verify(&dir).expect("verified").contains("torn 2"));
+    let raw = fs::read_to_string(&path).expect("read");
+    assert!(raw.contains("foreign") && raw.contains(&digest(b"second")));
+    other.set_len(0).expect("truncate");
+    log.write("request", json!({})).expect("write");
+    assert!(fs::read_to_string(&path).expect("read").contains("shrunk"));
+    assert!(verify(&dir).is_err());
+}
+
+#[test]
+fn failed_rotation_does_not_move_the_active_generation() {
+    let dir = temp_dir("rotate-error");
+    let log = AuditFile::open_with_limit(&dir, 200).expect("open");
+    let obstacle = dir.join("audit.log.10");
+    fs::create_dir(&obstacle).expect("obstacle");
+    fs::write(dir.join("audit.log.9"), b"").expect("file");
+    assert!(log.write("request", json!({})).is_err());
+    assert_eq!(log.inner.lock().expect("lock").generation, 0);
+    fs::remove_dir(obstacle).expect("remove");
+    log.write("request", json!({})).expect("retry");
+    assert!(verify(&dir).expect("chain").contains("failed 1"));
+}
+
+#[test]
 fn lock_and_log_never_follow_links() {
     let dir = temp_dir("links");
     let other = dir.join("private");

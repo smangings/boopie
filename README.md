@@ -235,10 +235,9 @@ inject `X-Approver-Email` from the session and replace any copy a client sends.
 This compose file's gate is Caddy: basic auth, group id 1000, and the socket
 volume. [docs/self-hosting.md](docs/self-hosting.md) is the walkthrough.
 Do not publish the socket as a TCP port. `/healthz` may stay open for
-monitoring; it only says whether the relay is connected. The image health
-check treats any HTTP 200 as healthy, including `relay connected: no`, so a
-relay outage does not restart the process and drop approvals that are still
-waiting.
+monitoring. The image runs `aac-broker healthcheck` on `AAC_BROKER_SOCKET`.
+It requires HTTP 200 and `audit writable: yes` (exit 0); `audit writable: no`
+or a failed probe gives exit 1. Relay downtime alone is not unhealthy.
 
 A new identity. The key is stdout and the fingerprint is stderr. Do not pass
 `-t`: stdout must not be a terminal, or the broker refuses to print the key.
@@ -320,8 +319,8 @@ Don't set `RuntimeDirectory=`: stopping the service would delete the socket.
 
 **Reverse proxy:** serve the socket at `AAC_BROKER_ORIGIN` behind a login gate.
 The gate must inject `X-Approver-Email` from its session and strip any copy a
-client sends. `/healthz` may be left open for monitoring; it only says whether
-the relay is connected.
+client sends. `/healthz` may be left open for monitoring; it reports relay
+connectivity and local audit writability.
 
 **Relay (optional):** run `ap-proxy` with `BIND_ADDR=127.0.0.1:<port>`. It has
 no TLS, so serve it through your proxy as `wss://` and point both
@@ -720,7 +719,7 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 
 | Route | |
 |---|---|
-| `GET /healthz` | `relay connected: yes` or `no`. The only route without `X-Approver-Email`. |
+| `GET /healthz` | `relay connected: yes` or `no`, then `audit writable: yes` or `no`. The only route without `X-Approver-Email`. |
 | `GET /` | Relay state, requests of the last hour, open windows, pairings, deny-list. |
 | `GET /r/<id>` | One request: requester, fingerprint, item, reason, status, buttons. |
 | `POST /r/<id>/approve` | `csrf`, `mode=once` or `mode=window` with `minutes`. |
@@ -794,9 +793,17 @@ is SHA-256 of the preceding line's exact bytes **excluding LF**, encoded
 as unpadded base64url. The first `chain_start` has `seq` 1 and `why`:
 `new` links to the hash of empty input, `upgrade` to the last legacy line
 (earlier history is not protected), `unlinked` reports a lost chain and
-fails verification. On restart a missing final LF is added. A torn JSON
-fragment is counted and skipped only if the next record links directly to
-the preceding good record with the expected sequence.
+fails verification. Recovery adds a missing final LF. After a chained record,
+the verifier holds up to eight non-record lines. Only a correctly linked
+`chain_resume` listing their exact SHA-256 digests in order (`torn`) can
+account for them. An inserted fragment before an ordinary record fails.
+The collector receives the resume record but never the fragments.
+
+`chain_resume.why` distinguishes `torn_tail` on restart, `write_error` on
+retry (including an empty `torn` list if nothing landed), and `foreign` for
+unexpected appends. `failed` counts failed writes. If the file shrinks,
+`shrunk` records the loss against the in-memory head and verification fails.
+Excessive damage produces `chain_start` with `why: unlinked`.
 
 ```sh
 aac-broker audit-verify [DIR|-]
@@ -806,9 +813,12 @@ boopie audit-verify [DIR|-]
 With no argument these read `$STATE_DIRECTORY`, oldest retained file first.
 `-` reads one stream of raw records from stdin. The check takes no lock,
 never prints line contents, and reports files, line count, sequence range,
-head hash, legacy and torn counts. Exit 0 means internally consistent, 1 a
-break or no verifiable chain, 2 usage or I/O error. If a write or rotation
-races a live check, repeat on a stable snapshot.
+head hash and counts (`legacy`, `torn`, `failed`, `unvouched_tail`). Exit 0
+means the chained records are internally consistent, 1 a break or no
+verifiable chain, 2 usage or I/O error. A `foreign` resume or an unvouched
+trailing fragment produces a warning on stderr, not a failure. Investigate
+these warnings: trailing bytes are not part of the verified head. If a write
+or rotation races a live check, repeat on a stable snapshot.
 
 **An intact local chain does not authenticate the history.** The oldest
 retained line is the trust root. Someone able to rewrite state can recompute
@@ -832,16 +842,24 @@ Invalid settings stop startup. `start.sinks` lists kinds only. A collector
 sees all local audit metadata, including requester and approver identities,
 reasons, services, hosts and paths. Protect access and retention accordingly.
 Shipping never gates approvals or releases; the local write still does where
-required. After a failed local append, check disk health and restart the
-writer to recover a possible torn tail. Each sink tails the files in batches of up
+required. If an append fails, `/healthz` reports `audit writable: no`.
+Check disk space and permissions. The writer reopens and retries recovery
+on the next write without a restart. A successful write restores `yes`;
+changes are logged to stderr. This flag does not measure collector health.
+Each sink tails the files in batches of up
 to 100 records or 1 MiB of raw JSON. A new cursor starts at this process's
 first record, not the existing backlog. Cursors are per kind, **not** per URL:
 changing destinations can send pending records to the new collector.
 
 On failure the worker records `sink_down` once per outage and retries with
 1–60 s backoff. `sink_up` reports recovery and remaining lag. A mismatched
-cursor produces `sink_cursor_reset` and replay from the oldest retained
-record. If unsent records rotate away, `sink_gap` reports the missing range.
+cursor produces `sink_cursor_reset` with `cursor_seq` and `why` (`missing`
+or `hash mismatch`) and replay from the oldest retained record. `seq` always
+identifies the event itself. If unsent records rotate away, `sink_gap` reports
+the missing range. For a broken link inside the queue, the sink sends the
+valid prefix, then records `sink_break` locally with `sink`, `after`, `why`
+and up to eight `skipped` digests before sending the breaking record as-is.
+Subsequent records continue to ship. Investigate any such event.
 Retries can duplicate records. OTLP advances on successful acceptance;
 syslog advances on transport write, not a storage acknowledgement. Check for
 gaps at the collector as well. A long outage, an oversized record for a
@@ -1311,7 +1329,7 @@ seconds. The listener is a systemd unix socket, `http1_only`, with no TCP
 listener of its own. There is no script. Pages: an overview, the list of agent
 sessions, a new session, a session (services, grants, end time, end session),
 the one-time token, and an approval. `GET /healthz` needs no approver. It says
-`proxy: yes` or `proxy: no`.
+`proxy: yes` or `proxy: no`, then `audit writable: yes` or `audit writable: no`.
 
 Optional ntfy: set both `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC`, and provide
 a credential file named `ntfy_token`. A new approval is pushed at high
