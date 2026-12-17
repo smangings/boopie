@@ -2042,7 +2042,12 @@ The proxy asks for `Accept-Encoding: identity`. A nonempty body with a
 than `identity` or `chunked`, cannot be checked. The agent gets a 502
 `upstream_error`. The `response_refused` audit line records session, service,
 method, host, client path, upstream status and `reason: content_encoding`.
-Empty bodies (including `HEAD` responses) pass through with headers checked.
+Empty encoded bodies (including `HEAD` responses) pass through with headers checked.
+
+The proxy drops `Range` and `If-Range`. It refuses upstream 206 responses and
+any response with `Content-Range` or a `multipart/byteranges` content type,
+even with an empty body (502, `reason: partial_content`). A partial response
+could split a credential across several calls.
 
 The proxy checks at most four views of the buffered body, each at most
 1 MiB. It runs a fixed set of searches per view, maps match boundaries back

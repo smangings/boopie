@@ -20,7 +20,7 @@
 //!
 //! The upstream's response is read whole and checked before the agent gets
 //! it: the injected value, and well-known token formats, are replaced (see
-//! `scrub`). A compressed response cannot be checked and is refused.
+//! `scrub`). Partial and compressed responses cannot be checked.
 //!
 //! The listener is plain TCP. Bind it to loopback, WireGuard, or Tailscale.
 
@@ -559,6 +559,19 @@ async fn forward(
         path,
         status: status.as_u16(),
     };
+    // A slice can split a credential across responses, leaving no complete
+    // match for the scrubber. Refuse unsolicited ranges, even on a 200.
+    if status == reqwest::StatusCode::PARTIAL_CONTENT || ranged(response.headers()) {
+        console.note_response_refused(note, "partial_content");
+        return write_text_ref(
+            sock,
+            502,
+            "upstream response is partial, so boopie cannot check it",
+            None,
+            Decision::UpstreamError,
+        )
+        .await;
+    }
     let mut out_headers = zeroize::Zeroizing::new(Vec::new());
     for (name, value) in response.headers() {
         let name = name.as_str();
@@ -717,6 +730,18 @@ fn body_digest(name: &str) -> bool {
     )
 }
 
+fn ranged(headers: &reqwest::header::HeaderMap) -> bool {
+    headers.contains_key("content-range")
+        || headers.get_all("content-type").iter().any(|value| {
+            value.as_bytes().split(|&b| b == b',').any(|part| {
+                part.split(|&b| b == b';').next().is_some_and(|ty| {
+                    ty.trim_ascii()
+                        .eq_ignore_ascii_case(b"multipart/byteranges")
+                })
+            })
+        })
+}
+
 /// True when the body is in a coding other than identity (or chunked, for
 /// the transfer). The proxy asks for identity, so this is an upstream that
 /// compressed anyway. A coding that is not readable text counts as one.
@@ -750,7 +775,7 @@ pub(super) fn forward_request_header(name: &str, credential: Option<&str>) -> bo
         && !is_provenance(name)
         && name != "host"
         && name != "content-length"
-        && name != "accept-encoding"
+        && !matches!(name, "accept-encoding" | "range" | "if-range")
         && credential.is_none_or(|header| name != header)
         && name != "x-http-method-override"
         && name != "x-original-url"
@@ -1571,6 +1596,19 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
             "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\nnames={names}\nmarker={marker}\nenc={enc}\n"
         );
         seen.lock().expect("seen").push(body.clone());
+        if target.starts_with("/partial-") {
+            let status = match target {
+                "/partial-status" => "206 Partial Content",
+                "/partial-range" => "200 OK\r\nContent-Range: bytes 0-3/16",
+                _ => {
+                    "200 OK\r\nContent-Type: text/plain\r\nContent-Type: Multipart/ByteRanges ; boundary=example"
+                }
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nX-Slice: part\r\nContent-Length: 4\r\nConnection: close\r\n\r\npart"
+            );
+            return sock.write_all(resp.as_bytes()).await;
+        }
         if target.contains("/gzip") {
             let (status, length, data) = match target {
                 "/gzip-empty" => ("200 OK", 0, ""),
@@ -3040,6 +3078,26 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             assert!(resp.ends_with("\r\n\r\n"));
         }
         assert!(!audit_text(&run).contains("response_refused"));
+    }
+
+    #[tokio::test]
+    async fn ranges_are_stripped_and_partial_responses_refused() {
+        let run = placements().await;
+        let headers = "RaNgE: bytes=0-3\r\nIf-Range: \"tag\"\r\n";
+        for path in ["/partial-status", "/partial-range", "/partial-multipart"] {
+            let resp = call_to(&run, "hdr", "GET", path, headers).await;
+            assert!(resp.starts_with("HTTP/1.1 502 "), "{resp}");
+            assert_eq!(decision(&resp).as_deref(), Some("upstream_error"));
+            assert!(header_of(&resp, "x-slice").is_none());
+            assert!(!resp.ends_with("part"));
+            let seen = last_seen(&run.seen);
+            let names = seen
+                .lines()
+                .find(|line| line.starts_with("names="))
+                .expect("upstream header names");
+            assert!(!names.contains("range"), "{names}");
+        }
+        assert_eq!(audit_text(&run).matches("partial_content").count(), 3);
     }
 
     #[tokio::test]
