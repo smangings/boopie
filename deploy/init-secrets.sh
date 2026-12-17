@@ -72,11 +72,34 @@ if [ ! -s "$dest/items.json" ]; then
 	echo '  {"<item-id>": {"label": "example item", "fields": {"password": "<secret>"}}}' >&2
 	missing=1
 fi
-if [ ! -s "$dest/ntfy_token" ]; then
-	echo "write secrets/ntfy_token as one line: the ntfy access token, mode 600" >&2
-	missing=1
+# The notifiers come from the environment, else from .env, else ntfy.
+notifiers=${AAC_BROKER_NOTIFIERS:-}
+if [ -z "$notifiers" ] && [ -f "$root/.env" ]; then
+	notifiers=$(sed -n 's/^AAC_BROKER_NOTIFIERS=//p' "$root/.env" | tail -n 1 | tr -d '"'"'"' \r')
 fi
-for f in identity fingerprint psks.json laptop.token items.json ntfy_token; do
+notifiers=${notifiers:-ntfy}
+set -f # Never expand a configured notifier name as a shell glob.
+for notifier in $(printf '%s' "$notifiers" | tr ',' ' '); do
+	case $notifier in
+	ntfy)
+		if [ ! -s "$dest/ntfy_token" ] && [ ! -s "$dest/ntfy_token.sealed" ]; then
+			echo "write secrets/ntfy_token as one line: the ntfy access token, mode 600" >&2
+			missing=1
+		fi
+		;;
+	slack)
+		if [ ! -s "$dest/slack_webhook_url" ] && [ ! -s "$dest/slack_webhook_url.sealed" ]; then
+			echo "write secrets/slack_webhook_url as one line: the Slack incoming webhook URL, mode 600" >&2
+			missing=1
+		fi
+		;;
+	*)
+		echo "AAC_BROKER_NOTIFIERS: unknown notifier (known: ntfy, slack)" >&2
+		missing=1
+		;;
+	esac
+done
+for f in identity fingerprint psks.json laptop.token items.json ntfy_token slack_webhook_url; do
 	if [ -f "$dest/$f" ]; then
 		chmod 600 "$dest/$f"
 	fi

@@ -50,7 +50,7 @@ use crate::agent_api::Decision;
 use crate::audit::AuditFile;
 use crate::bws::SecretSource;
 use crate::config::check_origin;
-use crate::push::{Notifier, Priority, Push};
+use crate::push::{FanOut, Notifier, NotifierSettings, Priority, Push};
 use crate::util::{ct_eq, random_hex, unix_now};
 
 use config::{Action, Credential, Permission, Source};
@@ -1966,18 +1966,22 @@ fn lock_console(dir: &std::os::fd::OwnedFd) -> Result<std::os::fd::OwnedFd, Stri
     Ok(file)
 }
 
-/// Optional ntfy pushes for approval requests. The token is the credential
-/// file `ntfy_token`. Missing URL and topic means the console stays quiet.
-pub fn ntfy_notifier(
+/// Optional pushes for approval requests, to each notifier in `settings`
+/// (see [`NotifierSettings`]). Credentials are the files `ntfy_token` and
+/// `slack_webhook_url`, read only for the notifiers listed. No notifier
+/// means the console stays quiet. Call from inside a Tokio runtime.
+pub fn notifier(
     creds: &Path,
-    server: &str,
-    topic: &str,
-) -> Result<std::sync::Arc<dyn Notifier>, String> {
-    crate::config::check_ntfy_server(server).map_err(|e| format!("BOOPIE_NTFY_URL: {e}"))?;
-    crate::config::check_ntfy_topic(topic).map_err(|e| format!("BOOPIE_NTFY_TOPIC: {e}"))?;
-    let token = read_credential(creds, "ntfy_token")?;
-    let ntfy = crate::push::Ntfy::new(&format!("{server}/{topic}"), &token)?;
-    Ok(std::sync::Arc::new(ntfy))
+    settings: &NotifierSettings,
+) -> Result<Option<std::sync::Arc<dyn Notifier>>, String> {
+    if settings.is_empty() {
+        return Ok(None);
+    }
+    let built = settings.build(
+        || read_credential(creds, crate::secrets::NTFY_TOKEN_FILE),
+        || read_credential(creds, crate::secrets::SLACK_WEBHOOK_FILE),
+    )?;
+    Ok(Some(std::sync::Arc::new(FanOut::new(built))))
 }
 
 /// A credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.

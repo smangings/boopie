@@ -27,7 +27,7 @@ implementation.
 
 | Role | What it does | Example implementation |
 |---|---|---|
-| Notifier | Delivers an approval prompt with a link | ntfy |
+| Notifier | Delivers an approval prompt with a link | ntfy, a Slack incoming webhook |
 | Audit sink | Receives a copy of each audit line | A syslog or OpenTelemetry collector |
 | Login gate | Authenticates the approver and sets the approver header | Caddy with basic auth, OIDC forward-auth or Tailscale Serve identity headers |
 | Secret store | Holds secrets that boopie fetches on demand | Bitwarden Secrets Manager |

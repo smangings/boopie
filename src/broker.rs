@@ -532,14 +532,16 @@ impl Broker {
     }
 
     /// Write the first listing or refusal per fingerprint and reason,
-    /// then one `throttled` summary per period.
+    /// then one `throttled` summary per period. Return whether the throttle
+    /// allowed a line, so denial pushes use the same budget without changing
+    /// the decision or the audit count.
     fn audit_limited(
         &self,
         fp: Option<&IdentityFingerprint>,
         why: &'static str,
         event: &'static str,
         fields: serde_json::Value,
-    ) {
+    ) -> bool {
         let key = ThrottleKey {
             fp: fp.copied(),
             why,
@@ -555,13 +557,14 @@ impl Broker {
             Verdict::Write => {
                 let _ = self.audit(event, fields);
             }
-            Verdict::Suppress => {}
+            Verdict::Suppress => return false,
             Verdict::Summary {
                 count,
                 first_unix,
                 last_unix,
             } => self.audit_throttled(&key, count, first_unix, last_unix),
         }
+        true
     }
 
     fn audit_throttled(&self, key: &ThrottleKey, count: u64, first: u64, last: u64) {
@@ -601,12 +604,14 @@ impl Broker {
                 "request from {} denied: no matching request ID",
                 fp_short(&fp)
             );
-            self.audit_limited(
+            if !self.audit_limited(
                 Some(&fp),
                 "request ID correlation failed",
                 "deny",
                 json!({"why": "request ID correlation failed", "fingerprint": fp_grouped(&fp), "by": "broker"}),
-            );
+            ) {
+                return;
+            }
             self.push.send(Push {
                 title: "aac: request denied".into(),
                 body: "A request was denied: the broker could not match it to its request ID."
@@ -813,7 +818,7 @@ impl Broker {
             fp_short(&seen.fp),
             r.why
         );
-        self.audit_limited(
+        let notify = self.audit_limited(
             Some(&seen.fp),
             r.why,
             "deny",
@@ -843,7 +848,7 @@ impl Broker {
                 why: r.why.into(),
             },
         );
-        if !push {
+        if !push || !notify {
             return;
         }
         self.push.send(Push {

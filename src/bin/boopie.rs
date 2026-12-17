@@ -13,9 +13,10 @@ use aac_broker::agent_cli::{self, AgentEnv, Format};
 use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::config_cli;
 use aac_broker::console::{
-    Console, OpenOpts, TrustConfig, bind_admin_socket, ntfy_notifier, router, serve_admin_socket,
+    Console, OpenOpts, TrustConfig, bind_admin_socket, notifier, router, serve_admin_socket,
     serve_proxy,
 };
+use aac_broker::push::{NotifierSettings, Vars};
 use aac_broker::run::{self, ChildEnv, RelayError};
 use aac_broker::{socket, update};
 use ap_client::ProxyClient;
@@ -649,21 +650,14 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     opts.config_path = Some(config_path.clone());
     opts.metrics_bind = metrics.address();
     opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
-    match (
-        std::env::var("BOOPIE_NTFY_URL"),
-        std::env::var("BOOPIE_NTFY_TOPIC"),
-    ) {
-        (Ok(url), Ok(topic)) if !url.is_empty() && !topic.is_empty() => {
-            opts.notifier = Some(ntfy_notifier(&creds, &url, &topic)?);
-        }
-        (Ok(url), _) if !url.is_empty() => {
-            return Err("BOOPIE_NTFY_TOPIC is not set".into());
-        }
-        (_, Ok(topic)) if !topic.is_empty() => {
-            return Err("BOOPIE_NTFY_URL is not set".into());
-        }
-        _ => {}
-    }
+    let notifiers =
+        NotifierSettings::from_lookup(&Vars::CONSOLE, false, |k| std::env::var(k).ok())?;
+    opts.notifier = notifier(&creds, &notifiers)?;
+    let notifier_names = if notifiers.is_empty() {
+        "(none)".to_string()
+    } else {
+        notifiers.names().join(", ")
+    };
     if config.uses_secret_store() {
         opts.secret_store = Some(secret_store(&creds)?);
     }
@@ -683,7 +677,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
             .join(", ")
     };
     eprintln!(
-        "boopie {} started: origin {}, proxy {bind}, vaults {listed}, metrics {:?}",
+        "boopie {} started: origin {}, proxy {bind}, vaults {listed}, notifiers {notifier_names}, metrics {:?}",
         env!("CARGO_PKG_VERSION"),
         console.origin(),
         metrics.address(),
