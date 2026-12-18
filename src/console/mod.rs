@@ -173,6 +173,9 @@ struct Decided {
 struct Inner {
     switch: crate::kill_switch::State,
     switch_failed: bool,
+    /// One channel per running revision. A receiver is a drop-safe permit
+    /// covering dispatch up to response headers, not response streaming.
+    dispatches: tokio::sync::watch::Sender<()>,
     /// Swapped together with grants and windows under this lock.
     config: Arc<TrustConfig>,
     /// Changed under the request lock whenever access can be withdrawn.
@@ -195,6 +198,9 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub struct Console {
     control: crate::kill_switch::Control,
+    transition: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    before_dispatch: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     inner: Mutex<Inner>,
     reload_lock: Mutex<()>,
     #[cfg(test)]
@@ -384,9 +390,13 @@ impl Console {
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
             control,
+            transition: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            before_dispatch: Mutex::new(None),
             inner: Mutex::new(Inner {
+                switch_failed: switch.incomplete,
                 switch,
-                switch_failed: false,
+                dispatches: tokio::sync::watch::channel(()).0,
                 generation: 0,
                 sessions,
                 config: Arc::new(config),
@@ -1363,10 +1373,20 @@ impl Console {
         }
     }
 
-    /// Last authorization point, after credential I/O and before dispatch.
-    /// Windows can expire even if housekeeping hasn't changed the generation.
+    /// The pre-fetch probe does not reserve a future send.
     fn fence(&self, forward: &ForwardNow, method: &str, path: &str) -> bool {
-        let allowed = {
+        self.dispatch_permit(forward, method, path).is_some()
+    }
+
+    /// Authorization and registration are inseparable under the request lock.
+    /// Windows can expire even if housekeeping hasn't changed the generation.
+    fn dispatch_permit(
+        &self,
+        forward: &ForwardNow,
+        method: &str,
+        path: &str,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        let permit = {
             let inner = lock(&self.inner);
             let now = unix_now();
             inner
@@ -1390,8 +1410,9 @@ impl Console {
                     let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
                     matches!(verdict, Verdict::Forward(current) if current == forward.injection)
                 })
+                .then(|| inner.dispatches.subscribe())
         };
-        if !allowed {
+        if permit.is_none() {
             self.audit_throttled(
                 "proxy_deny",
                 &format!("{}\tchanged_before_send", forward.session_id),
@@ -1401,7 +1422,7 @@ impl Console {
                 }),
             );
         }
-        allowed
+        permit
     }
 
     /// The value for one forward: the file is read again, or the secret is

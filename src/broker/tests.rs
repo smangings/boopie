@@ -1231,9 +1231,11 @@ async fn kill_switch_fences_manual_and_window_replies_before_the_relay_poll() {
         here.wait();
         console
             .kill_switch(SwitchAction::On, None, EMAIL)
+            .await
             .expect("pause");
         console
             .kill_switch(SwitchAction::Off, None, EMAIL)
+            .await
             .expect("resume");
         go.wait();
         task.join().expect("join");

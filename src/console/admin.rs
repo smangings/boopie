@@ -232,6 +232,7 @@ async fn set_kill_switch(
     }
     console
         .kill_switch(action, Some(form.revision), &approver.email)
+        .await
         .map_err(fail::<error::SetKillSwitchError>)?;
     let (location, body) = redirect("/");
     Ok(output::SetKillSwitchOutput { location, body })
@@ -868,19 +869,34 @@ fn render_index(console: &Console, email: &str) -> String {
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
-    match console.kill_switch(crate::admin_api::SwitchAction::Status, None, email) {
-        Ok(status) => {
-            let (state, action, label) = if status.paused {
-                ("Releases paused", "off", "Resume without restoring sessions")
-            } else {
-                ("Releases enabled", "on", "End all sessions, close windows and pause releases")
-            };
-            let revision = status.revision;
-            let csrf = csrf_input(console, &format!("kill-switch:{action}:{revision}"), email);
-            let _ = write!(body, r#"<section><h2>Kill switch</h2><p><strong>{state}</strong> · {} · revision {revision}</p><form method="post" action="/kill-switch">{csrf}<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="action" value="{action}"><button class="warn" type="submit">{label}</button></form></section>"#, status.scope());
-        }
-        Err(_) => body.push_str("<p class=\"warn\">Kill switch unavailable. Console releases blocked. Check storage and retry with the operator CLI.</p>"),
-    }
+    let (state, scope, revision, action, label) = match console.switch_status() {
+        Ok(s) if s.paused => (
+            "Releases paused",
+            s.scope(),
+            s.revision,
+            "off",
+            "Resume without restoring sessions",
+        ),
+        Ok(s) => (
+            "Releases enabled",
+            s.scope(),
+            s.revision,
+            "on",
+            "End all sessions, close windows and pause releases",
+        ),
+        Err(_) => (
+            "Pause incomplete",
+            "Protection unconfirmed. Isolate the broker and check storage before retrying",
+            super::lock(&console.inner).switch.revision,
+            "on",
+            "Retry pause",
+        ),
+    };
+    let csrf = csrf_input(console, &format!("kill-switch:{action}:{revision}"), email);
+    let _ = write!(
+        body,
+        r#"<section><h2>Kill switch</h2><p><strong>{state}</strong> · {scope} · revision {revision}</p><form method="post" action="/kill-switch">{csrf}<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="action" value="{action}"><button class="warn" type="submit">{label}</button></form></section>"#
+    );
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");

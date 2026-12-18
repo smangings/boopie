@@ -126,10 +126,31 @@ impl AuditFile {
     }
 
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_inner(event, fields, false)
+    }
+
+    /// Transition records must be durable before publishing a receipt.
+    pub(crate) fn write_synced(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_inner(event, fields, true)
+    }
+
+    fn write_inner(&self, event: &str, fields: Value, sync: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
         let was_writable = inner.failed == 0;
         let previous = inner.head.seq;
-        let result = inner.recover().and_then(|()| inner.append(event, fields));
+        let result = inner.recover().and_then(|()| {
+            inner.append(event, fields)?;
+            if sync {
+                // Use the descriptor AFTER append (it may have rotated) and
+                // persist the directory entries under the same writer lock.
+                inner.sync_file()?;
+                let parent = inner.path.parent().ok_or("audit: no directory")?;
+                File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|_| "audit: cannot sync directory")?;
+            }
+            Ok(())
+        });
         if result.is_err() {
             inner.file = None;
             inner.failed = inner.failed.saturating_add(1);
@@ -255,7 +276,16 @@ impl Inner {
         Ok(())
     }
 
+    fn sync_file(&self) -> Result<(), String> {
+        self.file
+            .as_ref()
+            .ok_or("audit: log not open")?
+            .sync_all()
+            .map_err(|_| "audit: cannot sync log".into())
+    }
+
     fn rotate(&mut self) -> Result<(), String> {
+        self.sync_file()?;
         self.file = None;
         let name = |n| self.path.with_file_name(log_name(n));
         let _ = std::fs::remove_file(name(KEEP));
@@ -468,6 +498,24 @@ mod tests {
         assert_eq!(lines[1]["event"], "request");
         assert_eq!(lines[1]["requester"], "mac");
         assert!(lines[2]["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
+    }
+
+    #[test]
+    fn synced_transition_survives_rotation_and_chain_reopen() {
+        let dir = temp_dir("audit-switch");
+        let audit = AuditFile::open_with_limit(&dir, 1).expect("opens");
+        audit
+            .write_synced("kill_switch", json!({"action":"on", "revision":1}))
+            .expect("sync");
+        assert!(dir.join("audit.log.1").exists());
+        let seq = audit.inner.lock().expect("lock").head.seq;
+        drop(audit);
+        let reopened = AuditFile::open(&dir).expect("reopen");
+        assert_eq!(reopened.initial.seq, seq);
+        let text = std::fs::read_to_string(dir.join(AUDIT_FILE)).expect("log");
+        let transition: Value = serde_json::from_str(&text).expect("single line");
+        assert_eq!(transition["event"], "kill_switch");
+        assert_eq!(transition["revision"], 1);
     }
 
     #[test]

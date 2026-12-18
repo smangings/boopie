@@ -1,9 +1,16 @@
 //! Both operator surfaces use the same transition. Lock order is the same as
-//! reload: reload, requests, then the control directory. No network waits.
+//! reload: reload, requests, then the control directory. Only the transition
+//! serializer survives the async drain; status and cancellation remain usable.
+
+use std::time::Duration;
 
 use super::{Console, Inner, OpError, Priority, Push, json, lock, record, unix_now};
 use crate::admin_api::{SwitchAction, SwitchStatus};
 use crate::kill_switch::UNAVAILABLE;
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const INCOMPLETE: &str =
+    "Pause incomplete. Protection is unconfirmed; isolate the broker and retry pause.";
 
 impl Console {
     fn check_switch(&self, inner: &Inner) -> Result<(), OpError> {
@@ -20,82 +27,127 @@ impl Console {
         self.check_switch(inner)
     }
 
-    pub(crate) fn kill_switch(
+    pub(super) fn switch_status(&self) -> Result<SwitchStatus, OpError> {
+        let inner = lock(&self.inner);
+        if inner.switch_failed {
+            return Err(OpError::failed(INCOMPLETE));
+        }
+        self.check_switch(&inner)?;
+        Ok(Self::snapshot(&inner))
+    }
+
+    fn snapshot(inner: &Inner) -> SwitchStatus {
+        SwitchStatus {
+            paused: inner.switch.paused,
+            revision: inner.switch.revision,
+            shared: inner.switch.shared,
+        }
+    }
+
+    pub(crate) async fn kill_switch(
         &self,
         action: SwitchAction,
         expected: Option<u64>,
         by: &str,
     ) -> Result<SwitchStatus, OpError> {
-        let _reload = lock(&self.reload_lock);
-        let mut inner = lock(&self.inner);
-        if expected.is_some_and(|rev| rev != inner.switch.revision) {
-            return Err(OpError::invalid("stale switch form; reload the overview"));
+        if action == SwitchAction::Status {
+            return self.switch_status();
         }
-        match action {
-            SwitchAction::On if !inner.switch.paused || inner.switch_failed => {
-                self.pause(&mut inner, by)?;
+        // In particular, never queue a resume behind a still draining pause.
+        let _transition = self
+            .transition
+            .try_lock()
+            .map_err(|_| OpError::invalid("switch transition in progress"))?;
+        let drain = {
+            let _reload = lock(&self.reload_lock);
+            let mut inner = lock(&self.inner);
+            if expected.is_some_and(|rev| rev != inner.switch.revision) {
+                return Err(OpError::invalid("stale switch form; reload the overview"));
             }
-            SwitchAction::Off if inner.switch.paused => {
-                self.check_switch(&inner)?;
-                // Retry interrupted cleanup. Never clear the durable latch before
-                // the session rename and its parent directory are on disk.
-                inner
-                    .sessions
-                    .stop_all(unix_now())
-                    .map_err(OpError::failed)?;
-                self.control
-                    .applied(&inner.switch)
-                    .map_err(OpError::failed)?;
-                let next = inner.switch.next().map_err(OpError::failed)?;
-                let fields = json!({
-                    "by": by, "action": "off", "revision": next.revision, "outcome": "authorized",
-                });
-                self.audit
-                    .write("kill_switch", fields)
-                    .map_err(|_| OpError::failed("cannot audit resume; still paused"))?;
-                if self.control.publish(&inner.switch, &next).is_err() {
-                    self.audit(
-                        "kill_switch_failed",
-                        json!({"by": by, "action": "off", "revision": next.revision}),
-                    );
-                    return Err(OpError::failed("cannot save resume; verify switch state"));
+            match action {
+                SwitchAction::On
+                    if !inner.switch.paused
+                        || inner.switch_failed
+                        || self.check_switch(&inner).is_err() =>
+                {
+                    self.begin_pause(&mut inner, by)
                 }
-                inner.switch = next;
-                inner.switch_failed = false;
-                self.notify_switch(
-                    "Releases resumed. Old sessions remain ended.",
-                    inner.switch.revision,
-                );
-            }
-            _ => {
-                self.check_switch(&inner)?;
-                if inner.switch_failed {
-                    return Err(OpError::failed("pause incomplete; retry kill-switch on"));
+                SwitchAction::Off if inner.switch_failed => {
+                    return Err(OpError::failed(INCOMPLETE));
+                }
+                SwitchAction::Off if inner.switch.paused => {
+                    self.resume(&mut inner, by)?;
+                    return Ok(Self::snapshot(&inner));
+                }
+                _ => {
+                    self.check_switch(&inner)?;
+                    return Ok(Self::snapshot(&inner));
                 }
             }
+        };
+        let (dispatches, mut fields, cleanup) = drain;
+        {
+            // Admission is closed. Every registered send owns one receiver;
+            // dropping the future also drops its receiver. No mutex is needed
+            // to finish a request. Cancellation here leaves no pause receipt.
+            let drained = tokio::time::timeout(DRAIN_TIMEOUT, dispatches.closed())
+                .await
+                .is_ok();
+            let mut inner = lock(&self.inner);
+            let revision = inner.switch.revision;
+            let complete = drained && cleanup;
+            if !complete {
+                fields["outcome"] = json!("incomplete");
+            }
+            let logged = self.audit.write_synced("kill_switch", fields).is_ok();
+            if !complete || !logged || self.control.complete_pause(&mut inner.switch).is_err() {
+                self.notify_switch(INCOMPLETE, revision);
+                return Err(OpError::failed(INCOMPLETE));
+            }
+            inner.switch_failed = false;
+            self.notify_switch("Releases paused.", revision);
+            Ok(Self::snapshot(&inner))
         }
-        Ok(SwitchStatus {
-            paused: inner.switch.paused,
-            revision: inner.switch.revision,
-            shared: inner.switch.shared,
-        })
     }
 
-    fn pause(&self, inner: &mut Inner, by: &str) -> Result<(), OpError> {
-        // Even a failed write must fence this process. Do not report a durable
-        // pause (or allow 'off') if the broker may still see the old state.
+    fn resume(&self, inner: &mut Inner, by: &str) -> Result<(), OpError> {
+        self.check_switch(inner)?;
+        if inner.dispatches.receiver_count() != 0 {
+            return Err(OpError::failed(INCOMPLETE));
+        }
+        let revision = inner
+            .switch
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| OpError::failed(UNAVAILABLE))?;
+        let fields =
+            json!({ "by": by, "action": "off", "revision": revision, "outcome": "authorized" });
+        self.audit
+            .write_synced("kill_switch", fields)
+            .map_err(|_| OpError::failed("cannot audit resume; still paused"))?;
+        if self.control.resume(&mut inner.switch).is_err() {
+            inner.switch_failed = true;
+            self.audit(
+                "kill_switch_failed",
+                json!({"by": by, "action": "off", "revision": revision}),
+            );
+            return Err(OpError::failed(
+                "cannot save resume; retry pause before resuming",
+            ));
+        }
+        inner.dispatches = tokio::sync::watch::channel(()).0;
+        self.notify_switch("Releases resumed. Old sessions remain ended.", revision);
+        Ok(())
+    }
+
+    fn begin_pause(
+        &self,
+        inner: &mut Inner,
+        by: &str,
+    ) -> (tokio::sync::watch::Sender<()>, serde_json::Value, bool) {
+        let recovery = inner.switch_failed;
         inner.switch_failed = true;
-        let published = if inner.switch.paused {
-            self.check_switch(inner)
-        } else {
-            let next = inner.switch.next().map_err(OpError::failed)?;
-            self.control
-                .publish(&inner.switch, &next)
-                .map(|()| inner.switch = next)
-                .map_err(|_| {
-                    OpError::failed("pause not confirmed; check storage and retry kill-switch on")
-                })
-        };
+        let durable = self.control.begin_pause(&mut inner.switch).is_ok();
         inner.generation += 1;
         inner.reveals.clear();
         inner.csrf.clear();
@@ -107,37 +159,17 @@ impl Console {
             record(inner, &pending, "denied", None, by);
             let _ = pending.tx.send(false);
         }
-        let sessions = inner.sessions.stop_all(unix_now());
-        let revision = inner.switch.revision;
-        let result = published.and_then(|()| {
-            sessions
-                .as_ref()
-                .map_err(|_| OpError::failed("paused; session cleanup failed"))?;
-            self.control.applied(&inner.switch).map_err(OpError::failed)
+        let sessions = inner.sessions.stop_all(unix_now()).ok();
+        let fields = json!({
+            "by": by, "action": "on", "revision": inner.switch.revision,
+            "outcome": if recovery { "recovered" } else { "paused" },
+            "sessions": sessions, "windows": windows, "waiting": waiting,
         });
-        let outcome = if result.is_ok() {
-            "paused"
-        } else {
-            "incomplete"
-        };
-        let audit = self.audit.write(
-            "kill_switch",
-            json!({
-                "by": by, "action": "on", "revision": revision, "outcome": outcome,
-                "sessions": sessions.ok(), "windows": windows, "waiting": waiting,
-            }),
-        );
-        self.notify_switch(
-            if result.is_ok() {
-                "Releases paused."
-            } else {
-                "Pause incomplete. Check storage and retry."
-            },
-            revision,
-        );
-        result?;
-        inner.switch_failed = false;
-        audit.map_err(|_| OpError::failed("releases paused but audit failed"))
+        (
+            inner.dispatches.clone(),
+            fields,
+            durable && sessions.is_some(),
+        )
     }
 
     fn notify_switch(&self, body: &str, revision: u64) {
@@ -148,6 +180,28 @@ impl Console {
                 priority: Priority::High,
                 click: None,
             });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn intercept_dispatch(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ready, registered) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        *lock(&self.before_dispatch) = Some((ready, wait));
+        (registered, resume)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn before_dispatch(&self) {
+        let barrier = lock(&self.before_dispatch).take();
+        if let Some((ready, resume)) = barrier {
+            let _ = ready.send(());
+            let _ = resume.await;
         }
     }
 }

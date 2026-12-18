@@ -143,7 +143,7 @@ async fn renamed_tool_restrictions_are_visible_and_revocable_from_both_interface
             Request::SessionGet { id: f.id.clone() },
             Request::GrantsList { id: f.id.clone() },
         ] {
-            let reply = admin_socket::dispatch(&f.console, request.clone(), EMAIL);
+            let reply = admin_socket::dispatch(&f.console, request.clone(), EMAIL).await;
             for format in [Format::Json, Format::Table, Format::Tsv] {
                 let out = crate::admin_cli::render(&request, &reply, format).stdout;
                 assert!(out.contains("write") && out.contains("stale"), "{out}");
@@ -155,7 +155,7 @@ async fn renamed_tool_restrictions_are_visible_and_revocable_from_both_interface
                 id: f.id.clone(),
                 target: "up/write".into(),
             };
-            assert!(admin_socket::dispatch(&f.console, req, EMAIL).ok);
+            assert!(admin_socket::dispatch(&f.console, req, EMAIL).await.ok);
         } else {
             let action = format!("/sessions/{}/revoke", f.id);
             let token = csrf_for(&page, &action);

@@ -589,11 +589,12 @@ impl Console {
             verifier: &consent.verifier,
             redirect_uri: &redirect_uri,
         };
-        drop(
-            self.current_turn(name, &turn)
-                .map_err(|_| OpError::invalid(EXPIRED))?,
-        );
-        let tokens = match token_request(self.http(), app, secret.as_deref(), grant).await {
+        #[cfg(test)]
+        self.before_dispatch().await;
+        let permit = self
+            .exchange_permit(name, &turn, None)
+            .map_err(|_| OpError::invalid(EXPIRED))?;
+        let tokens = match token_request(self.http(), app, secret.as_deref(), grant, permit).await {
             Ok(tokens) => tokens,
             Err(err) => {
                 failed(err.code());
@@ -644,14 +645,16 @@ impl Console {
 
     /// Forgets the stored refresh token and any minted access token.
     pub async fn disconnect_oauth(&self, name: &str, by: &str) -> Result<(), OpError> {
-        let turn = self.oauth_turn(name).map_err(OpError::invalid)?;
+        // Incident response is allowed even while admission is closed. Only
+        // removal and the configured revocation endpoint get this exception.
+        let turn = self.app_turn(name).map_err(OpError::invalid)?;
         let _turn = turn.lock().await;
         let config = self.config();
         let app = config
             .oauth_app(name)
             .ok_or_else(|| OpError::invalid("Unknown OAuth app."))?;
         let token = {
-            let _reload = self.current_turn(name, &turn).map_err(OpError::failed)?;
+            let _reload = self.bound_turn(name, &turn).map_err(OpError::failed)?;
             let mut grants = lock(&self.oauth.grants);
             let token = grants.refresh_token(app);
             grants
@@ -691,17 +694,17 @@ impl Console {
         token: &str,
         turn: &Arc<tokio::sync::Mutex<()>>,
     ) -> Result<(), ()> {
-        drop(self.current_turn(&app.name, turn).map_err(|_| ())?);
+        drop(self.bound_turn(&app.name, turn).map_err(|_| ())?);
         let secret = self.client_secret(app).await.map_err(|_| ())?;
-        drop(self.current_turn(&app.name, turn).map_err(|_| ())?);
         let mut form = Zeroizing::new(String::new());
         form_pair(&mut form, "token_type_hint", "refresh_token");
         form_pair(&mut form, "token", token);
-        let response = client_post(self.http(), url, app, secret.as_deref(), form)
-            .map_err(|_| ())?
-            .send()
-            .await
-            .map_err(|_| ())?;
+        let request =
+            client_post(self.http(), url, app, secret.as_deref(), form).map_err(|_| ())?;
+        #[cfg(test)]
+        self.before_dispatch().await;
+        drop(self.bound_turn(&app.name, turn).map_err(|_| ())?);
+        let response = request.send().await.map_err(|_| ())?;
         (response.status() == reqwest::StatusCode::OK)
             .then_some(())
             .ok_or(())
@@ -777,9 +780,11 @@ impl Console {
                 return Err("client secret unavailable".into());
             }
         };
-        drop(self.current_turn(name, &turn)?);
+        #[cfg(test)]
+        self.before_dispatch().await;
+        let permit = self.exchange_permit(name, &turn, Some(session))?;
         let grant = TokenGrant::Refresh(&refresh_token);
-        let result = token_request(self.http(), app, secret.as_deref(), grant).await;
+        let result = token_request(self.http(), app, secret.as_deref(), grant, permit).await;
         let _reload = self.current_turn(name, &turn).inspect_err(|_| {
             self.audit(
                 "oauth_refresh",
@@ -894,9 +899,14 @@ impl Console {
     }
 
     fn oauth_turn(&self, name: &str) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
-        let _reload = lock(&self.reload_lock);
+        let turn = self.app_turn(name)?;
         self.require_running(&lock(&self.inner))
             .map_err(|_| "releases paused")?;
+        Ok(turn)
+    }
+
+    fn app_turn(&self, name: &str) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
+        let _reload = lock(&self.reload_lock);
         if self.config().oauth_app(name).is_none() {
             return Err("no such OAuth app".to_string());
         }
@@ -912,9 +922,39 @@ impl Console {
         name: &str,
         turn: &Arc<tokio::sync::Mutex<()>>,
     ) -> Result<MutexGuard<'_, ()>, String> {
-        let guard = lock(&self.reload_lock);
+        let guard = self.bound_turn(name, turn)?;
         self.require_running(&lock(&self.inner))
             .map_err(|_| "releases paused")?;
+        Ok(guard)
+    }
+
+    fn exchange_permit(
+        &self,
+        name: &str,
+        turn: &Arc<tokio::sync::Mutex<()>>,
+        session: Option<&str>,
+    ) -> Result<tokio::sync::watch::Receiver<()>, String> {
+        let _reload = self.bound_turn(name, turn)?;
+        let inner = lock(&self.inner);
+        self.require_running(&inner)
+            .map_err(|_| "releases paused")?;
+        if session.is_some_and(|id| {
+            inner
+                .sessions
+                .get(id)
+                .is_none_or(|s| !s.is_open(unix_now()))
+        }) {
+            return Err("session ended".into());
+        }
+        Ok(inner.dispatches.subscribe())
+    }
+
+    fn bound_turn(
+        &self,
+        name: &str,
+        turn: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<MutexGuard<'_, ()>, String> {
+        let guard = lock(&self.reload_lock);
         if lock(&self.oauth.turns)
             .get(name)
             .is_some_and(|active| Arc::ptr_eq(active, turn))
@@ -932,10 +972,9 @@ impl Console {
     pub(crate) fn reconcile_oauth(&self, previous: &TrustConfig, config: &TrustConfig) {
         // Pending and in-flight first consents have no stored grant yet.
         for app in &previous.oauth_apps {
-            if config
-                .oauth_app(&app.name)
-                .is_none_or(|new| binding(new) != binding(app))
-            {
+            if config.oauth_app(&app.name).is_none_or(|new| {
+                binding(new) != binding(app) || new.revocation_url != app.revocation_url
+            }) {
                 lock(&self.oauth.turns).remove(&app.name);
                 lock(&self.oauth.consents).retain(|_, consent| consent.app != app.name);
                 self.oauth.forget(&app.name);
@@ -1053,6 +1092,7 @@ async fn token_request(
     app: &OAuthApp,
     secret: Option<&String>,
     grant: TokenGrant<'_>,
+    permit: tokio::sync::watch::Receiver<()>,
 ) -> Result<Tokens, TokenError> {
     let mut form = Zeroizing::new(String::with_capacity(1024));
     match grant {
@@ -1075,6 +1115,7 @@ async fn token_request(
         .send()
         .await
         .map_err(|_| TokenError::Failed("no_answer"))?;
+    drop(permit);
     if response
         .content_length()
         .is_some_and(|n| n > MAX_RESPONSE as u64)

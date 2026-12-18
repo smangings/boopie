@@ -1938,13 +1938,11 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "fetch did not start");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        console
-            .kill_switch(SwitchAction::On, None, "operator")
+        w.rt.block_on(console.kill_switch(SwitchAction::On, None, "operator"))
             .expect("pause");
         let denied = send("fast", "53").blocking_recv().expect("pause denial");
         assert!(!denied.approved && denied.credential.is_none());
-        console
-            .kill_switch(SwitchAction::Off, None, "operator")
+        w.rt.block_on(console.kill_switch(SwitchAction::Off, None, "operator"))
             .expect("resume");
         assert!(!b.relay_current());
         assert!(b.new_session());

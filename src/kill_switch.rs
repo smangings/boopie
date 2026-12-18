@@ -1,17 +1,19 @@
-//! One console writes the switch. Brokers hold a shared directory lock from
-//! the authoritative read through the synchronous handoff of each reply.
-//! Never lock the JSON file itself: replacement changes its inode.
+//! One console writes the switch. Brokers hold the shared directory lock
+//! through each reply. Never lock a file replaced by rename. Neither the
+//! state file alone nor absence of a pause file authorizes a release.
 
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{FlockOperation, flock, fsync};
+use rustix::fs::{FlockOperation, flock, fsync, renameat};
 use serde::{Deserialize, Serialize};
 
 use crate::safe_file::{self, ReadFile};
 
 const SWITCH: &str = "kill-switch.json";
+const COMMIT: &str = "kill-switch.commit";
+const STAGED: &str = "kill-switch.staged";
 const BINDING: &str = "kill-switch.binding";
 const WRITER: &str = "kill-switch.writer";
 pub(crate) const UNAVAILABLE: &str =
@@ -25,13 +27,17 @@ pub(crate) struct State {
     pub shared: bool,
     pub revision: u64,
     pub paused: bool,
+    /// Derived only from the independent commit record, never from input.
+    #[serde(skip)]
+    pub incomplete: bool,
 }
 
 impl State {
-    pub fn next(&self) -> Result<Self, String> {
+    fn next(&self) -> Result<Self, String> {
         Ok(Self {
             revision: self.revision.checked_add(1).ok_or(UNAVAILABLE)?,
             paused: !self.paused,
+            incomplete: false,
             ..self.clone()
         })
     }
@@ -53,9 +59,25 @@ impl State {
         Ok(Some(state))
     }
 
-    fn save(&self, dir: &OwnedFd, name: &str) -> Result<(), String> {
+    /// A missing, torn or unrelated receipt means a pause in progress. Round
+    /// an uncommitted running revision UP, never reuse or roll back a revision.
+    fn effective(mut self, dir: &OwnedFd) -> Result<Self, String> {
+        if Self::read(dir, COMMIT).ok().flatten().as_ref() != Some(&self) {
+            if !self.paused {
+                self = self.next()?;
+            }
+            self.incomplete = true;
+        }
+        Ok(self)
+    }
+
+    fn replace(&self, dir: &OwnedFd, name: &str) -> Result<(), String> {
         let bytes = serde_json::to_vec(self).map_err(|_| UNAVAILABLE)?;
-        safe_file::write_in_dir(dir, name, &bytes)?;
+        safe_file::write_in_dir(dir, name, &bytes)
+    }
+
+    fn save(&self, dir: &OwnedFd, name: &str) -> Result<(), String> {
+        self.replace(dir, name)?;
         fsync(dir).map_err(|_| UNAVAILABLE.to_owned())
     }
 }
@@ -66,6 +88,8 @@ pub(crate) struct Control {
     id: String,
     shared: bool,
     writer: Option<File>,
+    #[cfg(test)]
+    pub fail_resume_at: std::sync::Mutex<Option<&'static str>>,
 }
 
 fn directory(path: &Path) -> Result<OwnedFd, String> {
@@ -120,7 +144,7 @@ impl Control {
             .then(|| safe_file::lock_state(path, WRITER))
             .transpose()?;
         let state = match State::read(&dir, SWITCH)? {
-            Some(state) => state,
+            Some(state) => state.effective(&dir)?,
             None if writer && !initialized && binding.is_none() => {
                 let state = State {
                     version: 1,
@@ -128,8 +152,10 @@ impl Control {
                     shared: shared.is_some(),
                     revision: 0,
                     paused: false,
+                    incomplete: false,
                 };
                 state.save(&dir, SWITCH)?;
+                state.save(&dir, COMMIT)?;
                 state
             }
             None => return Err(UNAVAILABLE.into()),
@@ -141,8 +167,6 @@ impl Control {
         {
             return Err(UNAVAILABLE.into());
         }
-        // A resume immediately following our own durable pause needs no
-        // cleanup: new sessions can have been created since that resume.
         let cleanup = state.paused
             || binding.as_ref().map_or(0, |b| b.revision).saturating_add(1) < state.revision;
         Ok((
@@ -152,6 +176,8 @@ impl Control {
                 id: state.id.clone(),
                 shared: state.shared,
                 writer: owner,
+                #[cfg(test)]
+                fail_resume_at: Default::default(),
             },
             state,
             cleanup,
@@ -166,7 +192,7 @@ impl Control {
 
     pub fn read(&self) -> Result<(OwnedFd, State), String> {
         let dir = locked(&self.path, FlockOperation::LockShared)?;
-        let state = self.checked(&dir)?;
+        let state = self.checked(&dir)?.effective(&dir)?;
         let binding = State::read(&self.local, BINDING)?.ok_or(UNAVAILABLE)?;
         if binding.id != self.id
             || binding.shared != self.shared
@@ -183,19 +209,81 @@ impl Control {
             .ok_or_else(|| UNAVAILABLE.to_owned())
     }
 
-    pub fn publish(&self, expected: &State, next: &State) -> Result<(), String> {
-        let dir = locked(&self.path, FlockOperation::LockExclusive)?;
-        if self.writer.is_none() || self.checked(&dir)? != *expected {
+    fn exclusive(&self) -> Result<OwnedFd, String> {
+        if self.writer.is_none() {
             return Err(UNAVAILABLE.into());
         }
-        if let Err(err) = next.save(&dir, SWITCH) {
-            // A directory sync can fail after rename. While readers are
-            // still excluded, try to put the paused state back on resume.
-            if expected.paused {
-                let _ = expected.save(&dir, SWITCH);
-            }
-            return Err(err);
+        locked(&self.path, FlockOperation::LockExclusive)
+    }
+
+    /// Removing the old authorization IS the pause intent. Persist it before
+    /// touching the main file. A crash or write failure then requires `on`.
+    pub fn begin_pause(&self, state: &mut State) -> Result<(), String> {
+        let dir = self.exclusive()?;
+        let raw = self.checked(&dir)?;
+        let mut paused = if raw.paused { raw } else { raw.next()? };
+        if paused.revision < state.revision {
+            return Err(UNAVAILABLE.into());
         }
+        safe_file::unlink_in_dir(&dir, COMMIT)?;
+        paused.incomplete = true;
+        *state = paused;
+        fsync(&dir).map_err(|_| UNAVAILABLE)?;
+        state.save(&dir, SWITCH)?;
+        self.applied(state)
+    }
+
+    /// The receipt for an odd revision attests to cleanup, drain and audit.
+    pub fn complete_pause(&self, state: &mut State) -> Result<(), String> {
+        let dir = self.exclusive()?;
+        let raw = self.checked(&dir)?;
+        if !raw.paused || raw.revision != state.revision {
+            return Err(UNAVAILABLE.into());
+        }
+        raw.save(&dir, COMMIT)?;
+        *state = raw;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fault(&self, point: &str) -> Result<(), String> {
+        let mut fail = self.fail_resume_at.lock().expect("fault lock");
+        if *fail == Some(point) {
+            *fail = None;
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
+    /// The old (paused) receipt cannot authorize the running revision. Sync
+    /// both the new state and the staged receipt while admission is CLOSED.
+    /// The last atomic rename is the commit point, not a fallible rollback.
+    /// If a crash loses this last rename, readers see the old receipt and
+    /// require another explicit pause/recovery. Never promote a staged file
+    /// during recovery. No operation after commit can report a failed resume.
+    pub fn resume(&self, state: &mut State) -> Result<(), String> {
+        let dir = self.exclusive()?;
+        if !state.paused || state.incomplete || self.checked(&dir)?.effective(&dir)? != *state {
+            return Err(UNAVAILABLE.into());
+        }
+        let next = state.next()?;
+        let mut recovery = next.next()?;
+        recovery.incomplete = true;
+        next.replace(&dir, SWITCH)?;
+        *state = recovery;
+        #[cfg(test)]
+        self.fault("state sync")?;
+        fsync(&dir).map_err(|_| UNAVAILABLE)?;
+        #[cfg(test)]
+        self.fault("stage")?;
+        next.replace(&dir, STAGED)?;
+        #[cfg(test)]
+        self.fault("final sync")?;
+        fsync(&dir).map_err(|_| UNAVAILABLE)?;
+        #[cfg(test)]
+        self.fault("commit")?;
+        renameat(&dir, STAGED, &dir, COMMIT).map_err(|_| UNAVAILABLE)?;
+        *state = next;
         Ok(())
     }
 }

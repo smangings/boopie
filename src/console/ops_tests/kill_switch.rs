@@ -1,3 +1,5 @@
+mod recovery;
+
 use super::*;
 use crate::admin_api::SwitchAction::{Off, On, Status};
 use crate::push::Recorder;
@@ -69,21 +71,29 @@ async fn overview_and_operator_share_one_revision_and_never_restore_old_access()
     assert!(paused.contains("Releases paused"));
     let resume = format!("csrf={}&revision=1&action=off", csrf_for(&paused, route));
     let cli = |action| admin_socket::dispatch(c, Request::KillSwitch { action }, "uid:0");
-    assert_eq!(cli(On).result.expect("already paused")["revision"], 1);
-    assert_eq!(cli(Off).result.expect("resume")["revision"], 2);
-    assert_eq!(cli(Off).result.expect("already running")["revision"], 2);
+    assert_eq!(cli(On).await.result.expect("already paused")["revision"], 1);
+    assert_eq!(cli(Off).await.result.expect("resume")["revision"], 2);
+    assert_eq!(
+        cli(Off).await.result.expect("already running")["revision"],
+        2
+    );
     assert!(!c.fence(&forward, "GET", "/v1/b"));
     assert!(matches!(start(&f, "GET", "/v1/a"), Start::Stop(_)));
     assert!(c.set_hours(&unseen, EMAIL, 1).is_err());
     assert!(c.take_reveal(&unseen, EMAIL).is_none());
-    assert!(c.kill_switch(On, Some(0), EMAIL).is_err());
-    assert!(cli(On).ok);
+    assert!(c.kill_switch(On, Some(0), EMAIL).await.is_err());
+    assert!(cli(On).await.ok);
     assert_eq!(
         status(c, post(route, true, true, &resume)).await,
         StatusCode::FORBIDDEN
     );
-    assert!(c.kill_switch(Off, Some(1), EMAIL).is_err());
-    assert!(c.kill_switch(Status, None, EMAIL).expect("status").paused);
+    assert!(c.kill_switch(Off, Some(1), EMAIL).await.is_err());
+    assert!(
+        c.kill_switch(Status, None, EMAIL)
+            .await
+            .expect("status")
+            .paused
+    );
     let pushes = push.take();
     assert_eq!(pushes.len(), 3);
     let log = audit(&f);
@@ -97,7 +107,7 @@ async fn overview_and_operator_share_one_revision_and_never_restore_old_access()
         paused,
         format!("{pushes:?}"),
         format!("{log:?}"),
-        format!("{:?}", cli(Status)),
+        format!("{:?}", cli(Status).await),
     ] {
         for value in [&f.token[..], "up-value", "other-value"] {
             assert!(!surface.contains(value));
@@ -109,7 +119,7 @@ async fn overview_and_operator_share_one_revision_and_never_restore_old_access()
 async fn the_resume_button_is_bound_to_its_action_and_revision() {
     let f = fixture(FULL);
     let c = &f.console;
-    c.kill_switch(On, None, EMAIL).expect("pause");
+    c.kill_switch(On, None, EMAIL).await.expect("pause");
     let route = "/kill-switch";
     for (fields, expected) in [
         ("revision=1&action=on", StatusCode::FORBIDDEN),
@@ -121,12 +131,17 @@ async fn the_resume_button_is_bound_to_its_action_and_revision() {
         let body = format!("csrf={}&{fields}", csrf_for(&page, route));
         assert_eq!(status(c, post(route, true, true, &body)).await, expected);
     }
-    assert!(!c.kill_switch(Status, None, EMAIL).expect("status").paused);
+    assert!(
+        !c.kill_switch(Status, None, EMAIL)
+            .await
+            .expect("status")
+            .paused
+    );
     assert!(c.session(&f.id).expect("ended").stopped);
 }
 
-#[test]
-fn a_shared_switch_rejects_unbinding_and_catches_up_an_offline_console() {
+#[tokio::test]
+async fn a_shared_switch_rejects_unbinding_and_catches_up_an_offline_console() {
     let f = fixture(FULL);
     let shared = temp_dir("shared-control");
     let local = temp_dir("primary-state");
@@ -152,8 +167,8 @@ fn a_shared_switch_rejects_unbinding_and_catches_up_an_offline_console() {
         "missing setting"
     );
     let c = connect(&other).expect("replacement");
-    c.kill_switch(On, None, EMAIL).expect("pause");
-    c.kill_switch(Off, None, EMAIL).expect("resume");
+    c.kill_switch(On, None, EMAIL).await.expect("pause");
+    c.kill_switch(Off, None, EMAIL).await.expect("resume");
     drop(c);
     let c = connect(&local).expect("original");
     assert!(c.session(&id).expect("old").stopped);
@@ -174,23 +189,30 @@ fn a_shared_switch_rejects_unbinding_and_catches_up_an_offline_console() {
     assert!(connect(&temp_dir("new-state")).is_err());
 }
 
-#[test]
-fn interrupted_cleanup_is_retried_before_startup_and_resume_requires_audit() {
+#[tokio::test]
+async fn interrupted_cleanup_is_retried_before_startup_and_resume_requires_audit() {
     let f = fixture(FULL);
     let blocked = f.state.join("sessions.tmp");
     std::fs::create_dir(&blocked).expect("block writes");
-    assert!(f.console.kill_switch(On, None, EMAIL).is_err());
-    assert!(f.console.kill_switch(Off, None, EMAIL).is_err());
+    assert!(f.console.kill_switch(On, None, EMAIL).await.is_err());
+    assert!(f.console.kill_switch(Off, None, EMAIL).await.is_err());
     assert!(matches!(start(&f, "GET", "/v1/a"), Start::Stop(_)));
     drop(f.console);
     assert!(open(&f.state, &f.creds, &f.config_path).is_err());
     std::fs::remove_dir(blocked).expect("unblock");
     let c = open(&f.state, &f.creds, &f.config_path).expect("restart");
     assert!(c.session(&f.id).expect("session").stopped);
+    assert!(c.kill_switch(Off, None, EMAIL).await.is_err());
+    c.kill_switch(On, None, EMAIL).await.expect("recover");
     c.audit.fail_next_append(5);
-    assert!(c.kill_switch(Off, None, EMAIL).is_err());
-    assert!(c.kill_switch(Status, None, EMAIL).expect("status").paused);
-    c.kill_switch(Off, None, EMAIL).expect("resume");
+    assert!(c.kill_switch(Off, None, EMAIL).await.is_err());
+    assert!(
+        c.kill_switch(Status, None, EMAIL)
+            .await
+            .expect("status")
+            .paused
+    );
+    c.kill_switch(Off, None, EMAIL).await.expect("resume");
     let (id, token) = c
         .create_session_with_token("new", EMAIL, "lab", &["up".into()], 1)
         .expect("fresh");
@@ -201,25 +223,26 @@ fn interrupted_cleanup_is_retried_before_startup_and_resume_requires_audit() {
     assert!(c.set_hours(&f.id, EMAIL, 1).is_err());
 }
 
-#[test]
-fn a_failed_pause_latches_locally_and_damaged_or_missing_state_never_means_off() {
+#[tokio::test]
+async fn a_failed_pause_latches_locally_and_damaged_or_missing_state_never_means_off() {
     let f = fixture(FULL);
     let blocker = f.state.join(".kill-switch.json.tmp");
     std::fs::create_dir(&blocker).expect("block writes");
-    assert!(f.console.kill_switch(On, None, EMAIL).is_err());
-    assert!(f.console.kill_switch(Off, None, EMAIL).is_err());
+    assert!(f.console.kill_switch(On, None, EMAIL).await.is_err());
+    assert!(f.console.kill_switch(Off, None, EMAIL).await.is_err());
     assert!(
         f.console
             .create_session("new", EMAIL, "lab", &["up".into()], 1)
             .is_err()
     );
     std::fs::remove_dir(blocker).expect("repair");
-    f.console.kill_switch(On, None, EMAIL).expect("retry");
+    f.console.kill_switch(On, None, EMAIL).await.expect("retry");
     let path = f.state.join("kill-switch.json");
     write_private(&path, f.token.as_bytes());
     let error = f
         .console
         .kill_switch(Off, None, EMAIL)
+        .await
         .expect_err("corrupt");
     assert!(!error.message().contains(&f.token));
     drop(f.console);
