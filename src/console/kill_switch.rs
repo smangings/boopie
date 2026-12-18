@@ -8,7 +8,7 @@ use super::{Console, Inner, OpError, Priority, Push, json, lock, unix_now};
 use crate::admin_api::{SwitchAction, SwitchStatus};
 use crate::kill_switch::UNAVAILABLE;
 
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const INCOMPLETE: &str =
     "Pause incomplete. Protection is unconfirmed; isolate the broker and retry pause.";
 

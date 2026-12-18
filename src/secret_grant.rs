@@ -7,7 +7,7 @@
 //! not stop the others. Secret values are fetched only after the decision, and
 //! only into the reply for that request.
 
-use ap_client::{CredentialQuery, CredentialRequestReply};
+use ap_client::{CredentialQuery, CredentialRequestReply, IdentityFingerprint};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
@@ -39,9 +39,17 @@ pub(crate) const MAX_NONCE_BYTES: u64 = 1024 * 1024;
 const FETCH_SLOTS: usize = 2;
 pub(crate) const NONCE_FILE: &str = "secret-nonces.json";
 
-/// Run `release` only under the original switch revision and while the
-/// identity is allowed. Keep both checks serialized with the final send.
-pub type ReleaseGate = Arc<dyn Fn(u64, &str, &mut dyn FnMut()) -> bool + Send + Sync>;
+/// Captured by the relay at receipt. Never reconstruct this from the latest
+/// pairing or accept it from the grant file. Standalone requests have no origin.
+#[derive(Clone, Copy)]
+pub struct RequestOrigin {
+    pub revision: u64,
+    pub fp: IdentityFingerprint,
+}
+
+/// Serialize the switch, fingerprint and identity checks with the final send.
+pub type ReleaseGate =
+    Arc<dyn Fn(Option<RequestOrigin>, &str, &mut dyn FnMut()) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantView {
@@ -170,7 +178,7 @@ struct Target {
 
 struct Waiter {
     targets: Vec<Target>,
-    revision: u64,
+    origin: Option<RequestOrigin>,
     reply: oneshot::Sender<CredentialRequestReply>,
     audit: Option<ReadAudit>,
     // Keep the entire original, including the identity used at the release
@@ -398,9 +406,9 @@ impl SecretService {
         *lock(&self.gate) = gate;
     }
 
-    fn release_denied(&self, revision: u64, name: &str) -> bool {
+    fn release_denied(&self, origin: Option<RequestOrigin>, name: &str) -> bool {
         let gate = Arc::clone(&lock(&self.gate));
-        !gate(revision, name, &mut || {})
+        !gate(origin, name, &mut || {})
     }
 
     pub(crate) fn cancel_pending(&self) {
@@ -427,12 +435,12 @@ impl SecretService {
         query: &CredentialQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) -> Submit {
-        self.handle_at(0, psk_name, query, reply, None)
+        self.handle_at(None, psk_name, query, reply, None)
     }
 
     pub(crate) fn handle_at(
         &self,
-        revision: u64,
+        origin: Option<RequestOrigin>,
         psk_name: &str,
         query: &CredentialQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
@@ -445,7 +453,7 @@ impl SecretService {
             Request::Release(q) => (&q.id_hash, &q.nonce),
             Request::Read(q) => (&q.id_hash, &q.nonce),
             Request::List(list) => {
-                let _ = reply.send(self.listing(revision, psk_name, &list.id_hash));
+                let _ = reply.send(self.listing(origin, psk_name, &list.id_hash));
                 return Submit::Replied;
             }
         };
@@ -460,7 +468,7 @@ impl SecretService {
                 return self.finish(Outcome::Deny(reply));
             }
             match parsed {
-                Request::Release(q) => self.decide(&mut st, revision, identity, &q, reply),
+                Request::Release(q) => self.decide(&mut st, origin, identity, &q, reply),
                 Request::Read(q) if identity.grant(&q.name).is_some_and(|grant| grant.canary.is_some()) => {
                     Outcome::Canary {
                         action: identity.grant(&q.name).and_then(|g| g.canary).expect("matched decoy"),
@@ -480,7 +488,7 @@ impl SecretService {
                     self.park(
                         &mut st,
                         Waiter {
-                            revision,
+                            origin,
                             original,
                             targets,
                             two_person: grant.two_person,
@@ -499,9 +507,14 @@ impl SecretService {
     /// The names and permissions this identity may ask for. Nothing is
     /// fetched, nothing is pushed, and no nonce is kept: the reply holds no
     /// value, and the relay already refuses a replayed request ID.
-    fn listing(&self, revision: u64, psk_name: &str, id_hash: &str) -> CredentialRequestReply {
+    fn listing(
+        &self,
+        origin: Option<RequestOrigin>,
+        psk_name: &str,
+        id_hash: &str,
+    ) -> CredentialRequestReply {
         let identity = match identities::match_identity(&self.identities, psk_name, id_hash) {
-            Ok(identity) if !self.release_denied(revision, &identity.name) => identity,
+            Ok(identity) if !self.release_denied(origin, &identity.name) => identity,
             _ => return denied(),
         };
         match secret_protocol::credential_from_listing(&identity.listing()) {
@@ -552,7 +565,7 @@ impl SecretService {
     fn decide(
         &self,
         st: &mut State,
-        revision: u64,
+        origin: Option<RequestOrigin>,
         identity: &Identity,
         query: &SecretQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
@@ -593,7 +606,7 @@ impl SecretService {
             Permission::Never => return Outcome::Deny(reply),
             Permission::Always => {
                 return Outcome::Release(Job {
-                    revision,
+                    origin,
                     destination: Destination::Environment,
                     targets,
                     identity: identity.name.clone(),
@@ -619,7 +632,7 @@ impl SecretService {
             st,
             Waiter {
                 targets,
-                revision,
+                origin,
                 original: grant,
                 two_person: identity.requires_two(secrets),
                 first: None,
@@ -631,7 +644,7 @@ impl SecretService {
 
     fn park(&self, st: &mut State, waiter: Waiter) -> Outcome {
         let grant = &waiter.original;
-        if self.release_denied(waiter.revision, &grant.identity)
+        if self.release_denied(waiter.origin, &grant.identity)
             || st.waiters.values().filter(|w| w.original.credential_hash == grant.credential_hash).count() >= PENDING_CAP
             || self.write_grant(grant).is_err()
         {
@@ -714,7 +727,7 @@ impl SecretService {
             let Some(waiter) = st.waiters.get_mut(id) else {
                 return Decision::Failed;
             };
-            let allow = allow && !self.release_denied(waiter.revision, &grant.identity);
+            let allow = allow && !self.release_denied(waiter.origin, &grant.identity);
             let key = if waiter.two_person {
                 let Some(key) = crate::gate::voter_key(by) else {
                     return Decision::NotFound;
@@ -782,7 +795,7 @@ impl SecretService {
             Job {
                 destination,
                 targets: waiter.targets,
-                revision: waiter.revision,
+                origin: waiter.origin,
                 identity,
                 reply: waiter.reply,
             }
@@ -795,7 +808,7 @@ impl SecretService {
     /// return before the secret store answers.
     fn release_later(&self, job: Job) {
         let Job {
-            revision,
+            origin,
             targets,
             destination,
             identity,
@@ -812,7 +825,7 @@ impl SecretService {
                 return;
             };
             // Nothing is fetched for an identity that is already deny-listed.
-            let allowed = || gate(revision, &identity, &mut || {});
+            let allowed = || gate(origin, &identity, &mut || {});
             let credential = match (fetch_all(&sources, &targets, allowed).await, &destination) {
                 (Ok(mut values), Destination::Stdout { name, nonce, .. }) if values.len() == 1 => {
                     values.pop().filter(|(key, _)| key == name).and_then(|(_, value)| {
@@ -830,7 +843,7 @@ impl SecretService {
             // The fetch can be slow. Check again and send through the gate, so
             // a deny-list added while the store answered still stops this.
             let mut out = Some((reply, credential));
-            gate(revision, &identity, &mut || {
+            gate(origin, &identity, &mut || {
                 // The gate holds the broker lock. Use the original audit handle
                 // directly. Leave the reply for the denial path on any error.
                 if out.is_some()
@@ -1039,7 +1052,7 @@ impl Destination {
 struct Job {
     destination: Destination,
     targets: Vec<Target>,
-    revision: u64,
+    origin: Option<RequestOrigin>,
     identity: String,
     reply: oneshot::Sender<CredentialRequestReply>,
 }
@@ -2790,17 +2803,15 @@ mod tests {
         let w = world();
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(w.svc.clone());
-        let (submit, rx) = ask(
-            &w,
+        f.broker.set_identity_names(["identity-a".into()]);
+        let rx = crate::broker::tests::ask_query(
+            &f.broker,
+            crate::broker::tests::fp(1),
             "identity-a",
-            &w.hash_a,
-            &["BAR"],
-            CMD_A,
-            &"32".repeat(16),
+            query(&w.hash_a, &["BAR"], CMD_A, &"32".repeat(16)),
+            "metrics-request",
         );
-        let Submit::Pending(id) = submit else {
-            panic!("expected a hold")
-        };
+        let id = w.svc.list_pending().remove(0).id;
         assert!(
             f.broker
                 .render_metrics(0)
@@ -2831,6 +2842,120 @@ mod tests {
         ] {
             assert!(!text.contains(value));
         }
+    }
+
+    #[derive(Default)]
+    struct HeldFetch {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl SecretSource for HeldFetch {
+        fn fetch<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(Zeroizing::new("value-foo".into()))
+            })
+        }
+    }
+
+    #[test]
+    fn revoking_a_renamed_fingerprint_stops_earlier_reads_and_environment_grants() {
+        use crate::broker::tests::{EMAIL, ORIGIN, ask_query, fixture, fp};
+        enum Stage {
+            Approval,
+            BeforeFetch,
+            Fetching,
+        }
+        let w = world();
+        w.rt.block_on(async {
+            for stdout in [false, true] {
+                for stage in [Stage::Approval, Stage::BeforeFetch, Stage::Fetching] {
+                    let f = fixture();
+                    let b = &f.broker;
+                    let store = Arc::new(HeldFetch::default());
+                    let svc = SecretService::open(
+                        &temp_dir("rename-grants"),
+                        w.svc.identities.clone(),
+                        store.clone(),
+                        w.push.clone(),
+                        ORIGIN,
+                        b.audit_log(),
+                        None,
+                    )
+                    .expect("service");
+                    b.set_secret_service(svc.clone());
+                    b.set_identity_names(["identity-a".into(), "identity-b".into()]);
+                    // Occupy every slot to hold a job after approval (or automatic
+                    // authorization) but before it can reach the store.
+                    let slots = matches!(stage, Stage::BeforeFetch).then(|| {
+                        svc.slots.try_acquire_many(FETCH_SLOTS as u32).expect("slots")
+                    });
+                    let q = if stdout {
+                        read_query(&w.hash_a, "FOO", 1)
+                    } else {
+                        let name = if slots.is_some() { "FOO" } else { "BAR" };
+                        query(&w.hash_a, &[name], CMD_A, &"32".repeat(16))
+                    };
+                    let rx = ask_query(b, fp(1), "identity-a", q, "before-rename");
+                    let approve = || {
+                        let id = svc.list_pending().remove(0).id;
+                        assert_eq!(svc.approve(&id, EMAIL), Decision::Done);
+                    };
+                    let timeout = std::time::Duration::from_secs(3);
+                    if matches!(stage, Stage::Fetching) {
+                        approve();
+                        tokio::time::timeout(timeout, store.started.notified())
+                            .await
+                            .expect("fetch");
+                    } else if stdout && slots.is_some() {
+                        approve();
+                    }
+                    let q = query(&w.hash_b, &["OTHER"], CMD_B, &"81".repeat(16));
+                    let rename = ask_query(b, fp(1), "identity-b", q, "prove-b");
+                    assert!(!rename.await.expect("rename refused").approved);
+                    let p = &b.overview().pairings[0];
+                    assert_eq!(p.name, "identity-b");
+                    let binding = crate::broker::pairing_binding(true, &p.fp_hex, Some(&p.name));
+                    let csrf = b.issue_csrf(&binding, EMAIL);
+                    assert_eq!(b.change_pairing(&fp(1), EMAIL, true, &csrf), Ok(true));
+                    assert_eq!(b.overview().deny_psks[0].name, "identity-b");
+                    match stage {
+                        Stage::Approval => {
+                            approve();
+                            assert_eq!(svc.metrics.approved.get(), 0);
+                        }
+                        Stage::BeforeFetch => drop(slots),
+                        Stage::Fetching => store.resume.notify_one(),
+                    }
+                    let reply = tokio::time::timeout(timeout, rx)
+                        .await
+                        .expect("no extra fetch")
+                        .expect("reply");
+                    assert!(!reply.approved && reply.credential.is_none());
+                    assert_eq!(svc.metrics.released.get(), 0);
+                    let audit = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE))
+                        .expect("audit");
+                    assert!(!audit.contains("secret_read_release_authorized"));
+                    assert!(!audit.contains(r#""event":"release""#));
+                    for surface in [audit, format!("{:?}{:?}", w.push.take(), f.push.take())] {
+                        for marker in ["value-foo", &w.hash_a, &w.hash_b] {
+                            assert!(!surface.contains(marker));
+                        }
+                    }
+                    store.resume.notify_one();
+                    let q = query(&w.hash_a, &["FOO"], CMD_A, &"82".repeat(16));
+                    let other = ask_query(b, fp(2), "identity-a", q, "other-a");
+                    assert!(other.await.expect("unrelated fingerprint").approved);
+                }
+            }
+        });
     }
 
     #[test]

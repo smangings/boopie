@@ -4,6 +4,7 @@ use std::os::fd::OwnedFd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::{Console, OpError, Session, SessionStore, lock, sessions};
@@ -26,8 +27,27 @@ pub(super) struct Machine {
     pub hours: u64,
     pub expires: u64,
     pub paused: bool,
+    // Missing on older machines: absence of retained children doesn't mean
+    // the key was never used. Do not invent a first use on upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    // All clones of this machine share one in-memory admission lifetime,
+    // independent of child retention and of other keys with the same name.
+    #[serde(skip, default = "dispatch_channel")]
+    dispatches: watch::Sender<bool>,
     created: u64,
     key_hash: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Usage {
+    Never,
+    Issued { first: Option<u64>, last: u64 },
+}
+
+fn dispatch_channel() -> watch::Sender<bool> {
+    watch::channel(false).0
 }
 
 impl Machine {
@@ -56,6 +76,11 @@ pub(super) struct Machines {
 }
 
 impl Machines {
+    pub(super) fn subscribe(&self, id: &str) -> Option<watch::Receiver<bool>> {
+        let machine = self.rows.iter().find(|m| m.id == id)?;
+        Some(machine.dispatches.subscribe())
+    }
+
     pub fn load(dir: OwnedFd, sessions: &SessionStore) -> Result<Self, String> {
         let invalid = "machines.json: invalid or unsafe machine state";
         let rows = match safe_file::read_in_dir(&dir, FILE, LIMIT)? {
@@ -77,6 +102,9 @@ impl Machines {
                 || !m.services.iter().all(|s| valid_name(s))
                 || !(1..=2160).contains(&m.hours)
                 || !(86400..=365 * 86400).contains(&m.expires.saturating_sub(m.created))
+                || matches!(m.usage, Some(Usage::Issued { first, last })
+                    if !(m.created..m.expires).contains(&last)
+                        || first.is_some_and(|t| !(m.created..=last).contains(&t)))
                 || !crate::session_client::valid_token(&m.key_hash)
                 || rows[..i].iter().any(|other| {
                     other.id == m.id || other.key_hash == m.key_hash || other.name == m.name
@@ -95,6 +123,37 @@ impl Machines {
             }
         }
         Ok(Self { dir, rows })
+    }
+
+    /// Under the issuance lock, before the success audit or token release.
+    /// Save the child first so a rejected insertion never counts as use. If
+    /// the second write fails, also restore any rows recycled by insertion.
+    pub(super) fn issue(
+        &mut self,
+        sessions: &mut SessionStore,
+        session: Session,
+    ) -> Result<(), OpError> {
+        let mut rows = self.rows.clone();
+        let machine = rows
+            .iter_mut()
+            .find(|m| Some(&m.id) == session.machine_id.as_ref())
+            .ok_or_else(|| OpError::failed("unknown issuing machine"))?;
+        let now = session.created_unix;
+        let (first, last) = match machine.usage {
+            Some(Usage::Never) => (Some(now), now),
+            Some(Usage::Issued { first, last }) => (first, last.max(now)),
+            None => (None, now),
+        };
+        machine.usage = Some(Usage::Issued { first, last });
+        let previous = sessions.list().to_vec();
+        sessions.insert(session).map_err(OpError::failed)?;
+        if let Err(error) = self.save(rows) {
+            sessions.replace_all(previous).map_err(|_| {
+                OpError::failed("cannot restore sessions after machine update failure")
+            })?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn save(&mut self, machines: Vec<Machine>) -> Result<(), OpError> {
@@ -159,6 +218,8 @@ impl Console {
             created: now,
             expires: now + days * 86400,
             paused: false,
+            usage: Some(Usage::Never),
+            dispatches: dispatch_channel(),
             key_hash: sessions::hash_token(&key),
         };
         let fields = json!({
@@ -174,8 +235,38 @@ impl Console {
         Ok(key)
     }
 
-    pub(super) fn change_machine(&self, by: &str, id: &str, action: &str) -> Result<(), OpError> {
+    pub(super) async fn change_machine(
+        &self,
+        by: &str,
+        id: &str,
+        action: &str,
+    ) -> Result<(), OpError> {
+        let Some(dispatches) = self.begin_machine_change(by, id, action)? else {
+            return Ok(());
+        };
+        // Registration is closed. Never hold the console lock while waiting
+        // for sends to complete or their futures to be cancelled.
+        if tokio::time::timeout(super::kill_switch::DRAIN_TIMEOUT, dispatches.closed())
+            .await
+            .is_err()
+        {
+            self.audit("machine_revoke_incomplete", json!({"id":id,"by":by}));
+            return Err(OpError::failed(
+                "Machine key and sessions revoked. Drain incomplete: already registered calls may still be in flight.",
+            ));
+        }
+        self.audit("machine_change", json!({"id":id,"action":action,"by":by}));
+        Ok(())
+    }
+
+    fn begin_machine_change(
+        &self,
+        by: &str,
+        id: &str,
+        action: &str,
+    ) -> Result<Option<watch::Sender<bool>>, OpError> {
         let mut inner = lock(&self.inner);
+        let mut drain = None;
         let mut rows = inner.machines.rows.clone();
         let pos = rows
             .iter()
@@ -224,13 +315,18 @@ impl Console {
                         self.audit("session_end", json!({"id":sid,"by":by,"machine":id}));
                     }
                 }
-                rows.remove(pos);
+                drain = Some(rows.remove(pos).dispatches);
             }
             _ => return Err(OpError::invalid("invalid machine transition")),
         }
         inner.machines.save(rows)?;
-        self.audit("machine_change", json!({"id":id,"action":action,"by":by}));
-        Ok(())
+        if let Some(dispatches) = &drain {
+            dispatches.send_replace(true);
+            self.audit("machine_revoke_started", json!({"id":id,"by":by}));
+        } else {
+            self.audit("machine_change", json!({"id":id,"action":action,"by":by}));
+        }
+        Ok(drain)
     }
 
     pub(super) fn machine_session(
@@ -278,7 +374,9 @@ impl Console {
                 (names, 1, "run")
             }
         };
-        let reason = if m.expires <= now {
+        let reason = if now < m.created {
+            Some("not yet valid")
+        } else if m.expires <= now {
             Some("expired")
         } else if m.paused {
             Some("paused")
