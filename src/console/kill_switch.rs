@@ -172,6 +172,7 @@ impl Console {
         inner.generation += 1;
         inner.reveals.clear();
         inner.csrf.clear();
+        inner.invalidate_secret_changes();
         self.oauth.pause();
         let windows = inner.windows.close(|_, _, _| true).len();
         let waiting = inner.pending.len();

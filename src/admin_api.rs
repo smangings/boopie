@@ -21,10 +21,37 @@ pub const MAX_REQUEST: usize = 64 * 1024;
 /// The longest reply line `boopie admin` reads.
 pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretAction {
+    Set,
+    Rotate,
+    Delete,
+}
+
+/// Only the private socket serializes this type. Never include the input in Debug.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretChange {
+    pub action: SecretAction,
+    pub scope: Option<String>,
+    pub name: String,
+    pub value: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for SecretChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretChange([redacted])")
+    }
+}
+
 /// What the operator asks for. A target is `service` or `service/tool`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    SecretChange {
+        change: SecretChange,
+    },
     KillSwitch {
         action: SwitchAction,
     },

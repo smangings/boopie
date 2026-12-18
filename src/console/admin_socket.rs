@@ -101,8 +101,28 @@ async fn handle(console: Arc<Console>, stream: UnixStream, me: u32) {
     let reply = if allowed(uid, me) {
         match tokio::time::timeout(READ_TIMEOUT, read_line(read)).await {
             Ok(Ok(line)) => match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => dispatch(&console, request, &format!("uid:{uid}")).await,
-                Err(_) => Reply::error(ErrorKind::BadRequest, "not a request this console knows"),
+                Ok(request) => {
+                    drop(line);
+                    dispatch(&console, request, &format!("uid:{uid}")).await
+                }
+                Err(_) => {
+                    // Identify a malformed change without retaining the payload
+                    // or forwarding the parser's diagnostics into audit.
+                    #[derive(serde::Deserialize)]
+                    struct Envelope {
+                        op: String,
+                    }
+                    if serde_json::from_slice::<Envelope>(&line)
+                        .is_ok_and(|e| e.op == "secret_change")
+                    {
+                        console.audit_secret_refusal(
+                            &format!("uid:{uid}"),
+                            None,
+                            "invalid_payload",
+                        );
+                    }
+                    Reply::error(ErrorKind::BadRequest, "not a request this console knows")
+                }
             },
             Ok(Err(message)) => Reply::error(ErrorKind::BadRequest, message),
             Err(_) => Reply::error(ErrorKind::BadRequest, "the request did not arrive in time"),
@@ -126,9 +146,11 @@ async fn handle(console: Arc<Console>, stream: UnixStream, me: u32) {
     let _ = write.shutdown().await;
 }
 
-async fn read_line(read: tokio::net::unix::OwnedReadHalf) -> Result<Vec<u8>, &'static str> {
+async fn read_line(
+    read: tokio::net::unix::OwnedReadHalf,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, &'static str> {
     let mut reader = BufReader::new(read).take((MAX_REQUEST + 1) as u64);
-    let mut line = Vec::new();
+    let mut line = zeroize::Zeroizing::new(Vec::new());
     reader
         .read_until(b'\n', &mut line)
         .await
@@ -144,6 +166,12 @@ async fn read_line(read: tokio::net::unix::OwnedReadHalf) -> Result<Vec<u8>, &'s
 
 /// One request, answered from the console. Exposed for tests.
 pub(crate) async fn dispatch(console: &Arc<Console>, request: Request, by: &str) -> Reply {
+    if let Request::SecretChange { change } = request {
+        return match console.change_secret(change, by).await {
+            Ok(()) => Reply::done(),
+            Err(err) => op_error(&err),
+        };
+    }
     if let Request::KillSwitch { action } = request {
         return match console.kill_switch(action, None, by).await {
             Ok(status) => Reply::ok(status),
@@ -160,7 +188,9 @@ pub(crate) async fn dispatch(console: &Arc<Console>, request: Request, by: &str)
 
 fn dispatch_sync(console: &Console, request: Request, by: &str) -> Reply {
     match request {
-        Request::KillSwitch { .. } => unreachable!("switch is dispatched asynchronously"),
+        Request::KillSwitch { .. } | Request::SecretChange { .. } => {
+            unreachable!("dispatched asynchronously")
+        }
         Request::SessionsList => {
             let (open, closed) = console.sessions();
             let all: Vec<SessionInfo> = open.iter().chain(&closed).map(session_info).collect();

@@ -14,10 +14,12 @@ pub(crate) fn service_config() -> &'static ::aws_smithy_http_server::config::Ser
                                 .with_global(global)
                                 .with_per_operation(std::collections::HashMap::from([("com.smangings.boopie.console#ApproveProxyRequest".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#ChangeMachine".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
+("com.smangings.boopie.console#ChangeSecret".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#ConnectOauthApp".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#CreateMachine".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#CreateSession".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#DecideConnection".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
+("com.smangings.boopie.console#DecideSecretChange".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#DenyProxyRequest".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#DisconnectOauthApp".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),
 ("com.smangings.boopie.console#EndSession".to_owned(), global.with_read_timeout(::std::option::Option::Some(::std::time::Duration::from_millis(3600000u64)))),

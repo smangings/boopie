@@ -120,6 +120,7 @@ impl Console {
             });
         }
         inner.generation += 1;
+        inner.invalidate_secret_changes();
         if *inner.config != config {
             inner.trust_revision += 1;
             let old = Arc::clone(&inner.config);

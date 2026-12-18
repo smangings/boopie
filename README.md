@@ -3524,6 +3524,7 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or and remember |
 | `approvals deny ID` | Deny |
 | `windows list`, `windows revoke SESSION SERVICE[/TOOL]` | Open approval windows, and closing one |
+| `secret set NAME [--scope ALIAS]`, `secret rotate NAME [--scope ALIAS]`, `secret delete NAME [--scope ALIAS]` | [Write-only secret changes](#write-only-secret-changes). Set creates, rotate replaces, delete removes. Disabled by default. |
 | `kill-switch on`, `kill-switch off`, `kill-switch status` | End all sessions and pause releases, resume, or check the scope and revision |
 | `reload` | Read the trust config again (see below) |
 
@@ -3542,6 +3543,117 @@ see `src/admin_api.rs`.
 | 2 | A usage error, or a request the console refused (a bad hours value, say) |
 | 3 | Not found: no session, approval, or window has that id |
 | 5 | The socket refused this user |
+
+### Write-only secret changes
+
+Operators can create, rotate and delete secrets through the console. This
+is **off by default**. A read grant, session, vault permission or access to
+an approval page does not authorize a write. A change affects every consumer
+of that name in the selected scope, not just one vault. It does not create a
+read grant, update running processes or revoke a credential at its issuer.
+
+#### Enable the writer
+
+1. Give the console a separate secret-store machine token with read and write
+   access **only** to the managed projects. It needs to see every name and
+   project membership in those projects to check uniqueness. Do not upgrade
+   the broker's or proxy's read token. Use one writing console and no competing
+   writers: the example provider has no atomic create-if-absent or conditional
+   update/delete. An external edit after the final check can still race a write.
+2. The example adapter uses the Bitwarden Secrets Manager SDK instead of
+   passing a value on a CLI command line. Provision a trusted, isolated Python
+   environment accessible to the console, for example:
+
+   ```sh
+   python3 -m venv /opt/secret-writer
+   /opt/secret-writer/bin/python -m pip install bitwarden-sdk==2.1.0
+   ```
+
+   The helper is embedded in `boopie`; the interpreter and SDK are not in the
+   standard image. Protect the interpreter and packages from modification.
+   The helper runs with an empty environment, private bounded pipes and no
+   persistent login cache. The console uses the SDK defaults or a configured
+   `BWS_SERVER_URL` (HTTPS origin only, no trailing slash; `/api` and
+   `/identity` are appended).
+3. On the **console**, configure `BOOPIE_BWS_PROJECTS` with the same
+   `alias=UUID` mapping as the broker, and/or `BOOPIE_BWS_PROJECT` for the
+   default. Set `BOOPIE_SECRET_WRITER_DIR` to a separate absolute directory
+   owned by the console user, mode 0700, outside credentials and state.
+   Put `writer_token` (one line) and `writer.json` there, owned by that user,
+   mode 0600, no links. Alternatively use `writer_token.sealed` and `seal_key`
+   there instead of the plain token. Example `writer.json`:
+
+   ```json
+   {
+     "python": "/opt/secret-writer/bin/python",
+     "organization": "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37",
+     "scopes": [
+       {"scope": "build", "operators": ["operator@example.com"],
+        "uids": [0], "approvers": ["review@example.com"]},
+       {"scope": "", "uids": [0]}
+     ]
+   }
+   ```
+
+   Each scope must reference a distinct configured project. `""` explicitly
+   enables the default; unknown aliases never fall back. `operators` are
+   login-gate identities; `uids` are numeric operator-socket peers (still
+   limited to root and the console user). Omit a channel to deny it. At least
+   one operator is required per scope. **Omitting `approvers` permits direct
+   writes**; if specified, it must be a nonempty list of gate identities.
+   Configure independent people for approvals: the console cannot tell if one
+   person controls both a local UID and a gate account. Restart the console
+   after changes to these settings or credentials; trust reload does not
+   replace them.
+
+#### Submit and review
+
+```sh
+# Each producer writes only the new value, not a label or a trailing newline.
+secret-producer | boopie admin secret set BUILD_KEY --scope build
+secret-producer | boopie admin secret rotate BUILD_KEY --scope build
+boopie admin secret delete BUILD_KEY --scope build
+```
+
+Replace `secret-producer` with a trusted source. Use a trusted operator socket.
+Set and rotate read 1–4096 UTF-8 bytes from non-terminal stdin, including any
+newlines, without NUL. Never supply a value in arguments. Names are environment
+variable names (up to 64 ASCII characters). Delete takes no value. The CLI
+returns status only. Set refuses an existing name; rotate and delete require
+exactly one match in scope, not shared with other projects. Rotate keeps the
+name, note and project. The writer checks the target and revision again before
+committing.
+
+On `GET /`, authorized operators see a masked, blank input and a separate
+confirmed deletion form (`POST /secret-changes`). Use the CLI for multiline
+values. Keep the request open. If approval is required, a different authorized
+login must review the actor, action, scope and name on the overview and vote
+once (`POST /secret-changes/{id}/decision`). Both forms require the login gate,
+exact Origin, `Sec-Fetch-Site: same-origin` and a single-use CSRF token. Do not log or
+spool request bodies at the gate. A configured notifier sends a link, never
+the value. Neither approval windows nor socket votes count. Pending values
+stay in memory. Denial, expiry (180 seconds), successful trust reload, pause
+or restart invalidates a pending change. One change runs at a time; competing
+requests are refused, not queued. Allow time for approval and up to 20 seconds
+each for lookup, recheck and commit when configuring proxy timeouts.
+
+Authenticated attempts rejected before approval or dispatch (including a busy
+writer, invalid input and denied scope access) record `secret_change_refused`
+with a fresh ID, actor, action when known and a reason code. Refusals omit the
+submitted name, scope, body and parser details.
+
+`secret_change_requested` and `secret_change_decision` share the change ID
+with `secret_change_outcome`. Denial, expiry, a failed target recheck or
+cancellation of a pending approval closes that request without a write. This
+includes the server dropping the submitting request while waiting for a vote
+or rechecking an approved target. A durable `secret_change_intent` must
+precede the mutation. After dispatch, losing the caller does not cancel the
+write: the console records `applied` or `uncertain` under the same ID. No
+record includes values, provider IDs or tokens.
+
+**An uncertain outcome, missing outcome after intent, or lost reply
+may mean the write succeeded.** Check the store before retrying. The console
+never retries a write automatically; pause cannot undo one already dispatched.
 
 ### Emergency kill switch
 
@@ -3758,7 +3870,8 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes |
 | `BOOPIE_AUDIT_SYSLOG`, `BOOPIE_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
 | `BOOPIE_AUDIT_OTLP_URL` | Optional HTTPS logs endpoint. See *Audit verification and shipping*. |
-| `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project |
+| `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project. Also selects the default for an explicitly enabled writer scope. |
+| `BOOPIE_SECRET_WRITER_DIR` | Optional private directory enabling [write-only secret changes](#write-only-secret-changes). `BOOPIE_BWS_PROJECTS` maps named writer scopes to projects. |
 | `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd. When set, `BOOPIE_SOCKET` is ignored |
 | `BOOPIE_SOCKET` | Without `LISTEN_FDS`, the absolute path of the admin socket to bind, as for `AAC_BROKER_SOCKET`: a leftover socket is replaced only when nothing listens on it, and the directory must exist. Also the socket `boopie healthcheck` probes |

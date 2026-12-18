@@ -28,6 +28,7 @@ pub(crate) mod proxy;
 mod quorum;
 mod reload;
 mod scrub;
+mod secret_changes;
 pub(crate) mod sessions;
 mod url_privacy;
 mod windows;
@@ -113,6 +114,8 @@ pub struct OpenOpts {
     pub activate: Option<canary::Activate>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    /// Separate, opt-in operator write authority, never used for reads.
+    pub secret_writer_dir: Option<PathBuf>,
     /// The trust config file, read again on a reload. Without it a reload
     /// is refused.
     pub config_path: Option<PathBuf>,
@@ -130,6 +133,7 @@ impl OpenOpts {
             notifier: None,
             activate: None,
             secret_store: None,
+            secret_writer_dir: None,
             config_path: None,
         }
     }
@@ -227,6 +231,8 @@ struct Inner {
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
+    secret_vote: Option<secret_changes::PendingChange>,
+    secret_epoch: u64,
     #[cfg(test)]
     commit_hook: Option<quorum::CommitHook>,
     history: Vec<Decided>,
@@ -263,6 +269,7 @@ pub struct Console {
     canaries: Option<canary::Response>,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    writes: secret_changes::Writes,
     oauth: oauth::OAuthState,
     _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
@@ -427,6 +434,7 @@ impl Console {
         crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
         let state_lock = lock_console(&state_dir).map_err(state_error)?;
         check_credentials(&config, creds, opts.secret_store.is_some())?;
+        let writes = secret_changes::Writes::load(opts.secret_writer_dir.as_deref(), creds, state)?;
         check_metrics_token(&config, opts.metrics_bind.is_some())?;
         let metrics = metrics::Metrics::new(&config);
         let http = reqwest::Client::builder()
@@ -483,6 +491,8 @@ impl Console {
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
+                secret_vote: None,
+                secret_epoch: 0,
                 #[cfg(test)]
                 commit_hook: None,
                 history: Vec::new(),
@@ -509,6 +519,7 @@ impl Console {
             _state_lock: state_lock,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
+            writes,
             oauth,
             proxy_up: AtomicBool::new(false),
         };

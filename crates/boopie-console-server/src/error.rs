@@ -923,6 +923,352 @@ impl ::std::convert::From<crate::error::ValidationException> for crate::error::S
     }
 }
 
+/// Error type for the `ChangeSecret` operation.
+/// Each variant represents an error that can occur for the `ChangeSecret` operation.
+#[derive(::std::fmt::Debug)]
+pub enum ChangeSecretError {
+    #[allow(missing_docs)] // documentation missing in model
+    Forbidden(crate::error::Forbidden),
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+    #[allow(missing_docs)] // documentation missing in model
+    ValidationException(crate::error::ValidationException),
+}
+impl ::std::fmt::Display for ChangeSecretError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            ChangeSecretError::Forbidden(_inner) =>
+            _inner.fmt(f)
+            ,
+            ChangeSecretError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            ChangeSecretError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+            ChangeSecretError::ValidationException(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl ChangeSecretError {
+    /// Returns `true` if the error kind is `ChangeSecretError::Forbidden`.
+    pub fn is_forbidden(&self) -> bool {
+        matches!(&self, ChangeSecretError::Forbidden(_))
+    }
+    /// Returns `true` if the error kind is `ChangeSecretError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, ChangeSecretError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `ChangeSecretError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, ChangeSecretError::InternalError(_))
+    }
+    /// Returns `true` if the error kind is `ChangeSecretError::ValidationException`.
+    pub fn is_validation_exception(&self) -> bool {
+        matches!(&self, ChangeSecretError::ValidationException(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            ChangeSecretError::Forbidden(_inner) =>
+            _inner.name()
+            ,
+            ChangeSecretError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            ChangeSecretError::InternalError(_inner) =>
+            _inner.name()
+            ,
+            ChangeSecretError::ValidationException(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for ChangeSecretError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            ChangeSecretError::Forbidden(_inner) =>
+            Some(_inner)
+            ,
+            ChangeSecretError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            ChangeSecretError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+            ChangeSecretError::ValidationException(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for ChangeSecretError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            ChangeSecretError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ChangeSecretError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ChangeSecretError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            ChangeSecretError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            ChangeSecretError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ChangeSecretError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ChangeSecretError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            ChangeSecretError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for ChangeSecretError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            ChangeSecretError::Forbidden(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ChangeSecretError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ChangeSecretError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            ChangeSecretError::ValidationException(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::ChangeSecret as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for ChangeSecretError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::Forbidden> for crate::error::ChangeSecretError {
+    fn from(variant: crate::error::Forbidden) -> crate::error::ChangeSecretError {
+        Self::Forbidden(variant)
+    }
+}
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::ChangeSecretError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::ChangeSecretError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::ChangeSecretError {
+    fn from(variant: crate::error::InternalError) -> crate::error::ChangeSecretError {
+        Self::InternalError(variant)
+    }
+}
+impl ::std::convert::From<crate::error::ValidationException> for crate::error::ChangeSecretError {
+    fn from(variant: crate::error::ValidationException) -> crate::error::ChangeSecretError {
+        Self::ValidationException(variant)
+    }
+}
+
+/// Error type for the `DecideSecretChange` operation.
+/// Each variant represents an error that can occur for the `DecideSecretChange` operation.
+#[derive(::std::fmt::Debug)]
+pub enum DecideSecretChangeError {
+    #[allow(missing_docs)] // documentation missing in model
+    Forbidden(crate::error::Forbidden),
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+    #[allow(missing_docs)] // documentation missing in model
+    ValidationException(crate::error::ValidationException),
+}
+impl ::std::fmt::Display for DecideSecretChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            DecideSecretChangeError::Forbidden(_inner) =>
+            _inner.fmt(f)
+            ,
+            DecideSecretChangeError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            DecideSecretChangeError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+            DecideSecretChangeError::ValidationException(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl DecideSecretChangeError {
+    /// Returns `true` if the error kind is `DecideSecretChangeError::Forbidden`.
+    pub fn is_forbidden(&self) -> bool {
+        matches!(&self, DecideSecretChangeError::Forbidden(_))
+    }
+    /// Returns `true` if the error kind is `DecideSecretChangeError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, DecideSecretChangeError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `DecideSecretChangeError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, DecideSecretChangeError::InternalError(_))
+    }
+    /// Returns `true` if the error kind is `DecideSecretChangeError::ValidationException`.
+    pub fn is_validation_exception(&self) -> bool {
+        matches!(&self, DecideSecretChangeError::ValidationException(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            DecideSecretChangeError::Forbidden(_inner) =>
+            _inner.name()
+            ,
+            DecideSecretChangeError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            DecideSecretChangeError::InternalError(_inner) =>
+            _inner.name()
+            ,
+            DecideSecretChangeError::ValidationException(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for DecideSecretChangeError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            DecideSecretChangeError::Forbidden(_inner) =>
+            Some(_inner)
+            ,
+            DecideSecretChangeError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            DecideSecretChangeError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+            DecideSecretChangeError::ValidationException(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for DecideSecretChangeError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            DecideSecretChangeError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DecideSecretChangeError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DecideSecretChangeError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            DecideSecretChangeError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            DecideSecretChangeError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DecideSecretChangeError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DecideSecretChangeError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            DecideSecretChangeError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for DecideSecretChangeError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            DecideSecretChangeError::Forbidden(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DecideSecretChangeError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DecideSecretChangeError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            DecideSecretChangeError::ValidationException(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::DecideSecretChange as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for DecideSecretChangeError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::Forbidden> for crate::error::DecideSecretChangeError {
+    fn from(variant: crate::error::Forbidden) -> crate::error::DecideSecretChangeError {
+        Self::Forbidden(variant)
+    }
+}
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::DecideSecretChangeError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::DecideSecretChangeError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::DecideSecretChangeError {
+    fn from(variant: crate::error::InternalError) -> crate::error::DecideSecretChangeError {
+        Self::InternalError(variant)
+    }
+}
+impl ::std::convert::From<crate::error::ValidationException> for crate::error::DecideSecretChangeError {
+    fn from(variant: crate::error::ValidationException) -> crate::error::DecideSecretChangeError {
+        Self::ValidationException(variant)
+    }
+}
+
 
 /// Error type for the `CreateSession` operation.
 /// Each variant represents an error that can occur for the `CreateSession` operation.
