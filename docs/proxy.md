@@ -7,9 +7,44 @@ operator login, a pairing token or an upstream credential. The agent-to-proxy
 hop is **plain HTTP**. Use loopback or an encrypted private route, never a
 bare LAN. The upstream hop uses the scheme in the service definition.
 
+## Select a client profile
+
+To avoid sending a session to the wrong proxy, keep each pair together.
+Profiles are optional. In a private `~/.config/boopie` directory (`0700`),
+save `config.toml` (`0600`, at most 64 KiB) with **paths, not tokens**:
+
+```toml
+[profiles.demo]
+proxy_url = "http://127.0.0.1:10255"
+session_file = "/run/boopie/demo.session"
+
+[profiles.releases]
+relay_url = "wss://relay.example.com"
+identity_file = "/run/boopie/requester.token"
+```
+
+- Use absolute paths without `..`, symlinks, `~` or variable expansion.
+  Keep files private, single-link and reader-owned. Profile URLs are origins
+  only. This isn't the server's `BOOPIE_CONFIG`; no project file is searched.
+- `--profile demo` overrides `BOOPIE_PROFILE`, then top-level `default_profile`
+  (put it before the tables). With none selected, only environment settings
+  apply. A missing selected profile or unsafe config fails, even with overrides.
+- Unset `BOOPIE_PROXY_URL`, `BOOPIE_SESSION_FILE` and `BOOPIE_SESSION` together
+  before `boopie --profile demo status`. Check the vault and services. An
+  environment session **must** have its own proxy URL; changing the URL
+  requires an explicit environment session. Don't fix a mismatch by pointing
+  an existing token at an unverified proxy.
+- For [broker commands](broker.md#run-with-secrets), `BOOPIE_RELAY_URL` overrides
+  the profile relay; `--identity-file PATH` overrides `BOOPIE_IDENTITY_FILE`,
+  then the profile path. Try `boopie secrets --profile releases`. Use a
+  relay-only profile **and clear proxy/session overrides** to avoid passing
+  an unrelated session to a child. Removing the file and unsetting overrides
+  doesn't revoke any credential.
+
 ## Inspect your access
 
-Put the 64 lowercase hex characters in a private, single-link regular file
+[Connect or use a machine key](console.md#obtain-a-session-over-https), or
+put the 64 lowercase hex characters in a private, single-link regular file
 you own (`0600`, optional final newline). Substitute your proxy and session
 path. The example port is not a binary default.
 
@@ -32,7 +67,9 @@ into a report.
 current windows and rate state for one call. Read **outcome**, not just exit
 status: `allow` and `approval` both exit 0; `deny` and `rate_limited` exit 5.
 A preview doesn't call the service, fetch credentials, reserve capacity,
-spend budget or create an approval. A real request can still fail.
+spend budget or create an approval. It has no body: expect `body_unavailable`
+for [body rules](console.md#match-a-request-body). It shows a [canary's](operations.md#set-a-canary)
+advertised policy, **not** its live denial. Never use a real call to probe for decoys.
 
 For custom clients these are origin-form `GET /.boopie/v1/session` and
 `POST /.boopie/v1/check` on the proxy with forward-proxy authentication.
@@ -74,10 +111,11 @@ boopie exec --no-inherit-env --shell /bin/sh -- '
 Replace the example host and path with a known harmless operation returned
 by your operator. Check for an [approval](approvals.md#proxy-calls) if held,
 then the expected upstream response. Both routes share policy and rate
-limits. No `CONNECT` or TLS interception. Use GET, HEAD, POST, PUT, PATCH,
+limits. `CONNECT` is off by default. Use GET, HEAD, POST, PUT, PATCH,
 DELETE or OPTIONS. For bodies send a single `Content-Length`, not chunked
 encoding or `Expect`. Keep headers within 16 KiB and 40 fields, bodies
-within 1 MiB. Avoid dot segments, encoded slashes and backslashes.
+within 1 MiB (256 KiB with body rules). Avoid dot segments, encoded slashes
+and backslashes.
 
 The proxy strips session, identity/provenance and method-override headers
 and replaces the configured credential field. Don't put tokens in URLs:
@@ -85,6 +123,46 @@ the presented session token is rejected, but other sensitive text can reach
 the approval page, notifications and upstream logs. Audit omits the query
 and redacts some opaque path values. The page shows the normalized path and
 remaining query so the approver can check the actual target.
+
+## Use an HTTPS client
+
+For a trusted HTTP/1.1 tool that requires `https://` URLs, Boopie can
+**terminate TLS and inspect the request**, not provide a general tunnel.
+Skip this if the ordinary routes work. The proxy still verifies upstream TLS
+separately. The session bearer goes to the proxy **before** TLS starts.
+
+1. Operator: add top-level `"intercept_https": true` beside `vaults` and
+   **restart** (reload rejects a change). The first start generates private
+   `proxy-ca.key` and public `proxy-ca.pem` in `STATE_DIRECTORY`. Distribute
+   **only the PEM certificate** over an authenticated channel. Keep the key
+   private and the client copy protected from replacement. Never install this
+   unconstrained CA system-wide or in the console's upstream trust store.
+2. With the proxy/session pair above, substitute a harmless configured HTTPS
+   endpoint and absolute public bundle path (PEM, at most 2 MiB):
+
+   ```sh
+   BOOPIE_PROXY_CA_FILE=/run/boopie/proxy-ca.pem \
+     boopie exec --no-inherit-env -- curl -q --http1.1 -fsS https://api.example.com/v1/items
+   ```
+
+   `exec` and proxied `run` point `HTTPS_PROXY` and `https_proxy` at a
+   command-lifetime loopback adapter, clear both cases of `NO_PROXY` and set
+   `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+   Keep the adapter URL private: its Basic password is random per command.
+   The adapter sends the session to Boopie; the child still has `BOOPIE_SESSION`.
+3. Verify a matching [Activity decision](operations.md#review-activity) and
+   expected approval, not just a successful response. Tools can ignore proxy
+   or trust settings; restrict egress separately. Don't disable verification
+   to work around pinning or a bad bundle. Check for one included, unambiguous
+   HTTPS DNS service on port 443, matching CONNECT authority, Host and SNI,
+   and one origin-form request per connection. No IP literals, passthrough,
+   nested proxy routes or inner session overrides. Reconnect after a reload.
+4. To disable, unset the client CA variable, remove trust and turn the option
+   off with a restart. A stolen CA key can impersonate **any** site to trusting
+   clients. For [rotation](../README.md#opt-in-https-interception), withdraw
+   trust first, stop the console, retire **both** files, restart enabled and
+   distribute the new PEM. An incomplete or mismatched pair blocks startup.
+   Revoke exposed sessions and rotate affected credentials.
 
 ## What comes back
 
@@ -117,10 +195,10 @@ come from the upstream or an intermediary. Don't automatically retry writes.
 | --- | --- |
 | 400 `bad_request`, 404 `not_found`, 405 `bad_request` | Check URL form, method, path normalization, token in URL, agent route, header duplication and body framing. |
 | 407 or reverse 401 `unauthenticated` | Verify the right header for the route and run `status`. A proxy environment variable alone isn't enough. |
-| 403 `denied` | Use `check` with the exact method and URL. Check membership, block rules, stale restrictions and `changed_before_send` in audit. Ending access during fetch can still stop a call; a call already sent isn't cancelled. |
+| 403 `denied` | Use `check` with the exact method and URL. Check [pause status](operations.md#pause-and-recover), body evidence, membership, block rules, stale restrictions and `changed_before_send` in audit. Ending access during fetch can still stop a call; a call already sent isn't cancelled. |
 | 403 `approval_denied` or `approval_timeout` | Consult the approver. A fresh request is needed after denial or timeout. Don't loop. |
-| 408 `timeout`, 429 `rate_limited`, 503 `busy` | Finish headers within 10 s and body within 30 s. Respect `Retry-After`. Check 4 waiting per session, 16 total, 64 in flight. |
-| 502 `credential_unavailable` | No send. Operator checks file/store/placement or [OAuth](oauth.md#troubleshoot-renewal). |
+| 408 `timeout`, 429 `rate_limited`, 503 `busy` | Finish headers within 10 s and body within 30 s. Respect `Retry-After`. Check 4 waiting per session, 16 total, 64 in flight and the separate eight-slot mint limit. |
+| 502 `credential_unavailable` | No service call; a credential issuer may already have been contacted. Operator checks file/store/placement, [issuer](console.md#mint-a-credential-per-call) or [OAuth](oauth.md#troubleshoot-renewal). |
 | 502 `upstream_error` | Check connectivity and the 1 MiB response limit. `response_refused` can mean nonempty encoded content or partial content (206, `Content-Range`, multipart ranges). Request whole uncompressed data, not ranges. The API might already have acted. |
 
 When finished, end the session with the operator and remove the local token

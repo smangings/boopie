@@ -82,7 +82,8 @@ Manager through `bws`; the stock container doesn't include it. Use a trusted
 native executable or an image that adds it.
 
 - Put a narrow read token in private `bws_token` in the process's credential
-  directory. Set `BOOPIE_BWS_PROJECT` to its project UUID and optionally
+  directory. Set `BOOPIE_BWS_PROJECT` to its default project UUID (optional
+  for a fully scoped broker, below) and optionally
   `BOOPIE_BWS_BIN` to an absolute path (default `bws` on `PATH`). To override
   the server set `BWS_SERVER_URL`, no user info or trailing slash. Use HTTPS;
   accepted plain HTTP would expose traffic.
@@ -95,6 +96,26 @@ native executable or an image that adds it.
   startup nor a grants listing proves a value exists. To retire the adapter,
   remove store references or disable identities, restart, then revoke its
   token and remove its file after checking other consumers.
+
+## Bind grants to projects
+
+To separate same-named values for different identities, set the broker's
+`BOOPIE_BWS_PROJECTS` to comma-separated `alias=UUID` pairs without spaces,
+for example `build=5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37` (replace the
+placeholder). Add `"scope": "build"` to the corresponding **grant** below.
+Use up to 64 distinct case-sensitive aliases, 1–32 letters, digits, `.`,
+`_` or `-`, starting with a letter or digit. Limit the store token to those
+projects actually needed.
+
+- Each identity grants a name once. The **authenticated grant** selects
+  the project even for mappings, bundles and reads; clients can't select it.
+  Missing or ambiguous keys fail the whole release without fallback. Omitted
+  scopes still use `BOOPIE_BWS_PROJECT`, as do console store references.
+- Restart after changes. An unknown alias, invalid UUID or unscoped grant
+  without a default prevents startup. Test with distinct synthetic values
+  and a trusted child that checks the expected value without printing it.
+  To retire a project, remove its grants and dependent bundles before dropping
+  the alias and token access. Simply removing `scope` can expose a different value.
 
 ## Grant named secrets
 
@@ -142,16 +163,26 @@ identities and that every hash matches. See [identity file shapes](../README.md#
   `[A-Za-z_][A-Za-z0-9_]{0,63}`. Identity and bundle names can also contain
   dots and hyphens and must start with a letter or digit.
 - A missing grant or `never` denies the whole request. An omitted grant
-  **permission** means `approval`; `always` gives standing access without a
-  prompt. The strictest permission wins for multiple names.
+  **permission** means `approval`; `always` normally gives standing access
+  for `run`. The strictest permission wins for multiple names.
 - Each bundle lists 1–16 granted names or `{ "env": "VAR", "secret": "NAME" }`
   mappings. An optional bundle `permission` can tighten, not loosen, its
   members. A bundle does **not** prevent requesting members individually.
+- For [two-person approval](approvals.md#who-can-vote), add top-level
+  `"two_person": ["DEMO_VALUE"]` beside `version` (default empty). Use unique,
+  case-sensitive names present in grants. One protected name requires two
+  voters for the **entire** request, across identities and scopes, even via
+  an alias, bundle or `always`. It doesn't override a denial. Restart, then
+  verify `boopie secrets` advertises `approval` and one vote isn't enough.
+  Review any `always` grants before removing this requirement.
+- `readable` and [canary](operations.md#set-a-canary) are per grant, off
+  by default. A decoy never releases a value.
 
 ## Run with secrets
 
 On the requester, use a private reader-owned token file (`0600`). For a
-secret-only call start without console session or proxy variables. Substitute
+secret-only call start without console session or proxy variables or a
+[profile](proxy.md#select-a-client-profile) that supplies them. Substitute
 the actual relay and token path. Use a harmless nonempty `DEMO_VALUE` in the
 configured store for this test.
 
@@ -164,7 +195,8 @@ boopie run --no-inherit-env --secret DEMO_INPUT=DEMO_VALUE --shell /bin/sh -- 't
 boopie run --no-inherit-env --bundle trial --shell /bin/sh -- 'test -n "$DEMO_INPUT"'
 ```
 
-`secrets` lists requestable names, permissions and bundle mappings only:
+Independently verify these scripts: [masked commands](approvals.md#what-the-preview-leaves-out)
+can look identical. `secrets` lists names, permissions and bundle mappings only:
 no `never`, fetch, push or value. Expect one [grant decision](approvals.md#items-and-secret-grants)
 per test command above, then exit 0 with no output. Exit 5 before launch
 means refusal; check the pairing, grants, deny-list and expiry. Limit pending
@@ -172,14 +204,38 @@ approvals to four per identity. Aliases and bundles require the newer v2
 request format; upgrade the broker first.
 
 Repeat `--secret` up to 16 times, or use one `--bundle`, not both. Assign each
-variable once. `PATH`, `HTTP_PROXY`, `http_proxy` and `BOOPIE_SESSION` are
-reserved targets. Without `--shell`, arguments run directly. With it, give
+variable once. `PATH`, proxy, CA bundle, session and client configuration
+variables are [reserved targets](../README.md#run-a-command); use another
+name. Without `--shell`, arguments run directly. With it, give
 one string for `SH -c`; never interpolate untrusted input. Use absolute
 program paths. `--no-inherit-env` retains `PATH` and what Boopie sets, not a
 sandbox. A configured session also reaches the child. Even without this flag
 some sensitive parent variables are [removed](../README.md#run-a-command),
 but the process can still read files accessible to its user. Never trace,
 dump the environment or pass values in arguments.
+
+## Read one value
+
+Prefer the proxy or a scoped child environment. Only enable direct stdout if
+the requester and output path are trusted. Upgrade the broker first. Add
+`"readable": true` to the chosen identity's grant and restart. This doesn't
+change `run`, bundle behavior or the listing. **Every read** still needs a
+fresh decision within 100 seconds, including `always`; paired votes still
+apply. Missing, non-readable and `never` grants refuse without fetching.
+There is no fallback to `run`.
+
+With the same relay and identity settings, test using **dummy data only**:
+
+```sh
+boopie secret read DEMO_VALUE > /dev/null
+```
+
+Use one name, no mapping, bundle or output option. Check the stdout warning
+on `/g/{id}` and verify exit 5 for denial, 0 after approval. Success writes
+only the exact value, **no newline**. `secret_read_release_authorized` doesn't
+prove receipt. Keep stdout out of terminals, traces, logs and untrusted pipes.
+To disable, remove `readable`, restart and verify refusal. This doesn't stop
+a child or custom client printing values it already gets through `run`.
 
 ## Suspend or revoke a pairing
 

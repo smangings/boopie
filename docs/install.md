@@ -74,8 +74,16 @@ Both binaries need these inputs in **their own** environment:
 **Console:** set `BOOPIE_CONFIG` to the [trust file](console.md) and
 `BOOPIE_PROXY_BIND` to a specific IP and port (no wildcard or default).
 Use loopback or an encrypted private network: this listener is **plain HTTP**.
-The chart defaults to the pod IP and port 10255. `BOOPIE_ADMIN_SOCKET` is
-optional and strictly local. [Full console inputs](../README.md#files-and-environment).
+The chart defaults to the pod IP and port 10255. Configure the strictly local
+`BOOPIE_ADMIN_SOCKET` before rollout: it's optional at startup but **required
+for emergency resume**. Decide whether to [share pause control with the
+broker](operations.md#pause-and-recover) before initializing state.
+[Full console inputs](../README.md#files-and-environment).
+
+Two separate opt-ins need a restart: [session issuance](console.md#obtain-a-session-over-https)
+adds a private HTTPS listener; [HTTPS interception](proxy.md#use-an-https-client)
+adds authenticated CONNECT on the proxy. Don't reuse their keys or assume
+one protects the other.
 
 ## Protect the pages
 
@@ -83,7 +91,10 @@ A process with page socket access can impersonate an approver. Share it
 **only** with the gate. Authenticate and authorize on every request, strip
 client identity claims and set exactly one `X-Approver-Email` from the
 login. Never trust a constant header. The console gate admits operators
-who can issue sessions and connect apps, not just approve one call.
+who can issue sessions, manage machines, pause releases and connect apps,
+not just approve one call. [Vault lists](approvals.md#who-can-vote) aren't
+an admin boundary. For two-person votes use distinct accounts with one
+stable identity per person; a single shared Basic login won't work.
 
 | Gate | Setup and revocation |
 | --- | --- |
@@ -107,8 +118,10 @@ identity. If a bypass works, take the gate offline and fix it before retrying.
 Use `AAC_BROKER_` or `BOOPIE_` plus these suffixes. The broker requires a
 notifier and defaults to `ntfy`. The console is quiet by default, but enables
 ntfy when both ntfy variables are supplied (only one is a startup error).
-Set `NOTIFIERS` explicitly for
-`ntfy`, `slack` or `ntfy,slack`.
+Set `NOTIFIERS` to a comma-separated list, e.g. `BOOPIE_NOTIFIERS=email,webhook`.
+Every selected destination gets prompts; this isn't per-vault routing.
+Use the binary's environment settings, not arbitrary names in the chart's
+ntfy fields.
 
 - ntfy: set `NTFY_URL` (HTTPS, no trailing slash) and `NTFY_TOPIC` (e.g.
   `approvals`); give `ntfy_token` write access to that topic. Restrict readers.
@@ -116,6 +129,23 @@ Set `NOTIFIERS` explicitly for
   environment. Use a private channel, no interactivity. `SLACK_MENTION=here`
   adds a mention on high priority only; default none.
 
+For each of the following supply `<name>.json` in the service credentials
+directory. Use the [one-line templates](../README.md#json-notifier-credentials-both-binaries),
+not environment variables for secrets. Use a service-owned private regular
+file (`0600`, up to 4096 bytes), or its sealed form, never both. An unknown
+field, duplicate or empty selection, or invalid selected file stops startup.
+
+| Name | Check before enabling |
+| --- | --- |
+| `gotify` | HTTPS message endpoint and dedicated application token. |
+| `pushover` | HTTPS messages endpoint, application token and user key. Links over 512 bytes are omitted. |
+| `matrix` | HTTPS homeserver, room ID and joined account token. Dedicated private **unencrypted** room only. Unreadable or encrypted room state stops delivery. Stop the sender before changing encryption. |
+| `signal` | Operator-controlled HTTPS bridge at `/v2/send` with bearer authentication, registered sender and fixed recipients. The bridge reads plaintext. |
+| `email` | Authenticated SMTP with implicit TLS (typically 465), one sender and recipient. No STARTTLS fallback. Mail systems can read the message. |
+| `webhook` | Exact secret HTTPS URL accepting JSON POST and returning 2xx. Treat `title`, `body`, `priority` and optional `click` as untrusted data, not markup or commands. |
+
+HTTP destinations require HTTPS and don't follow redirects. The six JSON
+senders shorten titles/bodies to 240/1024 bytes. [Delivery details](../README.md#pushes).
 Restart or recreate the service. Trigger a test and check **each** destination
 and the link origin. Prompts can include reasons, names, links, paths and
 query data. Keep secrets out of these fields and consider provider retention.
@@ -124,14 +154,18 @@ sender has a 32-entry queue, a 10-second timeout and one retry on 429.
 If a push is missing, check the page, sender status in stderr, topic access,
 `HTTPS_PROXY` and revoked webhooks. See [provider setup](self-hosting.md#notifiers).
 To disable a sender remove it from the list, remove unused settings/files
-and restart; to silence the console unset the list and both ntfy settings.
-Revoke unused tokens at the provider.
+and restart. Before silencing the console, retire canaries and stop relying
+on connect prompts, then unset the list and both ntfy settings. Revoke unused
+tokens at the provider.
 
 ## Upgrade or roll back
 
 1. Record both versions and save the configuration. [Back up state and keys](operations.md#back-up-and-restore).
    Read migration notes: use real state paths, check [template, rate and grant changes](console.md#change-a-running-policy),
-   and upgrade the broker before using secret aliases or bundles. In chart
+   and upgrade the broker before using aliases, bundles or stdout reads.
+   Upgrade clients too: the broker masks older command previews, but an old
+   client can still send raw arguments. Restart discards pending secret grants;
+   startup must be able to clean their old files. In chart
    values use `broker.notifier` and `console.notifier`, not the older `ntfy` keys.
 2. Test the new binary against your policy. For signed installs run
    `boopie update --check`, then `boopie update` with the same trusted key
@@ -148,3 +182,13 @@ Revoke unused tokens at the provider.
    `--version` can downgrade; never trust an older release implicitly. Don't
    roll back state blindly: a snapshot may reinstate revoked access. Keep
    volumes (`down` without `-v`; Helm retains PVCs) until recovery is verified.
+
+**Before downgrading:** isolate traffic and stop issuance. Older consoles reject
+`sessions.json` rows with `machine_id`. Revoke machines to remove rows, or end
+the sessions and wait for the current console's seven-day purge; verify no such
+rows remain. Remove `readable` even if `false` for older brokers. Check both
+configs for unsupported fields, notifier files and reserved variable mappings.
+Never strip protections to make a parser happy: withdraw affected access first.
+An old binary may ignore a pause, bypass scope or quorum, or lack a body
+check. Keep traffic isolated until equivalent restrictions are independently
+verified. Withdraw client trust before retiring an interception CA.

@@ -85,6 +85,12 @@ console also attempts remote refresh-token revocation. Check `oauth_revoke`
 and verify directly at the provider even if the local disconnect succeeded.
 Revoke old grants there when replacing consent with **Connect again**.
 
+An [emergency pause](operations.md#pause-and-recover) clears cached access
+tokens and pending consents, **not** stored connections. New consent and
+forwarding stay blocked. Disconnect still works while paused; a failed
+provider revocation doesn't restore the local grant. Verify remote revocation
+before resuming if the connection might be compromised.
+
 Disconnect **before** removing an app or rotating the unseal key. Removal or
 a change to issuer, token URL or client ID drops the binding at startup or
 reload; pending exchanges can't restore the old connection after reload.

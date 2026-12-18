@@ -14,10 +14,21 @@ unverified package with the same name from a registry.
 | Page | Python module | TypeScript import | Operations |
 | --- | --- | --- | --- |
 | Broker | `boopie_client.approval` | `boopie-client/approval` | `ApprovalServiceClient`: health, index, item request and decision, revoke window, manage deny-list. [Approval model](../model/approval.smithy) |
-| Console | `boopie_client.console` | `boopie-client/console` | `ConsoleServiceClient`: health, overview, sessions, token page, grants, services, expiry, approvals, windows and OAuth. [Console model](../model/console.smithy) |
+| Console | `boopie_client.console` | `boopie-client/console` | `ConsoleServiceClient`: health, overview, sessions, token page, grants, services, expiry, approvals, windows, OAuth, Activity, machines, connect decisions and emergency pause. [Console model](../model/console.smithy) |
 
 There is one method per modeled operation. Broker secret-grant pages (`/g/`)
 aren't in the generated SDK. Use the protected page for those.
+
+- `get_activity(outcome='blocked')` / `getActivity({outcome: 'blocked'})`
+  returns [filtered HTML](operations.md#review-activity), not a global event
+  feed. The gate identity determines visible vaults.
+- Use the [machine and connect pages](console.md#obtain-a-session-over-https)
+  for human review. A machine creation response contains the one-time key.
+  `decide_connection` / `decideConnection` is for the gated decision, not
+  starting or redeeming a session. Confirm the code independently first.
+- `set_kill_switch` / `setKillSwitch` accepts the overview form for **pause
+  only**, with its current revision. A machine resume is not a system resume.
+  [Restoring releases](operations.md#pause-and-recover) requires the operator socket.
 
 ## Read a page
 
@@ -86,6 +97,8 @@ default, ignoring environment proxy settings. Use only a trusted `agent`
    ```
 
 4. Verify the resulting state and audit identity before another attempt.
+   In [two-person mode](approvals.md#who-can-vote) a successful response
+   may mean just the first vote. Never automate both voters.
    Redirects aren't followed. Expected 303 responses return a validated
    same-service route in `location`; use the corresponding GET method.
    Fetch fresh CSRF fields for every POST. If a test created access, end
