@@ -18,13 +18,15 @@ use aac_broker::console::{
 };
 use aac_broker::push::{NotifierSettings, Vars};
 use aac_broker::run::{self, ChildEnv, RelayError};
-use aac_broker::{socket, update};
+use aac_broker::{session_client, socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
        boopie audit-verify [DIR|-]  verify retained audit files or stdin
+       boopie sessions create --service NAME [--service NAME ...] [--hours N]
+       boopie connect
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
@@ -41,6 +43,9 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie config check [--config PATH] [-o FORMAT]
        boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
        boopie --version
+
+sessions create uses BOOPIE_MACHINE_KEY_FILE; connect asks an approver.
+Both require BOOPIE_ISSUER_URL and write only to BOOPIE_SESSION_FILE.
 
 status, services and check ask the proxy about this session: its state,
 its services and their permissions, and what the policy would do with one
@@ -143,6 +148,24 @@ fn main() -> ExitCode {
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("admin") => admin_cmd(args),
+        Some(name @ ("sessions" | "connect")) => {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                eprintln!("boopie: cannot start session client");
+                return ExitCode::FAILURE;
+            };
+            use session_client::Error;
+            let (code, message) = match runtime.block_on(session_client::command(name, args)) {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(Error::Denied) => (5, "session denied or expired"),
+                Err(Error::Usage(message)) => (2, message),
+                Err(Error::Failed(message) | Error::Temporary(message)) => (1, message),
+            };
+            eprintln!("boopie: {message}");
+            ExitCode::from(code)
+        }
         Some("audit-verify") => aac_broker::audit::verify_command(args),
         Some("run") => run_cmd(args, Mode::Run),
         Some("update") => update_cmd(args),
@@ -646,6 +669,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let state = env_dir("STATE_DIRECTORY")?;
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
+    let issuer = aac_broker::console::Issuer::from_env().await?;
     let metrics = aac_broker::metrics::Endpoint::from_env("BOOPIE_METRICS_BIND", &creds).await?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
     opts.config_path = Some(config_path.clone());
@@ -732,6 +756,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
         .map_err(|err| format!("cannot watch SIGTERM ({})", err.kind()))?;
     let metrics_console = console.clone();
     let result = tokio::select! {
+        _ = issuer.serve(console.clone()) => Err("session issuer stopped".to_string()),
         _ = metrics.serve(move |refused| metrics_console.render_metrics(refused)) => Err("metrics stopped".to_string()),
         web = &mut web_task => match web {
             Ok(Ok(())) => Err("admin server stopped".to_string()),

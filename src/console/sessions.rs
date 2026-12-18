@@ -51,6 +51,8 @@ impl Grant {
 pub struct Session {
     pub id: String,
     pub token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
     pub label: String,
     pub started_by: String,
     pub vault: String,
@@ -268,6 +270,9 @@ fn validate_loaded(sessions: &[Session], config: Option<&TrustConfig>) -> Result
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for session in sessions {
+        if session.machine_id.as_ref().is_some_and(|id| !valid_id(id)) {
+            return Err("invalid session machine id".into());
+        }
         if !valid_id(&session.id) {
             return Err(format!(
                 "{SESSION_FILE}: a session id is not 32 hex characters"
@@ -405,6 +410,18 @@ impl SessionStore {
         };
         let mut next = self.sessions.clone();
         change(&mut next[pos])?;
+        // Even a grant can implicitly add a service. Machine sessions may
+        // only narrow their original scope, through any editing interface.
+        let before = &self.sessions[pos];
+        if before.machine_id.is_some()
+            && (next[pos].ends_unix > before.ends_unix
+                || next[pos]
+                    .services
+                    .iter()
+                    .any(|s| !before.services.contains(s)))
+        {
+            return Err("cannot expand a machine session; request a new one".into());
+        }
         let old = self.sessions.clone();
         self.sessions = next;
         if let Err(e) = self.save() {
@@ -485,6 +502,7 @@ pub fn new_session(
     let session = Session {
         id: random_hex(16),
         token_hash: hash_token(&token),
+        machine_id: None,
         label: label.to_string(),
         started_by: started_by.to_string(),
         vault: vault.to_string(),

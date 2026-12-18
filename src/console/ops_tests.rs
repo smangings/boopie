@@ -13,6 +13,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod grants;
+mod issuance;
 
 use super::*;
 use crate::admin_api::{self, ErrorKind, Request};
@@ -309,6 +310,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
     let session = sessions::Session {
         id: "a".repeat(32),
         token_hash: "b".repeat(64),
+        machine_id: None,
         label: "agent".into(),
         started_by: EMAIL.into(),
         vault: "lab".into(),

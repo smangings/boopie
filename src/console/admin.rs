@@ -6,6 +6,8 @@
 //! security headers. State changes still need a single-use CSRF token. There
 //! is no script.
 
+mod issuance;
+
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -64,6 +66,11 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let oauth_finish = Arc::clone(&console);
     let oauth_disconnect = Arc::clone(&console);
     let health = Arc::clone(&console);
+    let machines = console.clone();
+    let new_machine = console.clone();
+    let change_machine = console.clone();
+    let connection = console.clone();
+    let decision = console.clone();
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
         .get_overview(move |input, ext| overview_page(Arc::clone(&overview), input, ext))
@@ -87,6 +94,11 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
         .disconnect_oauth_app(move |input, ext| {
             disconnect_oauth(Arc::clone(&oauth_disconnect), input, ext)
         })
+        .list_machines(move |input, ext| issuance::list(machines.clone(), input, ext))
+        .create_machine(move |input, ext| issuance::create(new_machine.clone(), input, ext))
+        .change_machine(move |input, ext| issuance::change(change_machine.clone(), input, ext))
+        .get_connection(move |input, ext| issuance::connection(connection.clone(), input, ext))
+        .decide_connection(move |input, ext| issuance::decide(decision.clone(), input, ext))
         .get_proxy_health(move |input| healthz(Arc::clone(&health), input))
         .build()
         .expect("all ConsoleService operations registered");
@@ -817,7 +829,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
-<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/oauth\">OAuth apps</a></p>{body}</body></html>",
+<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/machines\">Machines</a> · <a href=\"/oauth\">OAuth apps</a></p>{body}</body></html>",
         esc(title)
     )
 }
@@ -1031,6 +1043,12 @@ fn render_new(console: &Console, email: &str) -> String {
     body.push_str(
         "<label>Hours until it ends <input name=\"hours\" value=\"24\" required></label>",
     );
+    service_picker(&mut body, console);
+    body.push_str("<button type=\"submit\">Create session</button></form>");
+    page("New agent session", &body)
+}
+
+fn service_picker(body: &mut String, console: &Console) {
     body.push_str("<fieldset><legend>Services</legend><p class=\"muted\">One session, one vault. A session lists services; it does not pick a looser rule than the vault's blocks.</p>");
     for vault in console.vaults() {
         let _ = write!(body, "<p><strong>{}</strong></p>", esc(&vault.name));
@@ -1045,8 +1063,7 @@ fn render_new(console: &Console, email: &str) -> String {
             );
         }
     }
-    body.push_str("</fieldset><button type=\"submit\">Create session</button></form>");
-    page("New agent session", &body)
+    body.push_str("</fieldset>");
 }
 
 fn render_session(console: &Console, view: &SessionView, email: &str) -> String {

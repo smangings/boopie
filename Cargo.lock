@@ -23,6 +23,8 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httparse",
+ "hyper",
+ "hyper-util",
  "listenfd",
  "memchr",
  "rand 0.8.8",

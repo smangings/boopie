@@ -28,6 +28,11 @@ service ConsoleService {
     version: "2026-12-15"
     operations: [
         GetOverview,
+        ListMachines,
+        CreateMachine,
+        ChangeMachine,
+        GetConnection,
+        DecideConnection,
         ListSessions,
         CreateSession,
         NewSession,
@@ -133,6 +138,83 @@ structure GetOverviewInput {}
 
 @output
 structure GetOverviewOutput with [HtmlPageFields] {}
+
+@readonly
+@http(method: "GET", uri: "/machines")
+operation ListMachines {
+    input: ListMachinesInput
+    output: ListMachinesOutput
+}
+
+@input
+structure ListMachinesInput {}
+
+@output
+structure ListMachinesOutput with [HtmlPageFields] {}
+
+/// Only this response contains the machine key.
+@http(method: "POST", uri: "/machines")
+operation CreateMachine {
+    input: CreateMachineInput
+    output: CreateMachineOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure CreateMachineInput with [FormFields] {}
+
+@output
+structure CreateMachineOutput with [HtmlPageFields] {}
+
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/machines/{id}/{action}", code: 303)
+operation ChangeMachine {
+    input: ChangeMachineInput
+    output: ChangeMachineOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure ChangeMachineInput with [FormRequestFields] {
+    @required
+    @httpLabel
+    action: String
+}
+
+@output
+structure ChangeMachineOutput with [SeeOtherFields] {}
+
+@readonly
+@http(method: "GET", uri: "/connect/{id}")
+operation GetConnection {
+    input: GetConnectionInput
+    output: GetConnectionOutput
+    errors: [NotFound]
+}
+
+@input
+structure GetConnectionInput with [IdFields] {}
+
+@output
+structure GetConnectionOutput with [HtmlPageFields] {}
+
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/connect/{id}/{action}", code: 303)
+operation DecideConnection {
+    input: DecideConnectionInput
+    output: DecideConnectionOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure DecideConnectionInput with [FormRequestFields] {
+    @required
+    @httpLabel
+    action: String
+}
+
+@output
+structure DecideConnectionOutput with [SeeOtherFields] {}
 
 @readonly
 @http(method: "GET", uri: "/sessions")

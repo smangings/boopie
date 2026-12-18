@@ -210,21 +210,40 @@ pub fn write_in_dir(dir: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), Strin
         return Err("file name is not a single component".into());
     }
     let _ = unlinkat(dir, tmp.as_str(), AtFlags::empty());
+    write_via(dir, name, bytes, &tmp)
+}
+
+/// Unlike a single locked state writer, multiple CLI processes can issue
+/// concurrently. Never unlink a different writer's temporary file.
+pub(crate) fn write_unique_in_dir(dir: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if !single_component(name) {
+        return Err("file name is not a single component".into());
+    }
+    let tmp = format!(".boopie-{}.tmp", crate::util::random_hex(16));
+    write_via(dir, name, bytes, &tmp)
+}
+
+fn write_via(dir: &OwnedFd, name: &str, bytes: &[u8], tmp: &str) -> Result<(), String> {
     let fd = openat(
         dir,
-        tmp.as_str(),
+        tmp,
         flags(OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL),
         Mode::RUSR | Mode::WUSR,
     )
     .map_err(|e| format!("cannot create a file {}", io_msg(e)))?;
     let mut file = File::from(fd);
-    file.write_all(bytes)
+    let result = file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write ({})", e.kind()))?;
+        .map_err(|e| format!("cannot write ({})", e.kind()));
     drop(file);
-    renameat(dir, tmp.as_str(), dir, name)
-        .map_err(|e| format!("cannot replace a file {}", io_msg(e)))?;
-    Ok(())
+    let result = result.and_then(|()| {
+        renameat(dir, tmp, dir, name).map_err(|e| format!("cannot replace a file {}", io_msg(e)))
+    });
+    if result.is_err() {
+        let _ = unlinkat(dir, tmp, AtFlags::empty());
+    }
+    result
 }
 
 pub fn unlink_in_dir(dir: &OwnedFd, name: &str) -> Result<(), String> {

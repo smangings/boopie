@@ -25,6 +25,7 @@ pub mod sealed;
 pub mod secret_grant;
 pub mod secret_protocol;
 pub mod secrets;
+pub mod session_client;
 pub mod socket;
 pub mod state_backup;
 pub mod stores;

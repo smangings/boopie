@@ -176,18 +176,23 @@
                         //!    let config = ConsoleServiceConfig::builder().build();
                         //!    let app = ConsoleService::builder(config)
                         //!        .approve_proxy_request(approve_proxy_request)
+//!        .change_machine(change_machine)
 //!        .connect_oauth_app(connect_oauth_app)
+//!        .create_machine(create_machine)
 //!        .create_session(create_session)
+//!        .decide_connection(decide_connection)
 //!        .deny_proxy_request(deny_proxy_request)
 //!        .disconnect_oauth_app(disconnect_oauth_app)
 //!        .end_session(end_session)
 //!        .finish_oauth_consent(finish_oauth_consent)
 //!        .get_approval(get_approval)
+//!        .get_connection(get_connection)
 //!        .get_overview(get_overview)
 //!        .get_proxy_health(get_proxy_health)
 //!        .get_session(get_session)
 //!        .get_session_token(get_session_token)
 //!        .grant_session(grant_session)
+//!        .list_machines(list_machines)
 //!        .list_oauth_apps(list_oauth_apps)
 //!        .list_sessions(list_sessions)
 //!        .new_session(new_session)
@@ -216,11 +221,23 @@
 //!     todo!()
 //! }
 //!
+//! async fn change_machine(input: input::ChangeMachineInput) -> Result<output::ChangeMachineOutput, error::ChangeMachineError> {
+//!     todo!()
+//! }
+//!
 //! async fn connect_oauth_app(input: input::ConnectOauthAppInput) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
 //!     todo!()
 //! }
 //!
+//! async fn create_machine(input: input::CreateMachineInput) -> Result<output::CreateMachineOutput, error::CreateMachineError> {
+//!     todo!()
+//! }
+//!
 //! async fn create_session(input: input::CreateSessionInput) -> Result<output::CreateSessionOutput, error::CreateSessionError> {
+//!     todo!()
+//! }
+//!
+//! async fn decide_connection(input: input::DecideConnectionInput) -> Result<output::DecideConnectionOutput, error::DecideConnectionError> {
 //!     todo!()
 //! }
 //!
@@ -244,6 +261,10 @@
 //!     todo!()
 //! }
 //!
+//! async fn get_connection(input: input::GetConnectionInput) -> Result<output::GetConnectionOutput, error::GetConnectionError> {
+//!     todo!()
+//! }
+//!
 //! async fn get_overview(input: input::GetOverviewInput) -> output::GetOverviewOutput {
 //!     todo!()
 //! }
@@ -261,6 +282,10 @@
 //! }
 //!
 //! async fn grant_session(input: input::GrantSessionInput) -> Result<output::GrantSessionOutput, error::GrantSessionError> {
+//!     todo!()
+//! }
+//!
+//! async fn list_machines(input: input::ListMachinesInput) -> output::ListMachinesOutput {
 //!     todo!()
 //! }
 //!
