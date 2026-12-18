@@ -145,6 +145,20 @@ jobs:
       - name: cargo build
         run: cargo build --release --locked --bins --target "$TARGET"
 
+      - name: Check Darwin binaries do not require OpenSSL
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          for bin in aac-broker boopie; do
+            # Inspect separately from matching so an otool error fails the job.
+            links=$(otool -L "target/$TARGET/release/$bin")
+            printf '%s\n' "$links"
+            if [[ "$links" != *$'\n'* || "$links" == *libssl* || "$links" == *libcrypto* ]]; then
+              echo "::error::$bin has missing linkage information or requires OpenSSL."
+              exit 1
+            fi
+          done
+
       - name: Check the binaries run
         run: |
           set -euo pipefail

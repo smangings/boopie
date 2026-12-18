@@ -6,11 +6,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use openssl::{
-    hash::MessageDigest,
-    pkey::{PKey, Private},
-    rsa::Rsa,
-    sign::Signer,
+use ring::{
+    rand::SystemRandom,
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
 use serde_json::json;
 
@@ -41,13 +39,44 @@ struct Repository {
     id: u64,
 }
 
-pub(super) fn private_key(encoded: &str) -> Result<PKey<Private>> {
+fn sign(encoded: &str, message: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let der = Zeroizing::new(STANDARD.decode(encoded).map_err(|_| ())?);
-    let rsa = Rsa::private_key_from_der(&der).map_err(|_| ())?;
-    if !(2048..=4096).contains(&rsa.n().num_bits()) || !rsa.check_key().map_err(|_| ())? {
+    // ring rounds its minimum modulus length up to a whole byte. Check
+    // the exact bit count on the borrowed PKCS#1 integer first.
+    let parsed = pkcs1::RsaPrivateKey::try_from(der.as_slice()).map_err(|_| ())?;
+    let n = parsed.modulus.as_bytes();
+    let bits = n.len() * 8 - n.first().ok_or(())?.leading_zeros() as usize;
+    if !(2048..=4096).contains(&bits) {
         return Err(());
     }
-    PKey::from_rsa(rsa).map_err(|_| ())
+    let key = RsaKeyPair::from_der(&der).map_err(|_| ())?;
+    let mut signature = Zeroizing::new(vec![0; key.public().modulus_len()]);
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        message,
+        &mut signature,
+    )
+    .map_err(|_| ())?;
+    Ok(signature)
+}
+
+pub(super) fn valid_key(encoded: &str) -> bool {
+    // Some CRT consistency checks happen only during signing. Exercise
+    // those at file validation time too, without producing a usable JWT.
+    sign(encoded, b"key consistency check").is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_malformed_and_weak_private_keys() {
+    use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey};
+
+    let weak = RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).expect("weak fixture");
+    let der = weak.to_pkcs1_der().expect("DER");
+    assert!(!valid_key(&STANDARD.encode(der.as_bytes())));
+    assert!(!valid_key(&STANDARD.encode(b"not a private key")));
+    assert!(!valid_key("!"));
 }
 
 impl Installation {
@@ -74,10 +103,7 @@ impl Installation {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         let mut jwt = Zeroizing::new(format!("{header}.{payload}"));
-        let key = private_key(key)?;
-        let mut signer = Signer::new(MessageDigest::sha256(), &key).map_err(|_| ())?;
-        signer.update(jwt.as_bytes()).map_err(|_| ())?;
-        let signature = Zeroizing::new(signer.sign_to_vec().map_err(|_| ())?);
+        let signature = sign(key, jwt.as_bytes())?;
         jwt.push('.');
         URL_SAFE_NO_PAD.encode_string(&signature, &mut jwt);
         Ok(jwt)
@@ -105,7 +131,7 @@ impl Installation {
         {
             return Err(());
         }
-        expires(&grant.expires_at, self.ttl_secs)
+        expires(&grant.expires_at, self.ttl_secs, unix_now())
     }
 
     pub(super) async fn issue(

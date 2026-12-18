@@ -216,7 +216,7 @@ impl Cloud {
             return Err(());
         }
         let temp = reply.assume_role_result.credentials;
-        let expires = expires(&temp.expiration, self.ttl_secs)?;
+        let expires = expires(&temp.expiration, self.ttl_secs, unix_now())?;
         if !token(&temp.access_key_id)
             || !temp
                 .access_key_id

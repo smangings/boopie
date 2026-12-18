@@ -33,7 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroize;
 
 use super::config::canonical_host;
-use super::issuer::Issued;
+use super::issuer::{CredentialError, Issued};
 use super::metrics::ServiceMetrics;
 use super::{Console, ForwardNow, HoldNow, ResponseNote, Start, Stop};
 use super::{placement, scrub};
@@ -432,7 +432,7 @@ async fn authenticate(
     request: &mut reqwest::Request,
     path: &str,
     query: &str,
-) -> Result<(Issued, Option<Arc<zeroize::Zeroizing<String>>>), String> {
+) -> Result<(Issued, Option<Arc<zeroize::Zeroizing<String>>>), CredentialError> {
     let injection = &permit.injection;
     let credential = &injection.credential;
     if let super::Source::Mint(issuer) = &credential.source {
@@ -441,9 +441,12 @@ async fn authenticate(
             .await
             .map(|issued| (issued, None));
     }
-    let value = console.scalar_value(credential, &permit.session_id).await?;
-    let placed =
-        placement::place(&credential.placement, &value, path, query).map_err(str::to_string)?;
+    let value = console
+        .scalar_value(credential, &permit.session_id)
+        .await
+        .map_err(CredentialError::Unavailable)?;
+    let placed = placement::place(&credential.placement, &value, path, query)
+        .map_err(|reason| CredentialError::Unavailable(reason.into()))?;
     let url = zeroize::Zeroizing::new(upstream_url(
         &injection.scheme,
         &injection.host,
@@ -453,10 +456,10 @@ async fn authenticate(
     *request.url_mut() = reqwest::Url::parse(&url)
         .ok()
         .filter(|u| u.path() == placed.path.as_str())
-        .ok_or_else(|| "the secret does not fit the path".to_string())?;
+        .ok_or_else(|| CredentialError::Unavailable("the secret does not fit the path".into()))?;
     if let Some((name, value)) = placed.header {
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| "invalid credential header")?;
+            .map_err(|_| CredentialError::Unavailable("invalid credential header".into()))?;
         request.headers_mut().insert(name, value);
     }
     let scrubber = scrub::Scrubber::new(&credential.placement, &value, injection.scrub_patterns);
@@ -524,7 +527,24 @@ async fn forward(
     };
     let (issued, oauth) = match authenticate(console, permit, &mut request, path, query).await {
         Ok(result) => result,
-        Err(err) => {
+        Err(CredentialError::Denied) => {
+            return write_text_ref(
+                sock,
+                403,
+                "access changed before issuance",
+                None,
+                Decision::Denied,
+            )
+            .await;
+        }
+        Err(CredentialError::BadRequest(reason)) => {
+            return write_text_ref(sock, 400, reason, None, Decision::BadRequest).await;
+        }
+        Err(CredentialError::Busy) => {
+            return write_text_ref(sock, 503, "credential issuers busy", None, Decision::Busy)
+                .await;
+        }
+        Err(CredentialError::Unavailable(err)) => {
             console.note_credential_error(session_id, injection, &err);
             return write_text_ref(
                 sock,

@@ -18,9 +18,29 @@ use super::config::Source;
 use super::scrub::Scrubber;
 use super::{Console, ForwardNow, placement, read_credential, unix_now};
 
-static SLOTS: Semaphore = Semaphore::const_new(8);
+const MAX_ISSUANCES: usize = 8;
+static SLOTS: Semaphore = Semaphore::const_new(MAX_ISSUANCES);
 const MAX_RESPONSE: usize = 128 * 1024;
-const FAILED: &str = "credential issuance failed";
+
+pub(super) enum CredentialError {
+    Denied,
+    BadRequest(&'static str),
+    Busy,
+    Unavailable(String),
+}
+
+impl From<()> for CredentialError {
+    fn from(_: ()) -> Self {
+        Self::Unavailable("credential issuance failed".into())
+    }
+}
+
+fn reserve(
+    slots: &Semaphore,
+) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, CredentialError> {
+    slots.try_acquire().map_err(|_| CredentialError::Busy)
+}
+
 type Secret = Zeroizing<String>;
 // Discard provider, codec, key and HTTP errors at their origin. The console
 // records credential errors verbatim in the audit log.
@@ -144,7 +164,7 @@ impl CredentialIssuer {
             Key::ValueFile(name) => {
                 let key = read_credential(dir, name)?;
                 let ok = match self {
-                    Self::Installation(_) => installation::private_key(&key).is_ok(),
+                    Self::Installation(_) => installation::valid_key(&key),
                     Self::Certificate(i) => i.private_key(&key).is_ok(),
                     Self::Database(_) => token(&key),
                     Self::Cloud(_) => cloud::bootstrap(&key).is_ok(),
@@ -167,24 +187,31 @@ impl CredentialIssuer {
         console: &Console,
         permit: &ForwardNow,
         request: &mut Request,
-    ) -> std::result::Result<Issued, String> {
+    ) -> std::result::Result<Issued, CredentialError> {
+        let url = request.url();
+        let method = request.method().as_str();
+        if !self.allows(method, url.path()) || !console.fence(permit, method, url.path()) {
+            return Err(CredentialError::Denied);
+        }
+        if matches!(self, Self::Certificate(_))
+            && (url.query().is_some() || request.body().is_some())
+        {
+            return Err(CredentialError::BadRequest(
+                "certificate requests take no query or body",
+            ));
+        }
+        if matches!(self, Self::Cloud(_)) && !cloud::unsigned(request) {
+            return Err(CredentialError::BadRequest(
+                "unsupported cloud signing inputs",
+            ));
+        }
+        let _slot = reserve(&SLOTS)?;
         let _timer = console.metrics.mint.timer();
-        let _slot = SLOTS.try_acquire().map_err(|_| FAILED.to_owned())?;
         let work = async {
-            let url = request.url();
-            let method = request.method().as_str();
-            if !self.allows(method, url.path())
-                || (matches!(self, Self::Certificate(_))
-                    && (url.query().is_some() || request.body().is_some()))
-                || (matches!(self, Self::Cloud(_)) && !cloud::unsigned(request))
-                || !console.fence(permit, method, url.path())
-            {
-                return Err(());
-            }
             let key = self.key().read(console).await?;
             // Store I/O can outlive a grant, session, or trust binding.
-            if !console.fence(permit, method, url.path()) {
-                return Err(());
+            if !console.fence(permit, request.method().as_str(), request.url().path()) {
+                return Err(CredentialError::Denied);
             }
             let patterns = permit.injection.scrub_patterns;
             let http = console.http();
@@ -194,12 +221,11 @@ impl CredentialIssuer {
                 Self::Cloud(i) => i.issue(http, request, &key, patterns).await,
                 Self::Database(i) => i.issue(http, request, key, patterns).await,
             }
+            .map_err(CredentialError::from)
         };
         tokio::time::timeout(Duration::from_secs(10), work)
             .await
-            .ok()
-            .and_then(|r| r.ok())
-            .ok_or_else(|| FAILED.to_owned())
+            .map_err(|_| ())?
     }
 }
 
@@ -227,14 +253,18 @@ fn token(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn expires(text: &str, ttl: u64) -> Result<u64> {
+// Only installation and STS return absolute timestamps. Tolerate a provider
+// clock slightly ahead of ours, never extending the local dispatch deadline.
+fn expires(text: &str, ttl: u64, now: u64) -> Result<u64> {
+    const PROVIDER_SKEW: u64 = 5;
     let date = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| ())?;
     let end = u64::try_from(date.unix_timestamp()).map_err(|_| ())?;
-    let now = unix_now();
-    if end <= now || end > now + ttl {
+    let deadline = now.checked_add(ttl).ok_or(())?;
+    let latest = deadline.checked_add(PROVIDER_SKEW).ok_or(())?;
+    if end <= now || end > latest || (end == latest && date.nanosecond() != 0) {
         return Err(());
     }
-    Ok(end)
+    Ok(end.min(deadline))
 }
 
 async fn response(mut response: Response, expected: u16) -> Result<Zeroizing<Vec<u8>>> {
@@ -253,4 +283,39 @@ async fn response(mut response: Response, expected: u16) -> Result<Zeroizing<Vec
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::rfc3339;
+
+    #[test]
+    fn provider_skew_only_relaxes_the_upper_bound_on_the_response() {
+        let now = 1_800_000_000;
+        for ttl in [900, 3600] {
+            let check = |end| expires(&rfc3339(end), ttl, now);
+            let cap = now + ttl;
+            assert_eq!(check(now), Err(()));
+            assert_eq!(check(now + 1), Ok(now + 1));
+            for delta in [0, 1, 5] {
+                assert_eq!(check(cap + delta), Ok(cap));
+            }
+            assert_eq!(check(cap + 6), Err(()));
+            let fractional = rfc3339(cap + 5).replace('Z', ".001Z");
+            assert_eq!(expires(&fractional, ttl, now), Err(()));
+        }
+        assert!(expires(&rfc3339(now + 1), u64::MAX, now).is_err());
+    }
+
+    #[test]
+    fn busy_does_not_queue_and_a_released_slot_is_reusable() {
+        let isolated = Semaphore::new(MAX_ISSUANCES);
+        let mut active: Vec<_> = (0..8)
+            .map(|_| reserve(&isolated).ok().expect("free slot"))
+            .collect();
+        assert!(matches!(reserve(&isolated), Err(CredentialError::Busy)));
+        active.pop();
+        assert!(reserve(&isolated).is_ok());
+    }
 }

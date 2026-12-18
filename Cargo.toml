@@ -32,11 +32,12 @@ http-body-util = "0.1"
 httparse = "1"
 listenfd = "1"
 memchr = "2"
-openssl = "0.10"
+pkcs1 = "0.7.5"
 quick-xml = { version = "0.38.4", features = ["serialize"] }
 rand = "0.8.6"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+ring = "0.17.14"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 semver = "1.0.28"
 serde = { version = "1", features = ["derive"] }
@@ -54,6 +55,7 @@ zeroize = { version = "1.8", features = ["serde"] }
 [dev-dependencies]
 ap-noise = "=0.11.0"
 ap-proxy-client = { version = "=0.11.0", default-features = false }
+rsa = { version = "0.9.10", default-features = false, features = ["sha2"] }
 tokio = { version = "1.36", features = ["test-util"] }
 
 [lints.rust]

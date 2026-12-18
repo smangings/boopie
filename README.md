@@ -1651,8 +1651,9 @@ Choose 1–20 distinct positive repository IDs and at least one `read` or
 `write` permission (`contents`, `issues`, `pull_requests`, `checks`,
 `statuses`, `actions`). The reply must report `selected`, the exact set of
 repositories, matching permissions except for extra read-only `metadata`, and a
-live expiry within an hour. GitHub fixes this lifetime; a shorter configured
-TTL is rejected, not simulated by forgetting the token.
+live expiry within an hour (subject to the timestamp check below). GitHub
+fixes this lifetime; a shorter configured TTL is rejected, not simulated by
+forgetting the token.
 
 **Cloud session** (for example, AWS STS):
 
@@ -1669,9 +1670,19 @@ with the same service prefix as the SigV4 signing name. No wildcards.
 The issuer must enforce that policy; the reply identifies the assumed role
 and session, not the effective permissions. Boopie checks both identities
 and expiry, then signs the final method, URL, headers and payload with the
-temporary keys. It does not send the secret key. Client `Authorization` is
-replaced; `Date`, signing query parameters and `X-Amz-*` headers other than
-`X-Amz-Target` are refused. No presigned URLs or streaming signatures.
+temporary keys. It does not send the secret key.
+
+Send **unsigned** requests. Boopie replaces client `Authorization`. It returns
+400 `bad_request` before key fetch or STS for `Date`, signing query parameters
+(including escaped names), and every `X-Amz-*` header except `X-Amz-Target`.
+This excludes copy, ACL, encryption and metadata headers, presigned URLs,
+streaming signatures and clients that cannot disable their own signing.
+
+**Provider clocks.** Only app installation and STS replies allow up to five
+seconds of clock skew above the requested lifetime. An expiry at or before
+Boopie's current time is always refused. Boopie never requests extra time:
+the local dispatch deadline is the earlier of the reported expiry and the
+configured TTL from receipt, with no grace period at dispatch.
 
 **Database lease** (for example, a Vault-compatible dynamic role):
 
@@ -1681,9 +1692,11 @@ replaced; `Date`, signing query parameters and `X-Amz-*` headers other than
 
 Configure server-side user expiry and minimal privileges on the role first.
 `ttl_secs` (1–3600) is an upper bound, **not** a request to shorten the
-issuer's configured duration. The bootstrap token authorizes
-`GET /v1/database/creds/{role}` at the trusted HTTPS issuer origin. The
-reply must include a matching lease ID, a positive duration within the cap,
+issuer's configured duration. No clock tolerance applies to leases. Give the
+bootstrap token `read` on `database/creds/{role}` for `GET /v1/database/creds/{role}`
+and `update` on `sys/leases/revoke` for best-effort cleanup at the trusted
+HTTPS issuer origin. The reply must include a matching lease ID, a positive
+duration within the cap,
 and a fresh username and password (each 8–4096 non-space visible ASCII
 characters, no colon in the username). Boopie uses the pair for Basic auth
 to the HTTPS database API, not for raw SQL or a database tunnel. It attempts
@@ -1699,7 +1712,9 @@ check, with a two-second timeout. Expiry must work even if cleanup fails.
 Use a distinct Ed25519 CA. Its file holds the base64 body of an unencrypted
 OpenSSH private key, without armor or line breaks. `public_key` is a different
 Ed25519 public key without a comment. Configure 1–16 explicit principals
-using service-name syntax, with validity of 1–3600 seconds. Trust that CA
+using service-name syntax, with validity of 1–3600 seconds. Synchronize the
+clocks on Boopie and the SSH servers: validity begins at issuance, without
+backdating, and ends at issuance plus the configured TTL. Trust that CA
 only where those principals are appropriate. The service host is a routing
 name: only `POST /certificate` with no query or body is accepted through
 either proxy mode (`POST /r/<service-host>/certificate` on the reverse
@@ -1711,9 +1726,12 @@ issuance, **not** use of an already delivered certificate before expiry.
 
 **Limits and failures.** Denials, unanswered prompts and `check` mint
 nothing. Concurrent calls issue independently; there is no token cache,
-persistence, retry or fallback. Up to eight issuances run at once, with a
-10-second deadline and 128 KiB issuer response limit. The HTTP client
-uses neither redirects nor ambient proxies. Issuance failure returns 502
+persistence, retry or fallback. All services and issuers share eight slots
+per process. If all eight are occupied, even by one slow service, another
+issuance immediately returns 503 `busy` (`credential issuers busy`) instead
+of queuing. Each issuance has a 10-second deadline and a 128 KiB issuer
+response limit. The HTTP client uses neither redirects nor ambient proxies.
+Issuance failure returns 502
 `credential_unavailable` without sending the service request. Even with
 `scrub_patterns: false`, the response scrubber checks the issued components,
 Basic encoding and SigV4 signature. Its normal echo limitations still apply.
@@ -2012,7 +2030,7 @@ have no decision header.
 
 | Response | `X-Boopie-Decision` | When |
 |---|---|---|
-| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
+| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, a malformed header, unsupported cloud signing inputs, or a query or body on a certificate request |
 | 404 | `not_found` | An unknown path under `/.boopie/` |
 | 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
 | 407 | `unauthenticated` | No token, or a token that does not match a session |
@@ -2024,7 +2042,7 @@ have no decision header.
 | 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
 | 502 | `credential_unavailable` | The credential cannot be read, fetched, issued or placed. The service request is not sent |
 | 502 | `upstream_error` | The upstream failed, its body passed 1 MiB, or it sent a compressed body that boopie cannot check. The body does not include the upstream URL or the value |
-| 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
+| 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, more than 64 requests are in flight, or all eight issuer slots are occupied |
 
 ### Reverse route
 

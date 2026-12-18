@@ -6,11 +6,11 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use openssl::{
-    hash::MessageDigest,
-    pkey::PKey,
-    rsa::Rsa,
-    sign::{Signer, Verifier},
+use rsa::{
+    RsaPrivateKey,
+    pkcs1::EncodeRsaPrivateKey,
+    pkcs1v15::{Signature, VerifyingKey},
+    signature::Verifier,
 };
 use serde_json::{Value, json};
 use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, certificate::CertType};
@@ -167,6 +167,13 @@ impl Fixture {
             remote,
             config,
             store,
+        }
+    }
+
+    async fn request(&self, via: Via, method: &str, target: &str) -> String {
+        match via {
+            Via::Proxy => call(&self.run, method, target, "").await,
+            Via::Reverse => self.reverse(method, target).await,
         }
     }
 
@@ -349,28 +356,32 @@ async fn approval_cannot_move_to_a_different_issuer_binding() {
 
 #[tokio::test]
 async fn lease_is_discarded_on_reload_or_revocation_during_issuance() {
-    for reload in [false, true] {
-        let f = Fixture::new(database(), BOOT).await;
-        let edit = async {
-            let (socket, _) = f.receive("GET /v1/database/creds/reader").await;
-            if reload {
-                let mut changed = f.config.clone();
-                changed["vaults"][0]["services"][0]["credential"]["mint"]["role"] = json!("other");
-                std::fs::write(f.run.state.join("trust.json"), changed.to_string())
-                    .expect("config");
-                f.run.console.reload("test").expect("reload");
-            } else {
-                f.run
-                    .console
-                    .stop_session(&f.run.id, "operator")
-                    .expect("end");
-            }
-            reply(socket, 200, &lease(90), "").await;
-            revoke(&f).await;
-        };
-        let (result, ()) = tokio::join!(f.reverse("GET", "/item"), edit);
-        assert!(result.starts_with("HTTP/1.1 403"));
-        f.clean(&[&result], &[BOOT, USER, PASSWORD, LEASE]).await;
+    for via in [Via::Proxy, Via::Reverse] {
+        for reload in [false, true] {
+            let f = Fixture::new(database(), BOOT).await;
+            let edit = async {
+                let (socket, _) = f.receive("GET /v1/database/creds/reader").await;
+                if reload {
+                    let mut changed = f.config.clone();
+                    changed["vaults"][0]["services"][0]["credential"]["mint"]["role"] =
+                        json!("other");
+                    std::fs::write(f.run.state.join("trust.json"), changed.to_string())
+                        .expect("config");
+                    f.run.console.reload("test").expect("reload");
+                } else {
+                    f.run
+                        .console
+                        .stop_session(&f.run.id, "operator")
+                        .expect("end");
+                }
+                reply(socket, 200, &lease(90), "").await;
+                revoke(&f).await;
+            };
+            let (result, ()) = tokio::join!(f.request(via, "GET", "/item"), edit);
+            assert!(result.starts_with("HTTP/1.1 403"));
+            assert_eq!(decision(&result).as_deref(), Some("denied"));
+            f.clean(&[&result], &[BOOT, USER, PASSWORD, LEASE]).await;
+        }
     }
 }
 
@@ -401,14 +412,15 @@ async fn issuer_refusals_are_fixed_errors_and_never_fall_back_or_follow_redirect
 }
 
 fn grant(token: &str) -> Value {
-    json!({"token":token,"expires_at":rfc3339(unix_now()+3500),"repository_selection":"selected", "repositories":[{"id":3}], "permissions":{"contents":"read","metadata":"read"}})
+    json!({"token":token,"expires_at":rfc3339(unix_now()+3601),"repository_selection":"selected", "repositories":[{"id":3}], "permissions":{"contents":"read","metadata":"read"}})
 }
 
 #[tokio::test]
 async fn concurrent_installation_calls_sign_locally_and_get_distinct_scoped_tokens() {
-    let rsa = Rsa::generate(2048).expect("rsa");
-    let key = STANDARD.encode(rsa.private_key_to_der().expect("DER"));
-    let verify = PKey::from_rsa(rsa).expect("key");
+    // Use a different implementation for fixture generation and verification.
+    let rsa = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("rsa");
+    let key = STANDARD.encode(rsa.to_pkcs1_der().expect("DER").as_bytes());
+    let verify = VerifyingKey::<sha2::Sha256>::new(rsa.to_public_key());
     let f = Fixture::new(installation(), &key).await;
     let provider = async {
         let mut requests = vec![];
@@ -423,13 +435,9 @@ async fn concurrent_installation_calls_sign_locally_and_get_distinct_scoped_toke
             let auth = header_of(&request, "authorization").expect("auth");
             let jwt = auth.strip_prefix("Bearer ").expect("bearer");
             let (signed, signature) = jwt.rsplit_once('.').expect("signature");
-            let mut verifier = Verifier::new(MessageDigest::sha256(), &verify).expect("verifier");
-            verifier.update(signed.as_bytes()).expect("signed");
-            assert!(
-                verifier
-                    .verify(&URL_SAFE_NO_PAD.decode(signature).expect("base64"))
-                    .expect("verify")
-            );
+            let signature = URL_SAFE_NO_PAD.decode(signature).expect("base64");
+            let signature = Signature::try_from(signature.as_slice()).expect("signature");
+            verify.verify(signed.as_bytes(), &signature).expect("RS256");
             let claims: Value = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
                     .decode(signed.split_once('.').expect("claims").1)
@@ -489,10 +497,8 @@ async fn concurrent_installation_calls_sign_locally_and_get_distinct_scoped_toke
 fn verify_signed(request: &str, secret: &str, id: &str, service: &str) -> String {
     use sha2::{Digest, Sha256};
     let hmac = |key: &[u8], text: &str| {
-        let key = PKey::hmac(key).expect("key");
-        let mut signer = Signer::new(MessageDigest::sha256(), &key).expect("HMAC");
-        signer.update(text.as_bytes()).expect("text");
-        signer.sign_to_vec().expect("digest")
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+        ring::hmac::sign(&key, text.as_bytes()).as_ref().to_vec()
     };
     let date = header_of(request, "x-amz-date").expect("date");
     let day = &date[..8];
@@ -531,15 +537,27 @@ fn verify_signed(request: &str, secret: &str, id: &str, service: &str) -> String
 #[tokio::test]
 async fn cloud_signs_the_exact_exchange_and_final_request_and_scrubs_every_component() {
     let id = "BootstrapAccessMarker";
-    let f = Fixture::new(cloud(), &format!("{id}:{BOOT}")).await;
+    let mut binding = cloud();
+    binding["key"] = json!({"secret":"BOOTSTRAP"});
+    let f = Fixture::new(binding, &format!("{id}:{BOOT}")).await;
     for (path, header) in [
         ("/item?%58-AmZ-Signature=spoof", ""),
+        ("/item?a=1&X%2dAmZ%2dCredential=spoof", ""),
+        ("/item", "Date: spoof\r\n"),
         ("/item", "X-Amz-Security-Token: spoof\r\n"),
         ("/item", "X-Amz-Date: spoof\r\n"),
+        ("/item", "X-Amz-Content-Sha256: spoof\r\n"),
+        ("/item", "X-Amz-Copy-Source: spoof\r\n"),
+        ("/item", "X-Amz-Acl: spoof\r\n"),
+        ("/item", "X-Amz-Server-Side-Encryption: spoof\r\n"),
     ] {
-        let result = call(&f.run, "GET", path, header).await;
-        assert_eq!(decision(&result).as_deref(), Some("credential_unavailable"));
+        let result = call(&f.run, "PUT", path, header).await;
+        assert!(result.starts_with("HTTP/1.1 400"));
+        assert_eq!(decision(&result).as_deref(), Some("bad_request"));
+        assert!(body(&result).contains("unsupported cloud signing inputs"));
     }
+    assert!(f.store.calls.lock().expect("store").is_empty());
+    f.clean(&[], &[id, BOOT]).await;
     let response = |arn: &str, expiration: u64| {
         format!(
             "<AssumeRoleResponse><AssumeRoleResult><AssumedRoleUser><Arn>{arn}</Arn></AssumedRoleUser><Credentials><AccessKeyId>{ACCESS}</AccessKeyId><SecretAccessKey>{SECRET}</SecretAccessKey><SessionToken>{SESSION}</SessionToken><Expiration>{}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>",
@@ -580,7 +598,7 @@ async fn cloud_signs_the_exact_exchange_and_final_request_and_scrubs_every_compo
             "arn:aws:sts::000000000000:assumed-role/reader/{}",
             form["RoleSessionName"]
         );
-        reply(socket, 200, &response(&arn, unix_now() + 890), "").await;
+        reply(socket, 200, &response(&arn, unix_now() + 901), "").await;
         let (socket, request) = f.receive("GET /item").await;
         assert!(
             !request.contains(SECRET)
@@ -621,13 +639,18 @@ async fn cloud_signs_the_exact_exchange_and_final_request_and_scrubs_every_compo
     .await;
 }
 
-#[tokio::test]
-async fn certificate_is_local_policy_gated_and_bound_to_subject_principals_and_expiry() {
+fn certificate() -> (PrivateKey, PrivateKey, String, Value) {
     let generate = || PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).expect("key");
     let ca = generate();
     let key = STANDARD.encode(ca.to_bytes().expect("private"));
     let subject = generate();
     let mint = json!({"kind":"certificate","public_key":subject.public_key().to_openssh().expect("subject"), "principals":["reader"],"ttl_secs":60,"key":{"value_file":"issuer"}});
+    (ca, subject, key, mint)
+}
+
+#[tokio::test]
+async fn certificate_is_local_policy_gated_and_bound_to_subject_principals_and_expiry() {
+    let (ca, subject, key, mint) = certificate();
     let f = Fixture::new(mint.clone(), &key).await;
     for (field, value) in [
         ("principals", json!([])),
@@ -652,7 +675,7 @@ async fn certificate_is_local_policy_gated_and_bound_to_subject_principals_and_e
     assert!(
         f.reverse("POST", "/certificate?principal=other")
             .await
-            .starts_with("HTTP/1.1 502")
+            .starts_with("HTTP/1.1 400")
     );
     f.run
         .console
@@ -664,27 +687,78 @@ async fn certificate_is_local_policy_gated_and_bound_to_subject_principals_and_e
             crate::permission::Permission::Approval,
         )
         .expect("hold");
-    let approve = async {
-        let approval = waiting_approval(&f.run.console).await;
-        f.run
-            .console
-            .decide_approval(&approval.id, "a@example.com", true)
-            .expect("approve");
-    };
-    let (result, ()) = tokio::join!(f.reverse("POST", "/certificate"), approve);
-    let cert = Certificate::from_openssh(body(&result)).expect("public certificate");
-    cert.validate(&[ca.fingerprint(HashAlg::Sha256)])
-        .expect("signature and validity");
-    assert_eq!(cert.public_key(), subject.public_key().key_data());
-    assert_eq!(cert.cert_type(), CertType::User);
-    assert_eq!(cert.valid_principals(), ["reader"]);
-    assert_eq!(cert.valid_before() - cert.valid_after(), 60);
-    assert!(cert.extensions().is_empty());
-    assert_eq!(
-        header_of(&result, "cache-control").as_deref(),
-        Some("no-store")
-    );
-    f.clean(&[&result], &[&key, "PRIVATE KEY"]).await;
+    for via in [Via::Reverse, Via::Proxy] {
+        let approve = async {
+            let approval = waiting_approval(&f.run.console).await;
+            f.run
+                .console
+                .decide_approval(&approval.id, "a@example.com", true)
+                .expect("approve");
+        };
+        let start = unix_now();
+        let (result, ()) = tokio::join!(f.request(via, "POST", "/certificate"), approve);
+        let received = unix_now();
+        let cert = Certificate::from_openssh(body(&result)).expect("public certificate");
+        let trusted = [ca.fingerprint(HashAlg::Sha256)];
+        assert!((start..=received).contains(&cert.valid_after()));
+        assert!((start + 60..=received + 60).contains(&cert.valid_before()));
+        cert.validate_at(received, &trusted)
+            .expect("signature and validity");
+        assert!(cert.validate_at(cert.valid_after() - 1, &trusted).is_err());
+        assert!(cert.validate_at(cert.valid_before(), &trusted).is_err());
+        assert_eq!(cert.public_key(), subject.public_key().key_data());
+        assert_eq!(cert.cert_type(), CertType::User);
+        assert_eq!(cert.valid_principals(), ["reader"]);
+        assert_eq!(cert.valid_before() - cert.valid_after(), 60);
+        assert!(cert.extensions().is_empty());
+        assert_eq!(
+            header_of(&result, "cache-control").as_deref(),
+            Some("no-store")
+        );
+        f.clean(&[&result], &[&key, "PRIVATE KEY"]).await;
+    }
+}
+
+#[tokio::test]
+async fn certificate_key_fetch_cannot_outlive_authorization() {
+    let (_, _, key, mut mint) = certificate();
+    mint["key"] = json!({"secret":"BOOTSTRAP"});
+    for via in [Via::Proxy, Via::Reverse] {
+        for reload in [false, true] {
+            let f = Fixture::new(mint.clone(), &key).await;
+            let (started, fetching) = tokio::sync::oneshot::channel();
+            let (resume, paused) = tokio::sync::oneshot::channel();
+            *f.store.pause.lock().expect("pause") = Some(FetchPause {
+                started,
+                resume: paused,
+            });
+            let change = async {
+                timeout(Duration::from_secs(4), fetching)
+                    .await
+                    .expect("fetch timeout")
+                    .expect("fetch started");
+                if reload {
+                    let mut changed = f.config.clone();
+                    changed["vaults"][0]["services"][0]["credential"]["mint"]["principals"] =
+                        json!(["other"]);
+                    std::fs::write(f.run.state.join("trust.json"), changed.to_string())
+                        .expect("config");
+                    f.run.console.reload("test").expect("reload");
+                } else {
+                    f.run
+                        .console
+                        .stop_session(&f.run.id, "operator")
+                        .expect("end");
+                }
+                resume.send(()).expect("release fetch");
+            };
+            let (result, ()) = tokio::join!(f.request(via, "POST", "/certificate"), change);
+            assert!(result.starts_with("HTTP/1.1 403"));
+            assert_eq!(decision(&result).as_deref(), Some("denied"));
+            assert!(!result.contains("ssh-ed25519-cert"));
+            f.clean(&[&result], &[&key, "PRIVATE KEY"]).await;
+        }
+    }
 }
 
 #[test]
