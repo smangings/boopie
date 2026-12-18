@@ -7,6 +7,29 @@ use super::{
 use serde_json::{Value, json};
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    Prepared,
+    Audited,
+    Installed,
+}
+
+#[cfg(test)]
+pub(super) type CommitHook = Box<dyn FnMut(Stage, &mut Pending, &crate::audit::AuditFile) + Send>;
+
+pub(super) struct Authorization {
+    pub id: String,
+    pub revision: u64,
+}
+
+impl Inner {
+    pub(super) fn cancel_history(&mut self, id: &str) {
+        if let Some(item) = self.history.iter_mut().find(|h| h.view.id == id) {
+            item.view = super::ApprovalView::status_only(id, ApprovalState::Cancelled);
+        }
+    }
+}
+
 /// Only the receiver for this particular held request can obtain this proof.
 /// The proxy keeps the original body, headers and query while it waits. The
 /// proof is consumed at release; it cannot be cloned or used for another URL.
@@ -85,8 +108,45 @@ impl Console {
             self.count_outcome(&pending, "denied");
             record(inner, &pending, ApprovalState::Cancelled, None, "");
             self.audit("approval_cancelled", json!({"id": id, "reason": reason}));
-            let _ = pending.tx.send(None);
+            if let Some(tx) = pending.tx {
+                let _ = tx.send(None);
+            }
         }
+    }
+
+    /// Blocking preparation, audit and installation may each outlive the
+    /// caller. Session expiry is independent of the monotonic hold deadline.
+    pub(super) fn check_commit(
+        &self,
+        inner: &mut Inner,
+        id: &str,
+        stage: Stage,
+    ) -> Result<(), OpError> {
+        let pending = inner.pending.get_mut(id).expect("checked under lock");
+        #[cfg(test)]
+        if let Some(hook) = &mut inner.commit_hook {
+            hook(stage, pending, &self.audit);
+        }
+        let expired = Instant::now() >= pending.deadline;
+        if expired && stage == Stage::Prepared {
+            self.timeout_locked(inner, id);
+            return Err(OpError::invalid("approval expired"));
+        }
+        let reason = if expired {
+            "approval_expired"
+        } else if !inner
+            .sessions
+            .get(&pending.session_id)
+            .is_some_and(|s| s.is_open(crate::util::unix_now()))
+        {
+            "session_ended"
+        } else if pending.tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+            "request_ended"
+        } else {
+            return Ok(());
+        };
+        self.cancel_pending(inner, reason, |p| p.id == id);
+        Err(OpError::invalid("approval no longer live"))
     }
 
     /// Under the pending lock, before either recording a first vote or

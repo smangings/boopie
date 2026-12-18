@@ -4,6 +4,8 @@
 //! grant changes the permission for that session only. Ending a session is
 //! final; moving the end time reopens a session that merely expired.
 
+use rustix::fs::{FlockOperation, flock};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use crate::secrets::valid_name;
 use crate::util::{ct_eq, random_hex};
 
 pub const SESSION_FILE: &str = "sessions.json";
+const ROLLBACK: &str = "sessions.rollback";
 const VERSION: u32 = 1;
 const MAX_SESSIONS: usize = 200;
 const MAX_HOURS: u64 = 2160;
@@ -96,6 +99,23 @@ impl SessionFile {
     }
 
     pub(crate) fn snapshot(dir: &std::os::fd::OwnedFd) -> Result<Self, String> {
+        // Export may run alongside the console. Never snapshot a provisional
+        // grant, including after a crash but before startup recovery.
+        let guard = rustix::fs::openat(
+            dir,
+            ".",
+            rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| "cannot open session directory")?;
+        flock(&guard, FlockOperation::NonBlockingLockShared)
+            .map_err(|_| "session update in progress")?;
+        if !matches!(
+            crate::safe_file::read_in_dir(dir, ROLLBACK, MAX_BYTES)?,
+            crate::safe_file::ReadFile::Missing
+        ) {
+            return Err("session recovery required".into());
+        }
         let file: Self = crate::state_backup::read(dir, SESSION_FILE, MAX_BYTES)?;
         file.validate_backup(None)?;
         Ok(file)
@@ -159,9 +179,99 @@ pub struct SessionStore {
     sessions: Vec<Session>,
 }
 
+/// A synced, private candidate. It is never an input to startup or export.
+struct Staged(Option<PathBuf>);
+
+impl Staged {
+    fn publish(&mut self, live: &Path) -> std::io::Result<()> {
+        fs::rename(self.0.as_ref().expect("unpublished candidate"), live)?;
+        // Retirement may run concurrently with the next writer. Never
+        // unlink another writer's candidate after this rename succeeded.
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.0 {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// The console lock excludes other writers. The directory lock also excludes
+/// snapshots while sessions.json is provisional. A crash at any point before
+/// retirement of the rollback file favors the previous restrictions.
+pub(super) struct Remember {
+    next: Vec<Session>,
+    staged: Staged,
+    dir: File,
+    live: PathBuf,
+    rollback: PathBuf,
+    restore: bool,
+}
+
+impl Remember {
+    /// Both renames are reversible until the caller has rechecked liveness.
+    pub(super) fn install(&mut self) -> std::io::Result<()> {
+        fs::rename(&self.live, &self.rollback)?;
+        self.restore = true;
+        self.dir.sync_all()?;
+        self.staged.publish(&self.live)?;
+        self.dir.sync_all()
+    }
+
+    /// The in-memory commit runs under the request lock, with no blocking
+    /// operations between the last live check and the grant taking effect.
+    pub(super) fn commit(&mut self, store: &mut SessionStore) {
+        store.sessions = std::mem::take(&mut self.next);
+        self.restore = false;
+    }
+
+    /// Post-commit cleanup only. Until retirement completes, a restart may
+    /// lose the new grant but can never acquire an unapproved one.
+    pub(super) fn retire(self) {
+        if fs::remove_file(&self.rollback)
+            .and_then(|()| self.dir.sync_all())
+            .is_err()
+        {
+            eprintln!("boopie: could not retire session rollback; check state storage");
+        }
+    }
+}
+
+impl Drop for Remember {
+    fn drop(&mut self) {
+        if self.restore
+            && fs::rename(&self.rollback, &self.live)
+                .and_then(|()| self.dir.sync_all())
+                .is_err()
+        {
+            eprintln!("boopie: session rollback incomplete; restart to recover");
+        }
+    }
+}
+
 impl SessionStore {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(SESSION_FILE);
+        // An interrupted publication must be undone *before* loading the
+        // file. Refuse to start rather than guess at an unsafe journal.
+        let rollback = dir.join(ROLLBACK);
+        match crate::safe_file::read_path(&rollback, MAX_BYTES)? {
+            crate::safe_file::ReadFile::Missing => {}
+            crate::safe_file::ReadFile::Skip(_) => return Err("unsafe session rollback".into()),
+            crate::safe_file::ReadFile::Bytes(_) => {
+                let guard = File::open(dir).map_err(|_| "cannot open session directory")?;
+                flock(&guard, FlockOperation::NonBlockingLockExclusive)
+                    .map_err(|_| "cannot lock session directory")?;
+                fs::rename(rollback, &path)
+                    .and_then(|()| guard.sync_all())
+                    .map_err(|_| "cannot recover previous sessions")?;
+            }
+        }
+        let _ = fs::remove_file(path.with_extension("tmp"));
         let sessions = match std::fs::read(&path) {
             Ok(bytes) => {
                 if bytes.len() as u64 > MAX_BYTES {
@@ -236,25 +346,68 @@ impl SessionStore {
         found
     }
 
-    fn save(&self) -> Result<(), String> {
-        let file = SessionFile {
+    fn stage(&self, sessions: &[Session]) -> Result<Staged, String> {
+        // Never overwrite a previous recovery point or let it resurrect
+        // state after a subsequent revocation.
+        if self
+            .path
+            .with_file_name(ROLLBACK)
+            .try_exists()
+            .unwrap_or(true)
+        {
+            return Err("session recovery required".into());
+        }
+        let bytes = SessionFile {
             version: VERSION,
-            sessions: self.sessions.clone(),
-        };
-        let bytes = file.encode()?;
+            sessions: sessions.to_vec(),
+        }
+        .encode()?;
         let tmp = self.path.with_extension("tmp");
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
-        };
-        write().map_err(|e| format!("{SESSION_FILE}: cannot write ({})", e.kind()))
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|_| "cannot stage sessions")?;
+        let staged = Staged(Some(tmp));
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|_| "cannot sync sessions")?;
+        Ok(staged)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let mut staged = self.stage(&self.sessions)?;
+        staged
+            .publish(&self.path)
+            .map_err(|e| format!("{SESSION_FILE}: cannot write ({})", e.kind()))
+    }
+
+    pub(super) fn prepare_remember(
+        &self,
+        config: &TrustConfig,
+        id: &str,
+        grant: Grant,
+    ) -> Result<Remember, String> {
+        let mut next = self.sessions.clone();
+        let session = next
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or("unknown session")?;
+        apply_grant(config, session, grant)?;
+        check_session_shape(session, config)?;
+        let dir = File::open(self.path.parent().ok_or("missing state directory")?)
+            .map_err(|_| "cannot open session directory")?;
+        flock(&dir, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| "cannot lock session directory")?;
+        Ok(Remember {
+            staged: self.stage(&next)?,
+            next,
+            dir,
+            live: self.path.clone(),
+            rollback: self.path.with_file_name(ROLLBACK),
+            restore: false,
+        })
     }
 }
 

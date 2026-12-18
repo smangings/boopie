@@ -153,7 +153,7 @@ struct Pending {
     deadline: Instant,
     #[cfg(test)]
     expire_during_vote: bool,
-    tx: oneshot::Sender<Option<quorum::Proof>>,
+    tx: Option<oneshot::Sender<Option<quorum::Proof>>>,
 }
 
 struct Decided {
@@ -176,6 +176,8 @@ struct Inner {
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
+    #[cfg(test)]
+    commit_hook: Option<quorum::CommitHook>,
     history: Vec<Decided>,
     rates: policy::Rates,
     deny_log: HashMap<String, u64>,
@@ -331,7 +333,7 @@ pub(crate) struct ForwardNow {
     pub injection: Injection,
     pub session_id: String,
     generation: u64,
-    approval_revision: Option<u64>,
+    approval: Option<quorum::Authorization>,
     via_window: bool,
 }
 
@@ -382,6 +384,8 @@ impl Console {
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
+                #[cfg(test)]
+                commit_hook: None,
                 history: Vec::new(),
                 rates: policy::Rates::default(),
                 deny_log: HashMap::new(),
@@ -914,7 +918,7 @@ impl Console {
         // Even an audit failure must not leave a denied call approvable.
         self.count_outcome(&pending, "denied");
         record(&mut inner, &pending, ApprovalState::Denied, None, by);
-        let _ = pending.tx.send(None);
+        let _ = pending.tx.expect("live waiter").send(None);
         logged
     }
 
@@ -930,12 +934,11 @@ impl Console {
                 windows::MAX_MINUTES
             )));
         }
-        let now_unix = unix_now();
         let (session, opened, remembered, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
-            let mut opened = None;
-            let mut remembered = None;
+            let mut window = None;
+            let mut remember = None;
             let mut closed = Vec::new();
             self.check_live(inner, id, by)?;
             let standing = if mode == ApproveMode::Once {
@@ -981,16 +984,16 @@ impl Console {
             if let Some((session_id, target, basis)) = standing {
                 match mode {
                     ApproveMode::Window { minutes } => {
+                        let now_unix = unix_now();
                         let secs = u64::from(minutes) * 60;
-                        let window = Window {
+                        let candidate = Window {
                             basis,
                             until: Instant::now() + Duration::from_secs(secs),
                             until_unix: now_unix.saturating_add(secs),
                             opened_unix: now_unix,
                             by: by.to_string(),
                         };
-                        opened = Some((target.clone(), window.until_unix, minutes));
-                        inner.windows.open(&session_id, target, window);
+                        window = Some((target, candidate, minutes));
                     }
                     ApproveMode::Remember => {
                         let grant = Grant {
@@ -999,47 +1002,76 @@ impl Console {
                             permission: Permission::Always,
                             basis: None,
                         };
-                        if inner
-                            .sessions
-                            .update(&session_id, |session| {
-                                sessions::apply_grant(&inner.config, session, grant)
-                            })
-                            .is_err()
-                        {
-                            // SessionStore rolled back. Do not turn the vote into
-                            // a successful decision or expose a filesystem error.
+                        let Ok(candidate) =
+                            inner
+                                .sessions
+                                .prepare_remember(&inner.config, &session_id, grant)
+                        else {
                             self.cancel_pending(inner, "remember_save_failed", |p| p.id == id);
                             return Err(OpError::failed("could not save the remembered grant"));
-                        }
-                        inner.generation += 1;
-                        closed = close_for_grant(
-                            &mut inner.windows,
-                            &session_id,
-                            &target.service,
-                            target.tool.as_deref(),
-                        );
-                        remembered = Some(target);
+                        };
+                        remember = Some((target, candidate));
                     }
                     ApproveMode::Once => {}
                 }
             }
-            let Some(pending) = inner.pending.remove(id) else {
-                return Err(OpError::invalid("unknown approval"));
-            };
-            self.count_outcome(&pending, "approved");
-            record(inner, &pending, ApprovalState::Approved, Some(mode), by);
-            self.audit("approve", fields);
-            let session = pending.session_id.clone();
-            let _ = pending.tx.send(Some(quorum::Proof {
-                id: pending.id,
-                session_id: pending.session_id,
-                method: pending.method,
-                host: pending.host,
-                path: pending.path,
+            self.check_commit(inner, id, quorum::Stage::Prepared)?;
+            if let Err(err) = self.audit_required("approve", fields) {
+                self.cancel_pending(inner, "completion_audit_failed", |p| p.id == id);
+                return Err(err);
+            }
+            self.check_commit(inner, id, quorum::Stage::Audited)?;
+            if let Some((_, candidate)) = &mut remember {
+                if candidate.install().is_err() {
+                    self.cancel_pending(inner, "remember_publish_failed", |p| p.id == id);
+                    return Err(OpError::failed("could not publish the remembered grant"));
+                }
+                self.check_commit(inner, id, quorum::Stage::Installed)?;
+            }
+
+            // Commit under the same lock the proxy needs to redeem the proof.
+            // No blocking I/O between the final check and publication. A lost
+            // waiter leaves the staged grant uncommitted and rolls it back.
+            let pending = inner.pending.get_mut(id).expect("checked under lock");
+            let proof = quorum::Proof {
+                id: pending.id.clone(),
+                session_id: pending.session_id.clone(),
+                method: pending.method.clone(),
+                host: pending.host.clone(),
+                path: pending.path.clone(),
                 revision: inner.trust_revision,
                 deadline: pending.deadline,
-            }));
-            (session, opened, remembered, closed)
+            };
+            if pending
+                .tx
+                .take()
+                .expect("live waiter")
+                .send(Some(proof))
+                .is_err()
+            {
+                self.cancel_pending(inner, "request_ended", |p| p.id == id);
+                return Err(OpError::invalid("approval no longer live"));
+            }
+            let pending = inner.pending.remove(id).expect("checked under lock");
+            let session = pending.session_id.clone();
+            let opened = window.map(|(target, window, minutes)| {
+                let until = window.until_unix;
+                inner.windows.open(&session, target.clone(), window);
+                (target, until, minutes)
+            });
+            if let Some((target, candidate)) = &mut remember {
+                candidate.commit(&mut inner.sessions);
+                inner.generation += 1;
+                closed = close_for_grant(
+                    &mut inner.windows,
+                    &session,
+                    &target.service,
+                    target.tool.as_deref(),
+                );
+            }
+            self.count_outcome(&pending, "approved");
+            record(inner, &pending, ApprovalState::Approved, Some(mode), by);
+            (session, opened, remember, closed)
         };
         if let Some((target, until, minutes)) = opened {
             self.audit(
@@ -1055,7 +1087,9 @@ impl Console {
                 }),
             );
         }
-        if let Some(target) = remembered {
+        if let Some((target, candidate)) = remembered {
+            // Retiring the recovery point must not block proof redemption.
+            candidate.retire();
             self.audit(
                 "grant",
                 json!({
@@ -1208,7 +1242,7 @@ impl Console {
                     injection,
                     session_id,
                     generation,
-                    approval_revision: None,
+                    approval: None,
                     via_window: window_until.is_some(),
                 })
             }
@@ -1263,7 +1297,7 @@ impl Console {
                     deadline: Instant::now() + self.approval_wait,
                     #[cfg(test)]
                     expire_during_vote: false,
-                    tx,
+                    tx: Some(tx),
                 };
                 let session_id = session.id.clone();
                 let protected = pending.protected(&config);
@@ -1353,9 +1387,7 @@ impl Console {
         if let Some(reason) = invalid {
             // The approval itself was counted once. Its proof was consumed
             // without a forward; update that row, never the caller's other ID.
-            if let Some(item) = inner.history.iter_mut().find(|h| h.view.id == proof.id) {
-                item.view = ApprovalView::status_only(&proof.id, ApprovalState::Cancelled);
-            }
+            inner.cancel_history(&proof.id);
             drop(inner);
             return Err(self.refusal(
                 session_id,
@@ -1398,7 +1430,10 @@ impl Console {
                     injection,
                     session_id: session_id.to_string(),
                     generation,
-                    approval_revision: Some(proof.revision),
+                    approval: Some(quorum::Authorization {
+                        id: proof.id,
+                        revision: proof.revision,
+                    }),
                     via_window: false,
                 })
             }
@@ -1431,16 +1466,17 @@ impl Console {
     /// Windows can expire even if housekeeping hasn't changed the generation.
     fn fence(&self, forward: &ForwardNow, method: &str, path: &str) -> bool {
         let allowed = {
-            let inner = lock(&self.inner);
+            let mut inner = lock(&self.inner);
             let now = unix_now();
-            inner
+            let allowed = inner
                 .sessions
                 .get(&forward.session_id)
                 .is_some_and(|session| {
                     if !session.is_open(now)
                         || forward
-                            .approval_revision
-                            .is_some_and(|rev| rev != inner.trust_revision)
+                            .approval
+                            .as_ref()
+                            .is_some_and(|approval| approval.revision != inner.trust_revision)
                     {
                         return false;
                     }
@@ -1452,22 +1488,33 @@ impl Console {
                         host: &forward.injection.host,
                         path,
                         now,
-                        approved: forward.approval_revision.is_some(),
+                        approved: forward.approval.is_some(),
                         standing: false,
                     };
                     let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
                     matches!(verdict, Verdict::Forward(current) if current == forward.injection)
-                })
+                });
+            if !allowed && let Some(approval) = &forward.approval {
+                inner.cancel_history(&approval.id);
+            }
+            allowed
         };
         if !allowed {
-            self.audit_throttled(
-                "proxy_deny",
-                &format!("{}\tchanged_before_send", forward.session_id),
-                json!({
-                    "session": forward.session_id, "service": forward.injection.service,
-                    "method": method, "path": path, "reason": "changed_before_send",
-                }),
-            );
+            let mut fields = json!({
+                "session": forward.session_id, "service": forward.injection.service,
+                "method": method, "path": path, "reason": "changed_before_send",
+            });
+            if let Some(approval) = &forward.approval {
+                fields["id"] = json!(approval.id);
+                fields["approved"] = json!(true);
+                self.audit("proxy_deny", fields);
+            } else {
+                self.audit_throttled(
+                    "proxy_deny",
+                    &format!("{}\tchanged_before_send", forward.session_id),
+                    fields,
+                );
+            }
         }
         allowed
     }
@@ -1609,10 +1656,12 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        // A failed append is retried and reported by the writer itself.
-        self.audit
-            .write(event, fields)
-            .map_err(|_| OpError::failed("could not record decision"))
+        if matches!(event, "approve" | "approval_vote") {
+            self.audit.write_synced(event, fields)
+        } else {
+            self.audit.write(event, fields)
+        }
+        .map_err(|_| OpError::failed("could not record decision"))
     }
 
     fn refusal(
