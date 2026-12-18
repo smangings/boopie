@@ -2,7 +2,7 @@
 //! file, including on error. The issuer's hard deadline covers lost replies.
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
@@ -10,9 +10,52 @@ use rustix::process::{Pid, Signal, kill_process};
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
 use tokio::time::{sleep, timeout};
 
-use super::{ChildEnv, child_exit_code, https, prepare, start_failure_code};
+use super::{ChildEnv, Release, child_exit_code, https, prepare, start_failure_code};
 use crate::session_client::{Client, Error, RunScope};
 use Error::{Failed, Usage};
+
+const RESERVED: &[&str] = &[
+    "BOOPIE_PROXY_URL",
+    "BOOPIE_PROFILE",
+    "BOOPIE_SESSION",
+    "BOOPIE_MACHINE_KEY_FILE",
+    "BOOPIE_ISSUER_URL",
+    "BOOPIE_ISSUER_CA_FILE",
+    "BOOPIE_ISSUER_KEY_FILE",
+    "BOOPIE_PROXY_CA_FILE",
+];
+
+fn proxy_setting(name: &[u8]) -> bool {
+    ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+        .iter()
+        .any(|key| name.eq_ignore_ascii_case(key.as_bytes()))
+}
+
+fn check_target(name: &str) -> Result<(), Error> {
+    if RESERVED.contains(&name) || proxy_setting(name.as_bytes()) {
+        return Err(Usage("reserved variable for a command-scoped run"));
+    }
+    Ok(())
+}
+
+fn machine_file() -> Result<PathBuf, Error> {
+    std::env::var_os("BOOPIE_MACHINE_KEY_FILE")
+        .map(PathBuf::from)
+        .ok_or(Usage("set BOOPIE_MACHINE_KEY_FILE"))
+}
+
+/// Fail locally before asking for a secret approval. Don't hold a machine key
+/// or an open session across that wait; validate the files again at use time.
+pub fn preflight_temporary(release: &Release) -> Result<(), Error> {
+    if let Release::Secrets(mappings) = release {
+        for mapping in mappings {
+            check_target(&mapping.env)?;
+        }
+    }
+    Client::preflight_run(&machine_file()?)?;
+    https::ca_bundle().map_err(Usage)?;
+    Ok(())
+}
 
 pub fn run_temporary(
     argv: &[OsString],
@@ -20,19 +63,17 @@ pub fn run_temporary(
     services: Option<Vec<String>>,
 ) -> Result<ExitCode, Error> {
     let proxy = env.proxy.as_deref().ok_or(Usage("set BOOPIE_PROXY_URL"))?;
-    let key =
-        std::env::var_os("BOOPIE_MACHINE_KEY_FILE").ok_or(Usage("set BOOPIE_MACHINE_KEY_FILE"))?;
+    let key = machine_file()?;
+    // Bundle targets are known only once the broker has resolved the bundle.
+    for (name, _) in &env.secrets {
+        check_target(name)?;
+    }
     let scope = services.map_or(RunScope::VaultDefault, RunScope::Services);
     let mut cmd = Command::new(argv.first().ok_or(Usage("missing command"))?);
     cmd.args(&argv[1..]);
     prepare(&mut cmd, env);
     // Clear both inherited settings and the direct proxy set by prepare().
     // A clean environment still gets the authenticated local URL below.
-    let proxy_setting = |name: &[u8]| {
-        ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
-            .iter()
-            .any(|key| name.eq_ignore_ascii_case(key.as_bytes()))
-    };
     if env.inherit_env {
         // Some clients lowercase variable names before looking up proxies.
         for (name, _) in std::env::vars_os() {
@@ -41,24 +82,7 @@ pub fn run_temporary(
             }
         }
     }
-    let reserved = [
-        "BOOPIE_PROXY_URL",
-        "BOOPIE_PROFILE",
-        "BOOPIE_SESSION",
-        "BOOPIE_MACHINE_KEY_FILE",
-        "BOOPIE_ISSUER_URL",
-        "BOOPIE_ISSUER_CA_FILE",
-        "BOOPIE_ISSUER_KEY_FILE",
-        "BOOPIE_PROXY_CA_FILE",
-    ];
-    if env
-        .secrets
-        .iter()
-        .any(|(target, _)| reserved.contains(&target.as_str()) || proxy_setting(target.as_bytes()))
-    {
-        return Err(Usage("reserved variable for a command-scoped run"));
-    }
-    for name in reserved {
+    for name in RESERVED {
         cmd.env_remove(name);
     }
     let tls = https::configure_ca(&mut cmd).map_err(Usage)?;
@@ -71,7 +95,7 @@ pub fn run_temporary(
         // Register before issuance. Collect the reply even on interruption so
         // we can self-end, then check queued signals before starting a child.
         let mut signals = Signals::new().map_err(|_| Failed("cannot monitor signals"))?;
-        let token = issuer.start_run(Path::new(&key), scope).await?;
+        let token = issuer.start_run(&key, scope).await?;
         // No early returns between receiving the token and self-end.
         let result = tokio::select! {
             biased;

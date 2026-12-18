@@ -10,7 +10,7 @@
 mod https;
 mod temporary;
 
-pub use temporary::run_temporary;
+pub use temporary::{preflight_temporary, run_temporary};
 
 use std::ffi::OsString;
 use std::path::Path;

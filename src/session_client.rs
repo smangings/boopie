@@ -255,6 +255,12 @@ impl Client {
         self.post(END, End { token }).await.map(|_| ())
     }
 
+    pub(crate) fn preflight_run(file: &Path) -> Result<(), Error> {
+        Self::machine_key(file)?;
+        Self::from_env()?;
+        Ok(())
+    }
+
     fn machine_key(file: &Path) -> Result<Zeroizing<String>, Error> {
         let invalid = Failed("expected a private machine key file");
         let Ok(ReadFile::Bytes(bytes)) = safe_file::read_path(file, 70) else {

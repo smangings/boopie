@@ -1441,6 +1441,12 @@ nothing. Names in the default must be distinct services in that vault. The
 console refuses the whole request if any selected service is outside the
 machine's scope. No standing grants are created; `approval` still prompts.
 
+When combined with `--secret` or `--bundle`, boopie checks local machine key,
+issuer and CA settings and explicit targets before requesting secrets. Bundle
+targets are checked when resolved. To avoid holding a session while waiting
+for approval, issuance follows secret release. The issuer can still refuse
+the session, for example if the machine lacks a requested service.
+
 The parent holds the token in memory, not in a session file. It sets
 `HTTP_PROXY` and `http_proxy` to a local proxy, **not** `BOOPIE_SESSION` or
 `BOOPIE_PROXY_URL`. It removes inherited `NO_PROXY`, `ALL_PROXY` and

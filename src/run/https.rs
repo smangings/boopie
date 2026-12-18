@@ -2,7 +2,7 @@
 //! a session Bearer, only on the fixed console hop. Never dial the target.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,21 +93,25 @@ pub(super) async fn bind(
     Ok((listener, adapter))
 }
 
-pub(super) fn configure_ca(cmd: &mut Command) -> Result<bool, &'static str> {
-    let Some(path) = std::env::var_os(CA_FILE) else {
-        return Ok(false);
-    };
-    let path = Path::new(&path);
-    if !valid_bundle(path) {
+pub(super) fn ca_bundle() -> Result<Option<PathBuf>, &'static str> {
+    let path = std::env::var_os(CA_FILE).map(PathBuf::from);
+    if path.as_deref().is_some_and(|p| !valid_bundle(p)) {
         return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
     }
+    Ok(path)
+}
+
+pub(super) fn configure_ca(cmd: &mut Command) -> Result<bool, &'static str> {
+    let Some(path) = ca_bundle()? else {
+        return Ok(false);
+    };
     for name in [
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
         "NODE_EXTRA_CA_CERTS",
         "CURL_CA_BUNDLE",
     ] {
-        cmd.env(name, path);
+        cmd.env(name, &path);
     }
     Ok(true)
 }

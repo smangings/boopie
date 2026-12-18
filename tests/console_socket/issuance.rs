@@ -215,6 +215,69 @@ async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
     let _ = server.await;
 }
 
+#[tokio::test]
+async fn local_run_errors_never_reach_the_secret_relay_or_issuer() {
+    let lab = lab("run-preflight");
+    let config = TrustConfig::load(&lab.dir.join("trust.json")).expect("config");
+    let mut setup = setup(&lab, config).await;
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("relay");
+    let addr = relay.local_addr().expect("address");
+    let identity = lab.dir.join("identity");
+    let pairing = format!(
+        "{}_{}",
+        ap_client::Psk::generate().to_hex(),
+        "ef".repeat(32)
+    );
+    write_private(&identity, &pairing);
+    let command = |flag: &str, value: &str| {
+        let mut cmd = boopie(&["run", "--services", "up", flag, value, "--", "true"], &[]);
+        cmd.env("BOOPIE_ISSUER_URL", &setup.url)
+            .env("BOOPIE_ISSUER_CA_FILE", lab.dir.join("issuer.pem"))
+            .env("BOOPIE_MACHINE_KEY_FILE", lab.dir.join("machine"))
+            .env("BOOPIE_PROXY_URL", "http://127.0.0.1:1")
+            .env("BOOPIE_IDENTITY_FILE", &identity)
+            .env("BOOPIE_RELAY_URL", format!("wss://{addr}"));
+        tokio::process::Command::from(cmd)
+    };
+    let mut missing_key = command("--secret", "NAME");
+    missing_key.env_remove("BOOPIE_MACHINE_KEY_FILE");
+    let mut bad_key = command("--bundle", "build");
+    bad_key.env("BOOPIE_MACHINE_KEY_FILE", &identity);
+    let mut bad_issuer = command("--secret", "NAME");
+    bad_issuer.env("BOOPIE_ISSUER_URL", "http://127.0.0.1:1");
+    let mut bad_ca = command("--bundle", "build");
+    bad_ca.env("BOOPIE_PROXY_CA_FILE", lab.dir.join("missing.pem"));
+    for (mut cmd, code, reason) in [
+        (
+            command("--secret", "ALL_PROXY=NAME"),
+            2,
+            "reserved variable",
+        ),
+        (missing_key, 2, "set BOOPIE_MACHINE_KEY_FILE"),
+        (bad_key, 1, "private machine key file"),
+        (bad_issuer, 2, "HTTPS origin"),
+        (bad_ca, 2, "public PEM bundle"),
+    ] {
+        // No relay connection means the broker cannot prompt or release.
+        let out = tokio::select! {
+            biased;
+            _ = relay.accept() => panic!("contacted the secret relay before preflight"),
+            out = cmd.kill_on_drop(true).output() => out.expect("preflight"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("preflight hung"),
+        };
+        assert_eq!(out.status.code(), Some(code));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(reason) && !err.contains(&pairing) && !err.contains(&setup.key));
+        assert!(out.stdout.is_empty());
+    }
+    assert!(setup.pushes.try_recv().is_err());
+    let (open, closed) = setup.console.sessions();
+    assert!(open.is_empty() && closed.is_empty());
+    setup.server.abort();
+}
+
 // Keep stdin open so the shell waits in a builtin, not an external sleep
 // that would delay a trap. The address line is the readiness handshake.
 async fn check_run_signals(

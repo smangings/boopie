@@ -650,7 +650,11 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         }
     }
 
+    let temporary = child.proxy.is_some() && child.session.is_none();
     if let Some(release) = &parsed.release {
+        if temporary && let Err(err) = run::preflight_temporary(release) {
+            return session_error(err);
+        }
         let Relay {
             pairing,
             proxy,
@@ -673,7 +677,7 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         drop(pairing);
         child.secrets = values;
     }
-    if child.proxy.is_some() && child.session.is_none() {
+    if temporary {
         return run::run_temporary(argv, &child, parsed.services).unwrap_or_else(session_error);
     }
     run::run_child(argv, &child)
