@@ -56,10 +56,13 @@ tokio-native-tls = "0.3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+webauthn-rs = { version = "0.6.3", default-features = false }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["serde"] }
 
 [dev-dependencies]
+webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
 ap-noise = "=0.11.0"
 ap-proxy-client = { version = "=0.11.0", default-features = false }
 rsa = { version = "0.9.10", default-features = false, features = ["sha2"] }

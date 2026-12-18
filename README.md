@@ -704,7 +704,8 @@ the 64-character pairing secret, lowercase hex), and `grants`. A grant names
 a secret and a permission: `always`, `approval`, or `never`. An omitted
 permission is `approval`. For `run`, `always` is standing access: anyone
 who holds that identity credential can take the named secret from any
-machine, with no phone prompt. The file stores hashes and grants only. A field carrying the pairing
+machine, with no phone prompt unless `two_person` or `step_up` applies.
+The file stores hashes and grants only. A field carrying the pairing
 secret is rejected. For a decoy grant that always denies and alerts, see
 [Canary grants and services](#canary-grants-and-services).
 
@@ -717,6 +718,12 @@ one protected member requires two approvals for the whole request. `never`
 and missing grants still deny. `boopie secrets` lists protected access as
 `approval`. The broker uses the login gate's audience, not console vaults.
 Protect console services separately if they use the same credential.
+
+To require a [passkey](#passkey-step-up) instead of relying on login alone,
+add `"step_up": ["DEPLOY_KEY"]` at the same level. The same name, bundle and
+restart rules apply, including to `secret read`. The lists are independent:
+if one member requires two people and another requires a passkey, **both**
+voters must verify.
 
 Only a grant with `"readable": true` lets the identity request that value
 on stdout with `boopie secret read NAME`. The default is `false`. Both
@@ -1072,7 +1079,7 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
   oldest go first, a waiting request's tokens last, so a flood of page loads
   can't break a pending tap.
 - Every response has `Content-Security-Policy` (with `frame-ancestors 'none'`, no
-  scripts), `X-Frame-Options: DENY`, `Cache-Control: no-store`,
+  scripts except the hash-pinned helper on passkey forms), `X-Frame-Options: DENY`, `Cache-Control: no-store`,
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin` (not `no-referrer`, which makes browsers send `Origin: null` on the page's own POSTs).
 
 ### Pushes
@@ -1830,8 +1837,9 @@ A call is checked in this order. The first step that decides wins:
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
    A window is 60, 3600, or 86400 seconds.
-5. A `two_person` service holds every otherwise permitted call for two
-   approvals. A session grant of approval also holds the request.
+5. A `step_up` service holds every otherwise permitted call for passkey
+   verification. A `two_person` service needs two approvals. These requirements
+   combine. A session grant of approval also holds the request.
 6. An approval rule holds it, even when a grant says always.
 7. A service's allow rule forwards, even when the service permission is approval.
 8. Otherwise the effective permission decides: never denies, approval holds,
@@ -1855,6 +1863,58 @@ to the vault and check that it should cover all services there.
 
 The admin page lists the global rules, and each vault's rules above its
 services.
+
+#### Passkey step-up
+
+Set `"step_up": true` on a console service (default `false`), or list secret
+names in the broker's top-level `step_up` array (default empty). This requires
+**Verify and approve once** even with an allow rule, `always` or a standing
+approval. It never turns a denial into permission. Each vote requires a fresh
+WebAuthn assertion with user presence and verification (for example a device
+PIN or biometric). The login gate and any vault approver list still apply.
+**Deny** needs no passkey. There is no window, Remember, operator socket or
+login-only fallback. Protect every service or grant that exposes the value.
+
+Set up trust **separately for each server** before marking requests. Use a
+stable HTTPS origin with a DNS name. The relying party ID is the exact host
+of `BOOPIE_ORIGIN` or `AAC_BROKER_ORIGIN`; the origin check includes the
+port. Use a current phone browser with JavaScript, WebAuthn JSON support
+(`parseCreationOptionsFromJSON`, `parseRequestOptionsFromJSON` and `toJSON`)
+and a user-verifying authenticator. Synced passkeys are supported: this is
+proof of key use, not proof of a particular phone.
+
+1. As the service user, create `passkeys/` mode 0700 under `STATE_DIRECTORY`
+   and restart. This enables the gated `GET /passkeys` enrollment page on
+   the console or a broker with secret grants. Without the directory or a
+   trusted key, marked requests cannot be approved.
+2. Have the approver sign in on the phone, open `/passkeys` and choose
+   **Create passkey candidate**. `POST /passkeys` submits `csrf` and the
+   registration response in `assertion`. The server verifies it and replaces
+   `passkeys/candidate.json` (0600). **This does not grant trust.** Anyone
+   signed in can replace that single candidate. Enroll one person at a time.
+3. Stop the service. Verify the approver's identity independently, in person
+   or through a separate authenticated channel. Compare the **entire** SHA-256
+   of the exact candidate file with the fingerprint on their phone. Check its
+   `owner` (lowercase gate identity) and `origin`. On any mismatch, discard
+   it and start again. Never automatically promote the most recent file.
+4. Add that verified JSON object to the array in `passkeys/trusted.json`
+   (initially `[]`, mode 0600, service-owned, at most 256 KiB). Keep the
+   record intact. Only one key per identity; repeated identities, handles,
+   credential IDs or public keys are refused. Delete the candidate and
+   restart. To revoke or recover a lost key, stop the service, remove its
+   object and restart; use the same independent checks for a replacement.
+   Trust changes require restart, not a console config reload. Protect this
+   directory separately from state exports. It holds public credentials and
+   `counter-<SHA256 of credential ID>` files for nonzero signature counters,
+   not private keys. Do not share it between servers.
+
+The gated `GET /approvals/{id}` and `GET /g/{id}` pages issue one-use
+challenges for that waiting request, voter and CSRF token, valid for at most
+90 seconds and never beyond the request. Reload to retry if verification is
+cancelled or expires. `POST /approvals/{id}/approve` (once only) and
+`POST /g/{id}/approve` submit `csrf` and the signed `assertion`; the ordinary
+Origin, Fetch Metadata and size checks still apply. Do not log form bodies at
+the login gate. Protected pushes leave request details on the gated page.
 
 #### Vault approvers and two-person approval
 
@@ -2889,7 +2949,7 @@ with tools, a path no tool matches is `never` unless an allow rule matches.
 | 2 | `block_rule`, `body_unavailable` |
 | 3 | `grant_never` |
 | 4 | `rate_limit` |
-| 5 | `two_person`, `grant_approval`, `approval_window` |
+| 5 | `step_up`, `two_person`, `grant_approval`, `approval_window` |
 | 6 | `approval_rule` |
 | 7 | `allow_rule` |
 | 8 | `grant`, `tool_permission`, `service_permission`, `no_matching_tool`, `approval_window` |
@@ -3124,7 +3184,8 @@ single-use CSRF token on each POST form, and on every response the security head
 and CSP. Request bodies are limited to 16 KiB and must arrive within 30
 seconds. The listener is a unix socket, `http1_only`: the one systemd passes
 in (`LISTEN_FDS=1`), or else one it binds at `BOOPIE_SOCKET`. It has no TCP
-listener of its own. There is no script. Pages: an overview (vaults, waiting
+listener of its own. Only [passkey forms](#passkey-step-up) run a script.
+Pages: an overview (vaults, waiting
 approvals, open approval windows), the list of agent sessions, a new session,
 a session (services, grants, approval windows, end time, end session), the
 one-time token, an approval, and the OAuth apps with their consent link and
@@ -3140,7 +3201,7 @@ session, service, and tool.
 
 | Route | Form fields |
 |---|---|
-| `POST /approvals/{id}/approve` | `csrf`, and `mode`: `once` (the default), `window` with `minutes` (1 to 120), or `remember` |
+| `POST /approvals/{id}/approve` | `csrf`, and `mode`: `once` (the default), `window` with `minutes` (1 to 120), or `remember`. For `step_up`, only `once` with `assertion`. |
 | `POST /approvals/{id}/deny` | `csrf` |
 | `POST /sessions/{id}/windows/revoke` | `csrf`, `service`, and `tool` (empty for a whole-service window) |
 
@@ -3150,7 +3211,7 @@ With `BOOPIE_NOTIFIERS` unset, ntfy is on when
 named `ntfy_token`, and the console is quiet when neither is, as before. For
 Slack, set `BOOPIE_NOTIFIERS=slack` (or `ntfy,slack`) and provide a credential
 file named `slack_webhook_url`. A new approval is pushed at high priority with
-a link to its page. For vaults with an approver list and for two-person calls,
+a link to its page. For vaults with an approver list and for two-person or step-up calls,
 the push leaves request details on the gated page. Otherwise the text names
 the session, method, host, path, query, service, body length, and the SHA-256
 of the body. It does not include the credential.
@@ -3423,7 +3484,7 @@ and written its audit entry.
 
 Grants and windows bind to a SHA-256 fingerprint of the resolved service:
 name, host, scheme, credential source and placement, permissions, tools,
-rules, `two_person` and the normalized vault approver list. Credential
+rules, `two_person`, `step_up` and the normalized vault approver list. Credential
 **values** are not included. Reformatting the JSON or rotating a value in
 place does not change the fingerprint.
 

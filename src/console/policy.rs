@@ -445,10 +445,15 @@ fn evaluate_with<'a, T>(
     // Only hold calls that could be sent. Never turn a denial into access,
     // and never let a standing approval or allow rule substitute for quorum.
     let releasable = perm != Permission::Never || allow.is_some();
-    if service.two_person && !approved && releasable {
+    if (service.step_up || service.two_person) && !approved && releasable {
+        let reason = if service.step_up {
+            "step_up"
+        } else {
+            "two_person"
+        };
         return (
             Verdict::Hold(injection),
-            why.at(5, "two_person").permission(Permission::Approval),
+            why.at(5, reason).permission(Permission::Approval),
         );
     }
     if !approved
@@ -463,6 +468,7 @@ fn evaluate_with<'a, T>(
     }
     if !approved
         && !service.two_person
+        && !service.step_up
         && let Some(hit) = matched
             .iter()
             .find(|hit| matches!(hit.rule.action, Action::Approval))

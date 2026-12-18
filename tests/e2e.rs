@@ -704,6 +704,7 @@ mod secret_release {
         let grant = |secret: &str, permission| IdentityGrant {
             scope: None,
             two_person: two_person && secret == "DEPLOY_KEY",
+            step_up: false,
             secret: secret.into(),
             permission,
             readable: secret != "DEPLOY_KEY",
@@ -1241,6 +1242,7 @@ esac
             secret: secret.into(),
             scope: Some(scope.into()),
             two_person: false,
+            step_up: false,
             readable: false,
             canary: None,
             permission,

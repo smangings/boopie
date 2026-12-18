@@ -149,6 +149,7 @@ struct Reveal {
 
 struct Pending {
     vault: String,
+    step_up: Option<crate::passkey::StepUp>,
     two_person: bool,
     first: Option<String>,
     id: String,
@@ -176,7 +177,7 @@ struct Pending {
 
 struct Decided {
     vault: String,
-    two_person: bool,
+    requires_voter: bool,
     // A membership change strips the details. Only a cancellation may
     // still be shown, and only to members of both audiences.
     previous_approvers: Option<config::Approvers>,
@@ -216,6 +217,7 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Console {
+    passkeys: Option<crate::passkey::Passkeys>,
     control: crate::kill_switch::Control,
     transition: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -265,6 +267,7 @@ pub struct ToolView {
 pub struct ServiceView {
     pub name: String,
     pub two_person: bool,
+    pub step_up: bool,
     pub host: String,
     pub scheme: String,
     pub permission: Permission,
@@ -328,6 +331,7 @@ pub struct ApprovalView {
     pub tool: Option<String>,
     /// Approve for N minutes and Approve and remember are offered.
     pub standing: bool,
+    pub step_up: bool,
     pub quorum_votes: Option<u8>,
     pub state: ApprovalState,
     /// How it was approved, once it was.
@@ -469,6 +473,7 @@ impl Console {
             proxy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(metrics::PROXY_LIMIT)),
             reporter: std::sync::OnceLock::new(),
             creds: creds.to_path_buf(),
+            passkeys: crate::passkey::Passkeys::open(state, &opts.origin)?,
             origin: opts.origin,
             approval_wait: opts.approval_wait,
             proxy_label: opts.proxy_label,
@@ -604,9 +609,10 @@ impl Console {
             if inner
                 .config
                 .vault(&item.vault)
-                .is_some_and(|v| v.approvers.allows(by, item.two_person))
+                .is_some_and(|v| v.approvers.allows(by, item.requires_voter))
                 && item.previous_approvers.as_ref().is_none_or(|old| {
-                    item.view.state == ApprovalState::Cancelled && old.allows(by, item.two_person)
+                    item.view.state == ApprovalState::Cancelled
+                        && old.allows(by, item.requires_voter)
                 })
             {
                 views.push(item.view.clone());
@@ -902,6 +908,9 @@ impl Console {
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
             if expired {
+                self.cancel_pending(&mut inner, "session_ended", |p| {
+                    p.session_id == id && p.step_up.is_some()
+                });
                 inner.anomalies.remove(id);
             }
             inner.generation += 1;
@@ -922,6 +931,9 @@ impl Console {
                 .update(id, |session| sessions::stop(session, now))
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            self.cancel_pending(&mut inner, "session_ended", |p| {
+                p.session_id == id && p.step_up.is_some()
+            });
             inner.anomalies.remove(id);
             inner.windows.close(|session, _, _| session == id)
         };
@@ -1025,6 +1037,16 @@ impl Console {
     /// later calls from the session to the same service and tool, and is
     /// offered only when the call maps to one (`standing`).
     pub fn approve(&self, id: &str, by: &str, mode: ApproveMode) -> Result<(), OpError> {
+        self.approve_with(id, by, mode, None)
+    }
+
+    fn approve_with(
+        &self,
+        id: &str,
+        by: &str,
+        mode: ApproveMode,
+        answer: Option<crate::passkey::Answer<'_>>,
+    ) -> Result<(), OpError> {
         if let ApproveMode::Window { minutes } = mode
             && !(1..=windows::MAX_MINUTES).contains(&minutes)
         {
@@ -1079,7 +1101,7 @@ impl Console {
                 }
                 Some((session_id, target, basis))
             };
-            let Some(fields) = self.vote(inner, id, by, mode)? else {
+            let Some(fields) = self.vote(inner, id, by, mode, answer)? else {
                 return Ok(());
             };
             if let Some((session_id, target, basis)) = standing {
@@ -1457,12 +1479,13 @@ impl Console {
                     .unwrap_or_default();
                 let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
+                let service = config
+                    .service(&session.vault, &injection.service)
+                    .expect("matched service");
                 let pending = Pending {
                     vault: session.vault.clone(),
-                    two_person: config
-                        .service(&session.vault, &injection.service)
-                        .expect("matched service")
-                        .two_person,
+                    two_person: service.two_person,
+                    step_up: service.step_up.then(crate::passkey::StepUp::default),
                     first: None,
                     id: id.clone(),
                     session_id: session.id.clone(),
@@ -2277,7 +2300,7 @@ fn record(
         0,
         Decided {
             vault: pending.vault.clone(),
-            two_person: pending.two_person,
+            requires_voter: pending.two_person || pending.step_up.is_some(),
             previous_approvers: None,
             view,
         },
@@ -2313,6 +2336,7 @@ fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
             .as_ref()
             == Some(basis)
     });
+    view.step_up = pending.step_up.is_some();
     view.quorum_votes = pending
         .two_person
         .then_some(u8::from(pending.first.is_some()));
@@ -2340,6 +2364,7 @@ impl ApprovalView {
             preview: None,
             tool: None,
             standing: false,
+            step_up: false,
             quorum_votes: None,
             mode: None,
             by: String::new(),
@@ -2387,6 +2412,7 @@ fn service_view(service: &config::Service) -> ServiceView {
         host: service.host.clone(),
         scheme: service.scheme.clone(),
         two_person: service.two_person,
+        step_up: service.step_up,
         permission: service.effective_permission(service.permission),
         tools: service
             .tools

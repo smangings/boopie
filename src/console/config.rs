@@ -174,6 +174,8 @@ pub struct Service {
     /// Keep existing service fingerprints when the option is absent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub two_person: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub step_up: bool,
     /// Fingerprint of the resolved definition, computed once at load.
     #[serde(skip)]
     pub(super) basis: String,
@@ -193,7 +195,7 @@ pub struct Service {
 impl Service {
     /// The minimum for permissions shown before path-specific rules apply.
     pub(super) fn effective_permission(&self, permission: Permission) -> Permission {
-        if self.two_person {
+        if self.two_person || self.step_up {
             permission.stricter(Permission::Approval)
         } else {
             permission
@@ -531,8 +533,8 @@ impl Approvers {
         !self.0.is_empty()
     }
 
-    pub(super) fn allows(&self, actor: &str, two_person: bool) -> bool {
-        if !self.restricted() && !two_person {
+    pub(super) fn allows(&self, actor: &str, requires_voter: bool) -> bool {
+        if !self.restricted() && !requires_voter {
             return true;
         }
         crate::gate::voter_key(actor).is_some_and(|key| !self.restricted() || self.0.contains(&key))
@@ -559,6 +561,8 @@ struct RawService {
     name: String,
     #[serde(default)]
     two_person: bool,
+    #[serde(default)]
+    step_up: bool,
     #[serde(default)]
     template: Option<String>,
     #[serde(default)]
@@ -1051,6 +1055,7 @@ impl RawService {
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
         Ok(Service {
             two_person: self.two_person,
+            step_up: self.step_up,
             basis: String::new(),
             name: self.name,
             host,
