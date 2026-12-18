@@ -456,6 +456,57 @@ fn kill_switch_cli_controls_a_separate_broker_and_survives_restart_and_import() 
 }
 
 #[test]
+fn break_glass_configuration_and_bad_socket_input_are_not_logged() {
+    use aac_broker::{
+        admin_api::{ApprovalCode, Request},
+        admin_cli,
+    };
+    let lab = lab("break-glass");
+    let socket = lab.dir.join("run/operator.sock");
+    let seed = data_encoding::BASE32_NOPAD.encode(&[42; 32]);
+    let marker = "private-code-marker";
+    let run = || {
+        let mut cmd = boopie(&[], &lab.env);
+        cmd.env("BOOPIE_ADMIN_SOCKET", &socket)
+            .env("BOOPIE_BREAK_GLASS", "1");
+        cmd
+    };
+    let mut public = String::new();
+    write_private(
+        &lab.dir.join("state/break-glass.json"),
+        r#"{"used_step":0,"attempts":[]}"#,
+    );
+    write_private(&lab.dir.join("creds/break_glass_seed"), &format!("{seed}="));
+    for output in [
+        run().env("BOOPIE_BREAK_GLASS", marker).output(),
+        run().env_remove("BOOPIE_ADMIN_SOCKET").output(),
+        run().output(),
+    ] {
+        let output = output.expect("run");
+        assert_eq!(output.status.code(), Some(1));
+        public.push_str(&String::from_utf8_lossy(&output.stderr));
+        public.push_str(&String::from_utf8_lossy(&output.stdout));
+    }
+    write_private(&lab.dir.join("creds/break_glass_seed"), &seed);
+    std::fs::remove_file(&socket).ok();
+    let mut server = run().spawn().expect("start");
+    wait_for_socket(&socket, &mut server);
+    let request = Request::ApprovalBreakGlass {
+        id: marker.into(),
+        code: ApprovalCode(zeroize::Zeroizing::new(marker.into())),
+    };
+    let reply = admin_cli::call(&socket, &request);
+    let output = stop(server);
+    let reply = reply.expect("socket");
+    assert!(!reply.ok);
+    public.push_str(&format!("{reply:?}"));
+    public.push_str(&String::from_utf8_lossy(&output.stderr));
+    public.push_str(&String::from_utf8_lossy(&output.stdout));
+    public.push_str(&std::fs::read_to_string(lab.dir.join("state/audit.log")).expect("audit"));
+    assert!(public.contains("break_glass") && !public.contains(&seed) && !public.contains(marker));
+}
+
+#[test]
 fn notifier_credentials_stay_out_of_startup_logs_pages_and_audit() {
     use std::io::Read;
     use std::os::unix::net::UnixStream;

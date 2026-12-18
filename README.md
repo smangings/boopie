@@ -3652,7 +3652,8 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `grants set ID SERVICE[/TOOL] always\|approval\|never` | Set a grant, as the session page's *Grant* form |
 | `grants revoke ID SERVICE[/TOOL]` | Remove a grant |
 | `approvals list` | Waiting approvals and the last 64 decided, with what each offers (`once`, `window`, `remember`) |
-| `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or and remember |
+| `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or with a remembered grant. Refused when break-glass is enabled |
+| `approvals break-glass ID` | Approve once using a TOTP code at the terminal, if enabled |
 | `approvals deny ID` | Deny |
 | `windows list`, `windows revoke SESSION SERVICE[/TOOL]` | Open approval windows, and closing one |
 | `secret set NAME [--scope ALIAS]`, `secret rotate NAME [--scope ALIAS]`, `secret delete NAME [--scope ALIAS]` | [Write-only secret changes](#write-only-secret-changes). Set creates, rotate replaces, delete removes. Disabled by default. |
@@ -3785,6 +3786,61 @@ record includes values, provider IDs or tokens.
 **An uncertain outcome, missing outcome after intent, or lost reply
 may mean the write succeeded.** Check the store before retrying. The console
 never retries a write automatically; pause cannot undo one already dispatched.
+
+### Terminal break-glass approval
+
+If a push doesn't arrive, `boopie admin approvals list` shows the calls
+still waiting. With break-glass enabled, they offer only `break-glass` on
+this socket. Run `boopie admin approvals break-glass ID` from a trusted
+terminal, check the session, target, request and body digest, and enter the
+code at the hidden prompt to approve **just that call**. Never put a code
+in arguments or an environment variable. The CLI uses the controlling
+terminal, not piped stdin. Notification delivery is asynchronous: the
+console cannot detect an outage, and a missed push never approves a call.
+
+Off by default. To enable it, while the console is stopped:
+
+1. Configure `BOOPIE_ADMIN_SOCKET` as above. Generate 32 random bytes with a
+   cryptographic generator and provision a dedicated authenticator securely:
+   RFC 6238, SHA-256, **8 digits**, 30-second period. Keep both clocks in sync;
+   only the current step works. Do not reuse this seed across consoles.
+2. Supply `CREDENTIALS_DIRECTORY/break_glass_seed` as 52 uppercase unpadded
+   Base32 characters with an optional final newline, or `break_glass_seed.sealed`
+   and `seal_key` (see *Sealed credential files*). Use private regular files
+   owned by the console user, mode 0600 or 0400, no links. The seed name is
+   reserved and cannot be a service, issuer or OAuth `value_file`.
+3. **Only for a new seed**, as the console user, initialize the replay file
+   once in the private state directory. Never truncate an existing file:
+
+   ```sh
+   (umask 077; set -C; printf '%s\n' '{"used_step":0,"attempts":[]}' > "$STATE_DIRECTORY/break-glass.json")
+   ```
+
+4. Set `BOOPIE_BREAK_GLASS=1` and restart. Missing or invalid configuration
+   prevents startup. This **replaces** code-free socket approvals, including
+   windows and remembered grants. Web decisions, denials, and other operator
+   powers are unchanged. A code cannot supply a login-gate identity, satisfy
+   a two-person or passkey requirement, approve a queued prompt, or
+   override the kill switch. This is not protection
+   against a compromised operator account: it can already read the seed.
+
+The console allows five attempts per rolling minute across all operators and
+requests. `break-glass.json` (0600) stores attempt times and the highest used
+step, never a code or seed. A match spends that step before the approval,
+even if the call then expires or the audit fails. Wait for a fresh code.
+`break_glass` audit events record the peer, known approval ID and check
+outcome. `verified` alone does not mean approved: look for the normal
+`approve` decision and check for cancellation. State or audit errors fail
+closed. After clock rollback, correct the clock and wait until the saved
+step has passed, or retire the seed and state together and provision a fresh
+pair. Never clear state while retaining the seed.
+
+To rotate, replace the seed and re-enroll the authenticator, keep the state
+file and restart (reload does not rotate it). State export excludes this
+file. If state is lost, damaged or restored to an earlier version, stop the
+console, retire the old seed and state, and provision a fresh pair. Setting
+`BOOPIE_BREAK_GLASS=0` or unsetting it restores ordinary socket approvals
+on restart; remove the operator socket too if those should not be available.
 
 ### Emergency kill switch
 
@@ -4009,6 +4065,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_SOCKET` | Without `LISTEN_FDS`, the absolute path of the admin socket to bind, as for `AAC_BROKER_SOCKET`: a leftover socket is replaced only when nothing listens on it, and the directory must exist. Also the socket `boopie healthcheck` probes |
 | `BOOPIE_SOCKET_MODE` | Octal mode for that socket, 600 to 666 with no execute bit. Default 660 |
 | `BOOPIE_ADMIN_SOCKET` | Optional. Absolute path of the operator socket for `boopie admin`, in a directory of mode 0700 that belongs to the console's user. The console binds it (mode 0600). `boopie admin` reads it too, unless given `--socket` |
+| `BOOPIE_BREAK_GLASS` | `0` or unset by default. `1` requires [terminal TOTP approval](#terminal-break-glass-approval) on the operator socket, `break_glass_seed` and `STATE_DIRECTORY/break-glass.json`. |
 
 Audit events include session create, grant, revoke, `grant_limited`, service changes, expiry,
 end, approve (with `mode`: `once`, `window` with `minutes`, or `remember`),

@@ -208,7 +208,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// `boopie admin`: one operator request over the admin socket.
+/// `boopie admin`: operator requests over the admin socket.
 fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut words = Vec::new();
     for arg in args {
@@ -857,6 +857,12 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let operator = match std::env::var(aac_broker::admin_api::SOCKET_VAR) {
         Ok(path) if !path.is_empty() => Some((bind_admin_socket(&path)?, path)),
         _ => None,
+    };
+    opts.break_glass = match std::env::var("BOOPIE_BREAK_GLASS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") if operator.is_some() => true,
+        Ok("1") => return Err("BOOPIE_BREAK_GLASS requires BOOPIE_ADMIN_SOCKET".into()),
+        _ => return Err("BOOPIE_BREAK_GLASS must be 0 or 1".into()),
     };
     let console = Console::open(config, &state, &creds, opts)?;
     let vaults = console.vaults();

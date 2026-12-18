@@ -134,6 +134,7 @@ impl CredentialIssuer {
                     && !matches!(
                         name.as_str(),
                         "metrics_token"
+                            | super::break_glass::SEED
                             | "bws_token"
                             | "audit_otlp_headers"
                             | crate::secrets::NTFY_TOKEN_FILE

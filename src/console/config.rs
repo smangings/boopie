@@ -907,6 +907,9 @@ fn secret_source(value_file: Option<String>, secret: Option<String>) -> Result<S
                 return Err(".value_file: must be a file name, not a path".into());
             }
             crate::sealed::check_name(&file).map_err(|e| format!(".value_file: {e}"))?;
+            if file == super::break_glass::SEED {
+                return Err(".value_file: reserved for operator approvals".into());
+            }
             Ok(Source::File(file))
         }
         (None, Some(name)) => {
@@ -2124,7 +2127,7 @@ mod tests {
     fn rejects_unknown_fields_paths_and_duplicate_hosts() {
         let err = TrustConfig::parse(br#"{"vaults":[{"name":"a","services":[{"name":"s","host":"api.example.com","scheme":"https","credential":{"header":"authorization","prefix":"Bearer ","value_file":"../x"},"permission":"always"}]}]}"#).expect_err("bad config");
         assert!(err.contains("value_file"), "{err}");
-        for name in ["seal_key", "tok.sealed"] {
+        for name in ["seal_key", "tok.sealed", "break_glass_seed"] {
             let json = format!(
                 r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{{"header":"authorization","value_file":"{name}"}},"permission":"always"}}]}}]}}"#
             );

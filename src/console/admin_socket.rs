@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
+use super::break_glass::Check;
 use super::policy::Target;
 use super::sessions::valid_id;
 use super::{ApprovalState, ApprovalView, ApproveMode, Console, OpError, SessionView, WindowView};
@@ -256,14 +257,22 @@ fn dispatch_sync(console: &Console, request: Request, by: &str) -> Reply {
             })
         }
         Request::ApprovalsList => {
-            let all: Vec<ApprovalInfo> = console.approvals().iter().map(approval_info).collect();
+            let all: Vec<_> = console
+                .approvals()
+                .iter()
+                .map(|view| approval_info(console, view))
+                .collect();
             Reply::ok(all)
         }
+        Request::ApprovalBreakGlass { id, code } => break_glass(console, &id, by, Some(&code.0)),
         Request::ApprovalApprove {
             id,
             minutes,
             remember,
         } => {
+            if console.break_glass.is_some() {
+                return break_glass(console, &id, by, None);
+            }
             let mode = match (minutes, remember) {
                 (None, false) => ApproveMode::Once,
                 (Some(minutes), false) => ApproveMode::Window { minutes },
@@ -326,6 +335,66 @@ fn changed(
     }
 }
 
+/// Only audit a server-known, socket-visible ID. Even a verified code is
+/// not a decision: the normal approval path still has to commit the vote.
+fn break_glass(console: &Console, id: &str, by: &str, code: Option<&str>) -> Reply {
+    let view = valid_id(id).then(|| console.approval(id)).flatten();
+    let (outcome, refusal) = match (&console.break_glass, code, &view) {
+        (None, _, _) => (
+            "disabled",
+            Some(Reply::error(
+                ErrorKind::BadRequest,
+                "break-glass is disabled",
+            )),
+        ),
+        (_, None, _) => (
+            "required",
+            Some(Reply::error(
+                ErrorKind::BadRequest,
+                "use approvals break-glass",
+            )),
+        ),
+        (_, _, None) => (
+            "unknown",
+            Some(Reply::error(ErrorKind::NotFound, "unknown approval")),
+        ),
+        (_, _, Some(v)) if v.state != ApprovalState::Waiting => (
+            "closed",
+            Some(Reply::error(
+                ErrorKind::BadRequest,
+                "approval is not waiting",
+            )),
+        ),
+        (Some(verifier), Some(code), _) => match verifier.verify(code) {
+            Check::Verified => ("verified", None),
+            Check::Rejected => (
+                "rejected",
+                Some(Reply::error(ErrorKind::BadRequest, "code not accepted")),
+            ),
+            Check::Limited => (
+                "limited",
+                Some(Reply::error(
+                    ErrorKind::BadRequest,
+                    "too many attempts; wait a minute",
+                )),
+            ),
+            Check::Unavailable => (
+                "unavailable",
+                Some(Reply::error(ErrorKind::Failed, "verification unavailable")),
+            ),
+        },
+    };
+    let fields =
+        json!({"by": by, "id": view.map(|v| v.id), "verification": "totp", "outcome": outcome});
+    if let Err(err) = console.audit_required("break_glass", fields) {
+        return op_error(&err);
+    }
+    if let Some(reply) = refusal {
+        return reply;
+    }
+    decided(console, id, |c| c.approve(id, by, ApproveMode::Once))
+}
+
 /// Decide a known approval and answer with it as it is now.
 fn decided(
     console: &Console,
@@ -339,7 +408,7 @@ fn decided(
         return op_error(&err);
     }
     match console.approval(id) {
-        Some(view) => Reply::ok(approval_info(&view)),
+        Some(view) => Reply::ok(approval_info(console, &view)),
         None => Reply::done(),
     }
 }
@@ -387,7 +456,7 @@ fn session_info(view: &SessionView) -> SessionInfo {
     }
 }
 
-fn approval_info(view: &ApprovalView) -> ApprovalInfo {
+fn approval_info(console: &Console, view: &ApprovalView) -> ApprovalInfo {
     let state = match view.state {
         ApprovalState::Waiting => "waiting",
         ApprovalState::Approved => "approved",
@@ -396,6 +465,7 @@ fn approval_info(view: &ApprovalView) -> ApprovalInfo {
         ApprovalState::Cancelled => "cancelled",
     };
     let offers = match (view.state, view.standing) {
+        (ApprovalState::Waiting, _) if console.break_glass.is_some() => vec!["break-glass"],
         (ApprovalState::Waiting, true) => vec!["once", "window", "remember"],
         (ApprovalState::Waiting, false) => vec!["once"],
         _ => Vec::new(),
