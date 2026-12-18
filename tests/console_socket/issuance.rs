@@ -278,6 +278,54 @@ async fn local_run_errors_never_reach_the_secret_relay_or_issuer() {
     setup.server.abort();
 }
 
+#[tokio::test]
+async fn interrupt_during_issuance_skips_launch_and_ends_the_session() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let lab = lab("run-interrupt");
+    let config = TrustConfig::load(&lab.dir.join("trust.json")).expect("config");
+    let setup = setup(&lab, config).await;
+    // Hold the first TLS connection until the parent has received INT.
+    // The client must finish that request, then make a second one to end it.
+    let gate = TcpListener::bind("127.0.0.1:0").await.expect("gate");
+    let addr = gate.local_addr().expect("address");
+    let mut cmd = boopie(&["run", "--services", "up", "--", "echo", "launched"], &[]);
+    cmd.env("BOOPIE_ISSUER_URL", format!("https://{addr}"))
+        .env("BOOPIE_ISSUER_CA_FILE", lab.dir.join("issuer.pem"))
+        .env("BOOPIE_MACHINE_KEY_FILE", lab.dir.join("machine"))
+        .env("BOOPIE_PROXY_URL", "http://127.0.0.1:1");
+    let child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run");
+    let pid = Pid::from_raw(child.id().expect("pid") as i32).expect("pid");
+    let exchange = async {
+        for first in [true, false] {
+            let (mut client, _) = gate.accept().await.expect("connect");
+            if first {
+                kill_process(pid, Signal::INT).expect("interrupt");
+            }
+            let mut issuer =
+                TcpStream::connect(setup.url.strip_prefix("https://").expect("issuer address"))
+                    .await
+                    .expect("issuer");
+            // Either peer can reset on close after the HTTP response. Check
+            // the completed exchange via the client status and server state.
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut issuer).await;
+        }
+        child.wait_with_output().await.expect("exit")
+    };
+    let out = tokio::time::timeout(Duration::from_secs(8), exchange)
+        .await
+        .expect("finish issuance and self-end");
+    assert_eq!(out.status.code(), Some(130));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    let (open, closed) = setup.console.sessions();
+    assert!(open.is_empty() && closed.len() == 1 && closed[0].stopped);
+    setup.server.abort();
+}
+
 // Keep stdin open so the shell waits in a builtin, not an external sleep
 // that would delay a trap. The address line is the readiness handshake.
 async fn check_run_signals(
