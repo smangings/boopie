@@ -9,7 +9,7 @@
 
 use ap_client::{CredentialQuery, CredentialRequestReply};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -181,6 +181,13 @@ impl SecretService {
         let state = safe_file::open_dir(state_dir)?;
         safe_file::require_private_dir(&state)?;
         let grants = safe_file::ensure_private_dir(&state, "secret-grants")?;
+        // Waiters are process-local. No old file can authorize a release,
+        // and pre-upgrade files may contain an unmasked command. Unlink the
+        // grant entries themselves without opening them or following links.
+        let cleanup_error = |_| "cannot retire old secret grants".to_string();
+        for id in grant_ids(&grants).map_err(cleanup_error)? {
+            safe_file::unlink_in_dir(&grants, &file_name(&id)).map_err(cleanup_error)?;
+        }
         let nonce_path = state_dir.join(NONCE_FILE);
         let mut nonces = load_nonces(&nonce_path)?;
         prune_nonces(&mut nonces, unix_now());
@@ -296,19 +303,16 @@ impl SecretService {
             return None;
         }
         let mut st = lock(&self.state);
-        self.expire_locked(&mut st);
-        let now = now_of(&st);
-        let grant = self.read_grant(id)?;
-        Some(to_view(&grant, now))
+        let grant = self.checked_grant(&mut st, id).ok()?;
+        Some(to_view(&grant, now_of(&st)))
     }
 
     pub fn list_pending(&self) -> Vec<GrantView> {
         let mut st = lock(&self.state);
-        self.expire_locked(&mut st);
         let now = now_of(&st);
         let mut out = Vec::new();
-        for id in self.ids() {
-            if let Some(grant) = self.read_grant(&id)
+        for id in self.ids(&st) {
+            if let Ok(grant) = self.checked_grant(&mut st, &id)
                 && grant.status == "pending"
             {
                 out.push(to_view(&grant, now));
@@ -359,7 +363,12 @@ impl SecretService {
             }
             Permission::Approval => {}
         }
-        if self.pending_count(&identity.hash) >= PENDING_CAP {
+        let pending = st
+            .waiters
+            .values()
+            .filter(|waiter| waiter.original.credential_hash == identity.hash)
+            .count();
+        if pending >= PENDING_CAP {
             return Outcome::Deny(reply);
         }
         let id = random_hex(16);
@@ -433,30 +442,14 @@ impl SecretService {
         }
         let job = {
             let mut st = lock(&self.state);
-            self.expire_locked(&mut st);
-            let Some(mut grant) = self.read_grant(id) else {
-                return Decision::NotFound;
+            let mut grant = match self.checked_grant(&mut st, id) {
+                Ok(grant) if grant.status == "pending" => grant,
+                Ok(_) => return Decision::Expired,
+                Err(decision) => return decision,
             };
-            if grant.status != "pending" {
-                return if grant.status == "expired" {
-                    Decision::Expired
-                } else {
-                    Decision::AlreadyDecided
-                };
-            }
             let Some(waiter) = st.waiters.remove(id) else {
-                grant.status = "expired".into();
-                let _ = self.write_grant(&grant);
                 return Decision::Failed;
             };
-            if waiter.original != grant {
-                self.metrics.denied.inc();
-                grant.status = "denied".into();
-                grant.by = "binding".into();
-                let _ = self.write_grant(&grant);
-                let _ = waiter.reply.send(denied());
-                return Decision::Failed;
-            }
             if !allow || self.release_denied(&grant.identity) {
                 self.metrics.denied.inc();
                 grant.status = "denied".into();
@@ -546,34 +539,45 @@ impl SecretService {
         });
     }
 
-    fn pending_count(&self, hash: &str) -> usize {
-        self.ids()
-            .iter()
-            .filter_map(|id| self.read_grant(id))
-            .filter(|grant| grant.status == "pending" && grant.credential_hash == hash)
-            .count()
-    }
-
-    /// Mark expired grants, deny their waiters, and delete decided files.
-    fn expire_locked(&self, st: &mut State) {
-        let now = now_of(st);
-        for id in self.ids() {
-            let Some(mut grant) = self.read_grant(&id) else {
-                continue;
-            };
-            if grant.status == "pending" && now >= grant.expires_unix {
-                grant.status = "expired".into();
-                if self.write_grant(&grant).is_ok()
-                    && let Some(waiter) = st.waiters.remove(&id)
-                {
-                    self.metrics.expired.inc();
+    /// Check the raw binding under the state lock before *any* display or
+    /// rewrite. Masking an edited preview could make it match the original.
+    fn checked_grant(&self, st: &mut State, id: &str) -> Result<Stored, Decision> {
+        let Some(waiter) = st.waiters.get(id) else {
+            // Already decided or orphaned. Never rewrite an unbound file.
+            let _ = self.remove_grant(id);
+            return Err(Decision::NotFound);
+        };
+        let mut grant = match self.read_grant(id) {
+            Some(grant) if grant == waiter.original => grant,
+            other => {
+                let _ = self.remove_grant(id);
+                if let Some(waiter) = st.waiters.remove(id) {
+                    self.metrics.denied.inc();
                     let _ = waiter.reply.send(denied());
                 }
-            } else if matches!(grant.status.as_str(), "used" | "denied" | "expired") {
-                let _ = self.remove_grant(&id);
-                st.waiters.remove(&id);
+                return Err(if other.is_some_and(|g| g.status != "pending") {
+                    Decision::AlreadyDecided
+                } else {
+                    Decision::Failed
+                });
             }
+        };
+        if now_of(st) >= grant.expires_unix {
+            grant.status = "expired".into();
+            if let Some(waiter) = st.waiters.remove(id) {
+                self.metrics.expired.inc();
+                let _ = waiter.reply.send(denied());
+            }
+            let _ = self.remove_grant(id);
         }
+        Ok(grant)
+    }
+
+    fn expire_locked(&self, st: &mut State) {
+        for id in self.ids(st) {
+            let _ = self.checked_grant(st, &id);
+        }
+        let now = now_of(st);
         prune_nonces(&mut st.nonces, now);
     }
 
@@ -605,17 +609,11 @@ impl SecretService {
         format!("{}/g/{id}", self.origin)
     }
 
-    fn ids(&self) -> Vec<String> {
-        let Ok(names) = safe_file::list_names(&self.grants) else {
-            return Vec::new();
-        };
-        names
-            .into_iter()
-            .filter_map(|name| {
-                let id = name.strip_suffix(".json")?;
-                valid_id(id).then(|| id.to_owned())
-            })
-            .collect()
+    fn ids(&self, st: &State) -> HashSet<String> {
+        // Check even missing files and keep expiring waiters if listing fails.
+        let mut ids = grant_ids(&self.grants).unwrap_or_default();
+        ids.extend(st.waiters.keys().cloned());
+        ids
     }
 
     fn read_grant(&self, id: &str) -> Option<Stored> {
@@ -709,21 +707,28 @@ fn denied() -> CredentialRequestReply {
 
 fn to_view(grant: &Stored, now: u64) -> GrantView {
     let secs_left = grant.expires_unix.saturating_sub(now);
-    // Old grant files may predate masking. Don't mutate the binding used by settle.
-    let (command_line, command_line_len) =
-        secret_protocol::reported_command(&grant.command_line, grant.command_line_len);
     GrantView {
         id: grant.id.clone(),
         identity: grant.identity.clone(),
         bundle: grant.bundle.clone(),
         secrets: grant.secrets(),
         command_sha256: grant.command_sha256.clone(),
-        command_line,
-        command_line_len,
+        command_line: grant.command_line.clone(),
+        command_line_len: grant.command_line_len,
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
     }
+}
+
+fn grant_ids(dir: &OwnedFd) -> Result<HashSet<String>, String> {
+    Ok(safe_file::list_names(dir)?
+        .into_iter()
+        .filter_map(|name| {
+            let id = name.strip_suffix(".json")?;
+            valid_id(id).then(|| id.to_owned())
+        })
+        .collect())
 }
 
 fn file_name(id: &str) -> String {
@@ -1532,7 +1537,7 @@ mod tests {
             w.svc.approve(&id, "approver@example.com"),
             Decision::AlreadyDecided
         );
-        assert!(rx.try_recv().is_err());
+        assert!(!rx.try_recv().expect("denied tampered grant").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
     }
 
@@ -1743,16 +1748,10 @@ mod tests {
                 assert!(!text.contains(private));
             }
         }
-        // File reads mask pre-upgrade grants too, without changing the
-        // exact comparison that rejects a tampered binding.
-        let mut grant = w.svc.read_grant(&id).expect("grant");
-        grant.command_line = "curl --fail --user canary-argv".into();
-        w.svc.write_grant(&grant).expect("replace");
-        assert_eq!(
-            w.svc.view(&id).expect("masked").command_line,
-            view.command_line
-        );
-        assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed);
+        assert_eq!(w.svc.deny(&id, "approver"), Decision::Done);
+        let file = std::fs::read_to_string(w.dir.join("secret-grants").join(file_name(&id)))
+            .expect("denied grant");
+        assert!(!file.contains("canary-argv"));
         assert!(!rx.blocking_recv().expect("denied").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
 
@@ -1764,6 +1763,110 @@ mod tests {
             secret_protocol::decode(&encode(&wire)).expect_err("control"),
             "malformed secret request"
         );
+    }
+
+    // Simulate a pre-upgrade file or live edit with raw I/O, bypassing
+    // production serialization. The edit masks to exactly the original.
+    fn seed_unmasked(w: &World, nonce: &str) -> (String, oneshot::Receiver<CredentialRequestReply>) {
+        let request = SecretQuery {
+            release: Release::Secrets(vec![Mapping::same("BAR")]),
+            cmd: CMD_A.into(),
+            nonce: nonce.into(),
+            id_hash: w.hash_a.clone(),
+            line: "curl --fail [redacted]".into(),
+            line_len: None,
+        };
+        let query = CredentialQuery::Id(secret_protocol::encode(&request).expect("wire"));
+        let (tx, rx) = oneshot::channel();
+        let Submit::Pending(id) = w.svc.handle("identity-a", &query, tx) else {
+            panic!("pending")
+        };
+        let path = w.dir.join("secret-grants").join(file_name(&id));
+        let text = std::fs::read_to_string(&path).expect("read");
+        let raw = "curl --fail --user canary-argv";
+        assert_eq!(secret_protocol::reported_command(raw, None).0, request.line);
+        assert!(text.contains(&request.line));
+        std::fs::write(&path, text.replace(&request.line, raw)).expect("seed raw preview");
+        assert!(std::fs::read_to_string(path).expect("raw").contains(raw));
+        (id, rx)
+    }
+
+    fn restart(mut w: World) -> Result<World, String> {
+        let identities = w.svc.identities.clone();
+        let origin = w.svc.origin.clone();
+        drop(w.svc);
+        {
+            let _enter = w.rt.enter();
+            w.svc = SecretService::open(&w.dir, identities, w.source.clone(), w.push.clone(), &origin)?;
+        }
+        Ok(w)
+    }
+
+    #[test]
+    fn restart_retires_old_grants_without_following_links_or_forgetting_nonces() {
+        let w = world();
+        w.svc.set_now(unix_now());
+        let nonce = "5a".repeat(16);
+        let (id, rx) = seed_unmasked(&w, &nonce);
+        let dir = w.dir.join("secret-grants");
+        let path = dir.join(file_name(&id));
+        let unrelated = dir.join("other.json");
+        let target = w.dir.join("target");
+        let link = dir.join(file_name(&"e".repeat(32)));
+        std::fs::write(&unrelated, "keep").expect("unrelated");
+        std::fs::write(&target, "untouched").expect("target");
+        symlink(&target, &link).expect("link");
+        let w = restart(w).expect("restart");
+        assert!(rx.blocking_recv().is_err());
+        assert!(!path.try_exists().expect("retired"));
+        assert!(std::fs::symlink_metadata(link).is_err());
+        assert_eq!(std::fs::read_to_string(target).expect("target"), "untouched");
+        assert_eq!(std::fs::read_to_string(unrelated).expect("other"), "keep");
+        assert!(w.svc.view(&id).is_none());
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+        assert_eq!(w.svc.nonce_count(), 1);
+        let (submit, replay) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &nonce);
+        assert!(matches!(submit, Submit::Replied));
+        assert!(!replay.blocking_recv().expect("replay").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn startup_fails_closed_if_an_orphan_cannot_be_retired() {
+        let w = world();
+        let obstacle = w.dir.join("secret-grants").join(file_name(&"b".repeat(32)));
+        std::fs::create_dir(&obstacle).expect("non-file");
+        assert_eq!(
+            restart(w).err().as_deref(),
+            Some("cannot retire old secret grants")
+        );
+        assert!(obstacle.is_dir());
+    }
+
+    #[test]
+    fn a_changed_preview_is_removed_and_denied_before_display_decision_or_expiry() {
+        for action in ["view", "list", "approve", "deny", "expire"] {
+            let w = world();
+            let nonce = "4b".repeat(16);
+            let (id, rx) = seed_unmasked(&w, &nonce);
+            let path = w.dir.join("secret-grants").join(file_name(&id));
+            match action {
+                "view" => assert!(w.svc.view(&id).is_none()),
+                "list" => assert!(w.svc.list_pending().is_empty()),
+                "approve" => assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed),
+                "deny" => assert_eq!(w.svc.deny(&id, "approver"), Decision::Failed),
+                "expire" => {
+                    w.svc.set_now(1_700_000_000 + EXPIRY_SECS);
+                    w.svc.expire();
+                }
+                _ => unreachable!(),
+            }
+            assert!(!path.try_exists().expect("retired"), "{action}");
+            assert_eq!(w.svc.waiting_count(), 0);
+            assert!(!rx.blocking_recv().expect("denied").approved);
+            assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+            assert!(w.source.calls.lock().expect("calls").is_empty());
+        }
     }
 
     #[test]

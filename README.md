@@ -1309,6 +1309,14 @@ switches can appear, for example `cargo publish --dry-run`. Unknown programs
 and the first ambiguous argument and everything after it are hidden. Shell
 scripts appear as, for example, `sh -c [redacted]`. The preview is capped at
 200 characters and marks truncation. Don't put secrets in command arguments.
+
+A pending grant needs its original, in-memory requester. When the secret
+service starts, it removes old grant entries (`secret-grants/<id>.json`),
+including any pre-upgrade command previews. If it cannot remove them, it
+refuses to start. Restarting does not reset replay protection. A changed
+pending grant is discarded and its requester denied, even if the edited
+command would look identical after masking.
+
 The digest alone binds the full argument list. Anyone who can read the identity
 credential can write a different client, report a misleading command and use
 the returned values elsewhere. Keep the credential out of untrusted hands.
@@ -2369,17 +2377,25 @@ injected credential.
 For held requests on either proxy route, the waiting page and push also
 show a masked preview of complete, uncompressed JSON objects or arrays
 (`application/json` or `application/*+json`, UTF-8). The limits are 16 KiB,
-8 levels of nesting and 128 JSON values. Malformed, duplicate-key, unsupported
-or over-limit bodies get only the byte count and digest. The proxy does not
-know which command used a session.
+8 levels of nesting and 128 JSON values. Malformed, unsupported or over-limit
+bodies get only the byte count and digest. So does any body with keys in the
+same object that match after JSON unescaping and ignoring ASCII case. The
+proxy does not know which command used a session.
 
 The preview shows selected fields, such as `action`, `dryRun` and `limit`,
 with only known actions, booleans and small counts. It hides free text,
 unknown keys and sensitive subtrees before shortening the result to 800 bytes
-on the page and 200 in the push. A GraphQL `operationName` can appear if it
-is a short, non-sensitive alphabetic name matching a unique operation in the
-query. Query source and variables stay hidden. Operation names are untrusted
-and visible to notifiers: never put secrets in them. The preview is not a
+on the page and 200 in the push.
+
+For GraphQL, the preview shows only the parsed operation type and explicit
+`operationName`, for example `GraphQL mutation ListItems (untrusted)`. A
+name must be 1–31 ASCII letters, pass the sensitive-name filter and select a
+unique operation in the document. Query source, variables and extra fields
+such as `dryRun` are never shown. Bodies with `query`, `operationName`,
+`variables` or `extensions` at the top level are treated as possible GraphQL,
+even with different capitalization. Batches and envelopes without a clear
+selection get just the byte count and digest. Names are client-chosen and
+visible to notifiers: never put secrets in them. The preview is not a
 policy check. It changes neither the bytes forwarded nor what a window covers,
 and isn't copied to approval history, the admin CLI, metrics or audit logs.
 

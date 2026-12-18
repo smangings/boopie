@@ -2218,70 +2218,105 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     #[tokio::test]
     async fn masked_json_only_reaches_the_waiting_page_and_push_on_both_routes() {
         let run = running(Duration::from_secs(5)).await;
-        let body = format!(
-            r#"{{ "query":"mutation UpdateItem {{ save(value: \"canary-literal\") }}", "operationName":"UpdateItem", "variables":{{"name":"canary-variable"}}, "action":"update", "items":[{{"p\u0061ssword":"<b>canary-body"}},"{}"], "{}":"file-token" }}"#,
+        let ordinary = format!(
+            r#"{{ "action":"update", "items":[{{"p\u0061ssword":"<b>canary-body"}},"{}"], "{}":"file-token" }}"#,
             run.token, run.token
         );
-        let digest = crate::console::body_sha256(body.as_bytes());
-        let host = format!("{}:{}", run.proxy.ip(), run.port);
-        for (target, auth, allow) in [
+        let mutation = r#"{"query":"mutation ListItems { deleteAll(value: \"canary-literal\") }","operationName":"ListItems","variables":{"name":"canary-variable"},"action":"read","dryRun":true}"#;
+        let cases = [
+            (ordinary.as_str(), Some("JSON (masked)"), true),
+            (mutation, Some("GraphQL mutation ListItems"), true),
+            (mutation, Some("GraphQL mutation ListItems"), false),
             (
-                format!("http://{host}/v1/items"),
-                "Proxy-Authorization",
+                r#"{"operationName":"ListItems","OperationName":"DeleteAll","query":"query ListItems{a} mutation DeleteAll{b}"}"#,
+                None,
                 true,
             ),
-            (format!("/r/{host}/v1/items"), "Authorization", false),
+            (r#"{"action":"read","ACTION":"delete"}"#, None, true),
+            (
+                r#"{"items":[{"action":"read","\u0041ction":"delete"}]}"#,
+                None,
+                true,
+            ),
+        ];
+        let host = format!("{}:{}", run.proxy.ip(), run.port);
+        for (target, auth) in [
+            (format!("http://{host}/v1/items"), "Proxy-Authorization"),
+            (format!("/r/{host}/v1/items"), "Authorization"),
         ] {
-            let request = format!(
-                "POST {target} HTTP/1.1\r\nHost: {host}\r\n{auth}: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                run.token,
-                body.len()
-            );
-            let proxy = run.proxy;
-            let task = tokio::spawn(async move { raw(proxy, &request).await });
-            let approval = waiting_approval(&run.console).await;
-            let path = format!("/approvals/{}", approval.id);
-            let page = admin_page(&run.console, &path).await;
-            let push = run.push.take().pop().expect("notification");
-            assert!(push.click.as_ref().is_some_and(|url| url.ends_with(&path)));
-            assert!(page.contains("&quot;action&quot;:&quot;update&quot;"));
-            assert!(push.body.contains(r#""action":"update""#));
-            for output in [&page, &push.body] {
-                assert!(output.contains("GraphQL operation: UpdateItem"));
-                assert!(output.contains("[redacted]") && output.contains(&digest));
-            }
-            run.console
-                .decide_approval(&approval.id, "approver", allow)
-                .expect("decide");
-            let response = task.await.expect("reply");
-            if allow {
-                assert!(response.starts_with("HTTP/1.1 200 "));
-                assert!(last_seen(&run.seen).ends_with(&body));
-            } else {
-                assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
-            }
-            let history = admin_page(&run.console, &path).await;
-            let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
-            let metrics = run.console.render_metrics(0);
-            for output in [&history, &audit, &metrics, &response] {
-                assert!(!output.contains("UpdateItem") && !output.contains("JSON (masked)"));
-            }
-            for output in [
-                &page,
-                &push.title,
-                &push.body,
-                &push.click.expect("click"),
-                &history,
-                &response,
-                &audit,
-                &metrics,
-            ] {
-                for secret in ["canary-", "file-token", &run.token] {
-                    assert!(!output.contains(secret));
+            for (body, preview, allow) in cases {
+                let digest = crate::console::body_sha256(body.as_bytes());
+                let request = format!(
+                    "POST {target} HTTP/1.1\r\nHost: {host}\r\n{auth}: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    run.token,
+                    body.len()
+                );
+                let proxy = run.proxy;
+                let task = tokio::spawn(async move { raw(proxy, &request).await });
+                let approval = waiting_approval(&run.console).await;
+                let path = format!("/approvals/{}", approval.id);
+                let page = admin_page(&run.console, &path).await;
+                let push = run.push.take().pop().expect("notification");
+                assert!(push.click.as_ref().is_some_and(|url| url.ends_with(&path)));
+                if body == ordinary {
+                    assert!(page.contains("&quot;action&quot;:&quot;update&quot;"));
+                    assert!(push.body.contains(r#""action":"update""#));
+                }
+                assert_eq!(approval.preview.is_some(), preview.is_some());
+                for output in [&page, &push.body] {
+                    assert!(output.contains(&digest));
+                    if let Some(label) = preview {
+                        assert!(output.contains(label));
+                    } else {
+                        assert!(!output.contains("GraphQL") && !output.contains("ListItems"));
+                    }
+                    if body == ordinary {
+                        assert!(output.contains("[redacted]"));
+                    } else {
+                        assert!(!output.contains("JSON (masked)") && !output.contains("dryRun"));
+                        assert!(!output.contains("deleteAll") && !output.contains("DeleteAll"));
+                        assert!(
+                            !output.contains("&quot;action&quot;")
+                                && !output.contains(r#""action""#)
+                        );
+                    }
+                }
+                run.console
+                    .decide_approval(&approval.id, "approver", allow)
+                    .expect("decide");
+                let response = task.await.expect("reply");
+                if allow {
+                    assert!(response.starts_with("HTTP/1.1 200 "));
+                    assert!(last_seen(&run.seen).ends_with(body));
+                } else {
+                    assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
+                }
+                let history = admin_page(&run.console, &path).await;
+                let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+                let metrics = run.console.render_metrics(0);
+                for output in [&history, &audit, &metrics, &response] {
+                    assert!(!output.contains("ListItems") && !output.contains("JSON (masked)"));
+                }
+                for output in [
+                    &page,
+                    &push.title,
+                    &push.body,
+                    &push.click.expect("click"),
+                    &history,
+                    &response,
+                    &audit,
+                    &metrics,
+                ] {
+                    for secret in ["canary-", "file-token", &run.token] {
+                        assert!(!output.contains(secret));
+                    }
                 }
             }
         }
-        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            run.hits.load(Ordering::SeqCst),
+            2 * cases.iter().filter(|case| case.2).count()
+        );
     }
 
     #[tokio::test]

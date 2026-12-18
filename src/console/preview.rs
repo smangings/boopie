@@ -1,5 +1,7 @@
 //! Lossy display only. Never feed the preview back to policy or forwarding.
 
+use std::collections::HashSet;
+
 use apollo_parser::{Parser, cst::Definition};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -28,16 +30,16 @@ impl Body<'_> {
         .deserialize(&mut parser)
         .ok()?;
         parser.end().ok()?;
-        if !value.is_object() && !value.is_array() {
-            return None;
+        // An envelope can contain arbitrary decoy fields ignored by GraphQL.
+        // Never fall back to displaying them, including for a mixed batch.
+        match &value {
+            Value::Object(_) if graphql_envelope(&value) => operation(&value),
+            Value::Array(items) if items.iter().any(graphql_envelope) => None,
+            Value::Object(_) | Value::Array(_) => {
+                Some(shorten(&format!("JSON (masked): {}", mask(&value)), 800))
+            }
+            _ => None,
         }
-        let mut text = String::new();
-        if let Some(name) = operation(&value) {
-            text.push_str(&format!("GraphQL operation: {name}; "));
-        }
-        text.push_str("JSON (masked): ");
-        text.push_str(&mask(&value).to_string());
-        Some(shorten(&text, 800))
     }
 }
 
@@ -85,9 +87,20 @@ fn json_headers(headers: &[(String, String)]) -> bool {
     found
 }
 
+// Recognize even noncanonical spellings, but only use canonical selectors.
+fn graphql_envelope(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.keys().any(|key| {
+            ["query", "operationName", "variables", "extensions"]
+                .iter()
+                .any(|field| key.eq_ignore_ascii_case(field))
+        })
+    })
+}
+
 // Only the caller's explicit selector, corroborated by a unique operation in
 // the document. A comment, string literal or fragment is not a declaration.
-fn operation(value: &Value) -> Option<&str> {
+fn operation(value: &Value) -> Option<String> {
     let name = value.get("operationName")?.as_str()?;
     let query = value.get("query")?.as_str()?;
     if name.is_empty() || name.len() > 31 || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -115,11 +128,17 @@ fn operation(value: &Value) -> Option<&str> {
     if tree.errors().next().is_some() {
         return None;
     }
-    let mut names = std::collections::HashSet::new();
+    let mut names = HashSet::new();
+    let mut selected = None;
     for definition in tree.document().definitions() {
         match definition {
             Definition::OperationDefinition(op) => {
-                if !names.insert(op.name()?.text().to_string()) {
+                let declared = op.name()?.text().to_string();
+                if declared == name {
+                    selected = Some(op.operation_type()?);
+                }
+                // Even after a match, reject duplicates later in the document.
+                if !names.insert(declared) {
                     return None;
                 }
             }
@@ -127,7 +146,17 @@ fn operation(value: &Value) -> Option<&str> {
             _ => return None,
         }
     }
-    names.contains(name).then_some(name)
+    let op = selected?;
+    let kind = if op.query_token().is_some() {
+        "query"
+    } else if op.mutation_token().is_some() {
+        "mutation"
+    } else if op.subscription_token().is_some() {
+        "subscription"
+    } else {
+        return None;
+    };
+    Some(format!("GraphQL {kind} {name} (untrusted)"))
 }
 
 // Both keys and values can carry credentials. Only copy a fixed vocabulary
@@ -214,8 +243,11 @@ impl<'de> Visitor<'de> for Limited<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = Map::new();
+        // Some upstream decoders match keys case-insensitively. Compare the
+        // decoded keys within this object without changing their spellings.
+        let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if fields.contains_key(&key) {
+            if !seen.insert(key.to_ascii_lowercase()) {
                 return Err(Error::custom("duplicate key"));
             }
             fields.insert(key, map.next_value_seed(self.child())?);
@@ -271,7 +303,7 @@ mod tests {
         let body = json!({
             "action": "delete", "items": [{"count": 3, "enabled": false}, "canary", 123456, null],
             "password": {"action":"deploy"}, "title":"<script>canary</script>",
-            "unknown": {"page": 77}, "variables": {"force":true},
+            "unknown": {"page": 77}, "data": {"variables": {"force":true}},
             (opaque.clone()): opaque, "name":"\u{202e}canary", "message": "canary".repeat(300)
         });
         let text = show(&body.to_string()).expect("masked");
@@ -296,7 +328,7 @@ mod tests {
     fn graphql_names_need_an_unambiguous_declaration_not_a_literal_or_comment() {
         let good = r#"{"operationName":"List\u0049tems","query":"query ListItems { items(filter: \"canary\") { id } }","variables":{"action":"delete"}}"#;
         let text = show(good).expect("json");
-        assert!(text.contains("GraphQL operation: ListItems"));
+        assert_eq!(text, "GraphQL query ListItems (untrusted)");
         for secret in ["canary", "filter", "delete"] {
             assert!(!text.contains(secret));
         }
@@ -309,11 +341,7 @@ mod tests {
             "{ items }",
         ] {
             let body = json!({"operationName":"ListItems", "query":query});
-            assert!(
-                !show(&body.to_string())
-                    .expect("masked")
-                    .contains("ListItems")
-            );
+            assert!(show(&body.to_string()).is_none());
         }
         for name in [
             "<b>canary",
@@ -323,7 +351,34 @@ mod tests {
             &"a".repeat(64),
         ] {
             let body = json!({"operationName":name,"query":format!("query {name} {{ items }}")});
-            assert!(!show(&body.to_string()).expect("masked").contains(name));
+            assert!(show(&body.to_string()).is_none());
+        }
+    }
+
+    #[test]
+    fn only_show_the_selected_operation_kind_and_name_never_decoys_or_batches() {
+        let mut body = json!({
+            "operationName": "ListItems", "action":"read", "dryRun":true,
+            "query":"query Other { a } mutation ListItems { deleteAll } subscription Watch { b }"
+        });
+        assert_eq!(
+            show(&body.to_string()).as_deref(),
+            Some("GraphQL mutation ListItems (untrusted)")
+        );
+        body["operationName"] = "Watch".into();
+        assert_eq!(
+            show(&body.to_string()).as_deref(),
+            Some("GraphQL subscription Watch (untrusted)")
+        );
+        assert!(show(&json!([{"action":"read"}, body]).to_string()).is_none());
+        for raw in [
+            r#"{"query":"mutation Change { a }","action":"read"}"#,
+            r#"{"OperationName":"Change","query":"mutation Change { a }","dryRun":true}"#,
+            r#"{"Query":"query A { a }","operationName":"A","action":"read"}"#,
+            r#"{"extensions":{"persistedQuery":{}},"action":"read"}"#,
+            r#"[{"QUERY":"invalid","action":"read"}]"#,
+        ] {
+            assert!(show(raw).is_none());
         }
     }
 
@@ -334,7 +389,10 @@ mod tests {
             "1",
             "{",
             "{} canary",
-            r#"{"query":1,"\u0071uery":2}"#,
+            r#"{"action":"read","ACTION":"delete"}"#,
+            r#"{"items":[{"name":1,"\u004eame":2}]}"#,
+            r#"{"hidden":{"x":1,"\u0078":2}}"#,
+            r#"{"operationName":"A","OperationName":"B","query":"query A{a} mutation B{b}"}"#,
             &format!("{}{}", "[".repeat(10), "]".repeat(10)),
             &json!(vec![1; MAX_ITEMS]).to_string(),
             &json!({"name":"x".repeat(MAX_BYTES)}).to_string(),
