@@ -605,6 +605,82 @@ async fn deny_button_denies_without_disclosing_stray_login_credentials() {
 }
 
 #[tokio::test]
+async fn pairing_forms_require_the_same_actor_action_and_current_pair() {
+    let f = fixture();
+    let (_, _rx) = waiting_request(&f).await;
+    let add = "/deny-list/add";
+    let remove = "/deny-list/remove";
+    let hex = crate::util::fp_hex(&fp(1));
+    let form = |page: &str, path: &str| format!("csrf={}&fp={hex}", csrf_for(page, path));
+    for (path, user, origin) in [
+        (add, EMAIL, None),
+        (add, "other", Some(ORIGIN)),
+        (remove, EMAIL, Some(ORIGIN)),
+    ] {
+        let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+        let req = post(
+            path,
+            Some(user),
+            origin,
+            Some("same-origin"),
+            &form(&page, add),
+        );
+        assert_eq!(send(&f, req).await.status(), StatusCode::FORBIDDEN);
+    }
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    let _renamed = ask(&f.broker, fp(1), "alpha", ITEM);
+    let stale = form(&page, add);
+    assert_eq!(
+        send(&f, good_post(add, &stale)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(f.broker.overview().deny_list.is_empty());
+    assert!(f.broker.overview().deny_psks.is_empty());
+
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert_eq!(
+        send(&f, good_post(add, &form(&page, add))).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    let _renamed = ask(&f.broker, fp(1), "mac", ITEM);
+    assert_eq!(
+        send(&f, good_post(remove, &form(&page, remove)))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let ov = f.broker.overview();
+    assert!(ov.pairings[0].fingerprint_revoked);
+    assert_eq!(ov.deny_psks[0].name, "alpha");
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert_eq!(
+        send(&f, good_post(remove, &form(&page, remove)))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(f.broker.overview().deny_list.is_empty());
+    assert_eq!(f.broker.overview().deny_psks[0].name, "alpha");
+}
+
+#[tokio::test]
+async fn pairing_write_failure_does_not_report_a_revoke_or_cancel_requests() {
+    let f = fixture();
+    let (_, mut rx) = waiting_request(&f).await;
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    let action = "/deny-list/add";
+    let csrf = csrf_for(&page, action);
+    std::fs::create_dir(f.dir.join("deny-list.tmp")).expect("block save");
+    let body = format!("csrf={csrf}&fp={}", crate::util::fp_hex(&fp(1)));
+    let resp = send(&f, good_post(action, &body)).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!text(resp).await.contains(&f.secret));
+    assert_eq!(outcome(&mut rx), None);
+    assert!(!f.broker.overview().pairings[0].deny_listed);
+}
+
+#[tokio::test]
 async fn index_lists_pairings_and_windows_and_their_forms_work() {
     let f = fixture();
     let (id, mut rx) = waiting_request(&f).await;
@@ -623,7 +699,11 @@ async fn index_lists_pairings_and_windows_and_their_forms_work() {
     let page = text(send(&f, get("/", Some(EMAIL))).await).await;
     let fp_hex = crate::util::fp_hex(&fp(1));
     assert!(page.contains(&fp_hex), "pairing fingerprint listed");
-    assert!(page.contains("mac"));
+    assert!(page.contains("Requester<br><strong>mac</strong>"));
+    assert!(page.contains("<button>Revoke</button>"));
+    let pairing = &f.broker.overview().pairings[0];
+    assert!(page.contains(&format!("First seen: {}", rfc3339(pairing.first_seen))));
+    assert!(page.contains(&format!("Last seen: {}", rfc3339(pairing.last_seen))));
     assert!(page.contains("PSKs issued: mac, alpha"));
     assert!(page.contains("Relay: not connected"));
 
@@ -667,6 +747,8 @@ async fn index_lists_pairings_and_windows_and_their_forms_work() {
     assert!(page.contains("Deny-listed PSK names"));
     let mut moved = ask(&f.broker, fp(3), "mac", &reason_id("new fingerprint"));
     assert_eq!(outcome(&mut moved), Some(false));
+    let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert!(page.contains("Blocked by PSK name"));
     let allow = csrf_for(&page, "/deny-list/remove-psk");
     let resp = send(
         &f,

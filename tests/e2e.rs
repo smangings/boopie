@@ -664,7 +664,13 @@ mod secret_release {
             .expect("run exchange");
         for stream in [&out.stdout, &out.stderr] {
             let text = String::from_utf8_lossy(stream);
-            for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
+            for marker in [
+                NPM_VALUE,
+                DEPLOY_VALUE,
+                &token,
+                &credential_hash(&token),
+                "store-error-canary",
+            ] {
                 assert!(!text.contains(marker), "secret in relay logs");
             }
         }
@@ -873,10 +879,16 @@ mod secret_release {
         // Even the always grant needs a new approval each time.
         let mut seen = Vec::new();
         let token = ci.to_hex();
-        let clean = |text: &str| {
+        let clean_state = |text: &str| {
             for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
                 assert!(!text.contains(marker), "secret outside stdout");
             }
+        };
+        // Private grants bind to the credential hash. Public surfaces must not.
+        let hash = credential_hash(&token);
+        let clean = |text: &str| {
+            clean_state(text);
+            assert!(!text.contains(&hash), "credential hash exposed");
         };
         let reads = [
             ("NPM_TOKEN", "approve", true),
@@ -900,7 +912,7 @@ mod secret_release {
                 assert!(pushes[0].title.contains("Value goes to stdout"));
                 assert_eq!(pushes[0].body, format!("{ORIGIN}/g/{id}"));
                 assert_eq!(pushes[0].click.as_ref(), Some(&pushes[0].body));
-                clean(
+                clean_state(
                     &std::fs::read_to_string(dir.join(format!("secret-grants/{id}.json")))
                         .expect("grant"),
                 );
@@ -948,7 +960,7 @@ mod secret_release {
                 assert!(output.is_empty());
             }
         }
-        clean(&std::fs::read_to_string(dir.join("secret-nonces.json")).expect("nonces"));
+        clean_state(&std::fs::read_to_string(dir.join("secret-nonces.json")).expect("nonces"));
 
         let calls = store.calls.lock().expect("calls").len();
         // --bundle deploy: one member needs approval, so the whole bundle
@@ -1031,11 +1043,24 @@ mod secret_release {
         );
         assert_eq!(store.calls.lock().expect("calls").len(), calls + 2);
         clean(&html);
-        assert!(
-            push.take()
-                .iter()
-                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
-        );
+
+        let (_, index) = page(&broker, EMAIL, "/", None).await;
+        clean(&index);
+        assert!(index.contains("Secret identity") && index.contains("<strong>ci</strong>"));
+        let action = "/deny-list/add";
+        let csrf = vote_form(&index, action);
+        let fp = &broker.overview().pairings[0].fp_hex;
+        assert!(index.contains(fp));
+        for expected in [StatusCode::SEE_OTHER, StatusCode::FORBIDDEN] {
+            let (status, body) =
+                page(&broker, EMAIL, action, Some(format!("csrf={csrf}&fp={fp}"))).await;
+            assert_eq!(status, expected);
+            clean(&body);
+        }
+        let (_, revoked) = page(&broker, EMAIL, "/", None).await;
+        assert!(revoked.contains("Revoked"));
+        clean(&revoked);
+        clean(&format!("{:?}", push.take()));
 
         let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
         clean(&audit);

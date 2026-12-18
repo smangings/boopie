@@ -1032,13 +1032,24 @@ requester PSK it is pushed (high) and audited with the old and new name. An
 identity name is audited and not pushed. Its next request under the
 new name is asked as usual.
 
-The page lists pairings. **Deny-list** on a pairing lists the fingerprint *and*
-the PSK name it proved (a request under it decrypted, so the name is not the
-relay's word): requests under that PSK are then denied from any fingerprint, so
-re-pairing under a new fingerprint doesn't get around it. **Allow again** takes
-both off; a PSK name can also be allowed again on its own. The deny-list is kept
-across restarts. It is a brake, not a revoke: **rotating the PSK in
-`psks.json` is the real revoke.**
+On the broker's `GET /`, **Pairings** shows each retained fingerprint, its
+latest proven PSK name, whether that name is configured as a secret identity
+or a requester, and its deny-list status. First and last seen are UTC times
+for the fingerprint, not the name. They include decrypted requests even if
+access was denied. After eviction from the 256-row history, a returning
+fingerprint starts a new row. Eviction does not lift a block.
+
+**Revoke** blocks the fingerprint *and* the PSK name it proved. That also
+blocks other devices sharing the name, closes matching approval windows and
+denies waiting item requests. **Allow again** on a pairing removes both
+blocks; allowing just the PSK name leaves individually revoked fingerprints
+blocked. Reload if the pairing changed since you opened the page. Blocks
+survive restarts but don't erase a copied key: **rotate a compromised PSK
+before allowing access again**.
+
+Broker pairings and console machines are separate. A relay fingerprint does
+not identify a console session issuer, even if their names match. To stop
+machine-issued sessions, revoke the machine on the console too.
 
 The SDK's connection cache is replaced by a store that never returns a cached
 session. With the normal cache, a requester seen before may re-handshake with no
@@ -1060,7 +1071,7 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 | `POST /r/<id>/approve` | `csrf`, `mode=once` or `mode=window` with `minutes`. |
 | `POST /r/<id>/deny` | `csrf`. |
 | `POST /windows/revoke` | `csrf`, `fp`, `item`. |
-| `POST /deny-list/add`, `/deny-list/remove` | `csrf`, `fp`. Adds or removes the fingerprint and the PSK name it proved. |
+| `POST /deny-list/add`, `/deny-list/remove` | `csrf`, `fp`. Revoke or allow the fingerprint and its proven PSK name. The single-use form is bound to the approver, action and displayed pairing. |
 | `POST /deny-list/remove-psk` | `csrf`, `psk`. Takes a PSK name alone off the deny-list. |
 
 - Every route but `/healthz` needs exactly one non-empty `X-Approver-Email`.
@@ -2038,6 +2049,14 @@ agent as `BOOPIE_MACHINE_KEY_FILE` (absolute path, private regular file,
 the session file and inaccessible to untrusted children. Removing the file
 variable from the child environment does not isolate files from the same UID.
 
+The list shows each machine's immutable ID, name, status and first and last
+successful session issuance in UTC. Creating a key, viewing the page, failed
+requests and using an existing session don't count. **Never used** means no
+session has been issued. Older keys show **unknown** for missing history;
+after the next successful issuance, last seen is known but first seen stays
+unknown. One-time `connect` sessions have no machine ID; manage them under
+**Agent sessions**.
+
 - `boopie sessions create --service NAME [--service NAME ...] [--hours N]`
   requests an explicit subset, default one hour. No vault override. An
   unknown service, an excessive lifetime or an end past key expiry refuses
@@ -2049,16 +2068,22 @@ variable from the child environment does not isolate files from the same UID.
 - `POST /machines/{id}/pause` stops issuance but leaves existing sessions
   alone. `POST /machines/{id}/resume` only works before expiry. `POST
   /machines/{id}/revoke` ends all sessions from that machine and permanently
-  removes the key and all its session rows. Reusing the name creates a different
-  identity. Revocation blocks future authorization but cannot recall an in-flight request that
+  removes the key and all its session rows. This cancels their pending approvals
+  and closes their windows. Reusing the name creates a different identity.
+  Revocation blocks future authorization but cannot recall an in-flight request that
   already passed the proxy's final authorization check.
 - `STATE_DIRECTORY/machines.json` (version 1, 0600, at most 200 machines and
-  1 MiB) stores only key SHA-256 hashes and metadata. Expired rows are pruned
-  on creation. `sessions.json` links children by immutable `machine_id`.
+  1 MiB) stores only key SHA-256 hashes and metadata. The optional `usage`
+  field preserves seen times across restarts and session pruning. Expired
+  rows are pruned on creation. `sessions.json` links children by immutable
+  `machine_id`.
   State export does not include machine keys or their hashes. Provision new
   machines after restoring to a fresh console.
 
-**Upgrade and downgrade:** Older console binaries reject `sessions.json`
+**Upgrade and downgrade:** Existing version 1 machine files load unchanged.
+Binaries from before usage tracking reject `machines.json` rows containing
+`usage`; revoke those machines before downgrading and provision fresh keys
+on the older console. Binaries predating machines reject `sessions.json`
 while any row has `machine_id`. Revoking a machine removes its rows.
 Alternatively, before downgrading, stop machine issuance, end those sessions
 and let the current console purge the ended rows after seven days. Verify that

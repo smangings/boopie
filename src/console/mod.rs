@@ -734,9 +734,14 @@ impl Console {
         self.audit
             .write("session_authorized", fields.clone())
             .map_err(|_| OpError::failed("cannot audit session creation"))?;
-        if let Err(err) = inner.sessions.insert(session) {
+        let result = if session.machine_id.is_some() {
+            inner.machines.issue(&mut inner.sessions, session)
+        } else {
+            inner.sessions.insert(session).map_err(OpError::failed)
+        };
+        if let Err(err) = result {
             self.audit("session_create_failed", json!({"id": id}));
-            return Err(OpError::failed(err));
+            return Err(err);
         }
         self.audit("session_create", fields);
         Ok((id, token))

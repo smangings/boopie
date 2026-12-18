@@ -25,8 +25,19 @@ pub(super) struct Machine {
     pub hours: u64,
     pub expires: u64,
     pub paused: bool,
+    // Missing on older machines: absence of retained children doesn't mean
+    // the key was never used. Do not invent a first use on upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
     created: u64,
     key_hash: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Usage {
+    Never,
+    Issued { first: Option<u64>, last: u64 },
 }
 
 impl Machine {
@@ -76,6 +87,9 @@ impl Machines {
                 || !m.services.iter().all(|s| valid_name(s))
                 || !(1..=2160).contains(&m.hours)
                 || !(86400..=365 * 86400).contains(&m.expires.saturating_sub(m.created))
+                || matches!(m.usage, Some(Usage::Issued { first, last })
+                    if !(m.created..m.expires).contains(&last)
+                        || first.is_some_and(|t| !(m.created..=last).contains(&t)))
                 || !crate::session_client::valid_token(&m.key_hash)
                 || rows[..i].iter().any(|other| {
                     other.id == m.id || other.key_hash == m.key_hash || other.name == m.name
@@ -94,6 +108,41 @@ impl Machines {
             }
         }
         Ok(Self { dir, rows })
+    }
+
+    /// Under the issuance lock, before the success audit or token release.
+    /// Save the child first so a rejected insertion never counts as use. If
+    /// the second write fails, also restore any rows recycled by insertion.
+    pub(super) fn issue(
+        &mut self,
+        sessions: &mut SessionStore,
+        session: Session,
+    ) -> Result<(), OpError> {
+        let mut rows = self.rows.clone();
+        let machine = rows
+            .iter_mut()
+            .find(|m| Some(&m.id) == session.machine_id.as_ref())
+            .ok_or_else(|| OpError::failed("unknown issuing machine"))?;
+        let last = session.created_unix;
+        let first = match machine.usage {
+            Some(Usage::Never) => Some(last),
+            Some(Usage::Issued {
+                first,
+                last: previous,
+            }) if previous <= last => first,
+            None => None,
+            _ => return Err(OpError::failed("machine clock moved backwards")),
+        };
+        machine.usage = Some(Usage::Issued { first, last });
+        let previous = sessions.list().to_vec();
+        sessions.insert(session).map_err(OpError::failed)?;
+        if let Err(error) = self.save(rows) {
+            sessions.replace_all(previous).map_err(|_| {
+                OpError::failed("cannot restore sessions after machine update failure")
+            })?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn save(&mut self, machines: Vec<Machine>) -> Result<(), OpError> {
@@ -153,6 +202,7 @@ impl Console {
             created: now,
             expires: now + days * 86400,
             paused: false,
+            usage: Some(Usage::Never),
             key_hash: sessions::hash_token(&key),
         };
         let fields = json!({
@@ -247,7 +297,9 @@ impl Console {
             return Err(denied());
         };
         let now = unix_now();
-        let reason = if m.expires <= now {
+        let reason = if now < m.created {
+            Some("not yet valid")
+        } else if m.expires <= now {
             Some("expired")
         } else if m.paused {
             Some("paused")

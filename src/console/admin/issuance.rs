@@ -2,6 +2,7 @@
 //! passes through these pages, including the approval response.
 use super::*;
 use crate::console::connections::Scope;
+use crate::console::machines::Usage;
 use crate::util::unix_now;
 
 pub(super) async fn list(
@@ -10,7 +11,9 @@ pub(super) async fn list(
     Extension(user): Extension<Approver>,
 ) -> output::ListMachinesOutput {
     let mut body = String::from(
-        "<h1>Machines</h1><p>Pause blocks new sessions. Revoke permanently removes the key and ends all its sessions.</p>",
+        "<h1>Machines</h1><p>Pause blocks new sessions. Revoke permanently removes the key and ends all its sessions.</p>\
+         <p class=\"muted\">Seen times record successful session issuance only. Older keys may have unknown history. \
+         Manage one-time connections under <a href=\"/sessions\">Agent sessions</a>.</p>",
     );
     for m in console.machines() {
         let expired = m.expires <= unix_now();
@@ -21,10 +24,21 @@ pub(super) async fn list(
         } else {
             "active"
         };
+        let seen = match m.usage {
+            None => "First seen: unknown · Last seen: unknown".into(),
+            Some(Usage::Never) => "Never used".into(),
+            Some(Usage::Issued { first, last }) => format!(
+                "First seen: {} · Last seen: {}",
+                first.map(rfc3339).unwrap_or_else(|| "unknown".into()),
+                rfc3339(last)
+            ),
+        };
         let _ = write!(
             body,
-            "<h2>{} ({status})</h2><p>Vault {} · {} · up to {} hours · key expires {}</p>",
+            "<h2>{} ({status})</h2><p>Machine ID: <code>{}</code><br>{seen}</p>\
+             <p>Vault {} · {} · up to {} hours · key expires {}</p>",
             esc(&m.name),
+            esc(&m.id),
             esc(&m.vault),
             esc(&m.services.join(", ")),
             m.hours,

@@ -181,6 +181,199 @@ async fn emergency_pause_blocks_machine_issuance_and_retires_connection_tickets(
     assert!(c.machine_session(&key, &["up".into()], 1).is_ok());
 }
 
+async fn machine_page(f: &Fix) -> String {
+    text(send(&f.console, get("/machines")).await).await
+}
+
+#[tokio::test]
+async fn machine_seen_times_follow_issuance_not_creation_views_or_retention() {
+    use crate::util::rfc3339;
+    let mut f = fixture(FULL);
+    let (id, key) = machine(&f.console);
+    let up = ["up".into()];
+    assert!(f.console.machine_session(&key, &up, 3).is_err());
+    let html = machine_page(&f).await;
+    assert!(html.contains(&format!("Machine ID: <code>{id}</code>")));
+    assert!(html.contains("worker (active)") && html.contains("Never used"));
+    f = restart(f);
+    assert!(machine_page(&f).await.contains("Never used"));
+    f.console.machine_session(&key, &up, 1).expect("issue");
+    let t = session_file(&f)["sessions"][1]["created_unix"]
+        .as_u64()
+        .expect("time");
+    let seen = |first, last| {
+        format!(
+            "First seen: {} · Last seen: {}",
+            rfc3339(first),
+            rfc3339(last)
+        )
+    };
+    assert!(machine_page(&f).await.contains(&seen(t, t)));
+    assert!(
+        lock(&f.console.inner)
+            .sessions
+            .purge(t + 8 * 86400)
+            .expect("purge")
+    );
+    f = restart(f);
+    assert!(f.console.sessions().0.is_empty());
+    assert!(machine_page(&f).await.contains(&seen(t, t)));
+
+    // Move the persisted history back without waiting for the wall clock.
+    let path = f.state.join("machines.json");
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("state")).expect("json");
+    let m = &mut data["machines"][0];
+    m["created"] = json!(t - 60);
+    m["expires"] = json!(t + 86400);
+    m["usage"]["issued"] = json!({"first": t - 50, "last": t - 40});
+    write_private(&path, &serde_json::to_vec(&data).expect("serialize"));
+    f = restart(f);
+    f.console.audit.fail_next_append(0);
+    assert!(f.console.machine_session(&key, &up, 1).is_err());
+    assert!(machine_page(&f).await.contains(&seen(t - 50, t - 40)));
+    f.console
+        .machine_session(&key, &up, 1)
+        .expect("issue again");
+    let last = session_file(&f)["sessions"][0]["created_unix"]
+        .as_u64()
+        .expect("time");
+    f = restart(f);
+    assert!(machine_page(&f).await.contains(&seen(t - 50, last)));
+}
+
+#[tokio::test]
+async fn legacy_keys_never_claim_a_known_first_use() {
+    let mut f = fixture(FULL);
+    let (_, key) = machine(&f.console);
+    let path = f.state.join("machines.json");
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("state")).expect("json");
+    data["machines"][0]
+        .as_object_mut()
+        .expect("machine")
+        .remove("usage");
+    write_private(&path, &serde_json::to_vec(&data).expect("serialize"));
+    f = restart(f);
+    assert!(
+        machine_page(&f)
+            .await
+            .contains("First seen: unknown · Last seen: unknown")
+    );
+    f.console
+        .machine_session(&key, &["up".into()], 1)
+        .expect("issue");
+    f = restart(f);
+    let html = machine_page(&f).await;
+    assert!(html.contains("First seen: unknown") && !html.contains("Last seen: unknown"));
+}
+
+#[tokio::test]
+async fn failed_machine_save_neither_issues_a_session_nor_reports_a_revoke() {
+    let f = fixture(FULL);
+    let (id, key) = machine(&f.console);
+    let before = session_file(&f);
+    std::fs::create_dir(f.state.join(".machines.json.tmp")).expect("block save");
+    assert!(f.console.machine_session(&key, &["up".into()], 1).is_err());
+    assert_eq!(session_file(&f), before);
+    assert_eq!(f.console.sessions().0.len(), 1);
+    let html = machine_page(&f).await;
+    assert!(html.contains("Never used"));
+    let path = format!("/machines/{id}/revoke");
+    let body = format!("csrf={}", csrf_for(&html, &path));
+    let resp = send(&f.console, post(&path, true, true, &body)).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let error = text(resp).await;
+    assert!(!error.contains(key.as_str()) && !error.contains(&sessions::hash_token(&key)));
+    assert!(events(&audit(&f), "machine_change").is_empty());
+    assert_eq!(events(&audit(&f), "session_create").len(), 1);
+    assert!(machine_page(&f).await.contains(&id));
+}
+
+#[tokio::test]
+async fn revoke_form_cancels_only_its_children_and_never_displays_credentials() {
+    let mut f = fixture(FULL);
+    let pushes = capture(&mut f);
+    let (id, key) = machine(&f.console);
+    let c = &f.console;
+    let token = c.machine_session(&key, &["up".into()], 1).expect("issue");
+    for session in [token.as_str(), &f.token] {
+        let hold = held(c.start_request(session, "GET", HOST, "/v1/a", "", b""));
+        c.approve(&hold.approval_id, EMAIL, ApproveMode::Window { minutes: 5 })
+            .expect("approve");
+    }
+    let mut pending = held(c.start_request(&token, "POST", HOST, "/v1/a", "", b""));
+    let other = held(start(&f, "POST", "/v1/a"));
+    let path = format!("/machines/{id}/revoke");
+    let mut surfaces = machine_page(&f).await;
+    let body = format!("csrf={}", csrf_for(&surfaces, &path));
+    assert_eq!(
+        status(c, post(&path, true, false, &body)).await,
+        StatusCode::FORBIDDEN
+    );
+    let mut wrong = post(&path, true, true, &body);
+    wrong
+        .headers_mut()
+        .insert(APPROVER_HEADER, "other".parse().expect("header"));
+    assert_eq!(status(c, wrong).await, StatusCode::FORBIDDEN);
+    assert_eq!(c.windows().len(), 2);
+    let form = |page: &str| {
+        post(
+            &path,
+            true,
+            true,
+            &format!("csrf={}", csrf_for(page, &path)),
+        )
+    };
+    let stale = form(&machine_page(&f).await);
+    assert_eq!(
+        status(c, form(&machine_page(&f).await)).await,
+        StatusCode::SEE_OTHER
+    );
+    assert!(matches!(pending.rx.try_recv(), Ok(None)));
+    assert_eq!(c.windows().len(), 1);
+    assert_eq!(c.windows()[0].session_id, f.id);
+    assert_eq!(
+        c.approval(&other.approval_id).expect("unrelated").state,
+        ApprovalState::Waiting
+    );
+    let (new_id, _) = machine(c);
+    let response = send(c, stale).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    surfaces.push_str(&text(response).await);
+    let page = machine_page(&f).await;
+    assert!(page.contains(&new_id) && !page.contains(&id));
+    surfaces.push_str(&page);
+    surfaces.push_str(&format!("{:?}{:?}", audit(&f), lock(&pushes.0)));
+    for value in [key.as_str(), token.as_str(), &f.token, "up-value"] {
+        assert!(!surfaces.contains(value) && !surfaces.contains(&sessions::hash_token(value)));
+    }
+}
+
+#[test]
+fn machine_list_and_revoke_process_logs_are_credential_free() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "revoke_form_cancels_only_its_children",
+            "failed_machine_save_neither_issues",
+            "--nocapture",
+        ])
+        .output()
+        .expect("run machine form tests");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("2 passed"));
+    for stream in [output.stdout, output.stderr] {
+        let text = String::from_utf8_lossy(&stream);
+        assert!(!text.contains("bmk_") && !text.contains("up-value"));
+        // Session tokens and both stored hashes are 64 hex characters.
+        assert!(
+            !stream
+                .windows(64)
+                .any(|w| w.iter().all(u8::is_ascii_hexdigit))
+        );
+    }
+}
+
 #[test]
 fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     let mut f = fixture(FULL);

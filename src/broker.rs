@@ -176,7 +176,19 @@ pub struct PairingView {
     pub name: String,
     pub first_seen: u64,
     pub last_seen: u64,
+    pub secret_identity: bool,
     pub deny_listed: bool,
+    pub fingerprint_revoked: bool,
+}
+
+/// Bind the action to the displayed row, including the absence of a row
+/// when allowing a fingerprint whose pairing has fallen out of history.
+pub(crate) fn pairing_binding(add: bool, hex: &str, name: Option<&str>) -> String {
+    let action = if add { "deny" } else { "allow" };
+    match name {
+        Some(name) => format!("{action}:{hex}:{name}"),
+        None => format!("{action}:{hex}"),
+    }
 }
 
 pub struct Overview {
@@ -1343,31 +1355,59 @@ impl Broker {
             .map(str::to_owned)
     }
 
+    /// Spend the form against the current pairing under the same lock as
+    /// the mutation. A rename or eviction must not retarget either action.
+    pub(crate) fn change_pairing(
+        &self,
+        fp: &IdentityFingerprint,
+        by: &str,
+        add: bool,
+        csrf: &str,
+    ) -> Result<bool, String> {
+        let mut inner = lock(&self.inner);
+        let hex = fp_hex(fp);
+        let binding = pairing_binding(add, &hex, inner.pairings.name_of(&hex));
+        if !self.take_csrf_locked(&mut inner, csrf, &binding, by) {
+            return Ok(false);
+        }
+        if add {
+            self.add_locked(inner, fp, by)
+        } else {
+            self.remove_locked(inner, fp, by)
+        }
+    }
+
     /// Deny-list a fingerprint and the PSK name it proved (a request under
     /// that PSK decrypted, so the name is not the relay's word): future
     /// requests from either are refused, their windows close and their
     /// waiting requests are denied. Only rotating the PSK truly revokes it.
     pub fn deny_list_add(&self, fp: &IdentityFingerprint, by: &str) -> Result<bool, String> {
+        self.add_locked(lock(&self.inner), fp, by)
+    }
+
+    fn add_locked(
+        &self,
+        mut inner: MutexGuard<'_, Inner>,
+        fp: &IdentityFingerprint,
+        by: &str,
+    ) -> Result<bool, String> {
         let hex = fp_hex(fp);
         // One lock with `on_request`'s decision and with every release's
         // deny-list check and send: windows close in the same step, and no
         // release is between its check and its send while this runs.
-        let (added, psk, waiting, closed) = {
-            let mut inner = lock(&self.inner);
-            let psk = Self::paired_psk(&inner, &hex);
-            let added = inner.deny.add(&hex, psk.as_deref(), by, unix_now())?;
-            let hit = |f: &IdentityFingerprint, p: Option<&str>| {
-                f == fp || (psk.is_some() && p == psk.as_deref())
-            };
-            let closed = inner.close_windows(|k| hit(&k.0, Some(&k.1)));
-            let waiting: Vec<Arc<Request>> = inner
-                .requests
-                .values()
-                .filter(|r| hit(&r.fp, r.psk.as_deref()))
-                .cloned()
-                .collect();
-            (added, psk, waiting, closed)
+        let psk = Self::paired_psk(&inner, &hex);
+        let added = inner.deny.add(&hex, psk.as_deref(), by, unix_now())?;
+        let hit = |f: &IdentityFingerprint, p: Option<&str>| {
+            f == fp || (psk.is_some() && p == psk.as_deref())
         };
+        let closed = inner.close_windows(|k| hit(&k.0, Some(&k.1)));
+        let waiting: Vec<Arc<Request>> = inner
+            .requests
+            .values()
+            .filter(|r| hit(&r.fp, r.psk.as_deref()))
+            .cloned()
+            .collect();
+        drop(inner);
         self.audit_closed(&closed, by);
         for req in waiting {
             let mut st = lock(&req.state);
@@ -1414,12 +1454,19 @@ impl Broker {
 
     /// Undo `deny_list_add`: the fingerprint and the PSK name it proved.
     pub fn deny_list_remove(&self, fp: &IdentityFingerprint, by: &str) -> Result<bool, String> {
+        self.remove_locked(lock(&self.inner), fp, by)
+    }
+
+    fn remove_locked(
+        &self,
+        mut inner: MutexGuard<'_, Inner>,
+        fp: &IdentityFingerprint,
+        by: &str,
+    ) -> Result<bool, String> {
         let hex = fp_hex(fp);
-        let (removed, psk) = {
-            let mut inner = lock(&self.inner);
-            let psk = Self::paired_psk(&inner, &hex);
-            (inner.deny.remove(Some(&hex), psk.as_deref())?, psk)
-        };
+        let psk = Self::paired_psk(&inner, &hex);
+        let removed = inner.deny.remove(Some(&hex), psk.as_deref())?;
+        drop(inner);
         if removed {
             let _ = self.audit(
                 "deny_list_remove",
@@ -1502,7 +1549,11 @@ impl Broker {
 
     /// Spend a token. It is gone afterwards whether or not it matched.
     pub fn take_csrf(&self, token: &str, binding: &str, email: &str) -> bool {
-        let Some(entry) = lock(&self.inner).csrf.remove(token) else {
+        self.take_csrf_locked(&mut lock(&self.inner), token, binding, email)
+    }
+
+    fn take_csrf_locked(&self, inner: &mut Inner, token: &str, binding: &str, email: &str) -> bool {
+        let Some(entry) = inner.csrf.remove(token) else {
             return false;
         };
         crate::util::ct_eq(entry.binding.as_bytes(), binding.as_bytes())
@@ -1569,16 +1620,22 @@ impl Broker {
             })
             .collect();
         windows.sort_by_key(|w| w.until_unix);
+        let identities = lock(&self.identity_names);
         let pairings = inner
             .pairings
             .entries()
             .iter()
-            .map(|p| PairingView {
-                fp_hex: p.fp.clone(),
-                name: p.name.clone(),
-                first_seen: p.first_seen,
-                last_seen: p.last_seen,
-                deny_listed: inner.deny.contains(&p.fp) || inner.deny.contains_psk(&p.name),
+            .map(|p| {
+                let fingerprint_revoked = inner.deny.contains(&p.fp);
+                PairingView {
+                    fp_hex: p.fp.clone(),
+                    name: p.name.clone(),
+                    first_seen: p.first_seen,
+                    last_seen: p.last_seen,
+                    secret_identity: identities.contains(&p.name),
+                    deny_listed: fingerprint_revoked || inner.deny.contains_psk(&p.name),
+                    fingerprint_revoked,
+                }
             })
             .collect();
         Overview {
