@@ -19,7 +19,6 @@ use zeroize::Zeroizing;
 
 use crate::audit::AuditFile;
 use crate::broker::Decision;
-use crate::bws::{SecretSource, SecretSources};
 use crate::canary::{Canary, Hit, Response};
 use crate::identities::{self, Identity};
 use crate::metrics::Counter;
@@ -28,6 +27,7 @@ use crate::push::{Notifier, Priority, Push};
 use crate::safe_file::{self, ReadFile};
 use crate::schedule::{Audience, Outcome as DecisionOutcome, Prompt, Schedule, recheck};
 use crate::secret_protocol::{self, Mapping, Release, Request, SecretQuery};
+use crate::secret_store::{SecretSource, SecretSources};
 use crate::util::{random_hex, scrub_hex_runs, unix_now};
 
 const EXPIRY_SECS: u64 = 100;
@@ -356,7 +356,13 @@ impl SecretService {
         }
         for identity in &identities {
             for grant in &identity.grants {
-                sources.resolve(grant.scope.as_deref())?;
+                let source = sources.resolve(grant.scope.as_deref())?;
+                if grant.canary.is_none()
+                    && grant.permission != Permission::Never
+                    && !source.supports(&grant.secret)
+                {
+                    return Err("grant has no secret-store mapping".into());
+                }
             }
         }
         let state = safe_file::open_dir(state_dir)?;

@@ -7,7 +7,7 @@ without holding credentials.
   from your phone, the same remote approval as today.
 - **Run commands with secrets.** Pull a named secret from the secret store
   and run a command with it after approval. Bitwarden Secrets Manager
-  (`bws`) is the current secret-store implementation.
+  (`bws`) is the default. [Other readers](#choosing-secret-store-readers) can be selected per scope.
 - **Host MCP servers.** Create and host MCP servers that inject credentials
   themselves. An agent connecting still raises a phone notification, so
   access stays fine-grained and the secret stays on the host.
@@ -19,7 +19,7 @@ here: the approval broker for
 attaches credentials, and OAuth apps whose refresh token boopie holds), and
 `boopie run`, which starts a command with a session and, when asked,
 secrets fetched from the secret store after approval: named ones, or a
-bundle under one approval. Bitwarden Secrets Manager (`bws`) is the current
+bundle under one approval. Bitwarden Secrets Manager (`bws`) is the default
 implementation of that role. The console is under *Management console*.
 `boopie run`, `boopie secrets` (what an identity may ask for), and
 `boopie secret read` (an approved value on stdout) are under *Run a command*.
@@ -777,9 +777,9 @@ characters), mode 0600, in `BOOPIE_IDENTITY_FILE`.
 
 #### `bws_token`
 
-In `CREDENTIALS_DIRECTORY`, one line, required only when identities are
-configured. It is the access token for the current secret store,
-Bitwarden Secrets Manager. The broker puts it in the environment of a
+In `CREDENTIALS_DIRECTORY`, one line. With the default settings, a broker with
+identities needs this Bitwarden Secrets Manager access token. The broker
+puts it in the environment of a
 `bws` child and nowhere else: not in a grant file,
 a push, a page, or the value returned to the client. `BWS_SERVER_URL` (`http`
 or `https`, no user info, no trailing slash) selects the server.
@@ -819,6 +819,107 @@ Use the aliases in `BOOPIE_IDENTITIES_FILE`. For example, replace the two
   each fetch lists just its selected project. There is no fallback to another
   project and no cache across requests. A missing or ambiguous key or a store
   error fails the whole release.
+
+#### Choosing secret-store readers
+
+Leave `BOOPIE_SECRET_STORES_FILE` unset to keep the Bitwarden setup above.
+To use different readers, set it to the absolute path of a private JSON file
+(up to 1 MiB) on the broker or console. Unset `BOOPIE_BWS_PROJECT`,
+`BOOPIE_BWS_PROJECTS` and `BWS_SERVER_URL` first; the two configurations
+cannot be combined. No `bws_token` is needed in file mode.
+
+Keep only the readers you use. The optional `default` serves unscoped grants
+and console services; `named` maps up to 64 aliases to readers. The broker
+loads all configured readers when identities are enabled. The console loads
+only `default`, and only when its trust config uses a `secret`. Missing scopes,
+a missing required default, duplicate keys and unknown fields stop startup.
+The client cannot select a reader or path. An authorized bundle can span
+readers; one failed lookup refuses the entire release, without fallback.
+
+```json
+{
+  "default": {
+    "type": "bws", "project": "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37",
+    "token_file": "store-token-default"
+  },
+  "named": {
+    "build": {
+      "type": "kv_v2", "origin": "https://example.com",
+      "token_file": "store-token-build", "mount": "kv", "path": "apps/build"
+    },
+    "publish": {
+      "type": "connect", "origin": "https://example.com",
+      "token_file": "store-token-publish", "vault": "VAULT_ID",
+      "fields": {"DEPLOY_KEY": {"item": "ITEM_ID", "field": "FIELD_ID"}}
+    },
+    "shared": {
+      "type": "infisical", "origin": "https://example.com",
+      "token_file": "store-token-shared", "project": "PROJECT_ID",
+      "environment": "dev", "folder": "/apps"
+    },
+    "encrypted": {
+      "type": "sops", "file": "/etc/boopie/secrets.enc.json",
+      "age_key_file": "store-age-reader"
+    },
+    "local": {
+      "type": "systemd", "credentials": {"API_KEY": "store-value-api"}
+    }
+  }
+}
+```
+
+Use separate read-only credentials. `token_file`, `age_key_file` and mapped
+credential names are **file names in `CREDENTIALS_DIRECTORY`**, never inline
+values or paths. Use the prefixes `store-token-`, `store-age-` and
+`store-value-` respectively, followed by a name (64 characters total at most).
+The first two prefixes are reserved, not console `value_file` sources in file
+mode. These files may be [sealed](#sealed-credential-files). Keep all files,
+including the reader config and encrypted JSON, regular, single-link, owned by
+the service user and mode 0600 or 0400. No symlinks, including in parent paths.
+With the broker image's private tmpfs and a reader file configured, the
+root entrypoint copies these three credential prefixes (including sealed
+forms) from the read-only credentials mount. Mount the JSON config and
+any encrypted data separately at their configured paths, readable by the
+broker user. Recreate the container after changing the source credentials.
+
+- `bws`: install `bws` (or set `BOOPIE_BWS_BIN`); allow only the specified
+  project UUID. Optional `server_url` is an HTTPS origin in file mode.
+- `kv_v2`: for OpenBao or Vault, allow read on just
+  `<mount>/data/<path>`. Boopie sends `X-Vault-Token` to
+  `GET /v1/<mount>/data/<path>` and looks up the exact key in `data.data`.
+- `connect`: give a 1Password Connect bearer token access to the target vault.
+  Map each name to IDs, not titles or labels. Boopie reads
+  `GET /v1/vaults/<vault>/items/<item>` and checks the item, vault and unique field ID.
+- `infisical`: use a machine identity access token restricted to the project,
+  environment and folder. `GET /api/v4/secrets/<name>` requests a shared
+  secret with imports and reference expansion disabled. The v4 response must
+  confirm the scope, name and visible value. Use `/` for the root folder.
+- `sops`: install SOPS with stdin decryption support (tested with 3.13.3) at
+  `/usr/bin/sops`. Encrypt a flat JSON object of environment names to strings
+  with native age recipients and default metadata. Give this reader only the
+  corresponding age identity file. Boopie runs `sops decrypt --input-type json
+  --output-type json` with the encrypted file on stdin, `SOPS_AGE_KEY` in the
+  isolated child environment and no plaintext temporary file. Input and output
+  are each limited to 1 MiB. Other key services and plugins are not supported.
+- `systemd`: use `systemd-creds` to encrypt a value under its dedicated name,
+  then `LoadCredentialEncrypted=store-value-api:/path/to/encrypted-credential`
+  in the service unit. systemd decrypts at startup; Boopie reads the mapped
+  file, not an arbitrary credential chosen by the client. A trailing newline
+  is part of the value for `boopie run`.
+
+For the three HTTP readers use `https://` origins with a trusted certificate,
+optional port and no path, user info, query or fragment. No redirects or
+ambient proxies. Use 1–64 letters, digits, dots, underscores or hyphens per
+ID or path segment, starting with a letter or digit. Tokens are one line of
+visible ASCII. Requests and SOPS have a 20-second deadline; HTTP bodies are
+limited to 1 MiB. Failures never forward provider diagnostics.
+
+Values are fetched after authorization, not cached across requests. Use
+1–4096 bytes of UTF-8 without NUL; console injection additionally requires
+visible ASCII after removing one final line ending. Rotate values at the
+source (replace local files atomically). Restart after changing the config,
+reader tokens or age keys, and after rotating any systemd-loaded credential.
+Boopie does not renew provider tokens.
 
 ### Sealed credential files
 
@@ -1688,8 +1789,7 @@ fetching anything. Upgrade central boopie first.
 Central boopie compares the credential hash, applies the grants, and only
 then fetches those names from the secret store. Several names are one
 request: the strictest of their permissions decides it, so one `approval`
-name puts the whole request behind one approval. Bitwarden Secrets Manager
-is the current implementation of that role. `always` releases.
+name puts the whole request behind one approval. `always` releases.
 `approval` sends a push linking to `/g/{id}` and waits. `never`, or a name
 with no grant, refuses the whole request and fetches nothing. The approval
 page shows each variable and the secret it holds. The approval is bound to
@@ -1747,13 +1847,12 @@ variables in any case (including `ALL_PROXY`), `BOOPIE_MACHINE_KEY_FILE`,
 
 The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
 `BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_MACHINE_KEY_FILE`,
-`BOOPIE_SESSION_FILE` or
+`BOOPIE_SECRET_STORES_FILE`, `SOPS_AGE_KEY`, `BOOPIE_SESSION_FILE` or
 `AAC_TOKEN` from the parent. Explicit grants can still deliver secrets as
 `BWS_ACCESS_TOKEN` or `AAC_TOKEN`.
 
 There is no Postgres secret store. A released secret is fetched from the
-secret store for that one request. Bitwarden Secrets Manager is the current
-implementation of that role.
+secret store for that one request. See [Choosing secret-store readers](#choosing-secret-store-readers).
 
 ### Bundles
 
@@ -2583,7 +2682,7 @@ the upstream request. Set exactly one source:
 | Field | Source |
 |---|---|
 | `value_file` | A file in `CREDENTIALS_DIRECTORY`, read again on each request |
-| `secret` | A secret name in the secret store, fetched again on each request. Bitwarden Secrets Manager is the current implementation of that role |
+| `secret` | A secret name in the default [secret-store reader](#choosing-secret-store-readers), fetched again on each request |
 | `oauth` | The name of an app in `oauth_apps`. An access token minted from the refresh token boopie holds (see *OAuth apps*) |
 | `mint` | A scoped credential issued for one authorized request. The issuer fixes its placement; omit all placement fields (see *Per-request issuers*) |
 
@@ -3828,6 +3927,9 @@ read grant, update running processes or revoke a credential at its issuer.
    }
    ```
 
+   The writer is independent of reader aliases. A console using a custom
+   reader file for service credentials cannot also use the legacy project
+   variables required by this writer. Use separate deployments in that case.
    Each scope must reference a distinct configured project. `""` explicitly
    enables the default; unknown aliases never fall back. `operators` are
    login-gate identities; `uids` are numeric operator-socket peers (still
@@ -4123,8 +4225,8 @@ systemd fills `CREDENTIALS_DIRECTORY` when the service starts.
 
 Credential files are the `value_file` names in the trust file (a service's
 credential, a `mint.key`, or an OAuth app's `client_secret`), plus the selected notifier
-files (see [Pushes](#pushes)), and `bws_token` when a service
-or a client secret names a `secret`. They are separate from the broker's
+files (see [Pushes](#pushes)), and the selected reader's credentials when
+a service or a client secret names a `secret`. They are separate from the broker's
 item, identity, and PSK files.
 Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
 *Sealed credential files*). A sealed value file is opened again on each
@@ -4137,9 +4239,9 @@ request, then dropped. Every `value_file` is read once at startup, and a
 missing one stops it.
 
 When any service, `mint.key` or OAuth app's `client_secret` names a `secret`, the
-console needs the secret store, set up the same way as for the broker (see `bws_token` under *Credential files*):
-`bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`. Without
-them it does not start. A trust file with no `secret` does not read either.
+console needs `bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`,
+or a `default` in [the reader file](#choosing-secret-store-readers).
+A trust file with no `secret` does not initialize a reader.
 
 | Variable | |
 |---|---|
@@ -4159,7 +4261,8 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes |
 | `BOOPIE_AUDIT_SYSLOG`, `BOOPIE_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
 | `BOOPIE_AUDIT_OTLP_URL` | Optional HTTPS logs endpoint. See *Audit verification and shipping*. |
-| `BOOPIE_BWS_PROJECT` | Secret-store project id. Required when a service names a `secret`; a fetch lists only that project. Also selects the default for an explicitly enabled writer scope. |
+| `BOOPIE_BWS_PROJECT` | Default secret-store project ID without a reader file; a fetch lists only that project. Also selects the default project for an explicitly enabled writer scope. |
+| `BOOPIE_SECRET_STORES_FILE` | Optional absolute path to the private [reader file](#choosing-secret-store-readers). Only `default` supplies console credentials. |
 | `BOOPIE_SECRET_WRITER_DIR` | Optional private directory enabling [write-only secret changes](#write-only-secret-changes). `BOOPIE_BWS_PROJECTS` maps named writer scopes to projects. |
 | `BWS_SERVER_URL`, `BOOPIE_BWS_BIN` | Optional, as for the broker: the secret-store server, and the `bws` binary |
 | `LISTEN_FDS` | `1`, the admin unix socket from systemd. When set, `BOOPIE_SOCKET` is ignored |

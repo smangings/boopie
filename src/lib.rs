@@ -29,6 +29,7 @@ pub mod schedule;
 pub mod sealed;
 pub mod secret_grant;
 pub mod secret_protocol;
+pub mod secret_store;
 mod secret_writer;
 pub mod secrets;
 pub mod session_client;

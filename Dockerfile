@@ -45,6 +45,7 @@ RUN apt-get update \
 COPY --from=binaries /out/aac-broker /usr/local/bin/aac-broker
 COPY --from=binaries /out/boopie /usr/local/bin/boopie
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/reader-credentials.sh /usr/local/bin/reader-credentials.sh
 COPY docker/healthcheck.sh /usr/local/bin/healthcheck.sh
 RUN chmod 0755 /usr/local/bin/aac-broker /usr/local/bin/boopie /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh
 

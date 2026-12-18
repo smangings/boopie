@@ -92,7 +92,7 @@ impl Console {
             after_load();
         }
         super::check_canaries(&config, self.canaries.as_ref())?;
-        check_credentials(&config, &self.creds, self.secret_store.is_some())?;
+        check_credentials(&config, &self.creds, self.secret_store.as_deref())?;
         super::check_metrics_token(&config, self.metrics_on)?;
         let previous = self.config();
         if previous.intercept_https != config.intercept_https {
