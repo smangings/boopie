@@ -33,7 +33,8 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie secrets [-o FORMAT]
        boopie secret read NAME
-       boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
+       boopie attach <claude|codex|generic> [--dry-run]
+       boopie exec [--attached TARGET] [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
                   [--shell SH] -- <command> [args]
        boopie state export [--to FILE]
@@ -65,6 +66,10 @@ secrets asks central boopie which secrets and bundles this identity may
 request, with each one's permission (always or approval). It never shows a
 value. It needs a relay URL and identity file, as run --secret does. secret read uses the same pairing. It needs a readable grant and fresh
 approval, and writes the exact value to stdout with no added newline.
+
+attach installs a local skill with BOOPIE_PROXY_URL and an optional public
+BOOPIE_PROXY_CA_FILE path, never a session. --dry-run checks without writing.
+exec --attached TARGET requires a matching session proxy and uses that CA.
 
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. Set BOOPIE_PROXY_CA_FILE to the public PEM bundle to
@@ -158,6 +163,7 @@ fn main() -> ExitCode {
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("admin") => admin_cmd(args),
+        Some("attach") => run::attach::command(args),
         Some(name @ ("sessions" | "connect")) => {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -644,7 +650,7 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         drop(pairing);
         child.secrets = values;
     }
-    run::run_child(argv, &child)
+    run::run_child_with_attachment(argv, &child, parsed.attachment)
 }
 
 fn serve() -> ExitCode {

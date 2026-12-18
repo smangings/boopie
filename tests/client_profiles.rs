@@ -7,6 +7,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "client_profiles/attach.rs"]
+mod attach;
+
 const CANARY: &str = "private-input-canary";
 
 struct Home(PathBuf);

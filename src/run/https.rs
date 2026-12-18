@@ -20,7 +20,7 @@ use super::ChildEnv;
 use crate::console::proxy::{AdapterError, adapter_request};
 use crate::util::random_hex;
 
-const CA_FILE: &str = "BOOPIE_PROXY_CA_FILE";
+pub(super) const CA_FILE: &str = "BOOPIE_PROXY_CA_FILE";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Adapter {
@@ -31,18 +31,21 @@ struct Adapter {
 
 /// The runtime and all its sockets live only until the child exits. There
 /// is no unauthenticated fallback when the bundle or listener is unavailable.
-pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtime>, &'static str> {
+pub(super) fn prepare(
+    cmd: &mut Command,
+    env: &ChildEnv,
+    ca: Option<&Path>,
+) -> Result<Option<Runtime>, &'static str> {
     // A secrets-only run has no proxy hop, even if the parent has a CA set.
     if env.proxy.is_none() && env.session.is_none() {
         return Ok(None);
     }
-    let Some(path) = std::env::var_os(CA_FILE) else {
+    let Some(path) = ca else {
         return Ok(None);
     };
     let (Some(proxy), Some(token)) = (&env.proxy, &env.session) else {
         return Err("BOOPIE_PROXY_CA_FILE requires a proxy and session");
     };
-    let path = Path::new(&path);
     if !valid_bundle(path) {
         return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
     }
@@ -85,7 +88,7 @@ pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtim
     Ok(Some(runtime))
 }
 
-fn valid_bundle(path: &Path) -> bool {
+pub(super) fn valid_bundle(path: &Path) -> bool {
     const LIMIT: u64 = 2 * 1024 * 1024;
     if !path.is_absolute() || !path.is_file() {
         return false;

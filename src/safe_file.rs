@@ -223,7 +223,29 @@ pub(crate) fn write_unique_in_dir(dir: &OwnedFd, name: &str, bytes: &[u8]) -> Re
     write_via(dir, name, bytes, &tmp)
 }
 
+/// Publish a complete private file only if the destination is still absent.
+/// Unlike rename, link never replaces a file created after preflight.
+pub(crate) fn create_in_dir(dir: &OwnedFd, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if !single_component(name) {
+        return Err("file name is not a single component".into());
+    }
+    let tmp = format!(".boopie-{}.tmp", crate::util::random_hex(16));
+    write_temp(dir, bytes, &tmp)?;
+    let result = rustix::fs::linkat(dir, tmp.as_str(), dir, name, AtFlags::empty())
+        .map_err(|e| format!("cannot install a file {}", io_msg(e)));
+    unlink_in_dir(dir, &tmp)?;
+    result
+}
+
 fn write_via(dir: &OwnedFd, name: &str, bytes: &[u8], tmp: &str) -> Result<(), String> {
+    write_temp(dir, bytes, tmp)?;
+    renameat(dir, tmp, dir, name).map_err(|e| {
+        let _ = unlinkat(dir, tmp, AtFlags::empty());
+        format!("cannot replace a file {}", io_msg(e))
+    })
+}
+
+fn write_temp(dir: &OwnedFd, bytes: &[u8], tmp: &str) -> Result<(), String> {
     let fd = openat(
         dir,
         tmp,
@@ -237,9 +259,6 @@ fn write_via(dir: &OwnedFd, name: &str, bytes: &[u8], tmp: &str) -> Result<(), S
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("cannot write ({})", e.kind()));
     drop(file);
-    let result = result.and_then(|()| {
-        renameat(dir, tmp, dir, name).map_err(|e| format!("cannot replace a file {}", io_msg(e)))
-    });
     if result.is_err() {
         let _ = unlinkat(dir, tmp, AtFlags::empty());
     }
@@ -329,6 +348,16 @@ mod tests {
             read_in_dir(&dir, "big.json", 4).expect("read big"),
             ReadFile::Skip(_)
         ));
+    }
+
+    #[test]
+    fn create_never_replaces_an_existing_file() {
+        let root = temp_dir("safe-create");
+        let dir = open_dir(&root).expect("dir");
+        create_in_dir(&dir, "file", b"first").expect("install");
+        assert!(create_in_dir(&dir, "file", b"second").is_err());
+        assert_eq!(std::fs::read(root.join("file")).expect("read"), b"first");
+        assert_eq!(list_names(&dir).expect("names"), ["file"]);
     }
 
     #[test]
