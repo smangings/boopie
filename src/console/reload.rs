@@ -94,6 +94,9 @@ impl Console {
         check_credentials(&config, &self.creds, self.secret_store.is_some())?;
         super::check_metrics_token(&config, self.metrics_on)?;
         let previous = self.config();
+        if previous.intercept_https != config.intercept_https {
+            return Err("changing intercept_https requires a restart".into());
+        }
         let applied = self.apply_config(config)?;
         self.reconcile_oauth(&previous, &self.config());
         Ok(applied)

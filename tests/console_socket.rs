@@ -116,6 +116,65 @@ fn assert_quiet(out: &Output) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_and_exec_set_up_authenticated_https_for_curl() {
+    use aac_broker::console::{Console, OpenOpts, TrustConfig, serve_proxy};
+    let lab = lab("console-https");
+    let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"never"}]}]}"#).expect("config");
+    let state = lab.dir.join("state");
+    let console = Console::open(
+        config,
+        &state,
+        &lab.dir.join("creds"),
+        OpenOpts::new("https://example.com", "proxy"),
+    )
+    .expect("console");
+    let (_, token) = console
+        .create_session_with_token("agent", "a@example.com", "agents", &["up".into()], 1)
+        .expect("session");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(serve_proxy(console, listener));
+    for mode in ["exec", "run"] {
+        let script = r#"set -eu
+            test "$HTTPS_PROXY" = "$https_proxy"
+            test "$SSL_CERT_FILE" = "$REQUESTS_CA_BUNDLE"
+            test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"
+            test "$SSL_CERT_FILE" = "$CURL_CA_BUNDLE"
+            case "$HTTPS_PROXY" in *"$BOOPIE_SESSION"*) exit 1;; esac
+            exec curl -q -sS --max-time 5 --suppress-connect-headers -i https://api.example.com/"#;
+        let mut cmd = boopie(&[mode], &[]);
+        if mode == "exec" {
+            cmd.arg("--no-inherit-env");
+        }
+        let out = cmd
+            .args(["--", "sh", "-c", script])
+            .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+            .env("BOOPIE_SESSION", token.as_str())
+            .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .expect("command");
+        assert_quiet(&out);
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains(token.as_str()));
+        }
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply = String::from_utf8(out.stdout).expect("reply");
+        assert!(
+            reply.starts_with("HTTP/1.1 403 ") && reply.contains("permission is never"),
+            "{reply}"
+        );
+    }
+}
+
 #[test]
 fn binds_boopie_socket_and_answers_the_healthcheck() {
     let lab = lab("console-socket");

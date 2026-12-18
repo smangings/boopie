@@ -323,8 +323,23 @@ pub fn decode_request(query: &CredentialQuery) -> Result<Request, &'static str> 
 /// Never let a released value redirect the proxy, replace the session or
 /// change how the approved program is found. Only targets are reserved.
 fn check_target(env: &str) -> Result<(), &'static str> {
-    if matches!(env, "HTTP_PROXY" | "http_proxy" | "BOOPIE_SESSION" | "PATH") {
-        return Err("HTTP_PROXY, http_proxy, BOOPIE_SESSION and PATH are reserved targets");
+    if matches!(
+        env,
+        "HTTP_PROXY"
+            | "http_proxy"
+            | "BOOPIE_SESSION"
+            | "PATH"
+            | "HTTPS_PROXY"
+            | "https_proxy"
+            | "NO_PROXY"
+            | "no_proxy"
+            | "SSL_CERT_FILE"
+            | "REQUESTS_CA_BUNDLE"
+            | "NODE_EXTRA_CA_CERTS"
+            | "CURL_CA_BUNDLE"
+            | "BOOPIE_PROXY_CA_FILE"
+    ) {
+        return Err("proxy, CA, BOOPIE_SESSION and PATH variables are reserved targets");
     }
     if !valid_env_name(env) {
         return Err("the target must be an environment variable name");
@@ -595,7 +610,21 @@ mod tests {
     fn reserved_targets_are_refused_even_for_forged_requests_and_bundle_replies() {
         let query = release(Release::Secrets(vec![Mapping::same("TOKEN")]));
         let plain = wire_of(&encode(&query).expect("encode"));
-        for key in ["HTTP_PROXY", "http_proxy", "BOOPIE_SESSION", "PATH"] {
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "BOOPIE_SESSION",
+            "PATH",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "BOOPIE_PROXY_CA_FILE",
+        ] {
             let mut wire = plain.clone();
             wire["v"] = 2.into();
             wire["env"] = serde_json::json!([key]);

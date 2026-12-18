@@ -192,6 +192,7 @@ pub struct OAuthApp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustConfig {
+    pub intercept_https: bool,
     pub vaults: Vec<Vault>,
     pub oauth_apps: Vec<OAuthApp>,
     /// Checked for every service in every vault, before any other rule.
@@ -351,6 +352,8 @@ pub fn method_ok(methods: &[String], method: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default)]
+    intercept_https: bool,
     vaults: Vec<RawVault>,
     #[serde(default)]
     rules: Vec<RawRule>,
@@ -517,6 +520,7 @@ impl RawConfig {
         }
         let rules = parse_rules(self.rules, "rules", RuleScope::Global)?;
         Ok(TrustConfig {
+            intercept_https: self.intercept_https,
             vaults,
             rules,
             oauth_apps,
