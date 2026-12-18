@@ -68,6 +68,10 @@ assert.match(overview.body.text(), /<h1>boopie<\/h1>/);
 const newPage = await admin.newSession();
 const createFields = formFields(newPage.body, "/sessions");
 assert.ok(createFields["csrf"], "the new-session form has a csrf field");
+assert.ok(!("template" in createFields));
+const preset = formFields(newPage.body, "/sessions", { template: "lab/review" });
+assert.deepEqual(Object.keys(preset).sort(), ["csrf", "template"]);
+assert.ok(preset["csrf"] !== createFields["csrf"]);
 const created = await admin.createSession({
   form: { ...createFields, label: "client e2e", hours: "1", service: [service] },
 });

@@ -773,6 +773,35 @@ impl Console {
         let mut inner = lock(&self.inner);
         let (id, token) =
             self.new_session(&mut inner, label, by, vault, services, hours, limits)?;
+        Ok(Self::save_reveal(&mut inner, by, id, token))
+    }
+
+    fn create_template_session(
+        &self,
+        by: &str,
+        vault: &str,
+        name: &str,
+        revision: u64,
+    ) -> Result<String, OpError> {
+        let mut inner = lock(&self.inner);
+        let config = Arc::clone(&inner.config);
+        let template = config
+            .vault(vault)
+            .filter(|v| revision == inner.trust_revision && v.approvers.allows(by, false))
+            .and_then(|v| v.session_templates.iter().find(|t| t.name == name))
+            .ok_or_else(|| OpError::invalid("Session template unavailable. Reload the page."))?;
+        if self.break_glass.is_some() && template.has_standing_allow() {
+            return Err(OpError::invalid(
+                "Standing allow grants disabled during break-glass mode.",
+            ));
+        }
+        let (session, token) =
+            sessions::from_template(&config, vault, template, by).map_err(OpError::invalid)?;
+        let (id, token) = self.insert_session(&mut inner, session, token, Some(template))?;
+        Ok(Self::save_reveal(&mut inner, by, id, token))
+    }
+
+    fn save_reveal(inner: &mut Inner, by: &str, id: String, token: Zeroizing<String>) -> String {
         inner.reveals.insert(
             id.clone(),
             Reveal {
@@ -781,7 +810,7 @@ impl Console {
                 issued: Instant::now(),
             },
         );
-        Ok(id)
+        id
     }
 
     /// A new session from the admin CLI. The token is returned once, here,
@@ -827,7 +856,7 @@ impl Console {
                 .tighten(inner.config.vault(vault).and_then(|v| v.session_spend))
                 .map_err(OpError::invalid)?;
         }
-        self.insert_session(inner, session, token)
+        self.insert_session(inner, session, token, None)
     }
 
     /// All issuers hold the same lock from authorization through insertion.
@@ -837,6 +866,7 @@ impl Console {
         inner: &mut Inner,
         mut session: Session,
         token: String,
+        template: Option<&config::SessionTemplate>,
     ) -> Result<(String, Zeroizing<String>), OpError> {
         self.require_running(inner)?;
         if session.spend.is_none() {
@@ -848,11 +878,15 @@ impl Console {
         }
         let id = session.id.clone();
         let token = Zeroizing::new(token);
-        let fields = json!({
+        let mut fields = json!({
             "id": id, "label": session.label, "by": session.started_by,
             "machine": session.machine_id, "vault": session.vault,
             "services": session.services, "ends_unix": session.ends_unix,
         });
+        if let Some(template) = template {
+            fields["template"] = json!(template.name);
+            fields["grants"] = json!(template.grants);
+        }
         // Record authorization before changing state. An unwritable audit log
         // must not leave a new active session or disclose a token.
         self.audit
