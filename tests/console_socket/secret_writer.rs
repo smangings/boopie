@@ -31,7 +31,8 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     let mut settings = json!({
         "python": python, "organization":"00000000-0000-0000-0000-000000000001",
         "scopes":[{"scope":"", "uids":[uid], "names":["NEW","EXISTING","MISSING","DUP","SHARED","CHANGED","ECHO","PARTIAL"]},
-                  {"scope":"build", "uids":[uid], "names":["EXISTING"]}]
+                  {"scope":"build", "uids":[uid], "names":["EXISTING"],
+                   "operators":["operator@example.com"], "max_age_days":{"EXISTING":3650}}]
     });
     write_private(&dir.join("writer.json"), &settings.to_string());
     let admin = lab.dir.join("run/operator.sock");
@@ -49,6 +50,8 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
             format!("unix:{}", path.display()),
         ),
     ]);
+    let ages = lab.dir.join("state/secret-ages.json");
+    write_private(&ages, &format!("{VALUE}{TOKEN}"));
     let mut server = boopie(&[], &lab.env).spawn().expect("start");
     wait_for_socket(&admin, &mut server);
     // Exercise both parsers before the typed store path. Rejected inputs must
@@ -108,6 +111,23 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     for args in ["set ECHO", "delete PARTIAL"] {
         assert_eq!(invoke(args), Some(1), "{args}");
     }
+    let page = send(
+        &lab.socket,
+        concat!(
+            "GET / HTTP/1.1\r\nHost: boopie.example.com\r\n",
+            "X-Approver-Email: operator@example.com\r\nConnection: close\r\n\r\n"
+        )
+        .into(),
+    );
+    assert!(page.contains("<td>0</td><td>3650</td><td>Not due</td>"));
+    let metadata = std::fs::read_to_string(&ages).expect("ages");
+    redacted(metadata.as_bytes());
+    for hidden in [FIRST, SECOND, "build", "NEW", "EXISTING"] {
+        assert!(!metadata.contains(hidden));
+    }
+    let records: serde_json::Value = serde_json::from_str(&metadata).expect("saved metadata");
+    // NEW and the scoped EXISTING remain; deleting the default must not erase both.
+    assert_eq!(records.as_object().expect("records").len(), 2);
     let mut shipped = String::new();
     for _ in 0..32 {
         let mut data = [0; 4096];
@@ -122,6 +142,7 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     let logs = stop(server);
     redacted(&logs.stdout);
     redacted(&logs.stderr);
+    assert!(String::from_utf8_lossy(&logs.stderr).contains("cannot load secret-ages.json"));
     let local = std::fs::read_to_string(lab.dir.join("state/audit.log")).expect("local log");
     for log in [local, shipped] {
         redacted(log.as_bytes());
@@ -142,6 +163,8 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
         json!({"scope":"build", "uids":[uid],"names":[]}),
         json!({"scope":"build", "uids":[uid],"names":["*"]}),
         json!({"scope":"build", "uids":[uid],"names":["KEY","KEY"]}),
+        json!({"scope":"build", "uids":[uid],"names":["KEY"],"max_age_days":{(TOKEN):1}}),
+        json!({"scope":"build", "uids":[uid],"names":["KEY"],"max_age_days":{"KEY":VALUE}}),
     ] {
         settings["scopes"][1] = bad;
         write_private(&dir.join("writer.json"), &settings.to_string());

@@ -95,7 +95,9 @@ reload
 ```
 
 [Secret writes](../README.md#write-only-secret-changes) require separate operator
-permissions. Pipe set and rotate values on stdin, never as arguments. When
+permissions. Pipe set and rotate values on stdin, never as arguments. Confirmed
+changes also update [secret ages and reminders](console.md#track-secret-rotation)
+on the admin page; the CLI still returns status only. When
 [break-glass](../README.md#terminal-break-glass-approval) is enabled, only
 one-time socket approvals with a terminal code are available.
 
