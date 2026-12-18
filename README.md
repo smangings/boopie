@@ -3170,8 +3170,11 @@ and isn't copied to approval history, the admin CLI, metrics or audit logs.
 Open **Activity** from the overview, or **Session activity** from a session.
 `GET /activity` is read-only and requires the same login gate. It lists the
 newest 100 matching decisions in the console's `audit.log` and retained
-rotations, in reverse append order. Combine any of these filters (empty means
-all):
+rotations, in reverse append order. Only decisions for vaults you can approve
+under the current trust configuration appear. When a record lacks a vault,
+the console checks its retained session. Records with unknown or conflicting
+vaults are hidden, even when filtered by session ID or service name.
+Combine any of these filters (empty means all):
 
 | Parameter | Match |
 |---|---|

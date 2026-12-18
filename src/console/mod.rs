@@ -1398,7 +1398,7 @@ impl Console {
                 let service = injection.service.clone();
                 drop(inner);
                 let mut fields = json!({
-                    "session": session_id,
+                    "session": session_id, "vault": session.vault,
                     "service": service,
                     "method": method,
                     "host": host,
@@ -1509,7 +1509,7 @@ impl Console {
                     "approval_request",
                     json!({
                         "id": id,
-                        "session": session_id,
+                        "session": session_id, "vault": session.vault,
                         "service": injection.service,
                         "method": method,
                         "host": host,
@@ -1652,7 +1652,7 @@ impl Console {
                 self.audit(
                     "proxy_forward",
                     json!({
-                        "session": session_id,
+                        "session": session_id, "vault": session.vault,
                         "service": service,
                         "method": method,
                         "host": host,

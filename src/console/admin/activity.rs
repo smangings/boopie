@@ -3,6 +3,7 @@
 use super::*;
 use crate::console::{redact_url_text, scrub};
 use boopie_console_server::server::request::FromParts;
+use std::collections::{HashMap, HashSet};
 use time::{PrimitiveDateTime, macros::format_description};
 
 const LIMIT: usize = 100;
@@ -33,17 +34,42 @@ impl<P> FromParts<P> for ParameterCount {
 pub(super) async fn show(
     console: Arc<Console>,
     input: input::GetActivityInput,
-    Extension(_approver): Extension<Approver>,
+    Extension(approver): Extension<Approver>,
     ParameterCount(count): ParameterCount,
 ) -> Result<output::GetActivityOutput, error::GetActivityError> {
     let filters =
         Filters::parse(input, count).map_err(|_| err_bad_request("Invalid activity filters."))?;
+    // Authorize before filtering or counting: even the overflow indication
+    // and the reflected form values must concern visible decisions only.
+    let (config, access) = {
+        let inner = crate::console::lock(&console.inner);
+        let access = Access {
+            vaults: inner
+                .config
+                .vaults
+                .iter()
+                .filter(|v| v.approvers.allows(&approver.email, false))
+                .map(|v| v.name.clone())
+                .collect(),
+            sessions: inner
+                .sessions
+                .list()
+                .iter()
+                .map(|s| (s.id.clone(), s.vault.clone()))
+                .collect(),
+        };
+        (Arc::clone(&inner.config), access)
+    };
     let search = filters.clone();
     let history = console
         .audit
-        .recent(LIMIT, move |line| search.select(line))
+        .recent(LIMIT, move |line| search.select(line, &access))
         .await
         .map_err(|_| err_internal("Activity is unavailable. Try again later."))?;
+    // A reload may have revoked the reader during the blocking scan.
+    if !Arc::ptr_eq(&config, &console.config()) {
+        return Err(err_internal("Activity is unavailable. Try again later.").into());
+    }
     let mut body = filters.form(history.rows.first());
     if history.incomplete {
         body.push_str(
@@ -85,8 +111,27 @@ pub(super) async fn show(
 struct Record {
     unix: u64,
     event: String,
+    vault: Option<String>,
     session: Option<String>,
     service: Option<String>,
+}
+
+struct Access {
+    vaults: HashSet<String>,
+    sessions: HashMap<String, String>,
+}
+
+impl Access {
+    fn allows(&self, record: &Record) -> bool {
+        // A service name can occur in multiple vaults. For legacy records
+        // use only a retained session, never a service or host heuristic.
+        let session_vault = record.session.as_ref().and_then(|id| self.sessions.get(id));
+        match (record.vault.as_ref(), session_vault) {
+            (Some(a), Some(b)) if a != b => false,
+            (Some(vault), _) | (_, Some(vault)) => self.vaults.contains(vault),
+            (None, None) => false,
+        }
+    }
 }
 
 struct Row {
@@ -158,7 +203,7 @@ impl Filters {
         })
     }
 
-    fn select(&self, line: &[u8]) -> Result<Option<Row>, ()> {
+    fn select(&self, line: &[u8], access: &Access) -> Result<Option<Row>, ()> {
         let record: Record = serde_json::from_slice(line).map_err(|_| ())?;
         let (key, label) = match record.event.as_str() {
             "proxy_forward" => ("allowed", "Allowed"),
@@ -168,6 +213,9 @@ impl Filters {
             "proxy_rate_limited" => ("rate_limited", "Rate limited"),
             _ => return Ok(None),
         };
+        if !access.allows(&record) {
+            return Ok(None);
+        }
         let unix = record.unix;
         if unix > 253_402_300_799 {
             // Last second of year 9999.

@@ -4210,7 +4210,9 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let activity = admin_page(&run.console, "/activity").await;
         assert_eq!(activity.matches("<td>Allowed</td>").count(), 2);
         assert_eq!(activity.matches("<td>Held for approval</td>").count(), 3);
-        assert_eq!(activity.matches("<td>Blocked</td>").count(), 3);
+        // The anonymous refusal remains in audit.log, but has no attributable vault.
+        assert_eq!(activity.matches("<td>Blocked</td>").count(), 2);
+        assert!(!activity.contains("not recorded"));
         assert_eq!(activity.matches("<td>Blocked (timed out)</td>").count(), 1);
         assert_eq!(activity.matches("<td>Rate limited</td>").count(), 1);
         assert!(!activity.contains("/v1/") && !activity.contains("q=1"));

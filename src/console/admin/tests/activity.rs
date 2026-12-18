@@ -82,13 +82,15 @@ async fn exact_filters_and_utc_boundaries_precede_the_limit() {
         let _ = writeln!(
             older,
             "{}",
-            json!({"unix":unix,"event":event,"session":session,"service":service})
+            json!({"unix":unix,"event":event,"vault":"agents","session":session,"service":service})
         );
     }
     fs::write(fix.state.join("audit.log.1"), older).expect("older");
     for i in 0..101 {
-        fix.console
-            .audit("proxy_deny", json!({"service":format!("api-{i}")}));
+        fix.console.audit(
+            "proxy_deny",
+            json!({"vault":"agents", "service":format!("api-{i}")}),
+        );
     }
     let all = activity(&fix, "").await;
     assert!(all.contains("newest 100 matches"));
@@ -113,20 +115,20 @@ async fn missing_fields_never_match_and_untrusted_log_text_stays_off_the_page() 
     let known = format!("ghp_{}", "z".repeat(36));
     fix.console.audit(
         "proxy_deny",
-        json!({"host":"example-api", "message":"do-not-show"}),
+        json!({"vault":"agents", "host":"example-api", "message":"do-not-show"}),
     );
     fix.console.audit(
         "proxy_rate_limited",
-        json!({"session":id, "host":"example-api"}),
+        json!({"vault":"agents", "session":id, "host":"example-api"}),
     );
     fix.console.audit(
         "approval_timeout",
-        json!({"session":id, "service":"example-api"}),
+        json!({"vault":"agents", "session":id, "service":"example-api"}),
     );
     for name in ["<script>", &opaque, &known] {
         fix.console.audit(
             "deny",
-            json!({"session":"bad-id", "service":name, "by":EMAIL, "path":"/do-not-show"}),
+            json!({"vault":"agents", "session":"bad-id", "service":name, "by":EMAIL, "path":"/do-not-show"}),
         );
     }
     let blocked = activity(&fix, "?outcome=blocked").await;
@@ -140,6 +142,60 @@ async fn missing_fields_never_match_and_untrusted_log_text_stays_off_the_page() 
     let named = activity(&fix, "?service=example-api").await;
     assert_eq!(named.matches("<tr><td>").count(), 1);
     assert!(!named.contains("not recorded"));
+}
+
+#[tokio::test]
+async fn activity_scopes_rows_and_overflow_before_filtering_by_shared_service_name() {
+    let vault = |name: &str, email: &str| {
+        json!({
+            "name": name, "approvers": [email], "services": [{
+                "name": "shared", "host": "api.example.com", "scheme": "https", "permission": "always",
+                "credential": {"header": "authorization", "value_file": "up.token"}
+            }]
+        })
+    };
+    let other = "b@example.com";
+    let fix =
+        fixture(&json!({"vaults":[vault("first", EMAIL), vault("second", other)]}).to_string());
+    let session = |name: &str, by: &str| {
+        fix.console
+            .create_session("agent", by, name, &["shared".into()], 1)
+            .expect("session")
+    };
+    let first = session("first", EMAIL);
+    let second = session("second", other);
+    for id in [&first, &second] {
+        // A legacy record can be attributed by its retained session.
+        fix.console
+            .audit("proxy_forward", json!({"session":id,"service":"shared"}));
+    }
+    for _ in 0..101 {
+        fix.console.audit(
+            "proxy_deny",
+            json!({"service":"shared","session":"a".repeat(32)}),
+        );
+    }
+    fix.console.audit(
+        "proxy_deny",
+        json!({"session":first,"vault":"second","service":"shared"}),
+    );
+    fix.console
+        .audit("proxy_deny", json!({"vault":"removed","service":"shared"}));
+    for (by, own, foreign) in [(EMAIL, &first, &second), (other, &second, &first)] {
+        let page = text(send(&fix.console, get("/activity?service=shared", Some(by))).await).await;
+        assert_eq!(page.matches("<tr><td>").count(), 1);
+        assert!(page.contains(own) && !page.contains(foreign));
+        assert!(!page.contains("newest 100 matches"));
+        let filtered = text(
+            send(
+                &fix.console,
+                get(&format!("/activity?session={foreign}"), Some(by)),
+            )
+            .await,
+        )
+        .await;
+        assert!(filtered.contains("No matching decisions") && !filtered.contains(foreign));
+    }
 }
 
 #[tokio::test]
