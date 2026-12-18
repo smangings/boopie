@@ -15,19 +15,39 @@ const HELPER: &str = "git-remote-https";
 const SETUP: &str = "cannot install the Git HTTPS guard";
 const PROBE: &str = "boopie Git HTTPS guard\n";
 
-/// Only the paths of the two executables are needed. Never put the proxy
+/// The private exec directory holds only symlinks. Never put the proxy
 /// URL, session or even a repository URL on disk.
 pub(in crate::run) struct Guard(PathBuf);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join(HELPER));
-        let _ = fs::remove_file(self.0.join("installation"));
-        let _ = fs::remove_dir(&self.0);
+        // remove_dir_all unlinks symlinks, including links to directories,
+        // without traversing them. This also covers partial setup failures.
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 impl Guard {
+    fn populate(&self, installation: &Path, exe: &Path) -> std::io::Result<()> {
+        symlink(installation, self.0.join("installation"))?;
+        symlink(exe, self.0.join(HELPER))?;
+        // Git scripts find both sibling commands and support files through
+        // GIT_EXEC_PATH. Don't put the unguarded installation on PATH.
+        for entry in fs::read_dir(installation)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            if (bytes.starts_with(b"git-") || bytes == b"mergetools")
+                && !bytes.starts_with(b"git-remote-http")
+                && !bytes.starts_with(b"git-remote-ftp")
+                && !matches!(bytes, b"git-http-fetch" | b"git-http-push")
+            {
+                symlink(entry.path(), self.0.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::run) fn install(cmd: &mut Command) -> Result<Self, &'static str> {
         // Resolve from the trusted PATH, not from the checkout, an inherited
         // GIT_EXEC_PATH, or the private exec path of a nested invocation.
@@ -51,8 +71,7 @@ impl Guard {
             .create(&dir)
             .map_err(|_| SETUP)?;
         let guard = Self(dir);
-        symlink(installation, guard.0.join("installation")).map_err(|_| SETUP)?;
-        symlink(exe, guard.0.join(HELPER)).map_err(|_| SETUP)?;
+        guard.populate(installation, &exe).map_err(|_| SETUP)?;
         // Verify the actual Git installation dispatches to us. With no remote
         // arguments this probe can neither dial a host nor start the real helper.
         let probe = bounded(
@@ -207,6 +226,25 @@ pub fn git_remote_https() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_setup_unlinks_the_private_directory_not_the_installation() {
+        let root = crate::testutil::temp_dir("git-guard");
+        let installation = root.join("installed");
+        let private = root.join("private");
+        fs::create_dir(&installation).expect("installation");
+        fs::create_dir(&private).expect("private");
+        let support = installation.join("git-sh-setup");
+        fs::write(&support, b"support").expect("support");
+        // Force a link collision after installing the guard itself.
+        fs::write(private.join("git-sh-setup"), b"").expect("collision");
+        let guard = Guard(private.clone());
+        assert!(guard.populate(&installation, &root.join("boopie")).is_err());
+        assert!(private.join(HELPER).is_symlink());
+        drop(guard);
+        assert!(!private.exists());
+        assert_eq!(fs::read(support).expect("original"), b"support");
+    }
 
     #[test]
     fn incomplete_ambiguous_or_oversized_inspection_is_not_permission() {

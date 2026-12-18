@@ -73,19 +73,6 @@ async fn git_preflight_precedes_secret_release_and_nested_runs_require_clean_env
         assert!(!contacted.is_finished());
     }
     contacted.abort();
-    let out = client(&lab, addr, &token)
-        .args([
-            "--",
-            "sh",
-            "-c",
-            r#"test -L "$GIT_EXEC_PATH/git-remote-https" && printf %s "$GIT_EXEC_PATH""#,
-        ])
-        .output()
-        .expect("guard");
-    private(&out, &token);
-    assert!(out.status.success());
-    let guard = PathBuf::from(String::from_utf8(out.stdout).expect("path"));
-    assert!(guard.is_absolute() && !guard.exists());
     for clean in [false, true] {
         let mut cmd = client(&lab, addr, &token);
         cmd.args([
@@ -116,6 +103,33 @@ async fn git_preflight_precedes_secret_release_and_nested_runs_require_clean_env
             assert_eq!(out.status.code(), Some(2));
             assert!(String::from_utf8_lossy(&out.stderr).contains("--no-inherit-env"));
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_support_commands_work_beside_the_guard_in_both_environments() {
+    let lab = lab("git-support");
+    let (addr, token) = denied_https(&lab).await;
+    for clean in [false, true] {
+        let mut cmd = client(&lab, addr, &token);
+        if clean {
+            cmd.arg("--no-inherit-env");
+        }
+        let script = r#"set -eu
+            git init -q repo
+            git -C repo submodule status
+            git -C repo mergetool --tool-help >/dev/null
+            test "$(git -C repo remote-https)" = 'boopie Git HTTPS guard'
+            test "$GIT_ALLOW_PROTOCOL" = https
+            for name in git-remote-http git-remote-ftp git-remote-ftps git-http-fetch git-http-push; do
+                test ! -L "$GIT_EXEC_PATH/$name"
+            done
+            printf %s "$GIT_EXEC_PATH""#;
+        let out = cmd.args(["--", "sh", "-c", script]).output().expect("Git");
+        private(&out, &token);
+        assert!(out.status.success());
+        let guard = PathBuf::from(String::from_utf8(out.stdout).expect("path"));
+        assert!(guard.is_absolute() && !guard.exists());
     }
 }
 
@@ -156,6 +170,14 @@ async fn git_transport_refuses_overrides_in_the_actual_repository_before_network
             cmd.args(["--", "git", "-C", "repo"]);
             if mode == "command" {
                 cmd.args(["-c", "http.sslVerify=false"]);
+            } else if mode == "gh helpers" {
+                // gh may pass a URL-scoped reset and a shell credential
+                // helper. Never whitelist the pair based on names alone.
+                let key = format!("credential.https://{endpoint}.helper");
+                cmd.arg("-c")
+                    .arg(format!("{key}="))
+                    .arg("-c")
+                    .arg(format!("{key}=!gh auth git-credential"));
             }
             cmd
         };
@@ -179,6 +201,7 @@ async fn git_transport_refuses_overrides_in_the_actual_repository_before_network
             ),
             ("worktree", String::new()),
             ("command", String::new()),
+            ("gh helpers", String::new()),
         ] {
             write_private(&config, &format!("{base}{extra}"));
             write_private(
@@ -194,6 +217,9 @@ async fn git_transport_refuses_overrides_in_the_actual_repository_before_network
                 .output()
                 .expect("Git");
             private(&out, &token);
+            for stream in [&out.stdout, &out.stderr] {
+                assert!(!String::from_utf8_lossy(stream).contains("git-credential"));
+            }
             assert!(!out.status.success());
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains("Git HTTPS transport refused"),

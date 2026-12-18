@@ -2743,6 +2743,16 @@ boopie exec --git-host example.com -- git ls-remote git@example.com:org/repo.git
 boopie run --git-host example.com --no-inherit-env -- gh api user
 ```
 
+**`gh` API calls and Git operations differ.** Commands such as `gh api user`
+use the API directly. Commands such as `gh repo clone` or `gh pr checkout`
+that supply Git with their own credential helpers are unsupported. Boopie
+refuses extra helpers before Git connects, even if `gh` supplied them. Use
+Git directly instead, for example:
+
+```sh
+boopie exec --git-host example.com -- git clone git@example.com:org/repo.git
+```
+
 - Give one lowercase DNS name, without a scheme, port or wildcard. Git 2.31+
   reads `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`.
   Two `url.https://HOST/.insteadOf` entries rewrite `git@HOST:` and
@@ -2776,8 +2786,11 @@ boopie run --git-host example.com --no-inherit-env -- gh api user
 entries only) with `git` and `git-remote-https` in its `git --exec-path`.
 Boopie ignores inherited `GIT_EXEC_PATH` and points it at a private, per-run
 `/tmp/boopie-git-*` directory containing only symlinks to boopie and the Git
-installation. It verifies helper dispatch before launch and removes the links
-and directory on normal exit. No credentials are written there.
+installation. Standard commands such as `git submodule` and `git mergetool`
+can still find their support files there. Only boopie provides the HTTPS
+remote helper in that directory. It verifies helper dispatch before launch
+and removes the links and directory on normal exit. No credentials are
+written there.
 
 At transport time the helper checks Git's actual configuration, including
 `git -C`, worktrees, includes and `-c` options. It refuses extra `http.*`,
