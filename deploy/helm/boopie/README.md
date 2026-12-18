@@ -1,8 +1,8 @@
 # boopie Helm chart
 
 Runs the approval broker (`aac-broker`) and, optionally, the management
-console (`boopie`) from the release image. The repository README explains
-both; this file is the chart's values.
+console (`boopie`) from the release image. See the [handbook](../../../docs/README.md)
+for both services and [Helm setup](../../../docs/reference/deployment.md#kubernetes-helm).
 
 ## Verify and pin the image
 
@@ -51,7 +51,7 @@ The chart takes no secret value and renders no Secret.
 
 | Secret | Keys |
 |---|---|
-| `broker.credentialsSecret` | `items.json`, `ntfy_token`, `identity`, `psks.json`; optionally `identity_psks.json` and `bws_token`. The shapes are under *Credential files* in the README |
+| `broker.credentialsSecret` | `items.json`, `ntfy_token`, `identity`, `psks.json`; optionally `identity_psks.json` and `bws_token`. See [credential formats](../../../docs/reference/broker.md#credential-files) |
 | `console.credentialsSecret` | Each `value_file` the trust model names, plus `ntfy_token` with ntfy and `bws_token` when a service names a `secret` |
 | `loginGate.envSecret` | Environment for the gate. The default gate reads `AAC_APPROVER_EMAIL` and `AAC_APPROVER_HASH` (a bcrypt hash, `caddy hash-password`) |
 
@@ -81,8 +81,7 @@ kubectl rollout restart deploy/boopie-console  # if enabled
 kubectl rollout status deploy/boopie-console
 ```
 
-Sealed credential files (`<name>.sealed`, see *Sealed credential files* in
-the README) are copied the same way. A `seal_key` in the same Secret opens
+Sealed credential files (`<name>.sealed`, see [sealing](../../../docs/reference/sealing.md)) are copied the same way. A `seal_key` in the same Secret opens
 them all, so it protects nothing against someone who can read that Secret.
 
 ## Values

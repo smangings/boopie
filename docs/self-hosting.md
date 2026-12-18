@@ -29,8 +29,8 @@ You need:
   ntfy server you run or a private webhook
 - The `aac` CLI on each machine that requests approval
 
-Credential shapes, pairing rules, and the page's routes are in the
-[README](../README.md). This file is how to run the compose file.
+See [credential formats](reference/broker.md#credential-files),
+[pairing rules and page routes](reference/requests.md) and [image mounts](reference/deployment.md#container).
 
 ## Configure
 
@@ -146,7 +146,7 @@ start.
 
 `secrets/` holds the broker's item and tokens in the clear, so a copy of that
 directory, or a backup of the host, is a copy of them. Sealed files keep it
-ciphertext. The README's *Sealed credential files* has the rules; this is the
+ciphertext. See [sealing rules](reference/sealing.md); this is the
 compose setup.
 
 Make the unseal key on the Docker host. With a TPM, encrypt it in the same
@@ -210,7 +210,7 @@ secrets:
 
 Without a TPM, `--with-key=host` still keeps the key encrypted at rest, but
 its key is `/var/lib/systemd/credential.secret` on the same disk, so a full
-backup holds both. Rotation and recovery are in the README.
+backup holds both. See [rotation and recovery](operations.md#seal-credentials).
 
 ## Run
 
@@ -278,7 +278,7 @@ to check the retained files. Compare the final sequence and head hash with
 an independent copy at the same sequence. Keep `audit.lock` and the
 `audit-ship-*.json` cursors in the private state volume. Restoring an older
 volume can fork the chain; preserve both histories and check the collector
-before resuming. See *Audit verification and shipping* in the README for
+before resuming. See [audit verification and shipping](reference/audit.md#audit-verification-and-shipping) for
 export format, outage events and retention limits.
 
 ## Login gate
@@ -479,7 +479,7 @@ request: each has its own small queue and timeout.
 
 Combine names with commas. For example, set `AAC_BROKER_NOTIFIERS=email,webhook`
 in `.env`, then write `secrets/email.json` and `secrets/webhook.json` using the
-[one-line examples](../README.md#json-notifier-credentials-both-binaries).
+[one-line examples](reference/broker.md#json-notifier-credentials-both-binaries).
 The console uses `BOOPIE_NOTIFIERS` and the same files in its own credentials
 directory. Only selected files are read. Use `.sealed` instead of plain files
 if desired. Restart after changes and revoke replaced credentials.
@@ -488,7 +488,7 @@ Choose only destinations you trust with requester names, reasons, page URLs
 and console paths and queries. Check membership, retention and previews.
 Use HTTPS endpoints without redirects, an unencrypted private Matrix room,
 a protected Signal bridge with a registered sender, or authenticated implicit
-TLS for SMTP. See [delivery details and limits](../README.md#pushes). A
+TLS for SMTP. See [delivery details and limits](reference/notifications.md). A
 message only links to the page: never give a receiver approval privileges.
 
 ### ntfy
@@ -561,15 +561,13 @@ not generated unless you delete `secrets/identity` and run
 `deploy/init-secrets.sh` again.
 
 Binaries installed from a release with `install.sh` update with
-`boopie update`, which checks the release signature first (see *Download a
-release* in the README).
+`boopie update`, which checks the release signature first (see [signed updates](reference/downloads.md#boopie-update)).
 
 ## systemd
 
 The same binary runs under systemd without this image. It can inherit one
-unix socket (`LISTEN_FDS=1`) instead of binding `AAC_BROKER_SOCKET`. The unit
-shape is in the README. Use one packaging on a host. Only optional
-[metrics](../README.md#metrics) open a TCP port. For the image, set
+unix socket (`LISTEN_FDS=1`) instead of binding `AAC_BROKER_SOCKET`. See the [example units](reference/deployment.md#systemd-socket-activation). Use one packaging on a host. Only optional
+[metrics](reference/metrics.md) open a TCP port. For the image, set
 `AAC_BROKER_METRICS_BIND` in Compose and add a private `secrets/metrics_token`
 (or its sealed form). Scrape loopback from the same network namespace;
 do not publish that port.

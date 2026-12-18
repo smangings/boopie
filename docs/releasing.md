@@ -1,10 +1,14 @@
 # Releasing
 
+[Handbook](README.md) · [Documentation and archive checks](maintaining.md#check-behavior)
+
 A release is a `vX.Y.Z` tag on `main`. Pushing the tag runs
 `.github/workflows/release.yml`, which publishes a GitHub release with:
 
 - one archive per platform, `boopie-vX.Y.Z-<target>.tar.gz`, holding
-  `aac-broker`, `boopie`, `aac-broker-run`, `README.md`, and `LICENSE`
+  `aac-broker`, `boopie`, `aac-broker-run`, `README.md`, `LICENSE`, the
+  handbook and its linked files (examples, models, SDKs, chart, public key,
+  contribution rules, wrapper and documentation checker)
 - each binary on its own, `aac-broker-vX.Y.Z-<target>` and
   `boopie-vX.Y.Z-<target>`, for `install.sh` and `boopie update`
 - `SHA256SUMS` for all of those files
@@ -141,7 +145,7 @@ Never move a tag once its release is published. Release a new patch version.
 - The Linux binaries link the system OpenSSL 3 and glibc. Building on
   `ubuntu-22.04` keeps the floor at glibc 2.35. When GitHub retires that
   image, build inside a `debian:bookworm` container to keep the same floor,
-  and update the table in the README.
+  and update the [platform table](reference/downloads.md).
 - `macos-15-intel` is GitHub's last Intel macOS image. When it is retired,
   build `x86_64-apple-darwin` on `macos-15` (the toolchain step already
   installs the target) and skip the `--version` check for that entry.

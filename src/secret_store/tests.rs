@@ -14,9 +14,9 @@ fn config(dir: &Path, text: &str) -> Result<Config, String> {
 #[test]
 fn documented_registry_binds_without_fetching_any_values() {
     let dir = temp_dir("store-example");
-    let readme = include_str!("../../README.md");
-    let example = readme
-        .split_once("#### Choosing secret-store readers")
+    let readers = include_str!("../../docs/reference/readers.md");
+    let example = readers
+        .split_once("## Choosing secret-store readers")
         .expect("reader docs")
         .1
         .split_once("```json\n")

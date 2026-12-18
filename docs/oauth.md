@@ -50,7 +50,7 @@ grant. Use a dedicated app, narrow scopes and exact trusted API hosts.
    `revocation_url` for remote revocation. That endpoint receives the refresh
    token and client authentication. Use `authorize_params` for provider-specific
    offline access or consent prompts, **never secrets**. See [field limits and
-   reserved parameters](../README.md#oauth-apps).
+   reserved parameters](reference/oauth.md).
 5. Run `boopie config check` with `BOOPIE_CONFIG` set. Start or restart the
    console for the **first** app: the encrypted store is initialized at
    startup. With that store already active, [reload](console.md#change-a-running-policy)

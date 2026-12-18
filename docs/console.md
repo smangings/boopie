@@ -43,7 +43,7 @@ shared ceiling. Test it before issuing sessions.
   inherited tools. Explicit `tools` replace the list (`[]` removes the
   filter); any explicit placement field replaces the **entire** placement.
   Don't weaken HTTPS on a template's default host. Review the [template
-  matrix](../README.md#service-templates) on upgrades or write out the fields
+  matrix](reference/templates.md) on upgrades or write out the fields
   to pin behavior. Inspect expanded services with `boopie config check`.
 
 ## Choose a credential
@@ -70,7 +70,7 @@ collector credential for an API. Use the narrowest upstream privileges.
 
 Use only the fields for that placement. The last two can leak via upstream
 URL logs and aren't allowed with OAuth. Rules match the normalized **client**
-path before insertion. See [placement constraints](../README.md#credentials).
+path before insertion. See [placement constraints](reference/credentials.md).
 Test against a controlled endpoint without logging the header. A 502
 `credential_unavailable` means no upstream call; check the named source and
 file permissions. Rotate the source, not the client session, to retire an
@@ -92,7 +92,7 @@ A template can still provide host and tools, not placement.
 | `database` | Trusted issuer, role with server-side expiry, token allowed to read that role and revoke leases. | Basic auth to an HTTPS database API, not SQL. TTL (1–3600 s) caps accepted leases; it doesn't shorten one. Revocation after use is best effort. |
 | `certificate` | Dedicated Ed25519 CA, different subject public key and 1–16 principals. Limit where that CA is trusted. | Only empty `POST /certificate` without query. Returns a public SSH user certificate locally, not a proxied API response. The matching private key can use it for 1–3600 s. This doesn't provide SSH-agent login or Git signing. |
 
-See [key formats, fields and examples](../README.md#per-request-issuers).
+See [key formats, fields and examples](reference/mint.md).
 Validate with `config check` and a denied test before a harmless authorized
 call. Verify provider scope and expiry with independent records; keep clocks
 in sync. No cache, fallback or retry. Eight concurrent issuances per process
@@ -179,7 +179,7 @@ exceptions. `approved` simulates rechecking, not bypassing policy. Coverage
 requires reaching each service, matching each tool and having each rule
 decide a case. It isn't proof that every URL is safe. Exit 4 means mismatch
 or missing required coverage; exit 1 means invalid or unreadable input.
-See [limits and report fields](../README.md#policy-tests). Keep case names,
+See [limits and report fields](reference/tests.md). Keep case names,
 URLs and reports non-sensitive. `check` doesn't test real files, network,
 store access or saved session state.
 
@@ -310,7 +310,7 @@ export BOOPIE_SESSION_FILE=/run/boopie/job.session
   1–2160 hours. Approval isn't delivery: only the originating poll secret
   redeems it, once. Starts expire in five minutes; reload or restart clears
   them. At most 16 pending, four per peer. Shared NAT users share limits;
-  let the CLI retry transient polls, not starts. [Issuer limits](../README.md#machine-sessions-and-agent-connect).
+  let the CLI retry transient polls, not starts. [Issuer limits](reference/sessions.md).
 - **Unattended:** first use **Machines** on the gated console.
   Pick a unique non-sensitive name, services in one vault, maximum hours
   (1–2160) and key lifetime (1–365 days, default 90). Up to 200 machines.
@@ -329,7 +329,7 @@ export BOOPIE_SESSION_FILE=/run/boopie/job.session
   Limit **16 open per machine**. At 16 rows for that key or 180 stored rows
   overall, only its own inactive rows can be recycled; the final 20 of 200
   slots are reserved for interactive use. Check scope, expiry and capacity
-  before retrying a refusal. For [metered services](../README.md#spend-caps-for-model-apis),
+  before retrying a refusal. For [metered services](reference/spend.md),
   set `spend.shared`: machine sessions and per-command runs cannot use
   session-only metering. Each new session starts a new personal allowance;
   the shared cap applies to all sessions using that service in the vault.
@@ -344,6 +344,10 @@ means registered calls may still be in flight, not that the key works again.
 Verify both old access
 and new issuance fail. To disable the listener unset its settings and restart;
 revoke unwanted keys and end outstanding sessions separately.
+
+For a single job, [request a session for one command](reference/run.md#a-session-for-one-command)
+instead of writing a token file. If end confirmation fails, check the session
+on the console and end it manually. Never re-run the job just to try cleanup.
 
 ## Operator socket
 
@@ -377,9 +381,11 @@ changes require restart.
   Changing a resolved service closes its windows. Pending calls use current
   policy; an old approval can't grant standing access to a changed target.
   A changed resolved policy cancels protected prompts and invalidates
-  outstanding approval proofs. A successful reload also clears connect tickets.
-- Grants bind to the resolved definition (including `two_person`, issuer
-  settings and normalized vault approvers), **not credential values**. On
+  outstanding approval proofs. A successful reload also clears connect tickets
+  and pending [secret changes](reference/writer.md). With [quiet hours or backup](reference/scheduling.md),
+  a changed policy cancels **all** held calls.
+- Grants bind to the resolved definition (including `two_person`, `step_up`,
+  service budgets, issuer settings and normalized vault approvers), **not credential values**. On
   startup or reload, changed or missing fingerprints drop stale `always`
   grants, including remembered approvals. Stale `approval` or `never`
   restrictions apply service-wide. Inspect `stale` in `grants list` JSON;
@@ -390,4 +396,4 @@ changes require restart.
 - To roll back, validate and reload the saved configuration. Removed grants,
   memberships, windows and OAuth connections don't automatically come back.
   Reissue only what is still authorized, then retest a denied and an allowed
-  path. See [reload details](../README.md#reload-the-trust-config).
+  path. See [reload details](reference/reload.md).

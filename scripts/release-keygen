@@ -10,7 +10,7 @@
 #
 # Then store the private key where only the release workflow can read it,
 # keep an offline copy, and delete the file. The steps are printed at the end
-# and are under "Releases" in the README.
+# and are in docs/releasing.md.
 set -eu
 
 die() {

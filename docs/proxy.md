@@ -74,12 +74,12 @@ advertised policy, **not** its live denial. Never use a real call to probe for d
 For custom clients these are origin-form `GET /.boopie/v1/session` and
 `POST /.boopie/v1/check` on the proxy with forward-proxy authentication.
 Send e.g. `{"method":"GET","url":"http://api.example.com/v1/items"}`
-(max 4096 bytes). See [agent response fields](../README.md#agent-routes).
+(max 4096 bytes). See [agent response fields](reference/agent.md).
 
 ## Send a call
 
 The examples below **reuse an existing session**. For a machine job without
-a session file, [start a session for one command](../README.md#a-session-for-one-command).
+a session file, [start a session for one command](reference/run.md#a-session-for-one-command).
 In that mode the parent holds the token, and the child uses an authenticated
 loopback proxy instead of a session header. Keep its URL private.
 
@@ -154,7 +154,8 @@ separately. The session bearer goes to the proxy **before** TLS starts.
    command-lifetime loopback adapter, clear both cases of `NO_PROXY` and set
    `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
    Keep the adapter URL private: its Basic password is random per command.
-   The adapter sends the session to Boopie; the child still has `BOOPIE_SESSION`.
+   The adapter sends the session to Boopie. The child still has `BOOPIE_SESSION`
+   when reusing a session, not with a [per-command session](reference/run.md#a-session-for-one-command).
 3. Verify a matching [Activity decision](operations.md#review-activity) and
    expected approval, not just a successful response. Tools can ignore proxy
    or trust settings; restrict egress separately. Don't disable verification
@@ -164,7 +165,7 @@ separately. The session bearer goes to the proxy **before** TLS starts.
    nested proxy routes or inner session overrides. Reconnect after a reload.
 4. To disable, unset the client CA variable, remove trust and turn the option
    off with a restart. A stolen CA key can impersonate **any** site to trusting
-   clients. For [rotation](../README.md#opt-in-https-interception), withdraw
+   clients. For [rotation](reference/https.md), withdraw
    trust first, stop the console, retire **both** files, restart enabled and
    distribute the new PEM. An incomplete or mismatched pair blocks startup.
    Revoke exposed sessions and rotate affected credentials.
@@ -187,10 +188,16 @@ and reload if unintended.
 This is not a guarantee against a hostile upstream. Standalone values shorter
 than eight bytes aren't searched on their own. Arbitrary transformations,
 archives and split values can evade checks. Use long, scoped credentials and
-trusted APIs. For [decoding limits](../README.md#response-scrubbing) and
+trusted APIs. For [decoding limits](reference/scrubbing.md) and
 refused partial or compressed responses see the detailed reference.
 
 ## Diagnose a failure
+
+For [metered model requests](reference/spend.md), allow for approval and
+up to **180 seconds upstream**, including up to 10 seconds to connect.
+A lost client connection doesn't stop accounting. Missing usage on a 502
+can leave the session ended and a shared budget blocked. Don't resend until
+the operator reconciles charges. A competing request can get 403.
 
 Inspect the response **status and `X-Boopie-Decision`**, not request headers.
 An upstream copy of the decision header is stripped. An error without it can
