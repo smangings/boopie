@@ -11,23 +11,37 @@ respective service, not help.
 ## Requester and policy commands
 
 ```text
+boopie sessions create --service NAME [--service NAME ...] [--hours N]
+boopie connect
 boopie status [-o FORMAT]
 boopie services [NAME] [-o FORMAT]
 boopie check METHOD URL [-o FORMAT]
 boopie exec [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie secrets [-o FORMAT]
+boopie secret read NAME
 boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie config check [--config PATH] [-o FORMAT]
 boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
 ```
 
+- [Get a session](console.md#obtain-a-session-over-https): use `sessions create`
+  with `BOOPIE_MACHINE_KEY_FILE` (default one hour) or `connect` with a
+  human comparing the code on stderr. Both need `BOOPIE_ISSUER_URL` and
+  write `BOOPIE_SESSION_FILE`, **not** stdout. Don't use an old file on failure.
+- **Client options** for `status`, `services`, `check`, `exec`, `secrets`,
+  `secret read` and `run`: put `--profile NAME` or `--identity-file PATH`
+  before or after the command name, before `--`. See [profile precedence
+  and proxy binding](proxy.md#select-a-client-profile). Not for issuance or admin.
 - [Session commands](proxy.md): `status` checks connectivity and expiry,
   `services` lists accessible targets and `check` predicts a call. `exec`
-  starts a session-only child. Use `BOOPIE_PROXY_URL` and `BOOPIE_SESSION_FILE`
-  (fallback `BOOPIE_SESSION`).
+  starts a session-only child. Set `BOOPIE_PROXY_URL` and `BOOPIE_SESSION_FILE`
+  (fallback `BOOPIE_SESSION`) or select a profile. `BOOPIE_PROXY_CA_FILE`
+  opts a proxied child into [HTTPS interception](proxy.md#use-an-https-client).
 - [Identity commands](broker.md#run-with-secrets): `secrets` lists names and
   permissions; `run` can additionally release up to 16 mappings **or** one
-  bundle, never both. These require `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE`.
+  bundle, never both. [Secret read](broker.md#read-one-value) takes one name,
+  requires fresh approval and writes sensitive bytes without a newline or
+  format option. Supply `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE` or equivalents.
   Plain `run` is like `exec`. Both require `--`; `--shell` takes a shell and
   makes the command one string. `--no-inherit-env` keeps PATH and injected
   variables only.
@@ -69,6 +83,7 @@ approvals approve ID [--minutes N | --remember]
 approvals deny ID
 windows list
 windows revoke SESSION SERVICE[/TOOL]
+kill-switch on|off|status
 reload
 ```
 
@@ -79,7 +94,11 @@ Use the **approval ID** from `approvals list` for a waiting call. Use JSON
 to inspect query, body digest and offered modes before deciding; the table
 is a summary. Default once; `--minutes` (1–120) creates a window and
 `--remember` writes a grant. [Closing one doesn't revoke the other](approvals.md#stop-standing-access).
+Use the gate for [protected approvals and restricted vault edits](approvals.md#who-can-vote);
+a socket UID is not a voter there. Machine sessions can't gain services or time.
 `reload` applies [trust changes](console.md#change-a-running-policy) only.
+`kill-switch status` checks scope and revision; **`on` ends all sessions**.
+Only the operator socket can resume (`off`); [recover first](operations.md#pause-and-recover).
 
 ## Services and maintenance
 
@@ -123,11 +142,11 @@ create`). Errors go to stderr. Don't merge stderr into parsed output.
 | Code | Meaning before any child starts |
 | --- | --- |
 | 0 | Success; `check` includes calls that still need approval. |
-| 1 | Operational or input error, including invalid config, failed probe or broken audit chain. |
+| 1 | Operational or input error, including invalid config, failed probe, issuer rate limit or broken audit chain. |
 | 2 | Usage, missing required session/settings or invalid admin request. `audit-verify` also uses 2 for I/O errors. |
 | 3 | Named service or admin object not found. |
 | 4 | Policy expectation failed or required coverage missing. |
-| 5 | Denied or rate-limited preview, refused secret request or unauthorized operator. |
+| 5 | Denied or rate-limited preview, refused secret request, refused/expired issuance or unauthorized operator. |
 
 After launch, `run` and `exec` return the child's code (128 plus signal if
 killed). A missing executable gives 127; permission denied gives 126.

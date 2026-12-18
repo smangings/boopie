@@ -9,8 +9,9 @@ header. You'll see how a policy preview differs from an actual approval.
 Use a disposable, single-user Linux environment, three clean Bash terminals
 as the same unprivileged user, Python 3, curl (7.55+), jq and `boopie` on
 `PATH` in each terminal. [Build from source](install.md#install-the-binaries)
-if needed. Start with no inherited Boopie or socket activation settings;
-turn off shell tracing and session recording. Stop on errors, particularly
+if needed. Start with no inherited Boopie or socket activation settings
+and no `~/.config/boopie/config.toml` in this disposable account. Turn off
+shell tracing and session recording. Stop on errors, particularly
 if either loopback port is already taken. Never use production credentials
 here: one user plays both roles and no web page is published.
 
@@ -63,7 +64,9 @@ boopie config check && boopie
 
 Expect one vault and one service. Leave the console running. The origin is a
 required setting, not a URL to visit in this exercise. The page socket stays
-private; the operator uses a **different** socket.
+private; the operator uses a **different** socket. Keep the test vault
+unrestricted: [protected approvals](approvals.md#who-can-vote) require a real
+gate identity, not a local operator UID.
 
 ## 3. Issue a token and preview the call
 
@@ -78,6 +81,7 @@ set -o pipefail
 export BOOPIE_SOCKET="$PWD/web.sock" BOOPIE_ADMIN_SOCKET="$PWD/operator/admin.sock"
 export BOOPIE_PROXY_URL=http://127.0.0.1:10255 BOOPIE_SESSION_FILE="$PWD/session"
 boopie healthcheck
+boopie admin kill-switch status
 boopie admin -o json sessions create --hours 1 trial demo echo |
   jq -er '.token' > session
 boopie status -o table
@@ -86,8 +90,8 @@ boopie check GET http://127.0.0.1:18080/ping
 boopie admin approvals list
 ```
 
-Look for `open`, the `ping` tool and `approval`. There should be no waiting
-approval yet. Try `boopie check POST http://127.0.0.1:18080/ping` as a
+Expect an unpaused, non-shared switch, `open`, the `ping` tool and `approval`.
+There should be no waiting approval yet. Try `boopie check POST http://127.0.0.1:18080/ping` as a
 negative control: expect `deny` and exit 5. Neither check calls the API.
 
 ## 4. Send and approve

@@ -2,6 +2,73 @@
 
 [Handbook](README.md) · [Deploy and upgrade](install.md) · [Proxy errors](proxy.md#diagnose-a-failure)
 
+## Pause and recover
+
+**Prepare the return path first.** Configure [the operator socket](console.md#operator-socket)
+with `BOOPIE_ADMIN_SOCKET` on the console and operator terminal before rollout.
+Run `boopie admin -o json kill-switch status` and record `paused`, `shared` and
+`revision`. The gated overview can **pause only**. If the socket wasn't
+configured, enable it and restart the console under isolation before resuming.
+No web, SDK or agent action can resume releases.
+
+**Check scope.** By default this persistent switch covers the console and
+proxy only. **Stop or isolate a separate broker yourself.** To include item
+and named-secret releases from the outset:
+
+1. Set the same `BOOPIE_CONTROL_DIRECTORY` on both. Use an empty, absolute,
+   persistent local directory without symlinks (`0700`, common service UID,
+   directory locks, sync and atomic rename). Keep separate private state
+   directories. Never expose the control directory to agents or the gate.
+   This sacrifices OS user isolation: either service could access the other's
+   files or operator socket. Only combine services you trust equally.
+2. Start one console first (even `{"vaults":[]}` for broker-only control),
+   then the brokers. Stock units, Compose and Helm don't wire this together.
+   `shared` describes scope, **not** broker connectivity. Verify the setting
+   on every participant and rehearse with disposable sessions and items.
+   Existing installations pin scope; don't just change the directory.
+
+**To stop releases**, choose **End all sessions, close windows and pause
+releases** on the overview or run:
+
+```sh
+boopie admin kill-switch on
+boopie admin kill-switch status
+```
+
+- Confirm paused status, scope, revision and `kill_switch` audit; test that
+  new sessions and covered releases fail. A push isn't confirmation. `on`
+  ends even expired sessions, closes windows, cancels waiting approvals and
+  connect tickets, clears unclaimed tokens, OAuth access cache and pending
+  consents. It blocks issuance and proxy calls, including intercepted HTTPS.
+  Machine keys and stored OAuth grants survive; revoke or disconnect as needed.
+- The console closes admission and waits up to five seconds for registered
+  sends and token exchanges to fail or reach response headers, **not** for
+  bodies. Shared brokers check the revision at release; a change forces a new
+  relay handshake and prevents old fetches releasing after resume. Nothing
+  recalls already dispatched calls, delivered credentials or certificates.
+  Isolate affected workloads and [rotate exposed access](#revoke-access).
+- **Error or incomplete pause:** isolate **all** participants immediately.
+  A failed [canary pause](#set-a-canary) latches releases off in memory in
+  **the triggering process only**. Broken storage may leave a peer running;
+  restarting can lose the latch. Don't restart as a fix. Repair storage,
+  permissions and audit, allow in-flight work to finish and use **Retry pause**
+  or repeat `on`. Verify a durable pause before any resume. A successful
+  `kill` trigger withdraws the running receipt first; the console normally
+  starts cleanup on its next housekeeping pass (within 15 seconds). If offline
+  or incomplete, finish the pause explicitly.
+- Missing or mismatched receipts block release even if a file says running.
+  Don't edit, delete or roll back `kill-switch.*` files. For lost state or
+  a scope change, stop and isolate everyone, prepare fresh state and control
+  directories, pause the new console, restore history while stopped, then
+  verify the pause before reconnecting brokers. See [control recovery](../README.md#emergency-kill-switch).
+
+**Only after containment**, an operator can run `boopie admin kill-switch off`.
+This requires completed cleanup, a durable pause receipt and working audit.
+Check `status` again; a failed transition requires isolation and a fresh
+pause, not repeated resumes. Old sessions **stay ended**. Issue new ones
+selectively and verify denied and allowed paths. Restart, reload and state
+import do not clear an existing durable pause.
+
 ## Check health
 
 Probe locally as a user allowed to open **that service's page socket**.
@@ -28,6 +95,82 @@ remote delivery. Don't rely on HTTP status alone.
 | Bad policy after reload | Check `config_reload_failed`, removed services, stale grants and [migration rules](console.md#change-a-running-policy). Verify with a current session, not just offline cases. |
 | Missing value or 502 | Check actual file names, seal key, [store](broker.md#connect-a-secret-store), [OAuth](oauth.md#troubleshoot-renewal) and [response restrictions](proxy.md#what-comes-back). Don't dump credentials for diagnosis. |
 
+## Review Activity
+
+Open **Activity** (`/activity`) or **Session activity** behind the console gate.
+This read-only view shows the newest 100 matching proxy decisions in retained
+local logs, newest append first. Try `outcome=held`, then clear it and look
+for a later decision with the same session. **Allowed** means authorized to
+forward, not approved by a person, sent or successful. A held call can later
+be blocked. This page doesn't verify the [audit chain](#verify-and-ship-audit-logs).
+
+- Filter by exact `session` (32 lowercase hex **ID**, never a token), exact
+  case-sensitive `service`, `outcome` (`held`, `allowed`, `blocked` including
+  timeouts, or `rate_limited`), and UTC `since` inclusive / `until` exclusive
+  (`YYYY-MM-DDTHH:MM` with optional `:SS`). Use each parameter once. These
+  fields enter browser URLs; don't include secrets.
+- **Current vault eligibility** applies before filtering, reflecting matches,
+  counting or indicating overflow. Test with a second gate identity outside
+  the [vault list](approvals.md#who-can-vote): even an exact ID or a shared
+  service name must not reveal those rows. Authenticated denials retain vault
+  attribution after session cleanup. Legacy rows without a vault need a
+  retained session; conflicting or unknown vaults stay hidden.
+- If empty, re-enter cleared filters, remove the service filter for records
+  lacking service attribution, check the time range and membership, and
+  retry after a reload. Repeated refusals may be throttled. Narrow filters for
+  older matches; check warnings for incomplete reads and retention gaps.
+
+## Watch for unusual activity
+
+Add `anomalies` to a vault as in the [offline fixture](console.md#match-a-request-body),
+validate and reload. Each option defaults off. These are advisory, **not**
+rate limits. Each session tracks all its services together at final dispatch,
+including calls that later fail upstream. Checks, denials, pending holds and
+failed credential fetches don't count.
+
+- `new_host`: first call to each configured host including non-default port.
+- `requests_per_minute` (1–10000): crossing **above** a rolling 60-second
+  limit. At 120, call 121 triggers. Another alert requires dropping back to
+  120 or below, a new crossing and a **60-second per-session cooldown**.
+- `off_hours_utc`: first call per interval, start inclusive, end exclusive,
+  distinct UTC hours 0–23. `22` to `6` spans midnight without a second alert.
+
+With a disposable session, send a harmless first call and check the configured
+[notifiers](install.md#send-notifications). Detections on that call share a
+lower-priority push. The next ordinary audit entry can carry `proxy_anomalies`
+even without a notifier: use **each detection's** time, session, vault and
+service, not the enclosing event. Up to 12 detections per summary; check
+`omitted_detections` and `dropped_push_batches` (local losses, not delivery
+failures). A quiet console can delay evidence; restart loses pending summaries,
+queued pushes and history. End/expiry clears session history. Remove unwanted
+checks and reload; changed checks reset.
+
+## Set a canary
+
+Choose a plausible unused name, never a real credential. Start with `alert`.
+Configure a notifier first. For a console service put `"canary":"alert"`
+**instead of** `credential`, reload and include the service in a test session
+([example](console.md#match-a-request-body)). For the broker add a grant like
+`{"secret":"ARCHIVE_KEY","permission":"approval","canary":"alert"}` to a
+[test identity](broker.md#grant-named-secrets) and restart. Normal store
+configuration still applies but no decoy value is needed.
+
+| Action | Expected result |
+| --- | --- |
+| List access or use agent `boopie check` | Advertised permissions and simulated policy, possibly `allow` or `approval`. No flag or alert. |
+| Operator `boopie config test` | Actual denial, no push or pause. |
+| Fresh authenticated use of an included decoy | Deny before approval, fetch or forwarding. A broker read, alias or bundle containing a decoy denies the whole set. Check `canary` in audit and the high-priority alert; notification failure never grants access. |
+
+Verify live behavior only in an isolated disposable setup. `kill` also
+requests [emergency pause](#pause-and-recover) and wins over `alert` in a
+mixed set. It requires a connected switch: console-local by default, **shared
+control required for the broker**. If activation fails, isolate all services:
+the in-memory block covers only the triggering process and won't survive a
+restart. Repair storage and complete a durable pause before resuming.
+To retire the trap, remove the whole service or grant and dependent mappings,
+reload or restart and verify the listing. Removing just the flag from a
+broker grant could enable real access.
+
 ## Scrape metrics
 
 Off by default. Set `AAC_BROKER_METRICS_BIND` or `BOOPIE_METRICS_BIND` to
@@ -43,7 +186,8 @@ Use the [Prometheus example and metric list](../README.md#metrics). Send
 metrics with the token and 401 without it. A 503 can indicate four concurrent
 scrapes. Results cache for one second; counters reset on restart. Watch
 `aac_broker_relay_up`, `boopie_proxy_up`, waiting approvals against capacity,
-refusals and credential latency. Vault/service labels can disclose names;
+refusals and credential latency (`boopie_credential_fetch_duration_seconds`
+with `source="mint"` for per-request issuers). Vault/service labels can disclose names;
 only the first 256 pairs at startup get individual labels, others use
 `_other`. Scrapes aren't audited. Restart to rotate or unset the bind and
 restart to disable, then remove the token from both ends.
@@ -157,7 +301,10 @@ private JSON with sensitive hashes and metadata. They can run live but are
 atomic per file only. Stop writes for a consistent snapshot. Back up trust
 and identity configuration, credentials, gate material, protected keys and
 audit history **separately**. Neither state export includes raw tokens, keys,
-audit records, pending approvals, windows or OAuth connections.
+audit records, pending approvals, windows or OAuth connections. Console
+exports also exclude the interception CA pair, machine registry/key hashes
+and emergency switch. Plan separate trust rotation, re-provision machines on
+a fresh host and establish the intended pause **before** admitting traffic.
 
 1. Stop the target and prevent automatic restart/socket activation. Preserve
    the existing directory and checkpoint the audit chain. Prepare correct
@@ -190,6 +337,7 @@ audit records, pending approvals, windows or OAuth connections.
 
 | Exposure | Immediate action | Verify and finish |
 | --- | --- | --- |
+| Machine key | [Revoke the machine](console.md#obtain-a-session-over-https), not just pause issuance. | Check its session rows are gone, issuance fails and no in-flight work needs containment. Reusing a name creates a different identity. |
 | Session token | End the session, not just its windows. | Check `ended`, remove local copies and issue a narrower replacement if needed. |
 | Item or identity pairing | [Deny-list and rotate](broker.md#suspend-or-revoke-a-pairing); stop the broker if necessary. | Verify the old token fails after restart. Rotate released values at the issuer. A new broker identity requires re-pairing everyone. |
 | Gate account or cookie | [Remove access or invalidate sessions](install.md#protect-the-pages). | Test rejection. Review decisions, OAuth grants, newly created sessions and standing access made under that identity. |
