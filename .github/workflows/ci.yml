@@ -183,5 +183,6 @@ jobs:
             echo "::notice::Dockerfile or compose.yaml is absent; container checks skipped."
             exit 0
           fi
+          sh tests/reader-credentials.sh
           docker build --file Dockerfile --tag boopie:ci .
           docker compose --file compose.yaml config

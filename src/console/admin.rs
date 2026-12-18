@@ -3,12 +3,13 @@
 //! The HTTP service is generated from `model/console.smithy`. Requests pass
 //! through the same gate as the phone page: approver header, exact `Origin`,
 //! `Sec-Fetch-Site`, the 16 KiB body limit, the 30 s read timeout, and the
-//! security headers. State changes still need a single-use CSRF token. There
-//! is no script.
+//! security headers. State changes still need a single-use CSRF token. Only
+//! passkey forms run the hash-pinned WebAuthn helper.
 
 mod activity;
 
 mod issuance;
+mod secret_changes;
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -51,6 +52,8 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let overview = Arc::clone(&console);
     let activity = Arc::clone(&console);
     let switch = Arc::clone(&console);
+    let change_secret = console.clone();
+    let decide_secret = console.clone();
     let sessions = Arc::clone(&console);
     let create = Arc::clone(&console);
     let new_page = Arc::clone(&console);
@@ -82,6 +85,10 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
             activity::show(Arc::clone(&activity), input, ext, count)
         })
         .set_kill_switch(move |input, ext| set_kill_switch(Arc::clone(&switch), input, ext))
+        .change_secret(move |input, ext| secret_changes::change(change_secret.clone(), input, ext))
+        .decide_secret_change(move |input, ext| {
+            secret_changes::decide(decide_secret.clone(), input, ext)
+        })
         .list_sessions(move |input, ext| sessions_page(Arc::clone(&sessions), input, ext))
         .create_session(move |input, ext| create_session(Arc::clone(&create), input, ext))
         .new_session(move |input, ext| new_session(Arc::clone(&new_page), input, ext))
@@ -131,9 +138,17 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
-        let origin = self.console.origin().to_owned();
+        let console = Arc::clone(&self.console);
         let inner = self.inner.clone();
-        Box::pin(async move { Ok(gate::dispatch(&origin, inner, req).await) })
+        Box::pin(async move {
+            Ok(gate::dispatch_with_passkeys(
+                console.origin(),
+                console.passkeys.as_ref(),
+                inner,
+                req,
+            )
+            .await)
+        })
     }
 }
 
@@ -328,7 +343,10 @@ async fn create_session(
         Ok(chosen) => chosen,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    match console.create_session(&label, &approver.email, &vault, &services, hours) {
+    let limits = super::spend::Limits::form(field(&pairs, "tokens"), field(&pairs, "cost_micros"))
+        .map_err(err_bad_request)?;
+    match console.create_limited_session(&label, &approver.email, &vault, &services, hours, limits)
+    {
         Ok(id) => {
             let (location, body) = redirect(&format!("/sessions/{id}/token"));
             Ok(output::CreateSessionOutput { location, body })
@@ -522,6 +540,8 @@ async fn approval_page(
 #[derive(Deserialize)]
 struct ApproveForm {
     csrf: String,
+    #[serde(default)]
+    assertion: String,
     /// `once` (the default), `window`, or `remember`.
     #[serde(default)]
     mode: String,
@@ -552,7 +572,7 @@ async fn approve(
         &approver.email,
         &input.id,
         &form.csrf,
-        Some(mode),
+        Some((mode, &form.assertion)),
     )?;
     Ok(output::ApproveProxyRequestOutput { location, body })
 }
@@ -582,7 +602,7 @@ fn decide_fields<E>(
     email: &str,
     id: &str,
     csrf: &str,
-    mode: Option<ApproveMode>,
+    mode: Option<(ApproveMode, &str)>,
 ) -> Result<(String, Blob), E>
 where
     E: From<error::BadRequest>
@@ -596,7 +616,12 @@ where
         );
     }
     let result = match mode {
-        Some(mode) => console.approve(id, email, mode),
+        Some((mode, assertion)) => console.approve_with(
+            id,
+            email,
+            mode,
+            Some(crate::passkey::Answer { csrf, assertion }),
+        ),
         None => console.deny(id, email),
     };
     match result {
@@ -942,6 +967,7 @@ fn render_index(console: &Console, email: &str) -> String {
             );
         }
     }
+    secret_changes::render(&mut body, console, email);
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");
@@ -1069,6 +1095,9 @@ fn render_vault(body: &mut String, vault: &VaultView) {
 
 fn render_service_row(body: &mut String, service: &ServiceView) {
     let mut extra = String::new();
+    if service.step_up {
+        extra.push_str("<strong>Passkey required</strong> ");
+    }
     if service.two_person {
         extra.push_str("<strong>Two different approvers required</strong>");
     }
@@ -1140,6 +1169,14 @@ fn render_new(console: &Console, email: &str) -> String {
     body.push_str(
         "<label>Hours until it ends <input name=\"hours\" value=\"24\" required></label>",
     );
+    if console
+        .config()
+        .vaults
+        .iter()
+        .any(|v| v.session_spend.is_some())
+    {
+        body.push_str(r#"<fieldset><legend>Lower session spend caps (optional)</legend><p>Leave blank to use the vault limits.</p><label>Tokens <input name="tokens" type="number" min="1"></label><label>Cost (millionths) <input name="cost_micros" type="number" min="1"></label></fieldset>"#);
+    }
     service_picker(&mut body, console);
     body.push_str("<button type=\"submit\">Create session</button></form>");
     page("New agent session", &body)
@@ -1466,6 +1503,20 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
     }
 }
 
+fn passkey_form(console: &Console, id: &str, email: &str, action: &str) -> Option<String> {
+    let csrf = console.issue_csrf(&format!("approval:{id}"), email);
+    let mut inner = super::lock(&console.inner);
+    console.check_live(&mut inner, id, email).ok()?;
+    let pending = inner.pending.get_mut(id)?;
+    let lifetime = pending
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    pending
+        .step_up
+        .as_mut()?
+        .form(console.passkeys.as_ref(), email, &csrf, action, lifetime)
+}
+
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
     render_cleanup_warning(&mut body, console, std::slice::from_ref(view));
@@ -1508,10 +1559,15 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
             }
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
             let action = format!("/approvals/{}/approve", esc(&view.id));
-            let _ = write!(
-                body,
-                "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
-            );
+            if view.step_up {
+                let form = passkey_form(console, &view.id, email, &action);
+                body.push_str(form.as_deref().unwrap_or(crate::passkey::UNAVAILABLE));
+            } else {
+                let _ = write!(
+                    body,
+                    "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
+                );
+            }
             if view.standing {
                 let _ = write!(
                     body,
@@ -1520,7 +1576,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     esc(&via),
                     esc(&via)
                 );
-            } else if view.quorum_votes.is_none() {
+            } else if view.quorum_votes.is_none() && !view.step_up {
                 body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
             }
             let _ = write!(
@@ -1704,6 +1760,31 @@ mod tests {
                 .map(|v| v.as_bytes()),
             Some(&b"same-origin"[..])
         );
+    }
+
+    #[tokio::test]
+    async fn session_spend_form_can_only_reduce_a_configured_limit() {
+        let fix = fixture(
+            r#"{"vaults":[{"name":"agents","session_spend":{"tokens":10},"services":[{"name":"api","host":"example.com","scheme":"https","spend":{},"credential":{"header":"authorization","value_file":"up.token"},"permission":"always"}]}]}"#,
+        );
+        for (fields, expected) in [
+            ("tokens=11", 400),
+            ("tokens=0", 400),
+            ("cost_micros=1", 400),
+            ("tokens=4", 303),
+        ] {
+            let html = text(send(&fix.console, get("/session/new", Some(EMAIL))).await).await;
+            assert!(html.contains("name=\"tokens\""));
+            let csrf = csrf_for(&html, "/sessions");
+            let body = format!("csrf={csrf}&label=agent&hours=1&service=agents/api&{fields}");
+            let created = send(&fix.console, post("/sessions", true, true, &body)).await;
+            assert_eq!(created.status(), expected);
+        }
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fix.state.join("sessions.json")).expect("sessions"),
+        )
+        .expect("session state");
+        assert_eq!(stored["sessions"][0]["spend"]["limits"]["tokens"], 4);
     }
 
     #[tokio::test]

@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use super::{Console, connections::StartError, lock};
 use crate::safe_file::{self, ReadFile};
-use crate::session_client::{CREATE, Create, POLL, Poll, START};
+use crate::session_client::{CREATE, Create, END, End, POLL, Poll, RUN, Run, START};
 
 pub struct Issuer(Option<(TcpListener, TlsAcceptor)>);
 
@@ -150,6 +150,10 @@ pub(super) struct Limits {
     // Four outstanding connections per peer at two-second intervals need 120/min.
     polls: Budget<600, 150>,
     creates: Budget<60, 30>,
+    // Invalid traffic cannot consume capacity reserved for known credentials.
+    invalid_polls: Budget<600, 150>,
+    invalid_creates: Budget<60, 30>,
+    invalid_ends: Budget<120, 60>,
 }
 
 #[test]
@@ -206,7 +210,7 @@ where
             .headers
             .get(header::CONTENT_TYPE)
             .is_some_and(|v| v == "application/json")
-        || !matches!(path, CREATE | START | POLL)
+        || !matches!(path, CREATE | RUN | END | START | POLL)
     {
         console.audit_throttled(
             "issuer_refused",
@@ -215,9 +219,44 @@ where
         );
         return Ok(reply(StatusCode::BAD_REQUEST, String::new()));
     }
+    let bytes = Limited::new(body, 16384)
+        .collect()
+        .await
+        .ok()
+        .map(|body| body.to_bytes())
+        .unwrap_or_default();
+    // This check selects a budget only. Dispatch revalidates the credential
+    // and scope under the same lock as the actual operation.
     let admitted = match path {
-        POLL => lock(&limits).polls.admit(peer),
-        CREATE => lock(&limits).creates.admit(peer),
+        POLL => {
+            let valid = serde_json::from_slice::<Poll>(&bytes).is_ok_and(|p| {
+                lock(&console.inner)
+                    .connections
+                    .authenticates(p.id, p.secret)
+            });
+            let mut limits = lock(&limits);
+            if valid {
+                limits.polls.admit(peer)
+            } else {
+                limits.invalid_polls.admit(peer)
+            }
+        }
+        CREATE | RUN => {
+            let key = if path == RUN {
+                serde_json::from_slice::<Run>(&bytes).ok().map(|r| r.key)
+            } else {
+                serde_json::from_slice::<Create>(&bytes).ok().map(|r| r.key)
+            };
+            let valid = key.is_some_and(|key| lock(&console.inner).machines.authenticates(key));
+            let mut limits = lock(&limits);
+            if valid {
+                limits.creates.admit(peer)
+            } else {
+                limits.invalid_creates.admit(peer)
+            }
+        }
+        // Idempotent cleanup must remain available even after a flood.
+        END => true,
         // Check starts atomically with pending capacity, before queuing a push.
         START => true,
         _ => unreachable!(),
@@ -225,12 +264,10 @@ where
     if !admitted {
         return Ok(limited(&console, path));
     }
-    let result = Limited::new(body, 16384)
-        .collect()
-        .await
-        .ok()
-        .and_then(|body| dispatch(&console, peer, path, &body.to_bytes()));
-    Ok(result.unwrap_or_else(|| {
+    Ok(dispatch(&console, peer, path, &bytes).unwrap_or_else(|| {
+        if path == END && !lock(&limits).invalid_ends.admit(peer) {
+            return limited(&console, path);
+        }
         if path == START {
             console.audit_throttled(
                 "issuer_refused",
@@ -251,6 +288,15 @@ fn dispatch(console: &Console, peer: IpAddr, path: &str, body: &[u8]) -> Option<
             console
                 .machine_session(input.key, &input.services, input.hours)
                 .ok()?
+        }
+        RUN => {
+            let input: Run = serde_json::from_slice(body).ok()?;
+            console.run_session(input.key, input.scope).ok()?
+        }
+        END => {
+            let input: End = serde_json::from_slice(body).ok()?;
+            console.end_run(input.token).ok()?;
+            return Some(reply(StatusCode::NO_CONTENT, String::new()));
         }
         START if body == b"{}" => {
             let ticket = match console.start_connection(peer) {

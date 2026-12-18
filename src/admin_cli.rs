@@ -1,6 +1,6 @@
 //! `boopie admin`: the console's operator commands from a terminal.
 //!
-//! Each command is one request on the operator socket (`admin_api`), so it
+//! Commands use the operator socket (`admin_api`), so the CLI
 //! works only for root and the user the console runs as, on the console's
 //! host. Every change goes through the same console methods, checks and
 //! audit lines as the admin page.
@@ -9,16 +9,17 @@
 //! Exit codes: 0 ok, 1 error (no console, or it could not save), 2 usage or
 //! a request the console refused, 3 not found, 5 not allowed on the socket.
 
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
 use crate::admin_api::{
-    ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REPLY, Reply, Request, SOCKET_VAR,
-    SessionInfo, SwitchAction, SwitchStatus, WindowInfo,
+    ApprovalCode, ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REPLY, Reply, Request,
+    SOCKET_VAR, SecretAction, SecretChange, SessionInfo, SwitchAction, SwitchStatus, WindowInfo,
 };
 use crate::agent_cli::{
     Format, Ran, exit, grid, json_line, kv_table, kv_tsv, permission_text, tsv,
@@ -33,6 +34,8 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 pub const USAGE: &str = "\
 usage: boopie admin [--socket PATH] [-o FORMAT] <command>
 
+  secret set|rotate NAME [--scope ALIAS]  read the exact value from a pipe (not a TTY)
+  secret delete NAME [--scope ALIAS]
   kill-switch on|off|status         pause releases and end sessions, resume, or inspect
   sessions list
   sessions get ID
@@ -46,6 +49,7 @@ usage: boopie admin [--socket PATH] [-o FORMAT] <command>
   grants revoke ID SERVICE[/TOOL]
   approvals list
   approvals approve ID [--minutes N | --remember]
+  approvals break-glass ID          approve once with a code from the terminal
   approvals deny ID
   windows list
   windows revoke SESSION SERVICE[/TOOL]
@@ -69,6 +73,20 @@ pub struct Parsed {
 
 /// Parse the words after `admin`. Options may come anywhere.
 pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
+    let result = parse_command(args);
+    if args.iter().any(|arg| arg == "secret") {
+        return result.map_err(|_| "invalid secret command; supply values on stdin only".into());
+    }
+    if args.iter().any(|arg| arg == "break-glass") {
+        return result.map_err(|_| {
+            "expected approvals break-glass ID; enter the code only at the prompt".into()
+        });
+    }
+    result
+}
+
+fn parse_command(args: &[String]) -> Result<Parsed, String> {
+    let mut scope = None;
     let mut socket = None;
     let mut format = None;
     let mut hours = None;
@@ -84,7 +102,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         };
         let takes_value = matches!(
             name,
-            "--socket" | "-o" | "--output" | "--hours" | "--minutes"
+            "--socket" | "-o" | "--output" | "--hours" | "--minutes" | "--scope"
         );
         let value = if takes_value {
             match inline {
@@ -102,6 +120,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             None
         };
         match (name, value) {
+            ("--scope", Some(value)) => set_once(&mut scope, value, "--scope")?,
             ("--socket", Some(value)) => set_once(&mut socket, value, "--socket")?,
             ("-o" | "--output", Some(value)) => {
                 let parsed = Format::parse(&value).ok_or_else(|| {
@@ -125,6 +144,24 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     }
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let request = match words.as_slice() {
+        ["secret", action, name]
+            if crate::identities::valid_env_name(name)
+                && scope.as_deref().is_none_or(crate::identities::valid_scope) =>
+        {
+            Request::SecretChange {
+                change: SecretChange {
+                    action: match *action {
+                        "set" => SecretAction::Set,
+                        "rotate" => SecretAction::Rotate,
+                        "delete" => SecretAction::Delete,
+                        _ => return Err("unknown secret action".into()),
+                    },
+                    scope: scope.take(),
+                    name: name.to_string(),
+                    value: Zeroizing::default(),
+                },
+            }
+        }
         ["kill-switch", action] => Request::KillSwitch {
             action: match *action {
                 "on" => SwitchAction::On,
@@ -184,6 +221,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 remember,
             }
         }
+        ["approvals", "break-glass", id] if crate::console::sessions::valid_id(id) => {
+            Request::ApprovalBreakGlass {
+                id: id.to_string(),
+                code: ApprovalCode::default(),
+            }
+        }
         ["approvals", "deny", id] => Request::ApprovalDeny { id: id.to_string() },
         ["windows", "list"] => Request::WindowsList,
         ["windows", "revoke", session, target] => Request::WindowRevoke {
@@ -199,6 +242,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             ));
         }
     };
+    if scope.is_some() {
+        return Err("--scope is for secret changes".into());
+    }
     if hours.is_some() && !matches!(request, Request::SessionCreate { .. }) {
         return Err("--hours is for sessions create".into());
     }
@@ -256,12 +302,19 @@ pub fn call(socket: &Path, request: &Request) -> Result<Reply, String> {
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("cannot reach the console's admin socket ({})", e.kind()))?;
     let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT));
-    let mut line = serde_json::to_vec(request).map_err(|_| "cannot encode the request")?;
+    let timeout = if matches!(request, Request::SecretChange { .. }) {
+        Duration::from_secs(260) // approval plus three bounded store operations
+    } else {
+        REPLY_TIMEOUT
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut line =
+        Zeroizing::new(serde_json::to_vec(request).map_err(|_| "cannot encode the request")?);
     line.push(b'\n');
     stream
         .write_all(&line)
         .map_err(|e| format!("cannot send the request ({})", e.kind()))?;
+    drop(line);
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut buf = Vec::new();
     stream
@@ -274,8 +327,97 @@ pub fn call(socket: &Path, request: &Request) -> Result<Reply, String> {
     serde_json::from_slice(&buf).map_err(|_| "the console's reply cannot be read".to_string())
 }
 
+fn read_value(input: impl Read) -> Result<Zeroizing<String>, &'static str> {
+    let mut value = Zeroizing::new(String::with_capacity(4097));
+    input
+        .take(4097)
+        .read_to_string(&mut value)
+        .map_err(|_| "cannot read secret from stdin")?;
+    if !crate::bws::acceptable(&value) {
+        return Err("provide 1-4096 UTF-8 bytes without NUL on stdin");
+    }
+    Ok(value)
+}
+
 /// Ask the console and render the answer.
 pub fn run(socket: &Path, request: &Request, format: Format) -> Ran {
+    if let Request::SecretChange { change } = request {
+        let mut change = change.clone();
+        if change.action != SecretAction::Delete {
+            let stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                return fail(
+                    exit::USAGE,
+                    "pipe the secret to stdin; refusing terminal input",
+                );
+            }
+            change.value = match read_value(stdin.lock()) {
+                Ok(value) => value,
+                Err(msg) => return fail(exit::USAGE, msg),
+            };
+        }
+        return match call(socket, &Request::SecretChange { change }) {
+            Ok(reply) => render(request, &reply, format),
+            Err(_) => fail(
+                exit::ERROR,
+                "secret change unconfirmed; check the store before retrying",
+            ),
+        };
+    }
+    if let Request::ApprovalBreakGlass { id, .. } = request {
+        return break_glass(socket, id, format, rpassword::prompt_password);
+    }
+    send(socket, request, format)
+}
+
+pub(crate) fn break_glass(
+    socket: &Path,
+    id: &str,
+    format: Format,
+    prompt: impl FnOnce(String) -> std::io::Result<String>,
+) -> Ran {
+    let list = Request::ApprovalsList;
+    let reply = match call(socket, &list) {
+        Ok(reply) if reply.ok => reply,
+        Ok(reply) => return render(&list, &reply, format),
+        Err(message) => return fail(exit::ERROR, &message),
+    };
+    let Some(approvals) = reply
+        .result
+        .and_then(|v| serde_json::from_value::<Vec<ApprovalInfo>>(v).ok())
+    else {
+        return fail(exit::ERROR, "cannot read the approval list");
+    };
+    let Some(view) = approvals
+        .iter()
+        .find(|a| a.id == id && a.state == "waiting")
+    else {
+        return fail(exit::NOT_FOUND, "no such waiting approval");
+    };
+    if !view.offers.iter().any(|offer| offer == "break-glass") {
+        return fail(exit::USAGE, "break-glass is not offered for this approval");
+    }
+    // Do not truncate the path or let untrusted display text control the tty.
+    let mut summary = String::new();
+    for (key, value) in approval_fields(view) {
+        summary.push_str(&format!("{key}: {}\n", value.escape_default()));
+    }
+    summary.push_str("Approve once? Enter the 8-digit TOTP code: ");
+    let Ok(input) = prompt(summary) else {
+        return fail(exit::ERROR, "cannot read a code from the terminal");
+    };
+    let code = ApprovalCode(zeroize::Zeroizing::new(input));
+    if code.0.len() != 8 || !code.0.bytes().all(|b| b.is_ascii_digit()) {
+        return fail(exit::USAGE, "expected an 8-digit code");
+    }
+    let request = Request::ApprovalBreakGlass {
+        id: id.to_string(),
+        code,
+    };
+    send(socket, &request, format)
+}
+
+fn send(socket: &Path, request: &Request, format: Format) -> Ran {
     match call(socket, request) {
         Ok(reply) => render(request, &reply, format),
         Err(message) => fail(exit::ERROR, &message),
@@ -284,8 +426,17 @@ pub fn run(socket: &Path, request: &Request, format: Format) -> Ran {
 
 /// Render a reply. Split from [`run`] so it can be tested without a socket.
 pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
+    let secret = matches!(request, Request::SecretChange { .. });
     if !reply.ok {
-        let message = reply.message.as_deref().unwrap_or("the console refused");
+        let message = if secret {
+            if reply.error == Some(ErrorKind::Failed) {
+                "secret change unconfirmed; check the store before retrying"
+            } else {
+                "secret change refused"
+            }
+        } else {
+            reply.message.as_deref().unwrap_or("the console refused")
+        };
         let code = match reply.error {
             Some(ErrorKind::BadRequest) => exit::USAGE,
             Some(ErrorKind::NotFound) => exit::NOT_FOUND,
@@ -294,7 +445,7 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
         };
         return fail(code, message);
     }
-    let Some(result) = &reply.result else {
+    let Some(result) = reply.result.as_ref().filter(|_| !secret) else {
         let stdout = match format {
             Format::Json => "{}\n".to_string(),
             Format::Table | Format::Tsv => "ok\n".to_string(),
@@ -382,19 +533,19 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
                 String::new(),
             )
         }),
-        Request::ApprovalApprove { .. } | Request::ApprovalDeny { .. } => {
-            decode::<ApprovalInfo>(result).map(|approval| {
-                let fields = approval_fields(&approval);
-                (
-                    if tsv_out {
-                        kv_tsv(&fields)
-                    } else {
-                        kv_table(&fields)
-                    },
-                    String::new(),
-                )
-            })
-        }
+        Request::ApprovalApprove { .. }
+        | Request::ApprovalBreakGlass { .. }
+        | Request::ApprovalDeny { .. } => decode::<ApprovalInfo>(result).map(|approval| {
+            let fields = approval_fields(&approval);
+            (
+                if tsv_out {
+                    kv_tsv(&fields)
+                } else {
+                    kv_table(&fields)
+                },
+                String::new(),
+            )
+        }),
         Request::WindowsList => decode::<Vec<WindowInfo>>(result).map(|list| {
             let rows = window_rows(&list);
             (
@@ -402,7 +553,9 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
                 String::new(),
             )
         }),
-        Request::WindowRevoke { .. } => Ok(("ok\n".to_string(), String::new())),
+        Request::WindowRevoke { .. } | Request::SecretChange { .. } => {
+            Ok(("ok\n".to_string(), String::new()))
+        }
         Request::Reload => decode::<ReloadReport>(result).map(|report| {
             let fields = vec![
                 ("vaults", list_text(&report.vaults)),
@@ -703,6 +856,50 @@ mod tests {
                 want,
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn secret_change_values_only_come_from_bounded_stdin_and_never_from_replies() {
+        let sentinel = "sentinel-untrusted-input";
+        for line in [
+            format!("secret set KEY {sentinel}"),
+            format!("secret rotate KEY --value={sentinel}"),
+            "secret set BAD-NAME".into(),
+            "secret delete KEY --scope=bad/alias".into(),
+            "secret set KEY --scope one --scope two".into(),
+            "sessions list --scope one".into(),
+        ] {
+            assert!(
+                !parse_args(&words(&line))
+                    .expect_err("refuse")
+                    .contains(sentinel)
+            );
+        }
+        for value in [vec![], vec![0], vec![0xff], vec![b'a'; 4097]] {
+            assert!(read_value(&value[..]).is_err());
+        }
+        assert_eq!(&**read_value(&b"a b\n"[..]).expect("exact"), "a b\n");
+        let req = parse_args(&words("secret set KEY --scope build"))
+            .expect("parse")
+            .request;
+        for reply in [
+            Reply::ok(sentinel),
+            Reply::error(ErrorKind::Failed, sentinel),
+        ] {
+            let ran = render(&req, &reply, Format::Json);
+            assert!(!ran.stdout.contains(sentinel) && !ran.stderr.contains(sentinel));
+        }
+    }
+
+    #[test]
+    fn break_glass_does_not_accept_or_echo_codes_or_offer_standing_access() {
+        let line = format!("approvals break-glass {}", "a".repeat(32));
+        let parsed = parse_args(&words(&line)).expect("break-glass");
+        assert!(matches!(parsed.request, Request::ApprovalBreakGlass { .. }));
+        for extra in ["--minutes 1", "--remember", "--code=12345678", "12345678"] {
+            let err = parse_args(&words(&format!("{line} {extra}"))).expect_err("refuse");
+            assert!(!err.contains("12345678"));
         }
     }
 

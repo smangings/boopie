@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{Console, OpError, TrustConfig, issuance::Budget, lock, sessions};
 use crate::push::{Priority, Push};
+use crate::schedule::{Audience, Outcome, Prompt, recheck};
 use crate::util::{ct_eq, random_hex, unix_now};
 
 #[derive(Debug)]
@@ -26,6 +27,7 @@ pub(super) struct Ticket {
 }
 
 struct Request {
+    prompt: Prompt,
     peer: IpAddr,
     code: String,
     hash: String,
@@ -52,6 +54,15 @@ pub(super) struct Connections {
     starts: Budget<4, 2>,
 }
 
+impl Connections {
+    pub(super) fn authenticates(&self, id: &str, secret: &str) -> bool {
+        self.pending.get(id).is_some_and(|req| {
+            req.deadline > Instant::now()
+                && ct_eq(req.hash.as_bytes(), sessions::hash_token(secret).as_bytes())
+        })
+    }
+}
+
 impl Console {
     pub(super) fn expire_connections(&self, requests: &mut Connections) {
         let now = Instant::now();
@@ -59,15 +70,69 @@ impl Console {
             if request.deadline > now {
                 return true;
             }
+            if request.decision.is_none() {
+                self.schedule.record(Outcome::Expired, Some("connection"));
+            }
             self.audit("connect_expire", json!({"id":id}));
             false
         });
     }
 
+    fn connection_prompt_live(&self, id: &str, deadline: Instant, audience: Audience) -> bool {
+        let inner = lock(&self.inner);
+        let Some(req) = inner.connections.pending.get(id) else {
+            return false;
+        };
+        // Approval retains a ticket until redemption, but ends notification.
+        req.decision.is_none()
+            && req.deadline == deadline
+            && req.config.ptr_eq(&Arc::downgrade(&inner.config))
+            && self.require_running(&inner).is_ok()
+            && self.schedule.permits(audience, |_| true)
+            && Instant::now() < deadline
+    }
+
+    pub(super) fn prompt_connections(self: &Arc<Self>, inner: &mut super::Inner) {
+        inner.connections.pending.retain(|id, req| {
+            if !req.config.ptr_eq(&Arc::downgrade(&inner.config)) {
+                if req.decision.is_none() {
+                    self.schedule.record(Outcome::Denied, Some("connection"));
+                }
+                self.audit("connect_invalidated", json!({"id":id}));
+                return false;
+            }
+            if req.decision.is_none()
+                && req.deadline > Instant::now()
+                && self.schedule.due(req.prompt)
+            {
+                self.schedule.dispatch(
+                    &mut req.prompt,
+                    self.notifier.as_deref(),
+                    format!("{}/connect/{id}", self.origin()),
+                    |_| true,
+                    recheck(self, id, req.deadline, Self::connection_prompt_live),
+                );
+            }
+            true
+        });
+    }
+
+    pub(super) fn cancel_connections(&self, requests: &mut Connections) {
+        for _ in requests
+            .pending
+            .values()
+            .filter(|req| req.decision.is_none())
+        {
+            self.schedule.record(Outcome::Denied, Some("connection"));
+        }
+        *requests = Connections::default();
+    }
+
     pub(super) fn start_connection(&self, peer: IpAddr) -> Result<Ticket, StartError> {
         let notifier = self.notifier.as_ref().ok_or(StartError::Unavailable)?;
         let mut inner = lock(&self.inner);
-        self.require_running(&inner).map_err(|_| StartError::Unavailable)?;
+        self.require_running(&inner)
+            .map_err(|_| StartError::Unavailable)?;
         let connections = &mut inner.connections;
         self.expire_connections(connections);
         let outstanding = connections
@@ -79,35 +144,50 @@ impl Console {
         if connections.pending.len() >= 16 || outstanding >= 4 || !connections.starts.admit(peer) {
             return Err(StartError::Limited);
         }
+        let Some(prompt) = self.schedule.start() else {
+            self.schedule.record(Outcome::Denied, Some("connection"));
+            self.audit("connect_deny", json!({"reason":"quiet hours"}));
+            return Err(StartError::Unavailable);
+        };
         let id = random_hex(16);
         let code = random_hex(4);
         let secret = Zeroizing::new(random_hex(32));
-        let request = Request {
+        let mut request = Request {
+            prompt,
             peer,
             code: code.clone(),
             hash: sessions::hash_token(&secret),
-            deadline: Instant::now() + Duration::from_secs(300),
+            deadline: Instant::now() + self.schedule.wait(Duration::from_secs(300)),
             config: Arc::downgrade(&inner.config),
             decision: None,
         };
         self.audit
             .write("connect_start", json!({"id":id}))
             .map_err(|_| StartError::Unavailable)?;
+        if request.deadline <= Instant::now() {
+            self.schedule.record(Outcome::Expired, Some("connection"));
+            self.audit("connect_expire", json!({"id":id}));
+            return Err(StartError::Unavailable);
+        }
+        if !prompt.queued() {
+            request.prompt = Prompt::Sent(Instant::now());
+            notifier.send(Push {
+                title: "Agent connection requested".into(),
+                body: "Only approve if you requested a session and the comparison codes match."
+                    .into(),
+                priority: Priority::High,
+                click: Some(format!("{}/connect/{id}", self.origin())),
+            });
+        }
         inner.connections.pending.insert(id.clone(), request);
-        drop(inner);
-        notifier.send(Push {
-            title: "Agent connection requested".into(),
-            body: "Only approve if you requested a session and the comparison codes match.".into(),
-            priority: Priority::High,
-            click: Some(format!("{}/connect/{id}", self.origin())),
-        });
         Ok(Ticket { id, code, secret })
     }
 
     pub(super) fn connection_code(&self, id: &str) -> Option<String> {
         let inner = lock(&self.inner);
         let req = inner.connections.pending.get(id)?;
-        (req.deadline > Instant::now() && req.decision.is_none()).then(|| req.code.clone())
+        (!req.prompt.queued() && req.deadline > Instant::now() && req.decision.is_none())
+            .then(|| req.code.clone())
     }
 
     pub(super) fn decide_connection(
@@ -123,10 +203,11 @@ impl Console {
             .connections
             .pending
             .get_mut(id)
-            .filter(|r| r.decision.is_none())
+            .filter(|r| !r.prompt.queued() && r.decision.is_none())
             .ok_or_else(|| OpError::invalid("not a pending connection"))?;
         let Some(scope) = scope else {
             inner.connections.pending.remove(id);
+            self.schedule.record(Outcome::Denied, Some("connection"));
             self.audit("connect_deny", json!({"id":id,"by":by}));
             return Ok(());
         };
@@ -152,6 +233,11 @@ impl Console {
                 }),
             )
             .map_err(OpError::failed)?;
+        if req.deadline <= Instant::now() {
+            self.expire_connections(&mut inner.connections);
+            return Err(OpError::invalid("connection expired"));
+        }
+        self.schedule.record(Outcome::Approved, Some("connection"));
         req.decision = Some(Approval {
             scope,
             by: by.into(),

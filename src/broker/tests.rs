@@ -6,6 +6,8 @@ use tokio::time::advance;
 
 use super::*;
 use crate::push::Recorder;
+
+mod scheduling;
 use crate::testutil::temp_dir;
 
 pub const ITEM: &str = "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37";
@@ -799,6 +801,36 @@ async fn window_only_releases_to_the_psk_it_was_opened_for() {
     assert!(lines_where(&f.dir, "event", "auto_release").is_empty());
 }
 
+#[test]
+fn evicted_pairing_cannot_be_revoked_from_an_old_page() {
+    let f = fixture();
+    let b = &f.broker;
+    let hex = fp_hex(&fp(0));
+    let rows: Vec<_> = (0..=255)
+        .map(|n| {
+            json!({
+                "fp": fp_hex(&fp(n)), "name": "mac", "first_seen": 1, "last_seen": u64::from(n) + 1
+            })
+        })
+        .collect();
+    std::fs::write(
+        f.dir.join(crate::persist::PAIRINGS_FILE),
+        json!({"pairings": rows}).to_string(),
+    )
+    .expect("full history");
+    lock(&b.inner).pairings = Pairings::load(&f.dir).expect("reload");
+    let token = b.issue_csrf(&pairing_binding(true, &hex, Some("mac")), EMAIL);
+    lock(&b.inner)
+        .pairings
+        .observe(&"01ab".repeat(16), "alpha", 300)
+        .expect("evict");
+    assert_eq!(b.change_pairing(&fp(0), EMAIL, true, &token), Ok(false));
+    let ov = b.overview();
+    assert_eq!(ov.pairings.len(), 256);
+    assert!(!ov.pairings.iter().any(|p| p.fp_hex == hex));
+    assert!(ov.deny_list.is_empty() && ov.deny_psks.is_empty());
+}
+
 #[tokio::test]
 async fn deny_listed_psk_name_is_refused_under_a_new_fingerprint() {
     let dir = temp_dir("deny-psk");
@@ -905,6 +937,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         hash: hash.clone(),
         grants: vec![IdentityGrant {
             two_person: false,
+            step_up: false,
             secret: "TOKEN".into(),
             scope: None,
             permission: Permission::Always,

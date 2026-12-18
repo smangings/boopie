@@ -1,4 +1,4 @@
-//! Current secret store: Bitwarden Secrets Manager, through the `bws` CLI.
+//! Default secret store: Bitwarden Secrets Manager, through the `bws` CLI.
 //!
 //! This is one implementation of the secret-store role. A fetch lists one
 //! project, so it does not decrypt every secret the token can read. The
@@ -19,44 +19,10 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::identities::{valid_env_name, valid_scope};
 use crate::safe_file::{self, ReadFile};
 
-const MAX_SCOPES: usize = 64;
+// Keep existing callers of the original module working.
+use crate::secret_store::{MAX_OUTPUT, MAX_SCOPES, TIMEOUT};
+pub use crate::secret_store::{SecretSource, SecretSources, acceptable};
 const MAX_TOKEN: u64 = 4096;
-const MAX_OUTPUT: usize = 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(20);
-
-// TODO: 1Password Connect or service accounts, HashiCorp Vault or OpenBao,
-// Infisical, SOPS-encrypted files, and cloud secret managers. Bitwarden
-// Secrets Manager via `bws` is the only secret store behind this trait today.
-pub trait SecretSource: Send + Sync {
-    fn fetch<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>>;
-}
-
-/// Each source is bound to one store scope. An unknown alias is never a
-/// request for the default, even if that source has the same key.
-#[derive(Default)]
-pub struct SecretSources {
-    pub default: Option<Arc<dyn SecretSource>>,
-    pub named: HashMap<String, Arc<dyn SecretSource>>,
-}
-
-impl SecretSources {
-    pub(crate) fn resolve(&self, scope: Option<&str>) -> Result<&dyn SecretSource, String> {
-        match scope {
-            Some(alias) => self
-                .named
-                .get(alias)
-                .map(Arc::as_ref)
-                .ok_or_else(|| "unknown secret scope".into()),
-            None => self
-                .default
-                .as_deref()
-                .ok_or_else(|| "unscoped grant requires a default secret store".into()),
-        }
-    }
-}
 
 pub struct BwsSource {
     bin: PathBuf,
@@ -165,7 +131,7 @@ impl BwsSource {
     }
 }
 
-fn setting(name: &str) -> Result<Option<String>, String> {
+pub(crate) fn setting(name: &str) -> Result<Option<String>, String> {
     match std::env::var(name) {
         Ok(value) => Ok((!value.is_empty()).then_some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
@@ -173,13 +139,13 @@ fn setting(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn binary() -> Result<PathBuf, String> {
+pub(crate) fn binary() -> Result<PathBuf, String> {
     Ok(setting("BOOPIE_BWS_BIN")?
         .unwrap_or_else(|| "bws".into())
         .into())
 }
 
-fn parse_projects(list: &str) -> Result<HashMap<&str, &str>, String> {
+pub(crate) fn parse_projects(list: &str) -> Result<HashMap<&str, &str>, String> {
     const INVALID: &str =
         "BOOPIE_BWS_PROJECTS must be a comma-separated list of unique alias=UUID pairs";
     let mut projects = HashMap::new();
@@ -232,7 +198,7 @@ fn required_project(value: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn valid_project(id: &str) -> bool {
+pub(crate) fn valid_project(id: &str) -> bool {
     if id.len() != 36 {
         return false;
     }
@@ -388,10 +354,6 @@ fn take_one(buf: &[u8], name: &str) -> Result<Zeroizing<String>, String> {
         row.key.zeroize();
     }
     found.ok_or_else(|| "bws: secret was not found".into())
-}
-
-pub fn acceptable(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 4096 && !value.as_bytes().contains(&0)
 }
 
 #[cfg(test)]

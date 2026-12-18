@@ -287,6 +287,78 @@ impl ::aws_smithy_http_server::operation::SchemaOperationShape for SetKillSwitch
                 }
 
 
+/// Submit a write-only change. The payload may contain a new secret value.
+pub struct ChangeSecret;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for ChangeSecret {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::ChangeSecretInput;
+                type Output = crate::output::ChangeSecretOutput;
+                type Error = crate::error::ChangeSecretError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for ChangeSecret {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for ChangeSecret {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_CHANGE_SECRET;
+                }
+
+
+#[allow(missing_docs)] // documentation missing in model
+pub struct DecideSecretChange;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for DecideSecretChange {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::DecideSecretChangeInput;
+                type Output = crate::output::DecideSecretChangeOutput;
+                type Error = crate::error::DecideSecretChangeError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for DecideSecretChange {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for DecideSecretChange {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_DECIDE_SECRET_CHANGE;
+                }
+
+
 #[allow(missing_docs)] // documentation missing in model
 pub struct ListSessions;
 

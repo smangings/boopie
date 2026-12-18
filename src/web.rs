@@ -26,7 +26,7 @@ use serde::Deserialize;
 use tower::Service;
 use tower::util::BoxCloneService;
 
-use crate::broker::{Broker, Decision, Overview, RequestView, Status};
+use crate::broker::{Broker, Decision, Overview, RequestView, Status, pairing_binding};
 use crate::gate::{self, Approver, esc, page};
 use crate::util::{hhmm_utc, parse_fp, rfc3339};
 
@@ -118,7 +118,11 @@ where
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let origin = self.broker.settings().origin.clone();
         let inner = self.inner.clone();
-        Box::pin(async move { Ok(gate::dispatch(&origin, inner, req).await) })
+        let service = self.broker.secret_service();
+        Box::pin(async move {
+            let keys = service.as_ref().and_then(|s| s.passkeys.as_ref());
+            Ok(gate::dispatch_with_passkeys(&origin, keys, inner, req).await)
+        })
     }
 }
 
@@ -350,25 +354,15 @@ fn deny_list_change(
             "Bad fingerprint.",
         )));
     };
-    let hex = crate::util::fp_hex(&fp);
-    let binding = if add {
-        format!("deny:{hex}")
-    } else {
-        format!("allow:{hex}")
-    };
-    if !broker.take_csrf(&form.csrf, &binding, &approver.email) {
-        return Err(DenyListChangeError::Forbidden(err_forbidden(
-            "This form has expired or was already used. Reload the page.",
-        )));
+    match broker.change_pairing(&fp, &approver.email, add, &form.csrf) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(DenyListChangeError::Forbidden(err_forbidden(
+            "The pairing changed or the form expired. Reload the page.",
+        ))),
+        Err(_) => Err(DenyListChangeError::Internal(err_internal(
+            "Could not save the deny-list.",
+        ))),
     }
-    let result = if add {
-        broker.deny_list_add(&fp, &approver.email)
-    } else {
-        broker.deny_list_remove(&fp, &approver.email)
-    };
-    result
-        .map(|_| ())
-        .map_err(|_| DenyListChangeError::Internal(err_internal("Could not save the deny-list.")))
 }
 
 async fn deny_list_add(
@@ -569,34 +563,35 @@ fn render_index(broker: &Broker, ov: &Overview, email: &str) -> String {
 
     b.push_str("<h2>Pairings</h2>");
     if ov.pairings.is_empty() {
-        b.push_str("<p class=\"muted\">No requester has paired yet.</p>");
+        b.push_str("<p class=\"muted\">No devices have paired yet.</p>");
     } else {
-        b.push_str("<table><tr><th>PSK name</th><th>Fingerprint</th><th>Seen</th><th></th></tr>");
+        b.push_str(
+            "<p>Revoke blocks the fingerprint and its proven PSK name, including other devices using that name. \
+             Allow again unblocks the fingerprint and the currently displayed PSK name for all devices sharing it. \
+             A former name stays blocked. Rotate a compromised credential before allowing it again.</p>\
+             <table><tr><th>Identity</th><th>Fingerprint</th><th>Seen</th><th>Status</th></tr>",
+        );
         for p in &ov.pairings {
-            let (action, label, binding) = if p.deny_listed {
-                (
-                    "/deny-list/remove",
-                    "Allow again",
-                    format!("allow:{}", p.fp_hex),
-                )
+            let role = if p.secret_identity {
+                "Secret identity"
             } else {
-                (
-                    "/deny-list/add",
-                    "Deny-list (and its PSK)",
-                    format!("deny:{}", p.fp_hex),
-                )
+                "Requester"
             };
+            let (action, label, status) = if p.fingerprint_revoked {
+                ("/deny-list/remove", "Allow again", "Revoked (deny-listed)")
+            } else if p.deny_listed {
+                ("/deny-list/add", "Revoke", "Blocked by PSK name")
+            } else {
+                ("/deny-list/add", "Revoke", "Not blocked")
+            };
+            let binding = pairing_binding(!p.fingerprint_revoked, &p.fp_hex, Some(&p.name));
             let _ = write!(
                 b,
-                "<tr><td>{}{}</td><td><code>{}</code></td><td>first {}<br>last {}</td><td>\
+                "<tr><td>{role}<br><strong>{}</strong></td><td><code>{}</code></td>\
+<td>First seen: {}<br>Last seen: {}</td><td>{status}\
 <form method=\"post\" action=\"{action}\">{}<input type=\"hidden\" name=\"fp\" value=\"{}\">\
 <button>{label}</button></form></td></tr>",
                 esc(&p.name),
-                if p.deny_listed {
-                    " <span class=\"warn\">(deny-listed)</span>"
-                } else {
-                    ""
-                },
                 esc(&p.fp_hex),
                 esc(&rfc3339(p.first_seen)),
                 esc(&rfc3339(p.last_seen)),
@@ -614,10 +609,10 @@ fn render_index(broker: &Broker, ov: &Overview, email: &str) -> String {
     for d in others {
         let _ = write!(
             b,
-            "<p>Deny-listed, never paired: <code>{}</code> <form method=\"post\" action=\"/deny-list/remove\">{}\
+            "<p>Deny-listed, no retained pairing: <code>{}</code> <form method=\"post\" action=\"/deny-list/remove\">{}\
 <input type=\"hidden\" name=\"fp\" value=\"{}\"><button>Allow again</button></form></p>",
             esc(&d.fp),
-            csrf_input(broker, &format!("allow:{}", d.fp), email),
+            csrf_input(broker, &pairing_binding(false, &d.fp, None), email),
             esc(&d.fp),
         );
     }
@@ -643,14 +638,16 @@ denied from any fingerprint. Rotating the PSK is the real revoke.</p>\
     }
     let _ = write!(
         b,
-        "<p class=\"muted\">PSKs issued: {}. Pairings come only from the pairing script.</p>",
+        "<p class=\"muted\">PSKs issued: {}. The list retains the 256 most recently seen fingerprints.</p>",
         esc(&ov.psk_names.join(", "))
     );
     if let Some(svc) = broker.secret_service() {
         let open: Vec<_> = svc
             .list_pending()
             .into_iter()
-            .filter(|grant| grant.quorum_votes.is_none() || gate::voter_key(email).is_some())
+            .filter(|grant| {
+                (!grant.step_up && grant.quorum_votes.is_none()) || gate::voter_key(email).is_some()
+            })
             .collect();
         if !open.is_empty() {
             b.push_str(
@@ -743,7 +740,8 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
                 );
             }
             match svc.view(&id).filter(|grant| {
-                grant.quorum_votes.is_none() || gate::voter_key(&approver.email).is_some()
+                (!grant.step_up && grant.quorum_votes.is_none())
+                    || gate::voter_key(&approver.email).is_some()
             }) {
                 Some(view) => html(
                     StatusCode::OK,
@@ -772,6 +770,8 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
             #[serde(deny_unknown_fields)]
             struct GrantForm {
                 csrf: String,
+                #[serde(default)]
+                assertion: String,
             }
             let Ok(form) = serde_urlencoded::from_bytes::<GrantForm>(&bytes) else {
                 return html(
@@ -789,7 +789,14 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
                 );
             }
             let decision = if matches!(action, GrantAction::Approve) {
-                svc.approve(&id, &approver.email)
+                svc.approve_with(
+                    &id,
+                    &approver.email,
+                    crate::passkey::Answer {
+                        csrf: &form.csrf,
+                        assertion: &form.assertion,
+                    },
+                )
             } else {
                 svc.deny(&id, &approver.email)
             };
@@ -838,16 +845,31 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     );
     if view.status == "pending" {
         if let Some(votes) = view.quorum_votes {
-            let _ = write!(b, "<p>{votes} of 2 approvals. Two different approvers are required.</p>");
+            let _ = write!(
+                b,
+                "<p>{votes} of 2 approvals. Two different approvers are required.</p>"
+            );
         }
         let binding = grant_binding(&view.id);
+        if view.step_up {
+            let csrf = broker.issue_csrf(&binding, email);
+            let form = broker
+                .secret_service()
+                .and_then(|s| s.passkey_form(&view.id, email, &csrf));
+            b.push_str(form.as_deref().unwrap_or(crate::passkey::UNAVAILABLE));
+        } else {
+            let _ = write!(
+                b,
+                "<p><form method=\"post\" action=\"/g/{}/approve\">{}<button>Approve once</button></form></p>",
+                esc(&view.id),
+                csrf_input(broker, &binding, email)
+            );
+        }
         let _ = write!(
             b,
-            "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
-<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
+            "<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
 <p class=\"muted\">{left} s left. {scope}</p>",
             id = esc(&view.id),
-            csrf = csrf_input(broker, &binding, email),
             csrf2 = csrf_input(broker, &binding, email),
             left = view.secs_left,
         );

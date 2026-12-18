@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::config::{Permission, Service, TrustConfig};
+use super::spend::{Budget, Shared};
 use crate::secrets::valid_name;
 use crate::util::{ct_eq, random_hex};
 
@@ -59,6 +60,8 @@ pub struct Session {
     pub token_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spend: Option<Budget>,
     pub label: String,
     pub started_by: String,
     pub vault: String,
@@ -82,6 +85,8 @@ impl Session {
 pub(crate) struct SessionFile {
     version: u32,
     sessions: Vec<Session>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shared_spend: Vec<Shared>,
 }
 
 impl Default for SessionFile {
@@ -89,6 +94,7 @@ impl Default for SessionFile {
         Self {
             version: VERSION,
             sessions: Vec::new(),
+            shared_spend: Vec::new(),
         }
     }
 }
@@ -138,6 +144,7 @@ impl SessionFile {
             return Err("inconsistent session end state".into());
         }
         // Live validation diagnostics include row data. Do not echo backup input.
+        Shared::validate(&self.shared_spend)?;
         validate_loaded(&self.sessions, config)
             .map_err(|_| "invalid sessions or incompatible trust configuration".into())
     }
@@ -168,6 +175,7 @@ impl SessionFile {
             row.closed_unix = Some(now);
             current.sessions.push(row);
         }
+        Shared::restore(&mut current.shared_spend, self.shared_spend);
         // Recheck the combined file: distinct ids can still share a token hash.
         current.validate_backup(Some(config))?;
         let mut plan = crate::state_backup::Plan::default();
@@ -200,6 +208,7 @@ impl CleanupFailure {
 pub struct SessionStore {
     path: PathBuf,
     sessions: Vec<Session>,
+    pub(super) shared_spend: Vec<Shared>,
     // A failed sync can leave no visible marker. Keep writes disabled until
     // startup has recovered and synced the directory, even in that case.
     pub(super) cleanup_warning: Option<(String, CleanupFailure)>,
@@ -312,7 +321,7 @@ impl SessionStore {
             }
         }
         let _ = fs::remove_file(path.with_extension("tmp"));
-        let sessions = match std::fs::read(&path) {
+        let file = match std::fs::read(&path) {
             Ok(bytes) => {
                 if bytes.len() as u64 > MAX_BYTES {
                     return Err(format!("{SESSION_FILE}: larger than 1 MiB"));
@@ -331,14 +340,16 @@ impl SessionStore {
                     ));
                 }
                 validate_loaded(&file.sessions, None)?;
-                file.sessions
+                Shared::validate(&file.shared_spend)?;
+                file
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SessionFile::default(),
             Err(e) => return Err(format!("{SESSION_FILE}: cannot read ({})", e.kind())),
         };
         Ok(Self {
             path,
-            sessions,
+            sessions: file.sessions,
+            shared_spend: file.shared_spend,
             cleanup_warning: None,
             #[cfg(test)]
             before_retire: None,
@@ -360,8 +371,10 @@ impl SessionStore {
                 changes.push((session.id.clone(), pruned));
             }
         }
-        if next != self.sessions {
-            self.replace_all(next)?;
+        let mut shared = self.shared_spend.clone();
+        Shared::reconcile(&mut shared, &mut next, config, previous.is_none())?;
+        if next != self.sessions || shared != self.shared_spend {
+            self.replace_spend(next, shared)?;
         }
         Ok(changes)
     }
@@ -407,6 +420,7 @@ impl SessionStore {
         let bytes = SessionFile {
             version: VERSION,
             sessions: sessions.to_vec(),
+            shared_spend: self.shared_spend.clone(),
         }
         .encode()?;
         let tmp = self.path.with_extension("tmp");
@@ -428,6 +442,30 @@ impl SessionStore {
         staged
             .publish(&self.path)
             .map_err(|e| format!("{SESSION_FILE}: cannot write ({})", e.kind()))
+    }
+
+    // Both scopes and any session stop share a single durable rename. On
+    // failure no dispatch is authorized, or the prior hold remains in force.
+    pub(super) fn replace_spend(
+        &mut self,
+        next: Vec<Session>,
+        shared: Vec<Shared>,
+    ) -> Result<(), String> {
+        let parent = self.path.parent().ok_or("missing state directory")?;
+        let dir = File::open(parent).map_err(|_| "cannot open session directory")?;
+        let old = std::mem::replace(&mut self.shared_spend, shared);
+        let result = self.stage(&next).and_then(|mut staged| {
+            staged
+                .publish(&self.path)
+                .and_then(|()| dir.sync_all())
+                .map_err(|_| String::from("cannot sync spend state"))
+        });
+        if result.is_err() {
+            self.shared_spend = old;
+        } else {
+            self.sessions = next;
+        }
+        result
     }
 
     pub(super) fn prepare_remember(
@@ -468,6 +506,9 @@ fn validate_loaded(sessions: &[Session], config: Option<&TrustConfig>) -> Result
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for session in sessions {
+        if let Some(budget) = &session.spend {
+            budget.validate()?;
+        }
         if session.machine_id.as_ref().is_some_and(|id| !valid_id(id)) {
             return Err("invalid session machine id".into());
         }
@@ -731,6 +772,7 @@ pub fn new_session(
         id: random_hex(16),
         token_hash: hash_token(&token),
         machine_id: None,
+        spend: None,
         label: label.to_string(),
         started_by: started_by.to_string(),
         vault: vault.to_string(),

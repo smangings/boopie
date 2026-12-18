@@ -12,7 +12,9 @@ use http_body_util::{BodyExt, Empty, Full};
 use serde_json::Value;
 use tower::ServiceExt;
 
+mod break_glass;
 mod grants;
+mod scheduling;
 mod issuance;
 mod voters;
 mod kill_switch;
@@ -394,6 +396,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
         id: "a".repeat(32),
         token_hash: "b".repeat(64),
         machine_id: None,
+        spend: None,
         label: "agent".into(),
         started_by: EMAIL.into(),
         vault: "lab".into(),

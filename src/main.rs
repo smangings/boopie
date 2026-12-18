@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aac_broker::broker::Broker;
-use aac_broker::bws::BwsSource;
 use aac_broker::config::{Endpoints, Settings};
 use aac_broker::identities;
 use aac_broker::push::Notifier;
 use aac_broker::secret_grant::SecretService;
+use aac_broker::secret_store;
 use aac_broker::secrets::{self, Secrets};
 use aac_broker::util::{fp_grouped, fp_hex, fp_short};
 use aac_broker::{push, relay, web};
@@ -219,6 +219,17 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         identity,
         mut psks,
     } = secrets::load(&creds)?;
+    let mut settings = Settings::new(origin.clone());
+    settings.schedule = aac_broker::schedule::Schedule::from_env(
+        "AAC_BROKER_APPROVAL_SCHEDULE",
+        &push::Vars::BROKER,
+        &notifiers,
+        settings.expiry,
+        |backup| {
+            let built = backup.build(|name| secrets::load_notifier(&creds, name))?;
+            Ok(Arc::new(push::FanOut::new(built)))
+        },
+    )?;
     let notifiers =
         push::FanOut::new(notifiers.build(|name| secrets::load_notifier(&creds, name))?);
     let notifier_names = notifiers.names().join(", ");
@@ -254,7 +265,6 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
         "origin": origin, "metrics": metrics.address(),
     });
-    let mut settings = Settings::new(origin.clone());
     settings.control_directory = std::env::var_os("BOOPIE_CONTROL_DIRECTORY").map(Into::into);
     let broker = Broker::new(
         settings,
@@ -267,9 +277,16 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let identity_count = identities.as_ref().map(|ids| ids.len()).unwrap_or(0);
     if let Some(identities) = identities {
         broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
-        let token = BwsSource::read_token(&creds.join("bws_token"))?;
-        let sources = BwsSource::scoped_from_env(token)?;
-        let svc = SecretService::open_scoped(&state, identities, sources, notifier, &origin, broker.audit_log(), Some(broker.canary_response(None)))?;
+        let sources = secret_store::broker(&creds)?;
+        let svc = SecretService::open_scoped(
+            &state,
+            identities,
+            sources,
+            notifier,
+            &origin,
+            broker.audit_log(),
+            Some(broker.canary_response(None)),
+        )?;
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,
@@ -304,9 +321,13 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let keeper = Arc::clone(&broker);
     let mut keeper_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut prompts = tokio::time::interval(Duration::from_secs(1));
+        prompts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
-            keeper.housekeeping();
+            tokio::select! {
+                _ = tick.tick() => keeper.housekeeping(),
+                _ = prompts.tick() => keeper.schedule_tick(),
+            }
         }
     });
 

@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::bws::acceptable;
 use crate::identities::valid_env_name;
 use crate::permission::Permission;
+use crate::secret_store::acceptable;
 
 pub const PREFIX: &str = "boopie-secret:v1:";
 /// A listing request. It names no secret and no command.

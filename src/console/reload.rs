@@ -92,7 +92,7 @@ impl Console {
             after_load();
         }
         super::check_canaries(&config, self.canaries.as_ref())?;
-        check_credentials(&config, &self.creds, self.secret_store.is_some())?;
+        check_credentials(&config, &self.creds, self.secret_store.as_deref())?;
         super::check_metrics_token(&config, self.metrics_on)?;
         let previous = self.config();
         if previous.intercept_https != config.intercept_https {
@@ -120,10 +120,14 @@ impl Console {
             });
         }
         inner.generation += 1;
+        inner.invalidate_secret_changes();
         if *inner.config != config {
             inner.trust_revision += 1;
             let old = Arc::clone(&inner.config);
-            self.cancel_pending(inner, "config_changed", |p| !p.can_carry(&old, &config));
+            self.cancel_pending(inner, "config_changed", |p| {
+                self.schedule.scheduled() || !p.can_carry(&old, &config)
+            });
+            self.schedule.forget_names();
             // Redact before publishing the new audience. Keep a status-only
             // slot for an approval whose proof may still be in flight.
             inner.history.retain_mut(|item| {

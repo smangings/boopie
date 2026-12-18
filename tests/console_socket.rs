@@ -7,10 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "console_socket/git.rs"]
+mod git;
 #[path = "console_socket/issuance.rs"]
 mod issuance;
 #[path = "console_socket/polling.rs"]
 mod polling;
+#[path = "console_socket/secret_writer.rs"]
+mod secret_writer;
 
 const CREDENTIAL: &str = "console-socket-credential-canary";
 
@@ -121,19 +125,26 @@ fn assert_quiet(out: &Output) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_and_exec_set_up_authenticated_https_for_curl() {
+async fn denied_https(lab: &Lab) -> (std::net::SocketAddr, zeroize::Zeroizing<String>) {
+    let (addr, token, _, _) = denied_https_full(lab).await;
+    (addr, token)
+}
+
+async fn denied_https_full(
+    lab: &Lab,
+) -> (
+    std::net::SocketAddr,
+    zeroize::Zeroizing<String>,
+    std::sync::Arc<aac_broker::console::Console>,
+    std::sync::Arc<aac_broker::push::Recorder>,
+) {
     use aac_broker::console::{Console, OpenOpts, TrustConfig, serve_proxy};
-    let lab = lab("console-https");
     let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"never"}]}]}"#).expect("config");
     let state = lab.dir.join("state");
-    let console = Console::open(
-        config,
-        &state,
-        &lab.dir.join("creds"),
-        OpenOpts::new("https://example.com", "proxy"),
-    )
-    .expect("console");
+    let pushes = std::sync::Arc::new(aac_broker::push::Recorder::default());
+    let mut opts = OpenOpts::new("https://example.com", "proxy");
+    opts.notifier = Some(pushes.clone());
+    let console = Console::open(config, &state, &lab.dir.join("creds"), opts).expect("console");
     let (_, token) = console
         .create_session_with_token("agent", "a@example.com", "agents", &["up".into()], 1)
         .expect("session");
@@ -141,8 +152,32 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
         .await
         .expect("listener");
     let addr = listener.local_addr().expect("address");
-    tokio::spawn(serve_proxy(console, listener));
-    for mode in ["exec", "run"] {
+    tokio::spawn(serve_proxy(console.clone(), listener));
+    (addr, token, console, pushes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_and_exec_set_up_authenticated_https_for_curl() {
+    let lab = lab("console-https");
+    let (addr, token, console, pushes) = denied_https_full(&lab).await;
+    let state = lab.dir.join("state");
+    let audit = || std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    let before = audit();
+    let install = boopie(&["attach", "generic"], &[])
+        .env("HOME", &lab.dir)
+        .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+        .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
+        .env("BOOPIE_SESSION", token.as_str())
+        .output()
+        .expect("attach");
+    assert!(install.status.success());
+    assert_quiet(&install);
+    for stream in [&install.stdout, &install.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(token.as_str()));
+    }
+    assert!(audit() == before);
+    assert!(console.approvals().is_empty() && pushes.take().is_empty());
+    for mode in ["exec", "run", "attached"] {
         let script = r#"set -eu
             test "$HTTPS_PROXY" = "$https_proxy"
             test "$SSL_CERT_FILE" = "$REQUESTS_CA_BUNDLE"
@@ -150,15 +185,23 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
             test "$SSL_CERT_FILE" = "$CURL_CA_BUNDLE"
             case "$HTTPS_PROXY" in *"$BOOPIE_SESSION"*) exit 1;; esac
             exec curl -q -sS --max-time 5 --suppress-connect-headers -i https://api.example.com/"#;
-        let mut cmd = boopie(&[mode], &[]);
-        if mode == "exec" {
+        let mut cmd = if mode == "attached" {
+            // No ambient CA: only the installed settings can enable HTTPS.
+            let mut cmd = boopie(&["exec", "--attached", "generic"], &[]);
+            cmd.env("HOME", &lab.dir);
+            cmd
+        } else {
+            let mut cmd = boopie(&[mode], &[]);
+            cmd.env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"));
+            cmd
+        };
+        if mode != "run" {
             cmd.arg("--no-inherit-env");
         }
         let out = cmd
             .args(["--", "sh", "-c", script])
             .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
             .env("BOOPIE_SESSION", token.as_str())
-            .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
             .env("NO_PROXY", "*")
             .env("no_proxy", "*")
             .output()
@@ -176,6 +219,104 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
         assert!(
             reply.starts_with("HTTP/1.1 403 ") && reply.contains("permission is never"),
             "{reply}"
+        );
+    }
+    let log = audit();
+    assert!(!log.contains(token.as_str()) && !log.contains(CREDENTIAL));
+    assert!(console.approvals().is_empty() && pushes.take().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_rewrites_only_the_selected_host_and_reaches_intercepted_policy() {
+    let lab = lab("git-proxy");
+    let (addr, token) = denied_https(&lab).await;
+    let state = lab.dir.join("state");
+    let command = |mode: &str| {
+        let mut cmd = boopie(&[mode, "--git-host", "api.example.com"], &[]);
+        cmd.current_dir(&lab.dir)
+            .env("HOME", &lab.dir)
+            .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+            .env("BOOPIE_SESSION", token.as_str())
+            .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
+            .env("NO_PROXY", "*")
+            .env("GIT_SSL_NO_VERIFY", "1")
+            .env("GIT_TRACE_CURL", "1")
+            .env("GIT_CURL_VERBOSE", "1")
+            .env("GH_DEBUG", "api");
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ] {
+            cmd.env(key, CREDENTIAL);
+        }
+        cmd
+    };
+    for key in [
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        let out = command("run")
+            .env(key, CREDENTIAL)
+            .args(["--", "sh", "-c", "exit 99"])
+            .output()
+            .expect("conflict");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(CREDENTIAL));
+    }
+    for mode in ["run", "exec"] {
+        let mut cmd = command(mode);
+        if mode == "exec" {
+            cmd.env("GIT_CONFIG_PARAMETERS", CREDENTIAL)
+                .arg("--no-inherit-env");
+        }
+        let script = r#"set -eu
+            test "$GH_TOKEN" = boopie-placeholder
+            test -z "${GH_ENTERPRISE_TOKEN+x}${GITHUB_TOKEN+x}${GITHUB_ENTERPRISE_TOKEN+x}"
+            test -z "${GIT_SSL_NO_VERIFY+x}${GIT_TRACE_CURL+x}${GIT_CURL_VERBOSE+x}${GH_DEBUG+x}"
+            test "$GIT_SSL_CAINFO" = "$SSL_CERT_FILE"
+            test "$GIT_TERMINAL_PROMPT" = 0
+            test "$GH_PROMPT_DISABLED" = 1
+            test "$HTTPS_PROXY" = "$https_proxy"
+            for remote in git@api.example.com:org/repo.git ssh://git@api.example.com/org/repo.git; do
+                test "$(git ls-remote --get-url "$remote")" = https://api.example.com/org/repo.git
+            done
+            for remote in git@api.example.com.invalid:org/repo git@sub.api.example.com:org/repo \
+                          ssh://git@api.example.com.invalid/org/repo ssh://git@api.example.com:22/org/repo; do
+                test "$(git ls-remote --get-url "$remote")" = "$remote"
+            done
+            git config --list"#;
+        let out = cmd
+            .args(["--", "sh", "-c", script])
+            .output()
+            .expect("command");
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        let config = String::from_utf8(out.stdout).expect("config");
+        assert!(
+            !config.contains(CREDENTIAL)
+                && !config.contains(token.as_str())
+                && !config.contains("boopie:")
+        );
+    }
+    let out = command("exec")
+        .args(["--", "git", "ls-remote", "git@api.example.com:org/repo.git"])
+        .output()
+        .expect("Git");
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("403"));
+    let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    assert!(audit.contains("proxy_deny") && audit.contains("/org/repo.git/info/refs"));
+    for text in [&*error, &audit] {
+        assert!(
+            !text.contains(CREDENTIAL)
+                && !text.contains(token.as_str())
+                && !text.contains("boopie:")
         );
     }
 }
@@ -312,6 +453,57 @@ fn kill_switch_cli_controls_a_separate_broker_and_survives_restart_and_import() 
         let text = std::fs::read_to_string(path).expect("state");
         assert!(!text.contains(token) && !text.contains(CREDENTIAL));
     }
+}
+
+#[test]
+fn break_glass_configuration_and_bad_socket_input_are_not_logged() {
+    use aac_broker::{
+        admin_api::{ApprovalCode, Request},
+        admin_cli,
+    };
+    let lab = lab("break-glass");
+    let socket = lab.dir.join("run/operator.sock");
+    let seed = data_encoding::BASE32_NOPAD.encode(&[42; 32]);
+    let marker = "private-code-marker";
+    let run = || {
+        let mut cmd = boopie(&[], &lab.env);
+        cmd.env("BOOPIE_ADMIN_SOCKET", &socket)
+            .env("BOOPIE_BREAK_GLASS", "1");
+        cmd
+    };
+    let mut public = String::new();
+    write_private(
+        &lab.dir.join("state/break-glass.json"),
+        r#"{"used_step":0,"attempts":[]}"#,
+    );
+    write_private(&lab.dir.join("creds/break_glass_seed"), &format!("{seed}="));
+    for output in [
+        run().env("BOOPIE_BREAK_GLASS", marker).output(),
+        run().env_remove("BOOPIE_ADMIN_SOCKET").output(),
+        run().output(),
+    ] {
+        let output = output.expect("run");
+        assert_eq!(output.status.code(), Some(1));
+        public.push_str(&String::from_utf8_lossy(&output.stderr));
+        public.push_str(&String::from_utf8_lossy(&output.stdout));
+    }
+    write_private(&lab.dir.join("creds/break_glass_seed"), &seed);
+    std::fs::remove_file(&socket).ok();
+    let mut server = run().spawn().expect("start");
+    wait_for_socket(&socket, &mut server);
+    let request = Request::ApprovalBreakGlass {
+        id: marker.into(),
+        code: ApprovalCode(zeroize::Zeroizing::new(marker.into())),
+    };
+    let reply = admin_cli::call(&socket, &request);
+    let output = stop(server);
+    let reply = reply.expect("socket");
+    assert!(!reply.ok);
+    public.push_str(&format!("{reply:?}"));
+    public.push_str(&String::from_utf8_lossy(&output.stderr));
+    public.push_str(&String::from_utf8_lossy(&output.stdout));
+    public.push_str(&std::fs::read_to_string(lab.dir.join("state/audit.log")).expect("audit"));
+    assert!(public.contains("break_glass") && !public.contains(&seed) && !public.contains(marker));
 }
 
 #[test]

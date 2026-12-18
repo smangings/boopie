@@ -936,20 +936,23 @@ impl Console {
         name: &str,
         turn: &Arc<tokio::sync::Mutex<()>>,
         session: Option<&str>,
-    ) -> Result<tokio::sync::watch::Receiver<()>, String> {
+    ) -> Result<super::DispatchGuard, String> {
         let _reload = self.bound_turn(name, turn)?;
         let inner = lock(&self.inner);
         self.require_running(&inner)
             .map_err(|_| "releases paused")?;
-        if session.is_some_and(|id| {
-            inner
-                .sessions
-                .get(id)
-                .is_none_or(|s| !s.is_open(unix_now()))
-        }) {
-            return Err("session ended".into());
-        }
-        Ok(inner.dispatches.subscribe())
+        let session = session
+            .map(|id| {
+                inner
+                    .sessions
+                    .get(id)
+                    .filter(|s| s.is_open(unix_now()))
+                    .ok_or("session ended")
+            })
+            .transpose()?;
+        inner
+            .dispatch_guard(session)
+            .ok_or_else(|| "session ended".into())
     }
 
     fn bound_turn(
@@ -1097,7 +1100,7 @@ async fn token_request(
     app: &OAuthApp,
     secret: Option<&String>,
     grant: TokenGrant<'_>,
-    permit: tokio::sync::watch::Receiver<()>,
+    permit: super::DispatchGuard,
 ) -> Result<Tokens, TokenError> {
     let mut form = Zeroizing::new(String::with_capacity(1024));
     match grant {
@@ -1116,7 +1119,11 @@ async fn token_request(
             form_pair(&mut form, "refresh_token", token);
         }
     }
-    let mut response = client_post(http, &app.token_url, app, secret, form)?
+    let request = client_post(http, &app.token_url, app, secret, form)?;
+    if permit.revoked() {
+        return Err(TokenError::Failed("session_ended"));
+    }
+    let mut response = request
         .send()
         .await
         .map_err(|_| TokenError::Failed("no_answer"))?;

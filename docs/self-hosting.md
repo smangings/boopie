@@ -1,8 +1,9 @@
 # Self-hosting
 
-This repository today is the approval broker, `aac-broker`. The image runs
-that broker. Pulling secrets to run commands, and hosting MCP servers, are
-not in this image yet.
+This walkthrough runs the approval broker, `aac-broker`. The image also
+contains `boopie`, but Compose does not start the console or include the
+secret-store CLI. See the [handbook](README.md) for the console, secret
+releases and other deployment options.
 
 `compose.yaml` starts three services:
 
@@ -451,10 +452,11 @@ On the requester, install `aac` and the token. The token file must be mode
 mkdir -p ~/.aac-broker
 install -m 600 laptop.token ~/.aac-broker/pair-token
 AAC_BROKER_PROXY_URL=wss://ap.lesspassword.dev \
-  ./scripts/aac-broker-run --id "<item id>::<reason>" --env VAR=password -- <command>
+  ./scripts/aac-broker-run --id "<item id>::<reason>" --env VAR=password -- sh -c 'test -n "$VAR"'
 ```
 
-`<item id>` is the key in `secrets/items.json`. The reason is shown on the
+This test checks that the variable is set without printing its value.
+Replace `<item id>` with the key in `secrets/items.json`. The reason is shown on the
 page and in the push. Approve or deny from the phone. The link in the push is
 `https://<AAC_BROKER_HOST>/r/...`.
 

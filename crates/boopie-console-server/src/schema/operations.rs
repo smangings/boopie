@@ -13,6 +13,13 @@
                 crate::output::ChangeMachineOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::ValidationException::SCHEMA],
             );
+/// Descriptor for the `com.smangings.boopie.console#ChangeSecret` operation.
+            pub(crate) static OPERATION_CHANGE_SECRET: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ChangeSecret", "com.smangings.boopie.console", "ChangeSecret"),
+                crate::input::ChangeSecretInput::SCHEMA,
+                crate::output::ChangeSecretOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
 /// Descriptor for the `com.smangings.boopie.console#ConnectOauthApp` operation.
             pub(crate) static OPERATION_CONNECT_OAUTH_APP: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ConnectOauthApp", "com.smangings.boopie.console", "ConnectOauthApp"),
@@ -39,6 +46,13 @@
                 ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#DecideConnection", "com.smangings.boopie.console", "DecideConnection"),
                 crate::input::DecideConnectionInput::SCHEMA,
                 crate::output::DecideConnectionOutput::SCHEMA,
+                &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::ValidationException::SCHEMA],
+            );
+/// Descriptor for the `com.smangings.boopie.console#DecideSecretChange` operation.
+            pub(crate) static OPERATION_DECIDE_SECRET_CHANGE: ::aws_smithy_http_server::schema::OperationSchema<'static> = ::aws_smithy_http_server::schema::OperationSchema::new(
+                ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#DecideSecretChange", "com.smangings.boopie.console", "DecideSecretChange"),
+                crate::input::DecideSecretChangeInput::SCHEMA,
+                crate::output::DecideSecretChangeOutput::SCHEMA,
                 &[crate::error::BadRequest::SCHEMA, crate::error::Forbidden::SCHEMA, crate::error::InternalError::SCHEMA, crate::error::ValidationException::SCHEMA],
             );
 /// Descriptor for the `com.smangings.boopie.console#DenyProxyRequest` operation.

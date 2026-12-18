@@ -177,10 +177,12 @@
                         //!    let app = ConsoleService::builder(config)
                         //!        .approve_proxy_request(approve_proxy_request)
 //!        .change_machine(change_machine)
+//!        .change_secret(change_secret)
 //!        .connect_oauth_app(connect_oauth_app)
 //!        .create_machine(create_machine)
 //!        .create_session(create_session)
 //!        .decide_connection(decide_connection)
+//!        .decide_secret_change(decide_secret_change)
 //!        .deny_proxy_request(deny_proxy_request)
 //!        .disconnect_oauth_app(disconnect_oauth_app)
 //!        .end_session(end_session)
@@ -227,6 +229,10 @@
 //!     todo!()
 //! }
 //!
+//! async fn change_secret(input: input::ChangeSecretInput) -> Result<output::ChangeSecretOutput, error::ChangeSecretError> {
+//!     todo!()
+//! }
+//!
 //! async fn connect_oauth_app(input: input::ConnectOauthAppInput) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
 //!     todo!()
 //! }
@@ -240,6 +246,10 @@
 //! }
 //!
 //! async fn decide_connection(input: input::DecideConnectionInput) -> Result<output::DecideConnectionOutput, error::DecideConnectionError> {
+//!     todo!()
+//! }
+//!
+//! async fn decide_secret_change(input: input::DecideSecretChangeInput) -> Result<output::DecideSecretChangeOutput, error::DecideSecretChangeError> {
 //!     todo!()
 //! }
 //!

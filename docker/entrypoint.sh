@@ -219,6 +219,8 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 				fi
 			done
 		done
+		. /usr/local/bin/reader-credentials.sh
+		copy_reader_credentials
 		# Optional. Present only when central boopie releases named secrets.
 		for name in identity_psks.json identity_psks.json.sealed bws_token bws_token.sealed; do
 			if [ -f "$cred/$name" ] && [ ! -L "$cred/$name" ]; then

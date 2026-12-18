@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use aac_broker::admin_cli;
 use aac_broker::agent_cli::{self, Format};
-use aac_broker::bws::{BwsSource, SecretSource};
 use aac_broker::client_config::ClientConfig;
 use aac_broker::config_cli;
 use aac_broker::console::{
@@ -19,6 +18,7 @@ use aac_broker::console::{
 };
 use aac_broker::push::{NotifierSettings, Vars};
 use aac_broker::run::{self, ChildEnv, RelayError};
+use aac_broker::secret_store;
 use aac_broker::{session_client, socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
@@ -33,9 +33,10 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie secrets [-o FORMAT]
        boopie secret read NAME
-       boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
+       boopie attach <claude|codex|generic> [--dry-run]
+       boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
-                  [--shell SH] -- <command> [args]
+                  [--services NAME[,NAME...]] [--git-host HOST] [--shell SH] -- <command> [args]
        boopie state export [--to FILE]
        boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
@@ -66,16 +67,26 @@ request, with each one's permission (always or approval). It never shows a
 value. It needs a relay URL and identity file, as run --secret does. secret read uses the same pairing. It needs a readable grant and fresh
 approval, and writes the exact value to stdout with no added newline.
 
+attach installs a local skill with BOOPIE_PROXY_URL and an optional public
+BOOPIE_PROXY_CA_FILE path, never a session. --dry-run checks without writing.
+exec --attached TARGET requires a matching session proxy and uses that CA.
+
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. Set BOOPIE_PROXY_CA_FILE to the public PEM bundle to
 also set HTTPS_PROXY. It never fetches a secret, so the command holds no
-service credential. run with no --secret or --bundle does the same.
+service credential. run with an existing session uses the same proxy mode.
+Without a session, set BOOPIE_MACHINE_KEY_FILE, BOOPIE_ISSUER_URL and
+BOOPIE_PROXY_URL for a command-scoped run. --services selects the services
+(default: the vault's run_services). Only the local proxy holds the token.
 
 --secret NAME asks central boopie for that value, set as variable NAME on
 the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
 a bundle from this identity's grants: one approval covers all of it. The
 values are not written to disk.
 
+--git-host HOST rewrites Git SSH remotes for one lowercase DNS name to
+HTTPS and sets a placeholder GH_TOKEN for gh. Requires a proxy, session
+and BOOPIE_PROXY_CA_FILE. Enable HTTPS interception on the console.
 --no-inherit-env gives the command only PATH and the variables boopie sets.
 --shell SH runs the one string after -- as SH -c STRING. The approval is
 bound to that full command.
@@ -83,7 +94,7 @@ bound to that full command.
 Use a profile's proxy and session together, or set BOOPIE_PROXY_URL with
 BOOPIE_SESSION_FILE or BOOPIE_SESSION. An environment session cannot use a
 profile's proxy URL. run and exec set BOOPIE_PROXY_URL and BOOPIE_SESSION
-on the command when there is a session.
+on the command when reusing an existing session.
 
 admin runs the console's operator commands (sessions, services, grants,
 approvals, windows, reload) over BOOPIE_ADMIN_SOCKET, for root and the user
@@ -116,7 +127,12 @@ command's own code.
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
-    let _argv0 = args.next();
+    if args
+        .next()
+        .is_some_and(|arg| Path::new(&arg).ends_with("git-remote-https"))
+    {
+        return run::git_remote_https();
+    }
     let Some(first) = args.next() else {
         return serve();
     };
@@ -158,6 +174,7 @@ fn main() -> ExitCode {
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
         Some("admin") => admin_cmd(args),
+        Some("attach") => run::attach::command(args),
         Some(name @ ("sessions" | "connect")) => {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -166,15 +183,10 @@ fn main() -> ExitCode {
                 eprintln!("boopie: cannot start session client");
                 return ExitCode::FAILURE;
             };
-            use session_client::Error;
-            let (code, message) = match runtime.block_on(session_client::command(name, args)) {
-                Ok(()) => return ExitCode::SUCCESS,
-                Err(Error::Denied) => (5, "session denied or expired"),
-                Err(Error::Usage(message)) => (2, message),
-                Err(Error::Failed(message) | Error::Temporary(message)) => (1, message),
-            };
-            eprintln!("boopie: {message}");
-            ExitCode::from(code)
+            match runtime.block_on(session_client::command(name, args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => session_error(err),
+            }
         }
         Some("audit-verify") => aac_broker::audit::verify_command(args),
         Some(arg) if is_client(arg) || client_option(arg).is_some() => {
@@ -196,7 +208,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// `boopie admin`: one operator request over the admin socket.
+/// `boopie admin`: operator requests over the admin socket.
 fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut words = Vec::new();
     for arg in args {
@@ -565,6 +577,17 @@ impl Relay {
     }
 }
 
+fn session_error(err: session_client::Error) -> ExitCode {
+    use session_client::Error;
+    let (code, message) = match err {
+        Error::Denied => (5, "session denied or expired"),
+        Error::Usage(message) => (2, message),
+        Error::Failed(message) | Error::Temporary(message) => (1, message),
+    };
+    eprintln!("boopie: {message}");
+    ExitCode::from(code)
+}
+
 fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> ExitCode {
     let parsed = match run::parse_run_args(&args, allow_secrets) {
         Ok(parsed) => parsed,
@@ -597,19 +620,39 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         inherit_env: parsed.inherit_env,
     };
     match (&env.proxy_url, agent_cli::read_token(&env)) {
-        (Some(url), Ok(Some(session))) => {
+        (Some(url), Ok(session)) if session.is_some() || allow_secrets => {
+            if session.is_some() && parsed.services.is_some() {
+                eprintln!("boopie: --services cannot narrow an existing session");
+                return ExitCode::from(2);
+            }
+            // An environment machine key must not mint for a profile-selected
+            // destination. Empty session variables are not a request to mint.
+            if session.is_none()
+                && (std::env::var(run::proxy_url_var()).as_ref() != Ok(url)
+                    || std::env::var_os(run::session_file_var()).is_some()
+                    || std::env::var_os(agent_cli::SESSION_VAR).is_some())
+            {
+                eprintln!(
+                    "boopie: set BOOPIE_PROXY_URL and unset both session variables for a new run"
+                );
+                return ExitCode::from(2);
+            }
             if let Err(err) = run::check_proxy_url(url) {
                 eprintln!("boopie: {err}");
                 return ExitCode::from(2);
             }
             child.proxy = Some(url.clone());
-            child.session = Some(session);
+            child.session = session;
         }
         (Some(_), Err(err)) => {
             eprintln!("boopie: {err}");
             return ExitCode::from(2);
         }
-        (None, _) if parsed.release.is_some() && env.session_file.is_none() => {}
+        (None, _) if parsed.services.is_some() => {
+            eprintln!("boopie: --services requires BOOPIE_PROXY_URL and no existing session");
+            return ExitCode::from(2);
+        }
+        (None, _) if parsed.allows_secret_only() && env.session_file.is_none() => {}
         _ => {
             eprintln!(
                 "boopie: set {} and {} (or {})",
@@ -621,7 +664,18 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         }
     }
 
+    let temporary = child.proxy.is_some() && child.session.is_none();
+    let prepared = match run::prepare_child(&parsed, &child) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(2);
+        }
+    };
     if let Some(release) = &parsed.release {
+        if temporary && let Err(err) = run::preflight_temporary(release) {
+            return session_error(err);
+        }
         let Relay {
             pairing,
             proxy,
@@ -644,7 +698,10 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         drop(pairing);
         child.secrets = values;
     }
-    run::run_child(argv, &child)
+    if temporary {
+        return run::run_temporary(prepared, &child, parsed.services).unwrap_or_else(session_error);
+    }
+    prepared.run(&child.secrets)
 }
 
 fn serve() -> ExitCode {
@@ -744,16 +801,6 @@ fn env_dir(name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// The current secret store, Bitwarden Secrets Manager: `bws_token` in the
-/// credentials directory, and `BOOPIE_BWS_PROJECT`. Only read when a service
-/// in the trust config names a `secret`.
-fn secret_store(creds: &Path) -> Result<std::sync::Arc<dyn SecretSource>, String> {
-    let token = BwsSource::read_token(&creds.join("bws_token"))
-        .map_err(|e| format!("secret store: {e}"))?;
-    let source = BwsSource::from_env(token).map_err(|e| format!("secret store: {e}"))?;
-    Ok(std::sync::Arc::new(source))
-}
-
 fn check_bind(value: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = value.parse().map_err(|_| {
         "BOOPIE_PROXY_BIND must be ip:port, for example 127.0.0.1:10255".to_string()
@@ -775,11 +822,19 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let metrics = aac_broker::metrics::Endpoint::from_env("BOOPIE_METRICS_BIND", &creds).await?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
     opts.config_path = Some(config_path.clone());
+    opts.secret_writer_dir = std::env::var_os("BOOPIE_SECRET_WRITER_DIR").map(Into::into);
     opts.control_directory = std::env::var_os("BOOPIE_CONTROL_DIRECTORY").map(Into::into);
     opts.metrics_bind = metrics.address();
     opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
     let notifiers =
         NotifierSettings::from_lookup(&Vars::CONSOLE, false, |k| std::env::var(k).ok())?;
+    opts.schedule = aac_broker::schedule::Schedule::from_env(
+        "BOOPIE_APPROVAL_SCHEDULE",
+        &Vars::CONSOLE,
+        &notifiers,
+        opts.approval_wait,
+        |backup| notifier(&creds, backup)?.ok_or_else(|| "missing backup notifier".into()),
+    )?;
     opts.notifier = notifier(&creds, &notifiers)?;
     let notifier_names = if notifiers.is_empty() {
         "(none)".to_string()
@@ -787,11 +842,17 @@ async fn run(listener: UnixListener) -> Result<(), String> {
         notifiers.names().join(", ")
     };
     if config.uses_secret_store() {
-        opts.secret_store = Some(secret_store(&creds)?);
+        opts.secret_store = Some(secret_store::console(&creds)?);
     }
     let operator = match std::env::var(aac_broker::admin_api::SOCKET_VAR) {
         Ok(path) if !path.is_empty() => Some((bind_admin_socket(&path)?, path)),
         _ => None,
+    };
+    opts.break_glass = match std::env::var("BOOPIE_BREAK_GLASS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") if operator.is_some() => true,
+        Ok("1") => return Err("BOOPIE_BREAK_GLASS requires BOOPIE_ADMIN_SOCKET".into()),
+        _ => return Err("BOOPIE_BREAK_GLASS must be 0 or 1".into()),
     };
     let console = Console::open(config, &state, &creds, opts)?;
     let vaults = console.vaults();
@@ -849,10 +910,16 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let keeper = std::sync::Arc::clone(&console);
     let mut keeper_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut prompts = tokio::time::interval(Duration::from_secs(1));
+        prompts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
-            keeper.reconcile_pause().await;
-            keeper.housekeeping();
+            tokio::select! {
+                _ = tick.tick() => {
+                    keeper.reconcile_pause().await;
+                    keeper.housekeeping();
+                }
+                _ = prompts.tick() => keeper.schedule_tick(),
+            }
         }
     });
 

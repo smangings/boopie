@@ -664,7 +664,13 @@ mod secret_release {
             .expect("run exchange");
         for stream in [&out.stdout, &out.stderr] {
             let text = String::from_utf8_lossy(stream);
-            for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
+            for marker in [
+                NPM_VALUE,
+                DEPLOY_VALUE,
+                &token,
+                &credential_hash(&token),
+                "store-error-canary",
+            ] {
                 assert!(!text.contains(marker), "secret in relay logs");
             }
         }
@@ -704,6 +710,7 @@ mod secret_release {
         let grant = |secret: &str, permission| IdentityGrant {
             scope: None,
             two_person: two_person && secret == "DEPLOY_KEY",
+            step_up: false,
             secret: secret.into(),
             permission,
             readable: secret != "DEPLOY_KEY",
@@ -873,10 +880,16 @@ mod secret_release {
         // Even the always grant needs a new approval each time.
         let mut seen = Vec::new();
         let token = ci.to_hex();
-        let clean = |text: &str| {
+        let clean_state = |text: &str| {
             for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
                 assert!(!text.contains(marker), "secret outside stdout");
             }
+        };
+        // Private grants bind to the credential hash. Public surfaces must not.
+        let hash = credential_hash(&token);
+        let clean = |text: &str| {
+            clean_state(text);
+            assert!(!text.contains(&hash), "credential hash exposed");
         };
         let reads = [
             ("NPM_TOKEN", "approve", true),
@@ -900,7 +913,7 @@ mod secret_release {
                 assert!(pushes[0].title.contains("Value goes to stdout"));
                 assert_eq!(pushes[0].body, format!("{ORIGIN}/g/{id}"));
                 assert_eq!(pushes[0].click.as_ref(), Some(&pushes[0].body));
-                clean(
+                clean_state(
                     &std::fs::read_to_string(dir.join(format!("secret-grants/{id}.json")))
                         .expect("grant"),
                 );
@@ -948,7 +961,7 @@ mod secret_release {
                 assert!(output.is_empty());
             }
         }
-        clean(&std::fs::read_to_string(dir.join("secret-nonces.json")).expect("nonces"));
+        clean_state(&std::fs::read_to_string(dir.join("secret-nonces.json")).expect("nonces"));
 
         let calls = store.calls.lock().expect("calls").len();
         // --bundle deploy: one member needs approval, so the whole bundle
@@ -1031,11 +1044,24 @@ mod secret_release {
         );
         assert_eq!(store.calls.lock().expect("calls").len(), calls + 2);
         clean(&html);
-        assert!(
-            push.take()
-                .iter()
-                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
-        );
+
+        let (_, index) = page(&broker, EMAIL, "/", None).await;
+        clean(&index);
+        assert!(index.contains("Secret identity") && index.contains("<strong>ci</strong>"));
+        let action = "/deny-list/add";
+        let csrf = vote_form(&index, action);
+        let fp = &broker.overview().pairings[0].fp_hex;
+        assert!(index.contains(fp));
+        for expected in [StatusCode::SEE_OTHER, StatusCode::FORBIDDEN] {
+            let (status, body) =
+                page(&broker, EMAIL, action, Some(format!("csrf={csrf}&fp={fp}"))).await;
+            assert_eq!(status, expected);
+            clean(&body);
+        }
+        let (_, revoked) = page(&broker, EMAIL, "/", None).await;
+        assert!(revoked.contains("Revoked"));
+        clean(&revoked);
+        clean(&format!("{:?}", push.take()));
 
         let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
         clean(&audit);
@@ -1092,7 +1118,6 @@ mod scoped_release {
     use std::sync::Arc;
 
     use aac_broker::broker::Broker;
-    use aac_broker::bws::BwsSource;
     use aac_broker::config::Settings;
     use aac_broker::identities::{Bundle, Identity, IdentityGrant, credential_hash};
     use aac_broker::permission::Permission;
@@ -1100,6 +1125,7 @@ mod scoped_release {
     use aac_broker::run::{self, RelayError};
     use aac_broker::secret_grant::SecretService;
     use aac_broker::secret_protocol::{Mapping, Release};
+    use aac_broker::secret_store;
     use aac_broker::{relay, secrets, util, web};
     use aac_broker_server::server::body::RequestBody;
     use ap_client::Psk;
@@ -1108,7 +1134,6 @@ mod scoped_release {
     use http::{Request, StatusCode, header};
     use http_body_util::{BodyExt, Empty, Full};
     use tower::ServiceExt;
-    use zeroize::Zeroizing;
 
     use super::{EMAIL, Hub, ITEM, ORIGIN, temp_dir, wait_for};
 
@@ -1153,7 +1178,19 @@ case "$3" in
 esac
 "#)).expect("store stub");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        let result = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        let write = |file: &str, value: &str| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(file))
+                .expect("private file");
+            file.write_all(value.as_bytes()).expect("write");
+        };
+        write("bws_token", TOKEN);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
             .args([
                 "--no-capture",
                 "--exact",
@@ -1163,19 +1200,47 @@ esac
             .env("BOOPIE_BWS_BIN", &bin)
             .env_remove("BOOPIE_BWS_PROJECT")
             .env_remove("BWS_SERVER_URL")
+            .env_remove("BOOPIE_SECRET_STORES_FILE")
+            .env(
+                "AAC_BROKER_AUDIT_SYSLOG",
+                format!("unix:{}/audit.sock", dir.display()),
+            )
+            .env_remove("AAC_BROKER_AUDIT_SYSLOG_CA")
+            .env_remove("AAC_BROKER_AUDIT_OTLP_URL")
             .env(
                 "BOOPIE_BWS_PROJECTS",
                 format!("scope-build={BUILD},scope-publish={PUBLISH}"),
-            )
-            .output()
-            .expect("relay test");
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        assert_clean(&stdout);
-        assert_clean(&String::from_utf8_lossy(&result.stderr));
-        assert!(
-            result.status.success() && stdout.contains("1 passed"),
-            "scoped relay test failed"
-        );
+            );
+        let check = |cmd: &mut std::process::Command| {
+            let result = cmd.output().expect("relay test");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert_clean(&stdout);
+            assert_clean(&String::from_utf8_lossy(&result.stderr));
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "scoped relay test failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        check(&mut command);
+
+        // Repeat with an actual mixed registry and no legacy token. The
+        // second scope has the same name, with a deliberately different value.
+        std::fs::remove_file(dir.join("store.calls")).expect("calls");
+        std::fs::remove_file(dir.join("audit.sock")).expect("socket");
+        std::fs::remove_file(dir.join("bws_token")).expect("legacy token");
+        write("store-token-build", TOKEN);
+        write("store-value-deploy", DEPLOY_VALUE);
+        write("store-value-other", OTHER);
+        write("readers.json", &serde_json::json!({"named": {
+            "scope-build": {"type":"bws","project":BUILD,"token_file":"store-token-build"},
+            "scope-publish": {"type":"systemd","credentials":{
+                "DEPLOY_KEY":"store-value-deploy", "MISSING_KEY":"store-value-missing", "NPM_TOKEN":"store-value-other"
+            }}
+        }}).to_string());
+        command.env("BOOPIE_SECRET_STORES_FILE", dir.join("readers.json"));
+        check(&mut command); // conflicting selectors must stop startup
+        check(command.env_remove("BOOPIE_BWS_PROJECTS"));
     }
 
     /// The approval page, as the approver's browser sees it. A body makes
@@ -1208,10 +1273,18 @@ esac
         let Some(store_dir) = std::env::var_os("BOOPIE_TEST_STORE_DIR") else {
             return run_with_store();
         };
-        let calls = || {
-            std::fs::read_to_string(std::path::Path::new(&store_dir).join("store.calls"))
-                .unwrap_or_default()
-        };
+        let creds = std::path::Path::new(&store_dir);
+        if std::env::var_os("BOOPIE_SECRET_STORES_FILE").is_some()
+            && std::env::var_os("BOOPIE_BWS_PROJECTS").is_some()
+        {
+            let error = secret_store::broker(creds)
+                .err()
+                .expect("conflicting selectors");
+            assert_clean(&error);
+            assert!(error.contains("conflicts"));
+            return;
+        }
+        let calls = || std::fs::read_to_string(creds.join("store.calls")).unwrap_or_default();
         let dir = temp_dir("e2e-secrets");
         let item = secrets::parse_items(
             format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
@@ -1241,6 +1314,7 @@ esac
             secret: secret.into(),
             scope: Some(scope.into()),
             two_person: false,
+            step_up: false,
             readable: false,
             canary: None,
             permission,
@@ -1266,7 +1340,16 @@ esac
                 permission: None,
             }],
         };
-        let sources = BwsSource::scoped_from_env(Zeroizing::new(TOKEN.into())).expect("sources");
+        let receiver = tokio::net::UnixDatagram::bind(creds.join("audit.sock")).expect("collector");
+        broker
+            .start_audit_sinks(aac_broker::audit::Sinks::broker(creds).expect("sinks"))
+            .expect("start");
+        let sources = secret_store::broker(creds).expect("sources");
+        let publish_call = if std::env::var_os("BOOPIE_SECRET_STORES_FILE").is_some() {
+            String::new()
+        } else {
+            format!("{PUBLISH}\n")
+        };
         let svc = SecretService::open_scoped(
             &dir,
             vec![identity],
@@ -1360,7 +1443,7 @@ esac
         };
         assert_clean(&format!("{err:?}"));
         assert_eq!(err, RelayError::Denied);
-        let before = format!("{BUILD}\n{BUILD}\n{PUBLISH}\n");
+        let before = format!("{BUILD}\n{BUILD}\n{publish_call}");
         assert_eq!(calls(), before);
 
         // --bundle deploy: one member needs approval, so the whole bundle
@@ -1422,7 +1505,7 @@ esac
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_clean(&response);
         let mut values = waiting.await.expect("join").expect("bundle released");
-        assert_eq!(calls(), format!("{before}{BUILD}\n{PUBLISH}\n"));
+        assert_eq!(calls(), format!("{before}{BUILD}\n{publish_call}"));
         values.sort_by(|a, b| a.0.cmp(&b.0));
         let got: Vec<_> = values
             .iter()
@@ -1445,7 +1528,13 @@ esac
         }));
         assert_clean(&format!("{pushes:?}"));
         let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
-        for value in [NPM_VALUE, DEPLOY_VALUE, "command-canary", "deploy.sh", &pairing_secret] {
+        for value in [
+            NPM_VALUE,
+            DEPLOY_VALUE,
+            "command-canary",
+            "deploy.sh",
+            &pairing_secret,
+        ] {
             assert!(pushes.iter().all(|p| !p.body.contains(value)
                 && !p.title.contains(value)
                 && !p.click.as_deref().unwrap_or_default().contains(value)));
@@ -1457,6 +1546,19 @@ esac
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
         assert_eq!(count("secret_list"), 1, "{events:?}");
         assert_eq!(count("release"), 2, "{events:?}");
+        let mut packet = vec![0; 65536];
+        for line in audit.lines() {
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                receiver.recv(&mut packet),
+            )
+            .await
+            .expect("shipping deadline")
+            .expect("shipped");
+            let text = std::str::from_utf8(&packet[..n]).expect("syslog");
+            assert_clean(text);
+            assert!(text.ends_with(line));
+        }
     }
 }
 

@@ -12,6 +12,7 @@ mod admin_socket;
 mod agent_routes;
 mod anomalies;
 mod body;
+mod break_glass;
 mod config;
 mod connections;
 mod issuance;
@@ -27,8 +28,11 @@ mod preview;
 pub(crate) mod proxy;
 mod quorum;
 mod reload;
+mod scheduling;
 mod scrub;
+mod secret_changes;
 pub(crate) mod sessions;
+mod spend;
 mod url_privacy;
 mod windows;
 
@@ -58,10 +62,10 @@ use zeroize::Zeroizing;
 use crate::admin_api::GrantInfo;
 use crate::agent_api::Decision;
 use crate::audit::AuditFile;
-use crate::bws::SecretSource;
 use crate::canary::{self, Hit};
 use crate::config::check_origin;
 use crate::push::{FanOut, Notifier, NotifierSettings, Priority, Push};
+use crate::secret_store::SecretSource;
 use crate::util::{ct_eq, random_hex, unix_now};
 
 use config::{Action, Credential, Permission, Source};
@@ -102,6 +106,9 @@ impl OpError {
 }
 
 pub struct OpenOpts {
+    pub schedule: crate::schedule::Schedule,
+    /// Require a TOTP for approvals over the operator socket.
+    pub break_glass: bool,
     pub control_directory: Option<PathBuf>,
     pub origin: String,
     pub approval_wait: Duration,
@@ -113,6 +120,8 @@ pub struct OpenOpts {
     pub activate: Option<canary::Activate>,
     /// Required when a service names a `secret`. Fetched on each request.
     pub secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    /// Separate, opt-in operator write authority, never used for reads.
+    pub secret_writer_dir: Option<PathBuf>,
     /// The trust config file, read again on a reload. Without it a reload
     /// is refused.
     pub config_path: Option<PathBuf>,
@@ -121,15 +130,18 @@ pub struct OpenOpts {
 impl OpenOpts {
     pub fn new(origin: impl Into<String>, proxy_label: impl Into<String>) -> Self {
         Self {
+            break_glass: false,
             control_directory: None,
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
+            schedule: Default::default(),
             proxy_label: proxy_label.into(),
             metrics_bind: None,
             audit_sinks: Default::default(),
             notifier: None,
             activate: None,
             secret_store: None,
+            secret_writer_dir: None,
             config_path: None,
         }
     }
@@ -148,7 +160,10 @@ struct Reveal {
 }
 
 struct Pending {
+    prompt: crate::schedule::Prompt,
+    public_label: bool,
     vault: String,
+    step_up: Option<crate::passkey::StepUp>,
     two_person: bool,
     first: Option<String>,
     id: String,
@@ -176,11 +191,37 @@ struct Pending {
 
 struct Decided {
     vault: String,
-    two_person: bool,
+    requires_voter: bool,
     // A membership change strips the details. Only a cancellation may
     // still be shown, and only to members of both audiences.
     previous_approvers: Option<config::Approvers>,
     view: ApprovalView,
+}
+
+/// Every send participates in the global pause. Machine sessions also
+/// register on the issuing key so revocation drains only its own sends.
+struct DispatchGuard {
+    _global: tokio::sync::watch::Receiver<()>,
+    machine: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl DispatchGuard {
+    fn revoked(&self) -> bool {
+        self.machine.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+}
+
+impl Inner {
+    fn dispatch_guard(&self, session: Option<&Session>) -> Option<DispatchGuard> {
+        let machine = match session.and_then(|s| s.machine_id.as_deref()) {
+            Some(id) => Some(self.machines.subscribe(id)?),
+            None => None,
+        };
+        Some(DispatchGuard {
+            _global: self.dispatches.subscribe(),
+            machine,
+        })
+    }
 }
 
 struct Inner {
@@ -201,6 +242,10 @@ struct Inner {
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
+    // A disconnected waiter loses authority immediately, not its queue charge.
+    abandoned: Vec<(String, Instant)>,
+    secret_vote: Option<secret_changes::PendingChange>,
+    secret_epoch: u64,
     #[cfg(test)]
     commit_hook: Option<quorum::CommitHook>,
     history: Vec<Decided>,
@@ -216,10 +261,15 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Console {
+    passkeys: Option<crate::passkey::Passkeys>,
+    schedule: crate::schedule::Schedule,
+    break_glass: Option<break_glass::Verifier>,
     control: crate::kill_switch::Control,
     transition: tokio::sync::Mutex<()>,
     #[cfg(test)]
     before_dispatch: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    after_registration: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     inner: Mutex<Inner>,
     reload_lock: Mutex<()>,
     #[cfg(test)]
@@ -235,6 +285,7 @@ pub struct Console {
     canaries: Option<canary::Response>,
     notifier: Option<std::sync::Arc<dyn Notifier>>,
     secret_store: Option<std::sync::Arc<dyn SecretSource>>,
+    writes: secret_changes::Writes,
     oauth: oauth::OAuthState,
     _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
@@ -265,6 +316,7 @@ pub struct ToolView {
 pub struct ServiceView {
     pub name: String,
     pub two_person: bool,
+    pub step_up: bool,
     pub host: String,
     pub scheme: String,
     pub permission: Permission,
@@ -328,6 +380,7 @@ pub struct ApprovalView {
     pub tool: Option<String>,
     /// Approve for N minutes and Approve and remember are offered.
     pub standing: bool,
+    pub step_up: bool,
     pub quorum_votes: Option<u8>,
     pub state: ApprovalState,
     /// How it was approved, once it was.
@@ -374,7 +427,27 @@ pub(crate) struct ForwardNow {
     evidence: Arc<body::Evidence>,
 }
 
+struct Dispatch<'a> {
+    guard: DispatchGuard,
+    alerts: Vec<anomalies::Alert>,
+    reservation: Option<spend::Reservation<'a>>,
+}
+
+impl Dispatch<'_> {
+    fn before_send(mut self) -> Option<Self> {
+        if self.guard.revoked() {
+            if let Some(reservation) = self.reservation.take() {
+                reservation.cancel_unsent();
+            }
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
 pub(crate) struct HoldNow {
+    deadline: Instant,
     pub original: Injection,
     pub approval_id: String,
     rx: oneshot::Receiver<Option<quorum::Proof>>,
@@ -398,7 +471,12 @@ impl Console {
         let state_dir = crate::safe_file::open_dir(state).map_err(state_error)?;
         crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
         let state_lock = lock_console(&state_dir).map_err(state_error)?;
-        check_credentials(&config, creds, opts.secret_store.is_some())?;
+        let break_glass = opts
+            .break_glass
+            .then(|| break_glass::Verifier::open(creds, &state_dir))
+            .transpose()?;
+        check_credentials(&config, creds, opts.secret_store.as_deref())?;
+        let writes = secret_changes::Writes::load(opts.secret_writer_dir.as_deref(), creds, state)?;
         check_metrics_token(&config, opts.metrics_bind.is_some())?;
         let metrics = metrics::Metrics::new(&config);
         let http = reqwest::Client::builder()
@@ -435,10 +513,13 @@ impl Console {
         )?;
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
+            break_glass,
             control,
             transition: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             before_dispatch: Mutex::new(None),
+            #[cfg(test)]
+            after_registration: Mutex::new(None),
             inner: Mutex::new(Inner {
                 switch_failed: switch.incomplete,
                 switch,
@@ -453,6 +534,9 @@ impl Console {
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
+                abandoned: Vec::new(),
+                secret_vote: None,
+                secret_epoch: 0,
                 #[cfg(test)]
                 commit_hook: None,
                 history: Vec::new(),
@@ -469,8 +553,10 @@ impl Console {
             proxy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(metrics::PROXY_LIMIT)),
             reporter: std::sync::OnceLock::new(),
             creds: creds.to_path_buf(),
+            passkeys: crate::passkey::Passkeys::open(state, &opts.origin)?,
             origin: opts.origin,
-            approval_wait: opts.approval_wait,
+            approval_wait: opts.schedule.wait(opts.approval_wait),
+            schedule: opts.schedule,
             proxy_label: opts.proxy_label,
             http,
             interception,
@@ -479,6 +565,7 @@ impl Console {
             _state_lock: state_lock,
             notifier: opts.notifier,
             secret_store: opts.secret_store,
+            writes,
             oauth,
             proxy_up: AtomicBool::new(false),
         };
@@ -506,6 +593,7 @@ impl Console {
                 "origin": console.origin,
                 "proxy": console.proxy_label,
                 "metrics": opts.metrics_bind,
+                "break_glass": opts.break_glass,
                 "sinks": sinks,
             }),
         )?;
@@ -597,16 +685,17 @@ impl Console {
         let mut views: Vec<ApprovalView> = inner
             .pending
             .values()
-            .filter(|pending| pending.visible(&inner.config, by))
+            .filter(|pending| !pending.prompt.queued() && pending.visible(&inner.config, by))
             .map(|pending| pending_view(&inner, pending))
             .collect();
         for item in &inner.history {
             if inner
                 .config
                 .vault(&item.vault)
-                .is_some_and(|v| v.approvers.allows(by, item.two_person))
+                .is_some_and(|v| v.approvers.allows(by, item.requires_voter))
                 && item.previous_approvers.as_ref().is_none_or(|old| {
-                    item.view.state == ApprovalState::Cancelled && old.allows(by, item.two_person)
+                    item.view.state == ApprovalState::Cancelled
+                        && old.allows(by, item.requires_voter)
                 })
             {
                 views.push(item.view.clone());
@@ -669,8 +758,21 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<String, OpError> {
+        self.create_limited_session(label, by, vault, services, hours, spend::Limits::default())
+    }
+
+    fn create_limited_session(
+        &self,
+        label: &str,
+        by: &str,
+        vault: &str,
+        services: &[String],
+        hours: u64,
+        limits: spend::Limits,
+    ) -> Result<String, OpError> {
         let mut inner = lock(&self.inner);
-        let (id, token) = self.new_session(&mut inner, label, by, vault, services, hours)?;
+        let (id, token) =
+            self.new_session(&mut inner, label, by, vault, services, hours, limits)?;
         inner.reveals.insert(
             id.clone(),
             Reveal {
@@ -692,9 +794,18 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<(String, Zeroizing<String>), OpError> {
-        self.new_session(&mut lock(&self.inner), label, by, vault, services, hours)
+        self.new_session(
+            &mut lock(&self.inner),
+            label,
+            by,
+            vault,
+            services,
+            hours,
+            spend::Limits::default(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_session(
         &self,
         inner: &mut Inner,
@@ -703,13 +814,19 @@ impl Console {
         vault: &str,
         services: &[String],
         hours: u64,
+        limits: spend::Limits,
     ) -> Result<(String, Zeroizing<String>), OpError> {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
-        let (session, token) =
+        let (mut session, token) =
             sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
                 .map_err(OpError::invalid)?;
+        if !limits.empty() {
+            session.spend = limits
+                .tighten(inner.config.vault(vault).and_then(|v| v.session_spend))
+                .map_err(OpError::invalid)?;
+        }
         self.insert_session(inner, session, token)
     }
 
@@ -718,10 +835,17 @@ impl Console {
     fn insert_session(
         &self,
         inner: &mut Inner,
-        session: Session,
+        mut session: Session,
         token: String,
     ) -> Result<(String, Zeroizing<String>), OpError> {
         self.require_running(inner)?;
+        if session.spend.is_none() {
+            session.spend = inner
+                .config
+                .vault(&session.vault)
+                .and_then(|v| v.session_spend)
+                .map(spend::Budget::new);
+        }
         let id = session.id.clone();
         let token = Zeroizing::new(token);
         let fields = json!({
@@ -734,9 +858,14 @@ impl Console {
         self.audit
             .write("session_authorized", fields.clone())
             .map_err(|_| OpError::failed("cannot audit session creation"))?;
-        if let Err(err) = inner.sessions.insert(session) {
+        let result = if session.machine_id.is_some() {
+            inner.machines.issue(&mut inner.sessions, session)
+        } else {
+            inner.sessions.insert(session).map_err(OpError::failed)
+        };
+        if let Err(err) = result {
             self.audit("session_create_failed", json!({"id": id}));
-            return Err(OpError::failed(err));
+            return Err(err);
         }
         self.audit("session_create", fields);
         Ok((id, token))
@@ -902,6 +1031,9 @@ impl Console {
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
             if expired {
+                self.cancel_pending(&mut inner, "session_ended", |p| {
+                    p.session_id == id && p.step_up.is_some()
+                });
                 inner.anomalies.remove(id);
             }
             inner.generation += 1;
@@ -914,20 +1046,45 @@ impl Console {
     }
 
     pub fn stop_session(&self, id: &str, by: &str) -> Result<(), OpError> {
-        let now = unix_now();
-        let closed = {
-            let mut inner = lock(&self.inner);
-            inner
-                .sessions
-                .update(id, |session| sessions::stop(session, now))
-                .map_err(OpError::invalid)?;
-            inner.generation += 1;
-            inner.anomalies.remove(id);
-            inner.windows.close(|session, _, _| session == id)
-        };
+        self.stop_locked(&mut lock(&self.inner), id, by)
+    }
+
+    // Only a run's own token can end it on the issuer listener. The machine
+    // link and source are set together by issue_machine, never by the caller.
+    fn end_run(&self, token: &str) -> Result<(), OpError> {
+        let mut inner = lock(&self.inner);
+        let session = inner
+            .sessions
+            .find_token(token)
+            .filter(|s| {
+                s.machine_id
+                    .as_ref()
+                    .is_some_and(|id| s.started_by == format!("run:{id}"))
+            })
+            .ok_or_else(|| OpError::invalid("run session refused"))?;
+        if session.stopped {
+            return Ok(());
+        }
+        let id = session.id.clone();
+        self.stop_locked(&mut inner, &id, "run")
+    }
+
+    fn stop_locked(&self, inner: &mut Inner, id: &str, by: &str) -> Result<(), OpError> {
+        inner
+            .sessions
+            .update(id, |session| sessions::stop(session, unix_now()))
+            .map_err(OpError::invalid)?;
+        self.cancel_pending(inner, "session_ended", |p| p.session_id == id);
+        let closed = self.close_session_access(inner, id);
         self.audit("session_end", json!({"id": id, "by": by}));
         self.audit_closed(&closed, "window_revoke", by, "session_end");
         Ok(())
+    }
+
+    fn close_session_access(&self, inner: &mut Inner, id: &str) -> Vec<Closed> {
+        inner.generation += 1;
+        inner.anomalies.remove(id);
+        inner.windows.close(|session, _, _| session == id)
     }
 
     /// Open approval windows, the one that ends first first.
@@ -1005,6 +1162,15 @@ impl Console {
     }
 
     fn count_outcome(&self, pending: &Pending, outcome: &str) {
+        use crate::schedule::Outcome;
+        self.schedule.record(
+            match outcome {
+                "approved" => Outcome::Approved,
+                "denied" => Outcome::Denied,
+                _ => Outcome::Expired,
+            },
+            pending.public_label.then_some(&pending.service),
+        );
         self.metrics
             .settled(&pending.deadline, self.approval_wait, outcome);
     }
@@ -1025,6 +1191,16 @@ impl Console {
     /// later calls from the session to the same service and tool, and is
     /// offered only when the call maps to one (`standing`).
     pub fn approve(&self, id: &str, by: &str, mode: ApproveMode) -> Result<(), OpError> {
+        self.approve_with(id, by, mode, None)
+    }
+
+    fn approve_with(
+        &self,
+        id: &str,
+        by: &str,
+        mode: ApproveMode,
+        answer: Option<crate::passkey::Answer<'_>>,
+    ) -> Result<(), OpError> {
         if let ApproveMode::Window { minutes } = mode
             && !(1..=windows::MAX_MINUTES).contains(&minutes)
         {
@@ -1079,7 +1255,7 @@ impl Console {
                 }
                 Some((session_id, target, basis))
             };
-            let Some(fields) = self.vote(inner, id, by, mode)? else {
+            let Some(fields) = self.vote(inner, id, by, mode, answer)? else {
                 return Ok(());
             };
             if let Some((session_id, target, basis)) = standing {
@@ -1238,7 +1414,7 @@ impl Console {
         let Some(pending) = inner
             .pending
             .get(id)
-            .filter(|p| p.visible(&inner.config, by))
+            .filter(|p| !p.prompt.queued() && p.visible(&inner.config, by))
         else {
             return Err(OpError::invalid("unknown approval"));
         };
@@ -1335,6 +1511,13 @@ impl Console {
         } else {
             None
         };
+        let metered_request = snapshot.as_ref().is_some_and(|(config, session)| {
+            config.vault(&session.vault).is_some_and(|v| {
+                v.services
+                    .iter()
+                    .any(|s| s.host == host && s.spend.is_some())
+            }) && spend::supported(method, client_query, &body)
+        });
         let evidence = Arc::new(
             snapshot.map_or_else(body::Evidence::default, |(config, session)| {
                 policy::inspect(&config, &session, call, input)
@@ -1380,6 +1563,25 @@ impl Console {
         let config = Arc::clone(&inner.config);
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         *matched = Some((session.vault.clone(), why.service.clone()));
+        if let Verdict::Hold(injection) | Verdict::Forward(injection) = &verdict
+            && injection.spend.is_some()
+            && !metered_request
+        {
+            drop(inner);
+            return Start::Stop(self.refusal(
+                &session.id,
+                &session.vault,
+                query,
+                Some(&why),
+                None,
+                Stop {
+                    status: 400,
+                    message: "metered calls require non-streaming JSON POST without a query".into(),
+                    retry_after: None,
+                    decision: Decision::BadRequest,
+                },
+            ));
+        }
         let window_until = match (&verdict, &held) {
             (Verdict::Forward(_), Some(held)) => held.window_until,
             _ => None,
@@ -1424,11 +1626,26 @@ impl Console {
                 })
             }
             Verdict::Hold(injection) => {
+                let Some(prompt) = self.schedule.start() else {
+                    drop(inner);
+                    self.schedule.record(crate::schedule::Outcome::Denied, None);
+                    self.metrics.denied.inc();
+                    self.audit_throttled("proxy_deny", &format!("{session_id}\tquiet", session_id = session.id),
+                        json!({"session":session.id, "vault":session.vault, "message":"quiet hours"}));
+                    return Start::Stop(deny_stop(403, "quiet hours".into()));
+                };
+                let now = Instant::now();
+                inner.abandoned.retain(|(_, deadline)| *deadline > now);
                 let session_waiting = inner
-                    .pending
-                    .values()
-                    .filter(|pending| pending.session_id == session.id)
-                    .count();
+                    .abandoned
+                    .iter()
+                    .filter(|(id, _)| *id == session.id)
+                    .count()
+                    + inner
+                        .pending
+                        .values()
+                        .filter(|pending| pending.session_id == session.id)
+                        .count();
                 if session_waiting >= MAX_PENDING_PER_SESSION {
                     return Start::Stop(Stop {
                         status: 503,
@@ -1437,7 +1654,7 @@ impl Console {
                         decision: Decision::Busy,
                     });
                 }
-                if inner.pending.len() >= MAX_PENDING {
+                if inner.pending.len() + inner.abandoned.len() >= MAX_PENDING {
                     return Start::Stop(Stop {
                         status: 503,
                         message: "too many approvals are already waiting".into(),
@@ -1457,12 +1674,16 @@ impl Console {
                     .unwrap_or_default();
                 let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
-                let pending = Pending {
+                let service = config
+                    .service(&session.vault, &injection.service)
+                    .expect("matched service");
+                let deadline = Instant::now() + self.approval_wait;
+                let mut pending = Pending {
+                    prompt,
+                    public_label: false,
                     vault: session.vault.clone(),
-                    two_person: config
-                        .service(&session.vault, &injection.service)
-                        .expect("matched service")
-                        .two_person,
+                    two_person: service.two_person,
+                    step_up: service.step_up.then(crate::passkey::StepUp::default),
                     first: None,
                     id: id.clone(),
                     session_id: session.id.clone(),
@@ -1478,17 +1699,19 @@ impl Console {
                     evidence: Arc::clone(&evidence),
                     target,
                     basis,
-                    deadline: Instant::now() + self.approval_wait,
+                    deadline,
                     #[cfg(test)]
                     expire_during_vote: false,
                     tx: Some(tx),
                 };
                 let session_id = session.id.clone();
                 let protected = pending.protected(&config);
+                pending.public_label = !protected;
                 inner.pending.insert(id.clone(), pending);
                 self.metrics.requested.inc();
-                drop(inner);
-                if let Some(notifier) = &self.notifier {
+                if !prompt.queued()
+                    && let Some(notifier) = &self.notifier
+                {
                     // The notifier may be shared across vaults. Keep protected
                     // request details on the gate-authorized page only.
                     let body = if protected {
@@ -1511,6 +1734,7 @@ impl Console {
                         click: Some(format!("{}/approvals/{id}", self.origin)),
                     });
                 }
+                drop(inner);
                 self.audit(
                     "approval_request",
                     json!({
@@ -1523,6 +1747,7 @@ impl Console {
                     }),
                 );
                 Start::Hold(HoldNow {
+                    deadline,
                     original: injection,
                     approval_id: id,
                     rx,
@@ -1687,6 +1912,7 @@ impl Console {
                     approval: Some(quorum::Authorization {
                         id: proof.id,
                         revision: proof.revision,
+                        deadline: proof.deadline,
                     }),
                     via_window: false,
                     evidence,
@@ -1737,31 +1963,34 @@ impl Console {
         forward: &ForwardNow,
         method: &str,
         path: &str,
-    ) -> Option<tokio::sync::watch::Receiver<()>> {
+    ) -> Option<DispatchGuard> {
         self.register_dispatch(forward, method, path, None)
-            .map(|(guard, _)| guard)
+            .map(|dispatch| dispatch.guard)
     }
 
     // Observe only a final send, never the pre-fetch or issuance probes.
-    fn register_dispatch(
-        &self,
-        forward: &ForwardNow,
+    fn register_dispatch<'a>(
+        &'a self,
+        forward: &'a ForwardNow,
         method: &str,
         path: &str,
         expires: Option<u64>,
-    ) -> Option<(tokio::sync::watch::Receiver<()>, Vec<anomalies::Alert>)> {
+    ) -> Option<Dispatch<'a>> {
         let permit = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
-            let now = unix_now();
-            let allowed = inner.sessions.get(&forward.session_id).filter(|session| {
+            let allowed = |inner: &Inner| {
+                let Some(session) = inner.sessions.get(&forward.session_id) else {
+                    return false;
+                };
+                let now = unix_now();
                 if expires.is_some_and(|end| end <= now)
                     || !session.is_open(now)
                     || self.require_running(inner).is_err()
-                    || forward
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.revision != inner.trust_revision)
+                    || forward.approval.as_ref().is_some_and(|approval| {
+                        approval.revision != inner.trust_revision
+                            || Instant::now() >= approval.deadline
+                    })
                 {
                     return false;
                 }
@@ -1779,27 +2008,53 @@ impl Console {
                 };
                 let (verdict, _, _) = decide_with_windows(inner, session, query, None);
                 matches!(verdict, Verdict::Forward(current) if current == forward.injection)
-            });
-            if let Some(session) = allowed {
+            };
+            let permit = (|| {
+                if !allowed(inner) {
+                    return None;
+                }
+                // Acquire the revocation guard before reserving. Dropping an
+                // unsettled reservation would re-enter the request lock.
+                let guard = inner.dispatch_guard(inner.sessions.get(&forward.session_id))?;
+                let mut reservation = None;
+                if let Some(&meter) = forward.injection.spend.as_deref() {
+                    let session = inner.sessions.get(&forward.session_id)?;
+                    if !inner
+                        .sessions
+                        .spend_available(session, &forward.injection.service, meter)
+                    {
+                        return None;
+                    }
+                    if expires.is_some() {
+                        reservation = Some(spend::Reservation::reserve(
+                            self, inner, forward, meter, allowed,
+                        )?);
+                    }
+                }
                 let alerts = if expires.is_some() {
                     inner.anomalies.observe(
                         &inner.config,
-                        &session.id,
-                        &session.vault,
+                        &forward.session_id,
+                        &forward.vault,
                         &forward.injection.service,
                         &forward.injection.host,
-                        now,
+                        unix_now(),
                     )
                 } else {
                     Vec::new()
                 };
-                Some((inner.dispatches.subscribe(), alerts))
-            } else {
-                if let Some(approval) = &forward.approval {
-                    inner.cancel_history(&approval.id);
-                }
-                None
+                Some(Dispatch {
+                    guard,
+                    alerts,
+                    reservation,
+                })
+            })();
+            if permit.is_none()
+                && let Some(approval) = &forward.approval
+            {
+                inner.cancel_history(&approval.id);
             }
+            permit
         };
         if permit.is_none() {
             let mut fields = json!({
@@ -1962,7 +2217,7 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        if matches!(event, "approve" | "approval_vote") {
+        if matches!(event, "approve" | "approval_vote" | "break_glass") {
             self.audit.write_durable(event, fields)
         } else if let Some(reporter) = self.reporter.get()
             && let Some(summary) = reporter.take_summary()
@@ -2121,7 +2376,26 @@ fn decide_with_windows(
     rates: Option<&policy::Rates>,
 ) -> (Verdict, policy::Why, Option<Held>) {
     let config = &inner.config;
-    let (verdict, why) = policy::decide(config, session, query, rates);
+    let (verdict, mut why) = policy::decide(config, session, query, rates);
+    // Live requests and dry runs check availability. Final dispatch checks
+    // separately so that its post-sync recheck can see its own reservation.
+    if rates.is_some()
+        && let Verdict::Forward(injection) | Verdict::Hold(injection) = &verdict
+        && let Some(&meter) = injection.spend.as_deref()
+        && !inner
+            .sessions
+            .spend_available(session, &injection.service, meter)
+    {
+        why.reason = "spend_unavailable";
+        return (
+            Verdict::Deny {
+                status: 403,
+                message: "spend budget unavailable".into(),
+            },
+            why,
+            None,
+        );
+    }
     let Verdict::Hold(injection) = verdict else {
         return (verdict, why, None);
     };
@@ -2170,7 +2444,17 @@ fn check_canaries(config: &TrustConfig, response: Option<&canary::Response>) -> 
 }
 
 /// Every `value_file` can be read, and a `secret` has a store to come from.
-fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Result<(), String> {
+fn check_credentials(
+    config: &TrustConfig,
+    creds: &Path,
+    store: Option<&dyn SecretSource>,
+) -> Result<(), String> {
+    let check_mapping = |name: &str| {
+        if store.is_some_and(|reader| !reader.supports(name)) {
+            return Err("credential has no secret-store mapping".to_string());
+        }
+        Ok(())
+    };
     for vault in &config.vaults {
         for service in &vault.services {
             let Some(credential) = service.credential() else {
@@ -2180,14 +2464,20 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
                 Source::File(name) => {
                     let _ = read_credential(creds, name)?;
                 }
-                Source::SecretStore(_) if !has_store => {
+                Source::SecretStore(_) if store.is_none() => {
                     return Err(format!(
                         "{}/{}: the credential names a secret, and no secret store is configured",
                         vault.name, service.name
                     ));
                 }
-                Source::SecretStore(_) | Source::OAuth(_) => {}
-                Source::Mint(issuer) => issuer.check_key(creds, has_store)?,
+                Source::SecretStore(name) => check_mapping(name)?,
+                Source::OAuth(_) => {}
+                Source::Mint(issuer) => {
+                    issuer.check_key(creds, store.is_some())?;
+                    if let issuer::Key::Secret(name) = issuer.key() {
+                        check_mapping(name)?;
+                    }
+                }
             }
         }
     }
@@ -2196,12 +2486,13 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
             Some(Source::File(name)) => {
                 let _ = read_credential(creds, name)?;
             }
-            Some(Source::SecretStore(_)) if !has_store => {
+            Some(Source::SecretStore(_)) if store.is_none() => {
                 return Err(format!(
                     "OAuth app {}: the client secret names a secret, and no secret store is configured",
                     app.name
                 ));
             }
+            Some(Source::SecretStore(name)) => check_mapping(name)?,
             _ => {}
         }
     }
@@ -2277,7 +2568,7 @@ fn record(
         0,
         Decided {
             vault: pending.vault.clone(),
-            two_person: pending.two_person,
+            requires_voter: pending.two_person || pending.step_up.is_some(),
             previous_approvers: None,
             view,
         },
@@ -2313,6 +2604,7 @@ fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
             .as_ref()
             == Some(basis)
     });
+    view.step_up = pending.step_up.is_some();
     view.quorum_votes = pending
         .two_person
         .then_some(u8::from(pending.first.is_some()));
@@ -2340,6 +2632,7 @@ impl ApprovalView {
             preview: None,
             tool: None,
             standing: false,
+            step_up: false,
             quorum_votes: None,
             mode: None,
             by: String::new(),
@@ -2387,6 +2680,7 @@ fn service_view(service: &config::Service) -> ServiceView {
         host: service.host.clone(),
         scheme: service.scheme.clone(),
         two_person: service.two_person,
+        step_up: service.step_up,
         permission: service.effective_permission(service.permission),
         tools: service
             .tools
@@ -2471,16 +2765,35 @@ pub fn notifier(
 /// A credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.
 /// Read again on each call. Both are held to the same text rules.
 pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
-    use std::os::unix::fs::PermissionsExt;
-    if !crate::secrets::valid_name(name) || name == crate::sealed::KEY_FILE {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !crate::secrets::valid_name(name)
+        || matches!(name, crate::sealed::KEY_FILE | break_glass::SEED)
+        || crate::secret_store::reserved(name)
+    {
         return Err(format!("{name}: not a credential file name"));
     }
     let bytes = match crate::sealed::read_if_sealed(dir, name)? {
         Some(bytes) => bytes,
         None => {
-            let path = dir.join(name);
-            let meta = std::fs::metadata(&path)
+            // Plain credentials can be symlinks. Check the file we will
+            // actually read, not just the name in the trust config.
+            use rustix::fs::{Mode, OFlags, open};
+            let file = open(
+                dir.join(name),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            .map_err(|_| format!("{name}: cannot open credential"))?;
+            let meta = file
+                .metadata()
                 .map_err(|e| format!("{name}: cannot stat ({})", e.kind()))?;
+            if std::fs::metadata(dir.join(break_glass::SEED))
+                .is_ok_and(|seed| (seed.dev(), seed.ino()) == (meta.dev(), meta.ino()))
+            {
+                return Err(format!("{name}: reserved for operator approvals"));
+            }
             if !meta.is_file() {
                 return Err(format!("{name}: not a file"));
             }
@@ -2494,8 +2807,9 @@ pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String
             if meta.len() == 0 || meta.len() > 4096 {
                 return Err(format!("{name}: must be 1 to 4096 bytes"));
             }
-            let bytes = std::fs::read(&path)
-                .map(Zeroizing::new)
+            let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+            file.take(4097)
+                .read_to_end(&mut bytes)
                 .map_err(|e| format!("{name}: cannot read ({})", e.kind()))?;
             crate::sealed::refuse_sealed_text(name, &bytes)?;
             bytes

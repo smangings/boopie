@@ -1,0 +1,393 @@
+# Configure the console and manage access
+
+[Handbook](README.md) · [Run the console](install.md#run-the-services) · [Requester guide](proxy.md)
+
+The operator defines the available APIs in `BOOPIE_CONFIG`. An approver can
+then create sessions, change access and decide held calls. The proxy checks
+each request; it doesn't give the requester a reusable upstream key.
+
+## Describe a vault
+
+Save this as `trust.json`, replacing the example host before actual use.
+Only `GET` and `HEAD` on the exact path are mapped; the service rule sets a
+shared ceiling. Test it before issuing sessions.
+
+```json
+{
+  "vaults": [{"name": "agents", "services": [{
+    "name": "example-api", "host": "api.example.com", "scheme": "https",
+    "credential": {"value_file": "example-api.token", "header": "authorization", "prefix": "Bearer "},
+    "permission": "approval",
+    "tools": [{"name": "read", "methods": ["GET", "HEAD"], "path": "/v1/items", "permission": "approval"}],
+    "rules": [{"name": "budget", "path": "*", "action": "rate_limit", "max_requests": 10, "window_secs": 60}]
+  }]}]
+}
+```
+
+- One session selects services from **one** vault. Within a vault use unique
+  service names and distinct lowercase `host[:port]` values (`:80` is
+  normalized away). Set a scheme; prefer `https`. `http` exposes the injected
+  credential on the upstream hop. Keep configuration writable only by trusted
+  operators: changing a host can redirect a credential.
+- Normally each service needs a source and placement. A [canary](operations.md#set-a-canary)
+  has neither. Always set an explicit `permission`:
+  `always` skips the ordinary permission prompt, `approval` waits, `never`
+  refuses **by default**. A matching service `allow` overrides even configured
+  `never`. Use a `block` rule to prohibit a call. With no
+  tools the permission applies to the entire service. With tools, the
+  **tool permissions** apply, not a fallback to the service permission.
+- A built-in `template` can supply host, HTTPS scheme, placement and tools.
+  Available: `anthropic`, `github`, `gitlab`, `home-assistant`, `openai`,
+  `proxmox`, `telegram`. Set a host for `home-assistant` and `proxmox`.
+  Always supply the source and permission. The service permission caps
+  inherited tools. Explicit `tools` replace the list (`[]` removes the
+  filter); any explicit placement field replaces the **entire** placement.
+  Don't weaken HTTPS on a template's default host. Review the [template
+  matrix](../README.md#service-templates) on upgrades or write out the fields
+  to pin behavior. Inspect expanded services with `boopie config check`.
+
+## Choose a credential
+
+Use exactly one source per `credential`:
+
+| Source | Preparation | When read |
+| --- | --- | --- |
+| `value_file` | Single file name under `CREDENTIALS_DIRECTORY`, not a path. Private regular file or [sealed counterpart](operations.md#seal-credentials). | Checked on startup/reload, read again for each request. |
+| `secret` | [Configure the secret store](broker.md#connect-a-secret-store) and use a unique variable-style key. | Fetched after authorization on each call, not during validation. |
+| `oauth` | Configure and [connect an app](oauth.md); name it here. | Access token from the console's cache or a refresh. |
+| `mint` | [Configure a dedicated issuer](#mint-a-credential-per-call) on HTTPS. It supplies its own placement; skip the placement table. | Fresh, scoped result per authorized request. |
+
+File and store service values must be 1–4096 visible ASCII bytes after a
+trailing newline is removed. Never reuse a notifier, metrics, unseal or
+collector credential for an API. Use the narrowest upstream privileges.
+
+| `placement` | Other fields and effect |
+| --- | --- |
+| `header` (default) | Lowercase `header`, optional `prefix` such as `Bearer ` including its space. Replaces the caller's copy. |
+| `basic` | `user` without `:`; sends Basic auth with the value as password. |
+| `query` | `param`, e.g. `api_key`; replaces client copies, including encoded names. |
+| `path_template` | `template`, e.g. `/bot{value}`; prefixes the client path with the substituted template. |
+
+Use only the fields for that placement. The last two can leak via upstream
+URL logs and aren't allowed with OAuth. Rules match the normalized **client**
+path before insertion. See [placement constraints](../README.md#credentials).
+Test against a controlled endpoint without logging the header. A 502
+`credential_unavailable` means no upstream call; check the named source and
+file permissions. Rotate the source, not the client session, to retire an
+API key. Restart for copied credentials such as systemd `LoadCredential`.
+
+## Mint a credential per call
+
+Choose this when the upstream can issue limited access rather than accept
+one reusable API key. Use a trusted HTTPS service, never an echo endpoint.
+Replace the **whole** `credential` with one `mint` object. Choose scope,
+issuer and expiry in trust JSON, not client input. Supply `key` via one
+`value_file` or `secret`; keep it out of other services and requester grants.
+A template can still provide host and tools, not placement.
+
+| `kind` | Provision first | What happens on use |
+| --- | --- | --- |
+| `installation` | Dedicated RSA app key, app and installation IDs, 1–20 repositories and explicit permissions. | Installation bearer on the same API origin. Check the returned scope; TTL must be 3600 s. |
+| `cloud` | Assume-role key pair, trusted regional issuer, role, signing service, actions and resource ARNs without wildcards. | Temporary keys sign the final request for 900–3600 s of session validity. Send unsigned calls; `Date`, signing query parameters and `X-Amz-*` except `X-Amz-Target` cause 400. The issuer must enforce scope. |
+| `database` | Trusted issuer, role with server-side expiry, token allowed to read that role and revoke leases. | Basic auth to an HTTPS database API, not SQL. TTL (1–3600 s) caps accepted leases; it doesn't shorten one. Revocation after use is best effort. |
+| `certificate` | Dedicated Ed25519 CA, different subject public key and 1–16 principals. Limit where that CA is trusted. | Only empty `POST /certificate` without query. Returns a public SSH user certificate locally, not a proxied API response. The matching private key can use it for 1–3600 s. This doesn't provide SSH-agent login or Git signing. |
+
+See [key formats, fields and examples](../README.md#per-request-issuers).
+Validate with `config check` and a denied test before a harmless authorized
+call. Verify provider scope and expiry with independent records; keep clocks
+in sync. No cache, fallback or retry. Eight concurrent issuances per process
+across services; saturation returns 503 immediately. Check the 10 s deadline,
+128 KiB issuer response limit, key encoding, scope and lifetime on 502. A
+successful mint can still fail final dispatch. To retire it, withdraw access,
+remove the binding, reload and revoke bootstrap and outstanding credentials
+at their sources. Ending a session cannot recall a delivered certificate.
+
+## Predict the decision
+
+Use `methods` and a case-sensitive `path` on tools and rules. Omitted
+methods or `["*"]` match all supported methods. GET doesn't imply HEAD.
+`*` spans slashes; `/admin/*` misses `/admin` and `/Admin/users`. Queries
+don't select rules. Optional [body conditions](#match-a-request-body) can
+narrow them. Test both sides of each boundary.
+
+`rules` can appear globally, on a vault and on a service (up to 256 per
+list, unique names in each list). The decision order below is the `step`
+in `boopie check`, **not** a first-match walk down the JSON. Within one
+rule action, global precedes vault, then service, in file order.
+
+1. Require an open session, matching host in its vault and included service.
+   Live canaries deny here, before any exception.
+2. Missing required body evidence or a matching `block` denies.
+3. An applicable `never` grant denies.
+4. A spent `rate_limit` denies with `Retry-After`.
+5. [Passkey and two-person services](approvals.md#who-can-vote) hold every otherwise
+   eligible call for fresh verification or votes, or both. An `approval` grant can also hold a call.
+6. An `approval` rule holds even with an `always` grant or open window.
+7. An `allow` rule (service scope only) overrides configured service or tool
+   permissions including `never`, even on a path with no matching tool. It
+   does not override a `never` grant, a `block` rule or any earlier denial.
+8. Otherwise the effective permission decides. Without a matching tool on
+   a service that defines tools, deny. A whole-service grant alone can't
+   open that path.
+
+When tools overlap, the strictest configured match wins. A current tool
+grant takes precedence over a whole-service grant for that tool. With
+multiple matches, an applicable `never` still denies; if not all matches
+are covered, configured permissions decide rather than a partial override.
+[Approval windows](approvals.md#proxy-calls) can satisfy permission prompts,
+not rule prompts. Approval triggers a recheck; it doesn't guarantee a send.
+
+Rate rules require `max_requests` (1–1,000,000) and `window_secs` (60,
+3600 or 86400). Each rule counts authorized forwards in fixed time windows
+across **all** covered sessions; a global budget spans vaults. A held
+request hasn't spent budget yet. A failed credential fetch after authorization
+can still cost a slot. Counters are in memory, not durable quotas.
+
+## Test before deploying
+
+From the repository root, with [trust](../examples/trust.json) and
+[cases](../examples/policy-tests.json) from the same revision:
+
+```sh
+boopie config check --config examples/trust.json -o table
+boopie config test --config examples/trust.json --require-coverage -o table examples/policy-tests.json
+```
+
+Expect six services and 20 passing cases with no gaps. These examples show
+all four placements, templates, OAuth, grant overrides and rules at all
+three levels. They are **not** a ready-to-run installation. No credentials,
+sockets or network are needed. `--config` overrides `BOOPIE_CONFIG`.
+
+For the smaller trust file above, save this as `cases.json` and run
+`boopie config test --config trust.json --require-coverage cases.json`:
+
+```json
+{
+  "session": {"vault": "agents"},
+  "cases": [
+    {"method": "GET", "url": "http://api.example.com/v1/items", "expect": "approval"},
+    {"method": "GET", "url": "http://api.example.com/v1/items", "approved": true, "expect": "allow"},
+    {"method": "POST", "url": "http://api.example.com/v1/items", "expect": "deny", "reason": "no_matching_tool"},
+    {"method": "GET", "url": "http://api.example.com/v1/items", "sent_before": 10, "expect": "rate_limited", "rule": "budget"}
+  ]
+}
+```
+
+Each case gets fresh counters. A case `session` replaces the suite default;
+list `services` to test exclusion (otherwise all) and `grants` to test
+exceptions. `approved` simulates rechecking, not bypassing policy. Coverage
+requires reaching each service, matching each tool and having each rule
+decide a case. It isn't proof that every URL is safe. Exit 4 means mismatch
+or missing required coverage; exit 1 means invalid or unreadable input.
+See [limits and report fields](../README.md#policy-tests). Keep case names,
+URLs and reports non-sensitive. `check` doesn't test real files, network,
+store access or saved session state.
+
+## Match a request body
+
+For APIs sharing one path, add `json_equals`, `graphql_operation` or both
+to a rule. Method, path and **all** conditions must match. A different value
+normally falls through to other rules and permissions. A conditional `allow`
+is **not** a restriction on broad access. Use a `block` for a prohibition;
+keep test values non-sensitive and enforce actual privileges upstream.
+
+Try this separate offline fixture as `body-trust.json`. It also opts into
+[vault voting](approvals.md#who-can-vote), [alerts](operations.md#watch-for-unusual-activity)
+and a [decoy](operations.md#set-a-canary). Do not deploy it as-is.
+
+```json
+{
+  "vaults": [{
+    "name": "demo", "approvers": ["first@example.com", "second@example.com"],
+    "anomalies": {"new_host": true, "requests_per_minute": 120, "off_hours_utc": {"start": 22, "end": 6}},
+    "services": [{
+      "name": "records", "host": "api.example.com", "scheme": "https",
+      "credential": {"mint": {"kind": "database", "key": {"value_file": "lease.token"},
+        "issuer": "https://issuer.example.com", "role": "reader", "ttl_secs": 120}},
+      "permission": "approval", "two_person": true,
+      "rules": [{"name": "no-export", "methods": ["POST"], "path": "/graphql", "action": "block",
+        "graphql_operation": "Records", "json_equals": {"pointer": "/variables/export", "value": true}}]
+    }, {
+      "name": "archive", "host": "archive.example.com", "scheme": "https",
+      "permission": "approval", "canary": "alert"
+    }]
+  }]
+}
+```
+
+Save `body-cases.json` below. `body` is a **string** of raw JSON simulating
+`application/json`, not an embedded object. Run `boopie config check --config body-trust.json`
+then `boopie config test --config body-trust.json --require-coverage body-cases.json`.
+Expect five passes, no mint or alert. `approved` simulates completed approval,
+not identity checks. The offline decoy result differs from agent `check`.
+
+```json
+{
+  "session": {"vault": "demo"},
+  "cases": [
+    {"method":"POST", "url":"http://api.example.com/graphql", "expect":"deny", "reason":"body_unavailable"},
+    {"method":"POST", "url":"http://api.example.com/graphql", "expect":"deny", "rule":"no-export",
+     "body":"{\"query\":\"query Records($export: Boolean!) { records(export: $export) }\",\"variables\":{\"export\":true}}"},
+    {"method":"POST", "url":"http://api.example.com/graphql", "expect":"approval", "reason":"two_person",
+     "body":"{\"query\":\"query Records($export: Boolean!) { records(export: $export) }\",\"variables\":{\"export\":false}}"},
+    {"method":"POST", "url":"http://api.example.com/graphql", "approved":true, "expect":"allow",
+     "body":"{\"query\":\"query Records($export: Boolean!) { records(export: $export) }\",\"variables\":{\"export\":false}}"},
+    {"method":"GET", "url":"http://archive.example.com/", "expect":"deny"}
+  ]
+}
+```
+
+- **JSON:** use a nonempty `/`-prefixed JSON Pointer (256 bytes, 32 segments
+  max). Compare exact strings (1–1024 bytes), booleans or safe integers.
+  Missing or incomparable fields can't satisfy `allow` and deny for other
+  actions. Don't inject credentials into representation headers.
+- **GraphQL:** one named operation in `query` (32 KiB document), optional
+  matching `operationName` and object or null `variables`. No URL query,
+  batches, extra fields or persisted operations. **The caller can rename a
+  mutation**; this example blocks one combination, not all exports. Names
+  don't verify fields, schema, authorization or effects.
+- **Either:** a candidate rule requires one `application/json` content type
+  (optional UTF-8 charset), no `Content-Encoding` except a single `identity`,
+  no `Content-Transfer-Encoding` and at most 256 KiB, 32 levels below root
+  and 8192 values. Invalid
+  input or duplicate keys even ignoring ASCII case denies before approval,
+  charging or fetch. Agent `check` has no body. On a hold the proxy retains
+  the original bytes and rechecks using the original rule answers, not the
+  [masked preview](approvals.md#what-the-preview-leaves-out). Changed rules
+  without evidence fail closed. Retest before retrying after reload.
+
+## Issue a session
+
+1. Sign in to the [protected console](install.md#protect-the-pages). Check
+   the overview for the intended vault and rules. Open **Agent sessions** → new
+   session (`/session/new`). Give it a non-sensitive label, select at least
+   one service in a single vault and set hours (1–2160, default 24).
+2. Save the token immediately. The creator has five minutes to view the
+   token page **once**; only its hash persists. Use a private channel to
+   deliver it to the requester. Lost or logged? End this session and create
+   another. A session ID is not the token.
+3. Have the requester [preview access](proxy.md#inspect-your-access).
+   On `/sessions/{id}` change services, move the end time, or grant and
+   revoke permissions on a service or tool. [Vault lists](approvals.md#who-can-vote)
+   restrict these edits. **Setting a grant also adds a missing service to an
+   interactive session.** Review the other tools this enables. Revoking a
+   grant returns to underlying policy, not necessarily denial. Removing a
+   service drops its grants and windows. Check access again after each edit.
+4. Moving the end time sets hours **from now** and can reopen an expired
+   interactive session, not a machine session. **End session** is final.
+   Check that `status` no longer shows open. The console retains up to 200
+   sessions; closed rows age out after seven days or sooner for machines.
+   Don't delete `sessions.json` to make space.
+
+## Obtain a session over HTTPS
+
+For interactive setup without transferring a token, use `connect`. For an
+unattended job with fixed ceilings, authorize a machine. Both still need a
+protected route to the **separate** proxy and normal call authorization.
+
+**Operator:** the issuance listener is off by default. Restrict network access
+first: anyone who can reach it can solicit a connect prompt. Set
+`BOOPIE_ISSUER_BIND` to a specific private IP and port, `BOOPIE_ISSUER_CERT_FILE`
+to a leaf-first PEM chain and `BOOPIE_ISSUER_KEY_FILE` to its unencrypted
+PEM key. Use absolute paths outside `CREDENTIALS_DIRECTORY`, no symlinks,
+single-link console-owned `0600` files up to 128 KiB each. Use a dedicated
+server identity, **not** the interception CA. Restart to enable or rotate.
+For connect, also [configure a console notifier](install.md#send-notifications).
+
+**Requester:** set a matching HTTPS origin (no trailing slash) and absolute
+output path in an existing private `0700` directory you own. System trust is
+the default; for a private CA set `BOOPIE_ISSUER_CA_FILE` to its trusted PEM.
+Use a separate session file per job. Set both variables for either flow:
+
+```sh
+export BOOPIE_ISSUER_URL=https://issuer.example.com:8443
+export BOOPIE_SESSION_FILE=/run/boopie/job.session
+```
+
+- **Interactive:** run `boopie connect`. Compare the eight-character code
+  on stderr with the approver over a trusted channel. The approver opens `/connect/{id}` from the push, denies
+  an unexpected or mismatched request, or selects one vault, services and
+  1–2160 hours. Approval isn't delivery: only the originating poll secret
+  redeems it, once. Starts expire in five minutes; reload or restart clears
+  them. At most 16 pending, four per peer. Shared NAT users share limits;
+  let the CLI retry transient polls, not starts. [Issuer limits](../README.md#machine-sessions-and-agent-connect).
+- **Unattended:** first use **Machines** on the gated console.
+  Pick a unique non-sensitive name, services in one vault, maximum hours
+  (1–2160) and key lifetime (1–365 days, default 90). Up to 200 machines.
+  Transfer the once-shown key privately to a separate reader-owned `0600`
+  regular file, absolute path, no links. Keep it beyond the job's reach:
+  filtering variables won't isolate another process with the same UID.
+
+  ```sh
+  BOOPIE_MACHINE_KEY_FILE=/run/boopie-issuer/job.key \
+    boopie sessions create --service example-api --hours 1
+  ```
+
+  Repeat `--service` for a subset. Default one hour. No extra service, vault
+  override or end past the configured maximum or key expiry. Existing machine
+  sessions can lose services or time but can't gain either, even via a grant.
+  Limit **16 open per machine**. At 16 rows for that key or 180 stored rows
+  overall, only its own inactive rows can be recycled; the final 20 of 200
+  slots are reserved for interactive use. Check scope, expiry and capacity
+  before retrying a refusal. For [metered services](../README.md#spend-caps-for-model-apis),
+  set `spend.shared`: machine sessions and per-command runs cannot use
+  session-only metering. Each new session starts a new personal allowance;
+  the shared cap applies to all sessions using that service in the vault.
+
+Both commands atomically replace the output file (`0600`) on success. **Check
+exit status first**: failure can leave the old token intact. If delivery or
+writing fails, check for and end any stranded session. On success set
+`BOOPIE_PROXY_URL` explicitly and [verify access](proxy.md#inspect-your-access).
+Machine **Pause** prevents issuance only; resume before key expiry. **Revoke**
+permanently removes the key and all its session rows. An incomplete drain
+means registered calls may still be in flight, not that the key works again.
+Verify both old access
+and new issuance fail. To disable the listener unset its settings and restart;
+revoke unwanted keys and end outstanding sessions separately.
+
+## Operator socket
+
+For terminal administration, set `BOOPIE_ADMIN_SOCKET` before startup to
+an absolute path under a `0700` directory owned by the console user. The
+socket is `0600`; only that user or root passes the kernel peer check.
+This is **not** `BOOPIE_SOCKET`. Never mount it into the gate or agent.
+
+```sh
+boopie admin --socket /run/boopie-admin/admin.sock sessions list
+```
+
+Set the same environment variable on the operator's terminal to omit
+`--socket`. The [command list](commands.md#console-operator) includes grants,
+approvals, windows and reload. Mutations are audited as `uid:<number>`.
+If refused, check the caller and parent ownership, don't broaden modes.
+Keep this socket available for [emergency resume](operations.md#pause-and-recover).
+Unsetting it and restarting disables CLI access, including resume.
+
+## Change a running policy
+
+Save the prior file, test the candidate and replace `BOOPIE_CONFIG`'s
+contents atomically. Run `boopie admin reload` or send the console `SIGHUP`.
+Check `config_reload` and the report for changed sessions and closed windows.
+A rejected reload logs `config_reload_failed` and keeps the old policy;
+restore the file too so the next restart works. Environment, new store
+setup (including the first OAuth app), notifiers and copied credential
+changes require restart.
+
+- Removing a service or vault strips affected memberships and grants.
+  Changing a resolved service closes its windows. Pending calls use current
+  policy; an old approval can't grant standing access to a changed target.
+  A changed resolved policy cancels protected prompts and invalidates
+  outstanding approval proofs. A successful reload also clears connect tickets.
+- Grants bind to the resolved definition (including `two_person`, issuer
+  settings and normalized vault approvers), **not credential values**. On
+  startup or reload, changed or missing fingerprints drop stale `always`
+  grants, including remembered approvals. Stale `approval` or `never`
+  restrictions apply service-wide. Inspect `stale` in `grants list` JSON;
+  revoke the original target or explicitly reapply a reviewed grant.
+- On upgrade, equal-named service rate rules no longer share a counter;
+  move a common cap to the vault if suitable. Recheck inherited tools and
+  [OAuth bindings](oauth.md#disconnect-or-change-an-app).
+- To roll back, validate and reload the saved configuration. Removed grants,
+  memberships, windows and OAuth connections don't automatically come back.
+  Reissue only what is still authorized, then retest a denied and an allowed
+  path. See [reload details](../README.md#reload-the-trust-config).

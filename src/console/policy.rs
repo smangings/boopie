@@ -46,6 +46,7 @@ pub(super) fn basis(service: &Service, approvers: &std::collections::BTreeSet<St
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Injection {
+    pub(super) spend: Option<Box<super::spend::Meter>>,
     pub service: String,
     pub scheme: String,
     pub host: String,
@@ -295,6 +296,7 @@ fn decide_inner<'a>(
             super::config::ServiceAuth::Canary(action) => return Err(*action),
         };
         Ok(Injection {
+            spend: service.spend.map(Box::new),
             service: service.name.clone(),
             scheme: service.scheme.clone(),
             host: service.host.clone(),
@@ -372,6 +374,13 @@ fn evaluate_with<'a, T>(
         );
     }
 
+    // Recheck after reload and service additions, not just at issuance.
+    if session.machine_id.is_some() && service.spend.is_some_and(|meter| !meter.has_shared_cap()) {
+        return (
+            deny(403, "machine sessions require a shared spend cap"),
+            why.at(1, "shared_spend_required"),
+        );
+    }
     let injection = match prepare(service) {
         Ok(injection) => injection,
         Err(action) => {
@@ -445,10 +454,15 @@ fn evaluate_with<'a, T>(
     // Only hold calls that could be sent. Never turn a denial into access,
     // and never let a standing approval or allow rule substitute for quorum.
     let releasable = perm != Permission::Never || allow.is_some();
-    if service.two_person && !approved && releasable {
+    if (service.step_up || service.two_person) && !approved && releasable {
+        let reason = if service.step_up {
+            "step_up"
+        } else {
+            "two_person"
+        };
         return (
             Verdict::Hold(injection),
-            why.at(5, "two_person").permission(Permission::Approval),
+            why.at(5, reason).permission(Permission::Approval),
         );
     }
     if !approved
@@ -463,6 +477,7 @@ fn evaluate_with<'a, T>(
     }
     if !approved
         && !service.two_person
+        && !service.step_up
         && let Some(hit) = matched
             .iter()
             .find(|hit| matches!(hit.rule.action, Action::Approval))
@@ -787,6 +802,7 @@ mod tests {
             id: "a".repeat(32),
             token_hash: "b".repeat(64),
             machine_id: None,
+            spend: None,
             label: "agent".into(),
             started_by: "a@example.com".into(),
             vault: "agents".into(),
@@ -996,6 +1012,12 @@ mod tests {
         allowed.approved = true;
         let verdict = evaluate(&cfg, &watched, allowed, &rates);
         assert!(matches!(verdict, Verdict::Forward(_)));
+        // Configured never is a default, not a block rule.
+        cfg.vaults[0].services[0].permission = Permission::Never;
+        assert!(matches!(
+            evaluate(&cfg, &session, at("GET", "/health", 1_500_000), &rates),
+            Verdict::Forward(_)
+        ));
     }
 
     fn why(cfg: &TrustConfig, session: &Session, method: &str, path: &str, rates: &Rates) -> Why {

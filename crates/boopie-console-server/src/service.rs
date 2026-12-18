@@ -4,7 +4,7 @@ use ::aws_smithy_http_server::body::Body;
                 ///
                 /// Constructed via [`ConsoleService::builder`].
                 pub struct ConsoleServiceBuilder<L, HttpPl, ModelPl> {
-                    approve_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, change_machine: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, connect_oauth_app: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, create_machine: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, create_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, decide_connection: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, deny_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, disconnect_oauth_app: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, end_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, finish_oauth_consent: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_activity: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_approval: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_connection: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_overview: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_proxy_health: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session_token: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, grant_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_machines: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_oauth_apps: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_sessions: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, new_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_approval_window: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_session_grant: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_kill_switch: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_expiry: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_services: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>,
+                    approve_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, change_machine: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, change_secret: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, connect_oauth_app: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, create_machine: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, create_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, decide_connection: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, decide_secret_change: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, deny_proxy_request: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, disconnect_oauth_app: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, end_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, finish_oauth_consent: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_activity: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_approval: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_connection: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_overview: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_proxy_health: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, get_session_token: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, grant_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_machines: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_oauth_apps: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, list_sessions: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, new_session: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_approval_window: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, revoke_session_grant: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_kill_switch: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_expiry: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>, set_session_services: Option<::aws_smithy_http_server::routing::SyncRoute<Body>>,
                     layer: L,
                     http_plugin: HttpPl,
                     model_plugin: ModelPl,
@@ -294,6 +294,148 @@ use ::aws_smithy_http_server::body::Body;
                         S::Future: Send + 'static,
                     {
                         self.change_machine = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
+                        self
+                    }
+
+/// Sets the [`ChangeSecret`](crate::operation_shape::ChangeSecret) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::ChangeSecretInput) -> Result<output::ChangeSecretOutput, error::ChangeSecretError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let app = ConsoleService::builder(config)
+                    ///     .change_secret(handler)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn change_secret<HandlerType, HandlerExtractors, UpgradeExtractors>(self, handler: HandlerType) -> Self
+                    where
+                        HandlerType: ::aws_smithy_http_server::operation::Handler<crate::operation_shape::ChangeSecret, HandlerExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ChangeSecret,
+                            ::aws_smithy_http_server::operation::IntoService<crate::operation_shape::ChangeSecret, HandlerType>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ChangeSecret,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ChangeSecret,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::ChangeSecret,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::ChangeSecret::from_handler(handler);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.change_secret_custom(svc)
+                    }
+
+                    /// Sets the [`ChangeSecret`](crate::operation_shape::ChangeSecret) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::ChangeSecretInput) -> Result<output::ChangeSecretOutput, error::ChangeSecretError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let svc = ::tower::util::service_fn(handler);
+                    /// let app = ConsoleService::builder(config)
+                    ///     .change_secret_service(svc)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn change_secret_service<S, ServiceExtractors, UpgradeExtractors>(self, service: S) -> Self
+                    where
+                        S: ::aws_smithy_http_server::operation::OperationService<crate::operation_shape::ChangeSecret, ServiceExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ChangeSecret,
+                            ::aws_smithy_http_server::operation::Normalize<crate::operation_shape::ChangeSecret, S>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ChangeSecret,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::ChangeSecret,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::ChangeSecret,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::ChangeSecret::from_service(service);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.change_secret_custom(svc)
+                    }
+
+                    /// Sets the [`ChangeSecret`](crate::operation_shape::ChangeSecret) to a custom [`Service`](tower::Service).
+                    /// not constrained by the Smithy contract.
+                    fn change_secret_custom<S>(mut self, svc: S) -> Self
+                    where
+                        S: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        S::Future: Send + 'static,
+                    {
+                        self.change_secret = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
                         self
                     }
 
@@ -862,6 +1004,148 @@ use ::aws_smithy_http_server::body::Body;
                         S::Future: Send + 'static,
                     {
                         self.decide_connection = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
+                        self
+                    }
+
+/// Sets the [`DecideSecretChange`](crate::operation_shape::DecideSecretChange) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::DecideSecretChangeInput) -> Result<output::DecideSecretChangeOutput, error::DecideSecretChangeError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let app = ConsoleService::builder(config)
+                    ///     .decide_secret_change(handler)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn decide_secret_change<HandlerType, HandlerExtractors, UpgradeExtractors>(self, handler: HandlerType) -> Self
+                    where
+                        HandlerType: ::aws_smithy_http_server::operation::Handler<crate::operation_shape::DecideSecretChange, HandlerExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DecideSecretChange,
+                            ::aws_smithy_http_server::operation::IntoService<crate::operation_shape::DecideSecretChange, HandlerType>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DecideSecretChange,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DecideSecretChange,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::DecideSecretChange,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::DecideSecretChange::from_handler(handler);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.decide_secret_change_custom(svc)
+                    }
+
+                    /// Sets the [`DecideSecretChange`](crate::operation_shape::DecideSecretChange) operation.
+                    ///
+                    /// This should be an async function satisfying the [`Handler`](::aws_smithy_http_server::operation::Handler) trait.
+                    /// See the [operation module documentation](::aws_smithy_http_server::operation) for more information.
+                    ///
+                    /// # Example
+                    ///
+                    /// ```no_run
+                    /// use boopie_console_server::{ConsoleService, ConsoleServiceConfig};
+                    ///
+                    /// use boopie_console_server::{input, output, error};
+                    ///
+                    /// async fn handler(input: input::DecideSecretChangeInput) -> Result<output::DecideSecretChangeOutput, error::DecideSecretChangeError> {
+///     todo!()
+/// }
+                    ///
+                    /// let config = ConsoleServiceConfig::builder().build();
+                    /// let svc = ::tower::util::service_fn(handler);
+                    /// let app = ConsoleService::builder(config)
+                    ///     .decide_secret_change_service(svc)
+                    ///     /* Set other handlers */
+                    ///     .build()
+                    ///     .unwrap();
+                    /// # let app: ConsoleService = app;
+                    /// ```
+                    ///
+                    pub fn decide_secret_change_service<S, ServiceExtractors, UpgradeExtractors>(self, service: S) -> Self
+                    where
+                        S: ::aws_smithy_http_server::operation::OperationService<crate::operation_shape::DecideSecretChange, ServiceExtractors>,
+
+                        ModelPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DecideSecretChange,
+                            ::aws_smithy_http_server::operation::Normalize<crate::operation_shape::DecideSecretChange, S>
+                        >,
+                        ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DecideSecretChange,
+                            ModelPl::Output
+                        >,
+                        HttpPl: ::aws_smithy_http_server::plugin::Plugin<
+                            ConsoleService<L>,
+                            crate::operation_shape::DecideSecretChange,
+                            <
+                                ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>
+                                as ::aws_smithy_http_server::plugin::Plugin<
+                                    ConsoleService<L>,
+                                    crate::operation_shape::DecideSecretChange,
+                                    ModelPl::Output
+                                >
+                            >::Output
+                        >,
+
+                        HttpPl::Output: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        <HttpPl::Output as ::tower::Service<::http_1x::Request<Body>>>::Future: Send + 'static,
+
+                    {
+                        use ::aws_smithy_http_server::operation::OperationShapeExt;
+                        use ::aws_smithy_http_server::plugin::Plugin;
+                        let svc = crate::operation_shape::DecideSecretChange::from_service(service);
+                        let svc = self.model_plugin.apply(svc);
+                        let svc = ::aws_smithy_http_server::operation::DynUpgradePlugin::<UpgradeExtractors>::new().apply(svc);
+                let svc = self.http_plugin.apply(svc);
+                self.decide_secret_change_custom(svc)
+                    }
+
+                    /// Sets the [`DecideSecretChange`](crate::operation_shape::DecideSecretChange) to a custom [`Service`](tower::Service).
+                    /// not constrained by the Smithy contract.
+                    fn decide_secret_change_custom<S>(mut self, svc: S) -> Self
+                    where
+                        S: ::tower::Service<::http_1x::Request<Body>, Response = ::http_1x::Response<::aws_smithy_http_server::body::BoxBody>, Error = ::std::convert::Infallible> + Clone + Send + Sync + 'static,
+                        S::Future: Send + 'static,
+                    {
+                        self.decide_secret_change = Some(::aws_smithy_http_server::routing::SyncRoute::new(svc));
                         self
                     }
 
@@ -3861,10 +4145,12 @@ use ::aws_smithy_http_server::body::Body;
                     let mut missing_operation_names = ::std::collections::HashMap::new();
 if self.approve_proxy_request.is_none() { missing_operation_names.insert(<crate::operation_shape::ApproveProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".approve_proxy_request()"); }
 if self.change_machine.is_none() { missing_operation_names.insert(<crate::operation_shape::ChangeMachine as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".change_machine()"); }
+if self.change_secret.is_none() { missing_operation_names.insert(<crate::operation_shape::ChangeSecret as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".change_secret()"); }
 if self.connect_oauth_app.is_none() { missing_operation_names.insert(<crate::operation_shape::ConnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".connect_oauth_app()"); }
 if self.create_machine.is_none() { missing_operation_names.insert(<crate::operation_shape::CreateMachine as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".create_machine()"); }
 if self.create_session.is_none() { missing_operation_names.insert(<crate::operation_shape::CreateSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".create_session()"); }
 if self.decide_connection.is_none() { missing_operation_names.insert(<crate::operation_shape::DecideConnection as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".decide_connection()"); }
+if self.decide_secret_change.is_none() { missing_operation_names.insert(<crate::operation_shape::DecideSecretChange as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".decide_secret_change()"); }
 if self.deny_proxy_request.is_none() { missing_operation_names.insert(<crate::operation_shape::DenyProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".deny_proxy_request()"); }
 if self.disconnect_oauth_app.is_none() { missing_operation_names.insert(<crate::operation_shape::DisconnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".disconnect_oauth_app()"); }
 if self.end_session.is_none() { missing_operation_names.insert(<crate::operation_shape::EndSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id().clone(), ".end_session()"); }
@@ -3913,10 +4199,12 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                     let svc = ::aws_smithy_http_server::schema::routing::MultiProtocolRoutingServiceBuilder::from_operation_handler_bindings_with_options(
                         schema, ::std::iter::empty(), [(<crate::operation_shape::ApproveProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.approve_proxy_request.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::ChangeMachine as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.change_machine.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
+,(<crate::operation_shape::ChangeSecret as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.change_secret.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::ConnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.connect_oauth_app.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::CreateMachine as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.create_machine.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::CreateSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.create_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::DecideConnection as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.decide_connection.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
+,(<crate::operation_shape::DecideSecretChange as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.decide_secret_change.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::DenyProxyRequest as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.deny_proxy_request.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::DisconnectOauthApp as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.disconnect_oauth_app.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
 ,(<crate::operation_shape::EndSession as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA, self.end_session.unwrap_or_else(|| ::aws_smithy_http_server::routing::SyncRoute::new(::aws_smithy_http_server::operation::SchemaMissingFailure)))
@@ -4003,10 +4291,12 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                         ConsoleServiceBuilder {
                             approve_proxy_request: None
 , change_machine: None
+, change_secret: None
 , connect_oauth_app: None
 , create_machine: None
 , create_session: None
 , decide_connection: None
+, decide_secret_change: None
 , deny_proxy_request: None
 , disconnect_oauth_app: None
 , end_session: None
@@ -4045,10 +4335,12 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                         ConsoleServiceBuilder {
                             approve_proxy_request: None
 , change_machine: None
+, change_secret: None
 , connect_oauth_app: None
 , create_machine: None
 , create_session: None
 , decide_connection: None
+, decide_secret_change: None
 , deny_proxy_request: None
 , disconnect_oauth_app: None
 , end_session: None
@@ -4146,7 +4438,7 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                 #[allow(clippy::enum_variant_names)]
                 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
                 pub enum Operation {
-                    ApproveProxyRequest,ChangeMachine,ConnectOauthApp,CreateMachine,CreateSession,DecideConnection,DenyProxyRequest,DisconnectOauthApp,EndSession,FinishOauthConsent,GetActivity,GetApproval,GetConnection,GetOverview,GetProxyHealth,GetSession,GetSessionToken,GrantSession,ListMachines,ListOauthApps,ListSessions,NewSession,RevokeApprovalWindow,RevokeSessionGrant,SetKillSwitch,SetSessionExpiry,SetSessionServices
+                    ApproveProxyRequest,ChangeMachine,ChangeSecret,ConnectOauthApp,CreateMachine,CreateSession,DecideConnection,DecideSecretChange,DenyProxyRequest,DisconnectOauthApp,EndSession,FinishOauthConsent,GetActivity,GetApproval,GetConnection,GetOverview,GetProxyHealth,GetSession,GetSessionToken,GrantSession,ListMachines,ListOauthApps,ListSessions,NewSession,RevokeApprovalWindow,RevokeSessionGrant,SetKillSwitch,SetSessionExpiry,SetSessionServices
                 }
 
                 impl Operation {
@@ -4155,10 +4447,12 @@ fn build_inner(self) -> ::std::result::Result<ConsoleService, BuildError>
                         match self {
                             Operation::ApproveProxyRequest => crate::schema::operations::OPERATION_APPROVE_PROXY_REQUEST.shape_id().clone()
 ,Operation::ChangeMachine => crate::schema::operations::OPERATION_CHANGE_MACHINE.shape_id().clone()
+,Operation::ChangeSecret => crate::schema::operations::OPERATION_CHANGE_SECRET.shape_id().clone()
 ,Operation::ConnectOauthApp => crate::schema::operations::OPERATION_CONNECT_OAUTH_APP.shape_id().clone()
 ,Operation::CreateMachine => crate::schema::operations::OPERATION_CREATE_MACHINE.shape_id().clone()
 ,Operation::CreateSession => crate::schema::operations::OPERATION_CREATE_SESSION.shape_id().clone()
 ,Operation::DecideConnection => crate::schema::operations::OPERATION_DECIDE_CONNECTION.shape_id().clone()
+,Operation::DecideSecretChange => crate::schema::operations::OPERATION_DECIDE_SECRET_CHANGE.shape_id().clone()
 ,Operation::DenyProxyRequest => crate::schema::operations::OPERATION_DENY_PROXY_REQUEST.shape_id().clone()
 ,Operation::DisconnectOauthApp => crate::schema::operations::OPERATION_DISCONNECT_OAUTH_APP.shape_id().clone()
 ,Operation::EndSession => crate::schema::operations::OPERATION_END_SESSION.shape_id().clone()
@@ -4193,6 +4487,11 @@ impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_sh
                     {
                         const VALUE: Operation = Operation::ChangeMachine;
                     }
+impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::ChangeSecret>
+                        for ConsoleService<L>
+                    {
+                        const VALUE: Operation = Operation::ChangeSecret;
+                    }
 impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::ConnectOauthApp>
                         for ConsoleService<L>
                     {
@@ -4212,6 +4511,11 @@ impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_sh
                         for ConsoleService<L>
                     {
                         const VALUE: Operation = Operation::DecideConnection;
+                    }
+impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::DecideSecretChange>
+                        for ConsoleService<L>
+                    {
+                        const VALUE: Operation = Operation::DecideSecretChange;
                     }
 impl<L> ::aws_smithy_http_server::service::ContainsOperation<crate::operation_shape::DenyProxyRequest>
                         for ConsoleService<L>
@@ -4537,6 +4841,15 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                             scope! { @ $ name, $ contains (ChangeMachine $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
                         };
 
+                        // ChangeSecret match found, pop from both `member` and `not_member`
+                        (@ $ name: ident, $ contains: ident (ChangeSecret $($ member: ident)*) ($($ temp: ident)*) (ChangeSecret $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
+                        };
+                        // ChangeSecret match not found, pop from `not_member` into `temp` stack
+                        (@ $ name: ident, $ contains: ident (ChangeSecret $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains (ChangeSecret $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
+                        };
+
                         // ConnectOauthApp match found, pop from both `member` and `not_member`
                         (@ $ name: ident, $ contains: ident (ConnectOauthApp $($ member: ident)*) ($($ temp: ident)*) (ConnectOauthApp $($ not_member: ident)*)) => {
                             scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
@@ -4571,6 +4884,15 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                         // DecideConnection match not found, pop from `not_member` into `temp` stack
                         (@ $ name: ident, $ contains: ident (DecideConnection $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
                             scope! { @ $ name, $ contains (DecideConnection $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
+                        };
+
+                        // DecideSecretChange match found, pop from both `member` and `not_member`
+                        (@ $ name: ident, $ contains: ident (DecideSecretChange $($ member: ident)*) ($($ temp: ident)*) (DecideSecretChange $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains ($($ member)*) ($($ temp)*) ($($ not_member)*) }
+                        };
+                        // DecideSecretChange match not found, pop from `not_member` into `temp` stack
+                        (@ $ name: ident, $ contains: ident (DecideSecretChange $($ member: ident)*) ($($ temp: ident)*) ($ other: ident $($ not_member: ident)*)) => {
+                            scope! { @ $ name, $ contains (DecideSecretChange $($ member)*) ($ other $($ temp)*) ($($ not_member)*) }
                         };
 
                         // DenyProxyRequest match found, pop from both `member` and `not_member`
@@ -4776,7 +5098,7 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                                 excludes: []
                             }
                         }
-                        scope! { @ $ name, False ($($ include)*) () (ApproveProxyRequest ChangeMachine ConnectOauthApp CreateMachine CreateSession DecideConnection DenyProxyRequest DisconnectOauthApp EndSession FinishOauthConsent GetActivity GetApproval GetConnection GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListMachines ListOauthApps ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetKillSwitch SetSessionExpiry SetSessionServices) }
+                        scope! { @ $ name, False ($($ include)*) () (ApproveProxyRequest ChangeMachine ChangeSecret ConnectOauthApp CreateMachine CreateSession DecideConnection DecideSecretChange DenyProxyRequest DisconnectOauthApp EndSession FinishOauthConsent GetActivity GetApproval GetConnection GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListMachines ListOauthApps ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetKillSwitch SetSessionExpiry SetSessionServices) }
                     };
                     (
                         $(#[$ attrs:meta])*
@@ -4793,7 +5115,7 @@ impl<S> ::aws_smithy_http_server::service::ServiceSerde for ConsoleService<S> {
                                 excludes: [$($ exclude),*]
                             }
                         }
-                        scope! { @ $ name, True ($($ exclude)*) () (ApproveProxyRequest ChangeMachine ConnectOauthApp CreateMachine CreateSession DecideConnection DenyProxyRequest DisconnectOauthApp EndSession FinishOauthConsent GetActivity GetApproval GetConnection GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListMachines ListOauthApps ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetKillSwitch SetSessionExpiry SetSessionServices) }
+                        scope! { @ $ name, True ($($ exclude)*) () (ApproveProxyRequest ChangeMachine ChangeSecret ConnectOauthApp CreateMachine CreateSession DecideConnection DecideSecretChange DenyProxyRequest DisconnectOauthApp EndSession FinishOauthConsent GetActivity GetApproval GetConnection GetOverview GetProxyHealth GetSession GetSessionToken GrantSession ListMachines ListOauthApps ListSessions NewSession RevokeApprovalWindow RevokeSessionGrant SetKillSwitch SetSessionExpiry SetSessionServices) }
                     };
                 }
 

@@ -15,6 +15,7 @@
 mod templates;
 
 use super::issuer::CredentialIssuer;
+use super::spend::{Limits, Meter};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -171,9 +172,13 @@ pub enum ServiceAuth {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) spend: Option<Meter>,
     /// Keep existing service fingerprints when the option is absent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub two_person: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub step_up: bool,
     /// Fingerprint of the resolved definition, computed once at load.
     #[serde(skip)]
     pub(super) basis: String,
@@ -193,7 +198,7 @@ pub struct Service {
 impl Service {
     /// The minimum for permissions shown before path-specific rules apply.
     pub(super) fn effective_permission(&self, permission: Permission) -> Permission {
-        if self.two_person {
+        if self.two_person || self.step_up {
             permission.stricter(Permission::Approval)
         } else {
             permission
@@ -213,6 +218,8 @@ impl Service {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub name: String,
+    pub run_services: Vec<String>,
+    pub(super) session_spend: Option<Limits>,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
     pub anomalies: Anomalies,
@@ -253,6 +260,14 @@ fn parse_hours<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Hour
 fn anomaly_object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<T, D::Error> {
+    object(input).map_err(|_| {
+        serde::de::Error::custom("invalid anomalies: check new_host, requests_per_minute and off_hours_utc (start and end)")
+    })
+}
+
+pub(super) fn object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
     use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
     struct Object<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
@@ -264,9 +279,7 @@ fn anomaly_object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
             T::deserialize(MapAccessDeserializer::new(map))
         }
     }
-    input.deserialize_map(Object(std::marker::PhantomData)).map_err(|_| {
-        serde::de::Error::custom("invalid anomalies: check new_host, requests_per_minute and off_hours_utc (start and end)")
-    })
+    input.deserialize_map(Object(std::marker::PhantomData))
 }
 
 /// How boopie proves to the token endpoint that it is the OAuth client.
@@ -531,8 +544,8 @@ impl Approvers {
         !self.0.is_empty()
     }
 
-    pub(super) fn allows(&self, actor: &str, two_person: bool) -> bool {
-        if !self.restricted() && !two_person {
+    pub(super) fn allows(&self, actor: &str, requires_voter: bool) -> bool {
+        if !self.restricted() && !requires_voter {
             return true;
         }
         crate::gate::voter_key(actor).is_some_and(|key| !self.restricted() || self.0.contains(&key))
@@ -543,6 +556,10 @@ impl Approvers {
 #[serde(deny_unknown_fields)]
 struct RawVault {
     name: String,
+    #[serde(default)]
+    run_services: Vec<String>,
+    #[serde(default, deserialize_with = "super::spend::setting")]
+    session_spend: Option<Limits>,
     #[serde(default, deserialize_with = "anomaly_object")]
     anomalies: Anomalies,
     #[serde(default)]
@@ -557,8 +574,12 @@ struct RawVault {
 #[serde(deny_unknown_fields)]
 struct RawService {
     name: String,
+    #[serde(default, deserialize_with = "super::spend::setting")]
+    spend: Option<Meter>,
     #[serde(default)]
     two_person: bool,
+    #[serde(default)]
+    step_up: bool,
     #[serde(default)]
     template: Option<String>,
     #[serde(default)]
@@ -900,6 +921,9 @@ fn secret_source(value_file: Option<String>, secret: Option<String>) -> Result<S
                 return Err(".value_file: must be a file name, not a path".into());
             }
             crate::sealed::check_name(&file).map_err(|e| format!(".value_file: {e}"))?;
+            if file == super::break_glass::SEED {
+                return Err(".value_file: reserved for operator approvals".into());
+            }
             Ok(Source::File(file))
         }
         (None, Some(name)) => {
@@ -967,6 +991,14 @@ impl RawVault {
             if service.two_person && self.approvers.0.len() == 1 {
                 return Err(format!("{slabel}: two_person needs at least two approvers"));
             }
+            if let Some(meter) = service.spend {
+                if service.scheme != "https" && !loopback(host_port(&service.host).0) {
+                    return Err(format!("{slabel}.spend requires https except on loopback"));
+                }
+                meter
+                    .validate(&service, self.session_spend)
+                    .map_err(|e| format!("{slabel}.spend: {e}"))?;
+            }
             service.basis = super::policy::basis(&service, &self.approvers.0);
             if !hosts.insert(service.host.clone()) {
                 return Err(format!(
@@ -991,8 +1023,23 @@ impl RawVault {
                 "{label}.anomalies.off_hours_utc: start and end must be different hours from 0 to 23"
             ));
         }
+        for service in &self.run_services {
+            if !names.remove(service) {
+                return Err(format!("{label}.run_services: unknown or repeated service"));
+            }
+        }
+        if self
+            .session_spend
+            .is_some_and(|limits| limits.empty() || !services.iter().any(|s| s.spend.is_some()))
+        {
+            return Err(format!(
+                "{label}.session_spend needs a cap and a metered service"
+            ));
+        }
         Ok(Vault {
             name: self.name,
+            run_services: self.run_services,
+            session_spend: self.session_spend,
             approvers: self.approvers,
             anomalies: self.anomalies,
             services,
@@ -1050,7 +1097,9 @@ impl RawService {
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
         Ok(Service {
+            spend: self.spend,
             two_person: self.two_person,
+            step_up: self.step_up,
             basis: String::new(),
             name: self.name,
             host,
@@ -2110,7 +2159,7 @@ mod tests {
     fn rejects_unknown_fields_paths_and_duplicate_hosts() {
         let err = TrustConfig::parse(br#"{"vaults":[{"name":"a","services":[{"name":"s","host":"api.example.com","scheme":"https","credential":{"header":"authorization","prefix":"Bearer ","value_file":"../x"},"permission":"always"}]}]}"#).expect_err("bad config");
         assert!(err.contains("value_file"), "{err}");
-        for name in ["seal_key", "tok.sealed"] {
+        for name in ["seal_key", "tok.sealed", "break_glass_seed"] {
             let json = format!(
                 r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{{"header":"authorization","value_file":"{name}"}},"permission":"always"}}]}}]}}"#
             );

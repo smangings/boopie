@@ -18,6 +18,7 @@ pub(super) enum Stage {
 pub(super) type CommitHook = Box<dyn FnMut(Stage, &mut Pending, &crate::audit::AuditFile) + Send>;
 
 pub(super) struct Authorization {
+    pub deadline: Instant,
     pub id: String,
     pub revision: u64,
 }
@@ -47,13 +48,15 @@ pub(super) struct Proof {
 
 impl Pending {
     pub(super) fn visible(&self, config: &TrustConfig, by: &str) -> bool {
-        config
-            .vault(&self.vault)
-            .is_some_and(|v| v.approvers.allows(by, self.two_person))
+        config.vault(&self.vault).is_some_and(|v| {
+            v.approvers
+                .allows(by, self.two_person || self.step_up.is_some())
+        })
     }
 
     pub(super) fn protected(&self, config: &TrustConfig) -> bool {
         self.two_person
+            || self.step_up.is_some()
             || config
                 .vault(&self.vault)
                 .is_none_or(|v| v.approvers.restricted())
@@ -65,7 +68,12 @@ impl Pending {
         !self.protected(old)
             && !self.protected(new)
             && new.service(&self.vault, &self.service).is_some_and(|s| {
-                !s.two_person && super::config::canonical_host(&self.host).as_ref() == Ok(&s.host)
+                !s.two_person
+                    && !s.step_up
+                    && old
+                        .service(&self.vault, &self.service)
+                        .is_some_and(|prior| prior.spend == s.spend)
+                    && super::config::canonical_host(&self.host).as_ref() == Ok(&s.host)
             })
     }
 }
@@ -83,8 +91,8 @@ pub(super) fn authorize_change(inner: &Inner, id: &str, by: &str) -> Result<(), 
 }
 
 impl Console {
-    /// Never carry a first vote past removal or re-grant of its target,
-    /// even if the previous permissions are then restored.
+    /// Never carry a first vote or a passkey challenge past removal or
+    /// re-grant of its target, even if permissions are then restored.
     pub(super) fn cancel_partial(
         &self,
         inner: &mut Inner,
@@ -93,7 +101,9 @@ impl Console {
         affected: impl Fn(&str) -> bool,
     ) {
         self.cancel_pending(inner, reason, |p| {
-            p.session_id == session && p.first.is_some() && affected(&p.service)
+            p.session_id == session
+                && (p.first.is_some() || p.step_up.is_some())
+                && affected(&p.service)
         });
     }
 
@@ -107,6 +117,11 @@ impl Console {
     ) {
         let cancelled: Vec<_> = inner.pending.extract_if(|_, p| affected(p)).collect();
         for (id, pending) in cancelled {
+            if reason == "request_ended" {
+                inner
+                    .abandoned
+                    .push((pending.session_id.clone(), pending.deadline));
+            }
             self.count_outcome(&pending, "denied");
             record(inner, &pending, ApprovalState::Cancelled, None, "");
             self.audit("approval_cancelled", json!({"id": id, "reason": reason}));
@@ -160,11 +175,20 @@ impl Console {
         id: &str,
         by: &str,
         mode: ApproveMode,
+        answer: Option<crate::passkey::Answer<'_>>,
     ) -> Result<Option<Value>, OpError> {
         let pending = inner
             .pending
-            .get(id)
+            .get_mut(id)
             .ok_or_else(|| OpError::invalid("unknown approval"))?;
+        if let Some(step_up) = &mut pending.step_up
+            && (mode != ApproveMode::Once
+                || step_up.verify(self.passkeys.as_ref(), by, answer).is_none())
+        {
+            return Err(OpError::invalid(
+                "passkey verification required; reload to retry",
+            ));
+        }
         if pending.two_person && mode != ApproveMode::Once {
             return Err(OpError::invalid(
                 "two-person calls can only be approved once",
@@ -202,13 +226,20 @@ impl Console {
         }
         let first = pending.two_person && pending.first.is_none();
         let mut fields = decision_fields(id, by, pending);
+        if pending.step_up.is_some() {
+            fields["step_up"] = json!(true);
+        }
         fields["mode"] = json!(mode.name());
         fields["count"] = json!(1 + u8::from(pending.first.is_some()));
         fields["required"] = json!(if pending.two_person { 2 } else { 1 });
         if let ApproveMode::Window { minutes } = mode {
             fields["minutes"] = json!(minutes);
         }
+        let step_up = pending.step_up.is_some();
         self.check_live(inner, id, by)?;
+        if step_up {
+            self.check_commit(inner, id, Stage::Prepared)?;
+        }
         let logged = self.audit_required("approval_vote", fields.clone());
         #[cfg(test)]
         if let Some(p) = inner.pending.get_mut(id)
@@ -218,6 +249,9 @@ impl Console {
         }
         self.check_live(inner, id, by)?;
         logged?;
+        if first && step_up {
+            self.check_commit(inner, id, Stage::Audited)?;
+        }
         if first {
             inner.pending.get_mut(id).expect("checked under lock").first = key;
             return Ok(None);

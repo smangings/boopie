@@ -27,7 +27,7 @@ mod authority;
 mod connect;
 
 pub(crate) use authority::Authority;
-pub(crate) use connect::{AdapterError, adapter_request};
+pub(crate) use connect::{AdapterError, AdapterRequest, adapter_request, valid_connect_name};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -424,11 +424,21 @@ async fn dispatch<'a>(
         Start::Forward(permit) => permit,
         Start::Hold(hold) => {
             let HoldNow {
+                deadline,
                 approval_id,
                 rx,
                 original,
             } = hold;
-            let decision = tokio::time::timeout(console.approval_wait(), rx).await;
+            // This connection carries only one request. Do not ring a backup
+            // for a caller that hung up while the request was held.
+            let mut extra = [0u8; 1];
+            let decision = tokio::select! {
+                result = tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()), rx) => result,
+                _ = sock.stream.read(&mut extra), if console.schedule.scheduled() => {
+                    console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == approval_id);
+                    return Ok(());
+                }
+            };
             let proof = match decision {
                 Ok(Ok(Some(proof))) => proof,
                 Ok(Ok(None)) => {
@@ -569,6 +579,10 @@ async fn forward(
     }
     let credential = &injection.credential;
     let mut builder = console.http().request(verb, url.as_str());
+    if injection.spend.is_some() {
+        // Non-streaming completions may take longer than the normal 30s.
+        builder = builder.timeout(Duration::from_secs(180));
+    }
     for (name, value) in headers {
         if forward_request_header(name, credential.header()) {
             builder = builder.header(name.as_str(), value.as_str());
@@ -622,8 +636,13 @@ async fn forward(
     };
     let (scrubber, expires, revoke) = match issued {
         Issued::Certificate { public, expires } => {
-            let Some((_dispatch, alerts)) =
-                console.register_dispatch(permit, method, path, Some(expires))
+            let Some(super::Dispatch {
+                guard: _dispatch,
+                alerts,
+                ..
+            }) = console
+                .register_dispatch(permit, method, path, Some(expires))
+                .and_then(super::Dispatch::before_send)
             else {
                 return write_text_ref(
                     sock,
@@ -656,7 +675,22 @@ async fn forward(
     };
     #[cfg(test)]
     console.before_dispatch().await;
-    let Some((dispatch, alerts)) = console.register_dispatch(permit, method, path, Some(expires))
+    let registered = console.register_dispatch(permit, method, path, Some(expires));
+    #[cfg(test)]
+    if registered.is_some() {
+        let barrier = super::lock(&console.after_registration).take();
+        if let Some((ready, resume)) = barrier {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
+    }
+    // Cancel queued work if revocation won the race. Otherwise the guard
+    // keeps revoke waiting through execute, up to the upstream headers.
+    let Some(super::Dispatch {
+        guard: dispatch,
+        alerts,
+        reservation,
+    }) = registered.and_then(super::Dispatch::before_send)
     else {
         if let Some(revoke) = revoke {
             revoke.send(console.http()).await;
@@ -680,7 +714,14 @@ async fn forward(
     }
     let mut response = match result {
         Ok(response) => response,
-        Err(_) => {
+        Err(error) => {
+            // No redirects or retries: a failed connection could not have
+            // carried this request. Ambiguous failures still settle unknown.
+            if error.is_connect()
+                && let Some(reservation) = reservation
+            {
+                reservation.cancel_unsent();
+            }
             return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
                 .await;
         }
@@ -794,6 +835,18 @@ async fn forward(
         .await;
     }
     drop(response);
+    // Only the original, fully buffered upstream response is evidence. The
+    // client may have disconnected; settle before attempting any delivery.
+    if reservation.is_some_and(|r| !r.finish(&bytes)) {
+        return write_text_ref(
+            sock,
+            502,
+            "cannot account for upstream usage",
+            None,
+            Decision::UpstreamError,
+        )
+        .await;
+    }
     let permit = SCRUB_SLOTS
         .acquire()
         .await
@@ -1515,6 +1568,7 @@ mod tests {
     mod issuer;
 
     mod anomalies;
+    mod spend;
 
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1528,10 +1582,10 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::bws::SecretSource;
     use crate::console::config::TrustConfig;
     use crate::console::{Console, OpenOpts};
     use crate::push::{Notifier, Recorder};
+    use crate::secret_store::SecretSource;
     use crate::testutil::temp_dir;
 
     #[test]
@@ -1933,6 +1987,16 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         vault: &str,
         setup: impl FnOnce(&std::path::Path),
     ) -> Running {
+        running_scheduled(wait, global, vault, setup, Default::default()).await
+    }
+
+    async fn running_scheduled(
+        wait: Duration,
+        global: &str,
+        vault: &str,
+        setup: impl FnOnce(&std::path::Path),
+        schedule: crate::schedule::Schedule,
+    ) -> Running {
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Seen::default();
         let port = spawn_upstream(Arc::clone(&hits), Arc::clone(&seen)).await;
@@ -1945,6 +2009,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
         opts.approval_wait = wait;
+        opts.schedule = schedule;
         opts.config_path = Some(state.join("trust.json"));
         let push = Arc::new(Recorder::default());
         opts.notifier = Some(push.clone());
@@ -2336,6 +2401,43 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(last_seen(&run.seen).contains("auth=Bearer file-token"));
         assert!(resp.contains("auth=Bearer [redacted]"), "{resp}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_denials_and_expiry_never_reach_the_upstream() {
+        for action in ["deny", "queue"] {
+            let schedule = crate::schedule::Schedule::test(
+                &format!(
+                    r#"{{"quiet":{{"start":"23:00","end":"01:00","action":"{action}"}},"auto_deny_seconds":1}}"#
+                ),
+                0,
+                Arc::new(Recorder::default()),
+            );
+            let run = running_scheduled(
+                Duration::from_secs(30),
+                "[]",
+                "[]",
+                |creds| write_secret(creds, "up.token", "file-token"),
+                schedule,
+            )
+            .await;
+            let response = call(&run, "POST", "/write", "Content-Length: 0\r\n").await;
+            assert!(response.starts_with("HTTP/1.1 403"));
+            assert_eq!(
+                decision(&response).as_deref(),
+                Some(if action == "queue" {
+                    "approval_timeout"
+                } else {
+                    "denied"
+                })
+            );
+            assert!(run.push.take().is_empty());
+            assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+            let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+            for text in [&audit, &response] {
+                assert!(!text.contains(&run.token) && !text.contains("file-token"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2818,7 +2920,28 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     async fn placements_with_collector(collector: Option<(&str, &str)>) -> Placements {
-        placements_with(HEADER_VALUE, collector).await
+        // Run the page, push, audit and response redaction checks with a real
+        // mapped reader. The console must not load the named broker token.
+        let dir = temp_dir("console-secret-store");
+        for (file, value) in [
+            ("store-value-h", HEADER_VALUE),
+            ("store-value-q", QUERY_VALUE),
+            ("store-value-b", PATH_VALUE),
+        ] {
+            crate::testutil::write_private(&dir.join(file), value.as_bytes());
+        }
+        let path = dir.join("readers.json");
+        crate::testutil::write_private(&path, br#"{
+            "default":{"type":"systemd","credentials":{
+                "HDR_KEY":"store-value-h","QRY_KEY":"store-value-q","BOT_TOKEN":"store-value-b",
+                "MISSING":"store-value-missing","BAD":"store-value-bad","PLAIN_KEY":"store-value-plain"}},
+            "named":{"other":{"type":"kv_v2","origin":"https://example.com","token_file":"store-token-unused","mount":"kv","path":"other"}}
+        }"#);
+        configured_placements(HEADER_VALUE, collector, "{}", |opts| {
+            opts.secret_store =
+                Some(crate::secret_store::console_fixture(&dir, &path).expect("default store"));
+        })
+        .await
     }
 
     async fn placements_with(header_value: &str, collector: Option<(&str, &str)>) -> Placements {
@@ -3162,7 +3285,73 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn machine_revoke_cancels_a_registered_send_without_blocking_another_machine() {
+        use tokio::sync::oneshot;
+        for reverse in [false, true] {
+            let run = placements().await;
+            let c = &run.console;
+            let issue = |name| {
+                let key = c
+                    .create_machine("operator", name, "lab".into(), vec!["hdr".into()], 1, 1)
+                    .expect("key");
+                c.machine_session(&key, &["hdr".into()], 1).expect("child")
+            };
+            let token = issue("worker");
+            let id = c.machines()[0].id.clone();
+            let other = issue("other");
+            let template = if reverse {
+                reverse_request(&run, "hdr", "GET", "/", "")
+            } else {
+                request_to(&run, "hdr", "GET", "/", "")
+            };
+            let request = template.replace(&run.token, &token);
+            let (ready, registered) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            *crate::console::lock(&c.after_registration) = Some((ready, wait));
+            let revoke = async {
+                registered.await.expect("registered before execute");
+                let revoke = c.change_machine("operator", &id, "revoke");
+                tokio::pin!(revoke);
+                tokio::select! {
+                    biased;
+                    _ = &mut revoke => panic!("revoke returned with a send queued"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert!(!c.machines().iter().any(|m| m.id == id));
+                let denied = raw(run.proxy, &request).await;
+                assert!(!denied.starts_with("HTTP/1.1 200"));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+                let allowed = raw(run.proxy, &template.replace(&run.token, &other)).await;
+                assert!(allowed.starts_with("HTTP/1.1 200"));
+                release.send(()).expect("resume queued send");
+                revoke.await.expect("drained");
+            };
+            let (reply, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(raw(run.proxy, &request), revoke)
+            })
+            .await
+            .expect("drain must not deadlock");
+            assert!(reply.starts_with("HTTP/1.1 403"));
+            assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+            for output in [reply, audit_text(&run), format!("{:?}", run.push.take())] {
+                for marker in [HEADER_VALUE, token.as_str(), other.as_str()] {
+                    assert!(!output.contains(marker));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pause_drains_a_real_forward_until_headers_not_response_body() {
+        drain_through_headers(false).await;
+    }
+
+    #[tokio::test]
+    async fn machine_revoke_drains_a_real_forward_until_headers_not_response_body() {
+        drain_through_headers(true).await;
+    }
+
+    async fn drain_through_headers(machine: bool) {
         use crate::admin_api::SwitchAction::{Off, On};
         let mut run = placements().await;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -3177,6 +3366,16 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         std::fs::write(run.state.join("trust.json"), config.to_string()).expect("config");
         let c = &run.console;
         c.reload("operator").expect("reload");
+        let machine_id = machine.then(|| {
+            let key = c
+                .create_machine("operator", "worker", "lab".into(), vec!["hdr".into()], 1, 1)
+                .expect("machine");
+            run.token = c
+                .machine_session(&key, &["hdr".into()], 1)
+                .expect("child")
+                .to_string();
+            c.machines()[0].id.clone()
+        });
         let upstream = async {
             let (mut stream, _) = listener.accept().await.expect("request");
             let mut request = Vec::new();
@@ -3184,24 +3383,35 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 request.push(stream.read_u8().await.expect("header byte"));
             }
             assert!(String::from_utf8_lossy(&request).contains(HEADER_VALUE));
-            let pause = c.kill_switch(On, None, "operator");
-            tokio::pin!(pause);
+            let drain = async {
+                if let Some(id) = &machine_id {
+                    c.change_machine("operator", id, "revoke")
+                        .await
+                        .expect("revoke");
+                } else {
+                    assert!(
+                        c.kill_switch(On, None, "operator")
+                            .await
+                            .expect("pause")
+                            .paused
+                    );
+                }
+            };
+            tokio::pin!(drain);
             tokio::select! {
                 biased;
-                _ = &mut pause => panic!("pause returned before upstream headers"),
-                _ = tokio::task::yield_now() => {}
+                _ = &mut drain => panic!("returned before upstream headers"),
+                _ = std::future::ready(()) => {}
             }
-            assert!(c.kill_switch(Off, None, "operator").await.is_err());
+            if !machine {
+                assert!(c.kill_switch(Off, None, "operator").await.is_err());
+            }
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
                 .await
                 .expect("headers");
-            assert!(
-                pause
-                    .await
-                    .expect("drained while body is still outstanding")
-                    .paused
-            );
+            // Drain must finish while the body is still outstanding.
+            drain.await;
             stream.write_all(b"x").await.expect("body");
         };
         let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {
@@ -3346,7 +3556,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         panic!("no approval is waiting");
     }
 
-    async fn admin_page(console: &Arc<Console>, path: &str) -> String {
+    pub(super) async fn admin_page(console: &Arc<Console>, path: &str) -> String {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
         let req = http::Request::builder()
