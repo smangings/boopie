@@ -882,6 +882,233 @@ impl crate::constrained::Constrained for crate::input::SetKillSwitchInput {
             }
 
 #[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::hash::Hash)]
+pub struct ChangeSecretInput  {
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub form: ::aws_smithy_types::Blob,
+}
+impl  ChangeSecretInput  {
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub fn form(&self) -> &::aws_smithy_types::Blob {
+        &self.form
+    }
+}
+impl  ::std::fmt::Debug for ChangeSecretInput  {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        let mut formatter = f.debug_struct("ChangeSecretInput");
+        formatter.field("form", &"*** Sensitive Data Redacted ***");
+        formatter.finish()
+    }
+}
+static SHAPE_CHANGE_SECRET_INPUT_MEMBER_FORM_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_CHANGE_SECRET_INPUT_MEMBER_FORM: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#ChangeSecretInput$form",
+                                "com.smangings.boopie.console",
+                                "ChangeSecretInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "form",
+                            0,
+                        )
+    .with_http_payload()
+    .with_traits(&SHAPE_CHANGE_SECRET_INPUT_MEMBER_FORM_TRAITS);
+static SHAPE_CHANGE_SECRET_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#ChangeSecretInput", "com.smangings.boopie.console", "ChangeSecretInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_CHANGE_SECRET_INPUT_MEMBER_FORM],
+                        )
+    .with_sensitive()
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/secret-changes", Some(303)))
+    .with_no_body_members()
+    .with_original_name("ChangeSecretInput");
+impl crate::input::ChangeSecretInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_CHANGE_SECRET_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::ChangeSecretInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.form;
+                                ser.write_blob(&SHAPE_CHANGE_SECRET_INPUT_MEMBER_FORM, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl ChangeSecretInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::change_secret_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::change_secret_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.form = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for ChangeSecretInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  ChangeSecretInput  {
+    /// Creates a new builder-style object to manufacture [`ChangeSecretInput`](crate::input::ChangeSecretInput).
+    pub fn builder() -> crate::input::change_secret_input::Builder  {
+        crate::input::change_secret_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::ChangeSecretInput {
+                type Unconstrained = crate::input::change_secret_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct DecideSecretChangeInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub id: ::std::string::String,
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub form: ::aws_smithy_types::Blob,
+}
+impl  DecideSecretChangeInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn id(&self) -> &str {
+        use std::ops::Deref; self.id.deref()
+    }
+    /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+    pub fn form(&self) -> &::aws_smithy_types::Blob {
+        &self.form
+    }
+}
+static SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_ID_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_ID: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideSecretChangeInput$id",
+                                "com.smangings.boopie.console",
+                                "DecideSecretChangeInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "id",
+                            0,
+                        )
+    .with_http_label()
+    .with_traits(&SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_ID_TRAITS);
+static SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_FORM_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_FORM: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#DecideSecretChangeInput$form",
+                                "com.smangings.boopie.console",
+                                "DecideSecretChangeInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "form",
+                            1,
+                        )
+    .with_http_payload()
+    .with_traits(&SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_FORM_TRAITS);
+static SHAPE_DECIDE_SECRET_CHANGE_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#DecideSecretChangeInput", "com.smangings.boopie.console", "DecideSecretChangeInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_ID, &SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_FORM],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/secret-changes/{id}/decision", Some(303)))
+    .with_no_body_members()
+    .with_original_name("DecideSecretChangeInput");
+impl crate::input::DecideSecretChangeInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_DECIDE_SECRET_CHANGE_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::DecideSecretChangeInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.id;
+                                ser.write_string(&SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_ID, val)?;
+                            }
+{
+                                let val = &self.form;
+                                ser.write_blob(&SHAPE_DECIDE_SECRET_CHANGE_INPUT_MEMBER_FORM, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl DecideSecretChangeInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the unconstrained builder; `build()` validates the modeled constraints.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::decide_secret_change_input::Builder, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::decide_secret_change_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.id = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?;  } else { builder.form = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder)
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for DecideSecretChangeInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    value.build().map_err(|constraint_violation| {
+                                ::aws_smithy_http_server::schema::DeserializeError::ConstraintViolation(
+                                    Box::new(crate::error::ValidationException::from(constraint_violation)),
+                                )
+                            })
+                }
+            }
+impl  DecideSecretChangeInput  {
+    /// Creates a new builder-style object to manufacture [`DecideSecretChangeInput`](crate::input::DecideSecretChangeInput).
+    pub fn builder() -> crate::input::decide_secret_change_input::Builder  {
+        crate::input::decide_secret_change_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::DecideSecretChangeInput {
+                type Unconstrained = crate::input::decide_secret_change_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct ListSessionsInput  {
 }
@@ -3633,6 +3860,223 @@ pub mod set_kill_switch_input {
         fn build_enforcing_all_constraints(self) -> Result<crate::input::SetKillSwitchInput , ConstraintViolation> {
             Ok(
                 crate::input::SetKillSwitchInput {
+                    form: self.form
+                        .ok_or(ConstraintViolation::MissingForm)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`ChangeSecretInput`](crate::input::ChangeSecretInput).
+pub mod change_secret_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `form` was not provided but it is required when building `ChangeSecretInput`.
+        MissingForm,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingForm => write!(f, "`form` was not provided but it is required when building `ChangeSecretInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingForm => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/form' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/form",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::ChangeSecretInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::ChangeSecretInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`ChangeSecretInput`](crate::input::ChangeSecretInput).
+    #[derive(::std::clone::Clone, ::std::default::Default)]
+    pub struct Builder {
+        pub(crate) form: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        pub fn form(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.form =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        #[allow(dead_code)]
+        pub(crate) fn set_form(mut self, input: impl ::std::convert::Into<::aws_smithy_types::Blob>) -> Self {
+            self.form = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`ChangeSecretInput`](crate::input::ChangeSecretInput).
+        ///
+        /// The builder fails to construct a [`ChangeSecretInput`](crate::input::ChangeSecretInput) if a [`ConstraintViolation`] occurs.
+        ///
+        pub fn build(self) -> Result<crate::input::ChangeSecretInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::ChangeSecretInput , ConstraintViolation> {
+            Ok(
+                crate::input::ChangeSecretInput {
+                    form: self.form
+                        .ok_or(ConstraintViolation::MissingForm)?
+                    ,
+                }
+            )
+        }
+    }
+    impl ::std::fmt::Debug for Builder {
+        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            let mut formatter = f.debug_struct("Builder");
+            formatter.field("form", &self.form);
+            formatter.finish()
+        }
+    }
+
+
+
+
+}
+/// See [`DecideSecretChangeInput`](crate::input::DecideSecretChangeInput).
+pub mod decide_secret_change_input {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `id` was not provided but it is required when building `DecideSecretChangeInput`.
+        MissingId,
+        /// `form` was not provided but it is required when building `DecideSecretChangeInput`.
+        MissingForm,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingId => write!(f, "`id` was not provided but it is required when building `DecideSecretChangeInput`"),
+                ConstraintViolation::MissingForm => write!(f, "`form` was not provided but it is required when building `DecideSecretChangeInput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl ConstraintViolation {
+                    pub(crate) fn as_validation_exception_field(self, path: ::std::string::String) -> crate::model::ValidationExceptionField {
+        match self {
+            ConstraintViolation::MissingId => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/id' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/id",
+                                            },
+            ConstraintViolation::MissingForm => crate::model::ValidationExceptionField {
+                                                message: format!("Value at '{}/form' failed to satisfy constraint: Member must not be null", path),
+                                                path: path + "/form",
+                                            },
+        }
+    }
+                }
+    impl ::std::convert::From<ConstraintViolation> for crate::error::ValidationException {
+                        fn from(constraint_violation: ConstraintViolation) -> Self {
+                            let first_validation_exception_field = constraint_violation.as_validation_exception_field("".to_owned());
+                            Self {
+                                message: format!("1 validation error detected. {}", &first_validation_exception_field.message),
+                                field_list: Some(vec![first_validation_exception_field]),
+                            }
+                        }
+                    }
+    impl ::std::convert::From<Builder> for crate::constrained::MaybeConstrained<crate::input::DecideSecretChangeInput> {
+                    fn from(builder: Builder) -> Self {
+                        Self::Unconstrained(builder)
+                    }
+                }
+    impl  ::std::convert::TryFrom<Builder > for crate::input::DecideSecretChangeInput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`DecideSecretChangeInput`](crate::input::DecideSecretChangeInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) id: ::std::option::Option<::std::string::String>,
+        pub(crate) form: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn id(mut self, input: ::std::string::String) -> Self {
+            self.id =
+                Some(
+                    input
+                )
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_id(mut self, input: impl ::std::convert::Into<::std::string::String>) -> Self {
+            self.id = Some(input.into());
+                            self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        pub fn form(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.form =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// No @mediaType. restJson1 then accepts any request Content-Type, including application/x-www-form-urlencoded;charset=UTF-8. The handler still requires the essence application/x-www-form-urlencoded.
+        #[allow(dead_code)]
+        pub(crate) fn set_form(mut self, input: impl ::std::convert::Into<::aws_smithy_types::Blob>) -> Self {
+            self.form = Some(input.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`DecideSecretChangeInput`](crate::input::DecideSecretChangeInput).
+        ///
+        /// The builder fails to construct a [`DecideSecretChangeInput`](crate::input::DecideSecretChangeInput) if a [`ConstraintViolation`] occurs.
+        ///
+        /// If the builder fails, it will return the _first_ encountered [`ConstraintViolation`].
+        pub fn build(self) -> Result<crate::input::DecideSecretChangeInput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::input::DecideSecretChangeInput , ConstraintViolation> {
+            Ok(
+                crate::input::DecideSecretChangeInput {
+                    id: self.id
+                        .ok_or(ConstraintViolation::MissingId)?
+                    ,
                     form: self.form
                         .ok_or(ConstraintViolation::MissingForm)?
                     ,

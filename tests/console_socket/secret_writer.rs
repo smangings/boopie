@@ -1,0 +1,120 @@
+use super::*;
+use serde_json::json;
+use std::os::unix::net::UnixDatagram;
+
+const VALUE: &str = "write-value-sentinel";
+const TOKEN: &str = "writer-token-sentinel";
+const FIRST: &str = "00000000-0000-0000-0000-000000000002";
+const SECOND: &str = "00000000-0000-0000-0000-000000000003";
+
+fn redacted(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    assert!(!text.contains(VALUE) && !text.contains(TOKEN));
+}
+
+#[test]
+fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
+    let mut lab = lab("writer");
+    let dir = temp_dir("writer-config");
+    let python = dir.join("fixture");
+    write_private(
+        &python,
+        &format!(
+            "#!/usr/bin/env python3\n{}",
+            include_str!("store_fixture.py")
+        ),
+    );
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).expect("executable");
+    write_private(&dir.join("writer_token"), TOKEN);
+    let uid = rustix::process::geteuid().as_raw();
+    let mut settings = json!({
+        "python": python, "organization":"00000000-0000-0000-0000-000000000001",
+        "scopes":[{"scope":"", "uids":[uid]}, {"scope":"build", "uids":[uid]}]
+    });
+    write_private(&dir.join("writer.json"), &settings.to_string());
+    let admin = lab.dir.join("run/operator.sock");
+    let path = lab.dir.join("run/syslog.sock");
+    let sink = UnixDatagram::bind(&path).expect("syslog");
+    sink.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    lab.env.extend([
+        ("BOOPIE_ADMIN_SOCKET".into(), admin.display().to_string()),
+        ("BOOPIE_SECRET_WRITER_DIR".into(), dir.display().to_string()),
+        ("BOOPIE_BWS_PROJECT".into(), FIRST.into()),
+        ("BOOPIE_BWS_PROJECTS".into(), format!("build={SECOND}")),
+        (
+            "BOOPIE_AUDIT_SYSLOG".into(),
+            format!("unix:{}", path.display()),
+        ),
+    ]);
+    let mut server = boopie(&[], &lab.env).spawn().expect("start");
+    wait_for_socket(&admin, &mut server);
+    let invoke = |args: &str| {
+        let mut cmd = boopie(&["admin", "secret"], &lab.env);
+        cmd.args(args.split_whitespace());
+        let mut child = cmd.stdin(Stdio::piped()).spawn().expect("cli");
+        if !args.starts_with("delete") {
+            writeln!(child.stdin.take().expect("pipe"), "{VALUE}").expect("input");
+        }
+        let out = child.wait_with_output().expect("result");
+        redacted(&out.stdout);
+        redacted(&out.stderr);
+        out.status.code()
+    };
+    for args in [
+        "set NEW",
+        "rotate EXISTING",
+        "rotate EXISTING --scope build",
+        "delete EXISTING",
+    ] {
+        assert_eq!(invoke(args), Some(0), "{args}");
+    }
+    for args in [
+        "rotate EXISTING --scope unknown",
+        "set EXISTING",
+        "rotate MISSING",
+        "delete DUP",
+        "rotate SHARED",
+        "delete CHANGED",
+    ] {
+        assert_eq!(invoke(args), Some(2), "{args}");
+    }
+    for args in ["set ECHO", "delete PARTIAL"] {
+        assert_eq!(invoke(args), Some(1), "{args}");
+    }
+    let mut shipped = String::new();
+    for _ in 0..32 {
+        let mut data = [0; 4096];
+        let n = sink.recv(&mut data).expect("audit datagram");
+        redacted(&data[..n]);
+        let message = std::str::from_utf8(&data[..n]).expect("syslog");
+        shipped.push_str(&message[message.find('{').expect("JSON payload")..]);
+        if shipped.matches("secret_change_outcome").count() == 6 {
+            break;
+        }
+    }
+    let logs = stop(server);
+    redacted(&logs.stdout);
+    redacted(&logs.stderr);
+    let local = std::fs::read_to_string(lab.dir.join("state/audit.log")).expect("local log");
+    for log in [local, shipped] {
+        redacted(log.as_bytes());
+        assert_eq!(log.matches("secret_change_intent").count(), 6);
+        assert_eq!(log.matches("\"outcome\":\"applied\"").count(), 4);
+        assert_eq!(log.matches("\"outcome\":\"uncertain\"").count(), 2);
+    }
+    // Invalid settings cannot silently enable ungated writes or alias one project twice.
+    for bad in [
+        json!({"scope":"", "uids":[uid]}),
+        json!({"scope":"build", "uids":[uid],"approvers":[]}),
+        json!({"scope":"build"}),
+    ] {
+        settings["scopes"][1] = bad;
+        write_private(&dir.join("writer.json"), &settings.to_string());
+        let out = boopie(&[], &lab.env).output().expect("bad configuration");
+        assert!(!out.status.success());
+        redacted(&out.stderr);
+    }
+    std::fs::remove_dir_all(dir).expect("remove private fixture");
+    std::fs::remove_dir_all(lab.dir).expect("cleanup");
+}

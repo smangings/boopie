@@ -27,6 +27,7 @@ pub mod safe_file;
 pub mod sealed;
 pub mod secret_grant;
 pub mod secret_protocol;
+mod secret_writer;
 pub mod secrets;
 pub mod session_client;
 pub mod socket;

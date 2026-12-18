@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 mod issuance;
 #[path = "console_socket/polling.rs"]
 mod polling;
+#[path = "console_socket/secret_writer.rs"]
+mod secret_writer;
 
 const CREDENTIAL: &str = "console-socket-credential-canary";
 

@@ -35,6 +35,8 @@ service ConsoleService {
         DecideConnection,
         GetActivity,
         SetKillSwitch,
+        ChangeSecret,
+        DecideSecretChange,
         ListSessions,
         CreateSession,
         NewSession,
@@ -262,6 +264,36 @@ structure SetKillSwitchInput with [FormFields] {}
 
 @output
 structure SetKillSwitchOutput with [SeeOtherFields] {}
+
+/// Submit a write-only change. The payload may contain a new secret value.
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/secret-changes", code: 303)
+operation ChangeSecret {
+    input: ChangeSecretInput
+    output: ChangeSecretOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+@sensitive
+structure ChangeSecretInput with [FormFields] {}
+
+@output
+structure ChangeSecretOutput with [SeeOtherFields] {}
+
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/secret-changes/{id}/decision", code: 303)
+operation DecideSecretChange {
+    input: DecideSecretChangeInput
+    output: DecideSecretChangeOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure DecideSecretChangeInput with [FormRequestFields] {}
+
+@output
+structure DecideSecretChangeOutput with [SeeOtherFields] {}
 
 @readonly
 @http(method: "GET", uri: "/sessions")

@@ -165,7 +165,7 @@ impl BwsSource {
     }
 }
 
-fn setting(name: &str) -> Result<Option<String>, String> {
+pub(crate) fn setting(name: &str) -> Result<Option<String>, String> {
     match std::env::var(name) {
         Ok(value) => Ok((!value.is_empty()).then_some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
@@ -179,7 +179,7 @@ fn binary() -> Result<PathBuf, String> {
         .into())
 }
 
-fn parse_projects(list: &str) -> Result<HashMap<&str, &str>, String> {
+pub(crate) fn parse_projects(list: &str) -> Result<HashMap<&str, &str>, String> {
     const INVALID: &str =
         "BOOPIE_BWS_PROJECTS must be a comma-separated list of unique alias=UUID pairs";
     let mut projects = HashMap::new();
@@ -232,7 +232,7 @@ fn required_project(value: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn valid_project(id: &str) -> bool {
+pub(crate) fn valid_project(id: &str) -> bool {
     if id.len() != 36 {
         return false;
     }

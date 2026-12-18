@@ -9,6 +9,7 @@
 mod activity;
 
 mod issuance;
+mod secret_changes;
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -51,6 +52,8 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let overview = Arc::clone(&console);
     let activity = Arc::clone(&console);
     let switch = Arc::clone(&console);
+    let change_secret = console.clone();
+    let decide_secret = console.clone();
     let sessions = Arc::clone(&console);
     let create = Arc::clone(&console);
     let new_page = Arc::clone(&console);
@@ -82,6 +85,10 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
             activity::show(Arc::clone(&activity), input, ext, count)
         })
         .set_kill_switch(move |input, ext| set_kill_switch(Arc::clone(&switch), input, ext))
+        .change_secret(move |input, ext| secret_changes::change(change_secret.clone(), input, ext))
+        .decide_secret_change(move |input, ext| {
+            secret_changes::decide(decide_secret.clone(), input, ext)
+        })
         .list_sessions(move |input, ext| sessions_page(Arc::clone(&sessions), input, ext))
         .create_session(move |input, ext| create_session(Arc::clone(&create), input, ext))
         .new_session(move |input, ext| new_session(Arc::clone(&new_page), input, ext))
@@ -942,6 +949,7 @@ fn render_index(console: &Console, email: &str) -> String {
             );
         }
     }
+    secret_changes::render(&mut body, console, email);
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");
