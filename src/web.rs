@@ -831,7 +831,7 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     let _ = write!(
         b,
         "</td></tr>\
-<tr><th>Command (client-reported)</th><td><code>{}</code>",
+<tr><th>Command (client-reported, masked)</th><td><code>{}</code>",
         esc(&view.command_line),
     );
     let shown = view.command_line.chars().count();

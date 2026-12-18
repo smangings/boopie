@@ -16,6 +16,7 @@ mod metrics;
 mod placement;
 mod policy;
 pub mod policy_cases;
+mod preview;
 mod proxy;
 mod reload;
 mod scrub;
@@ -142,6 +143,7 @@ struct Pending {
     query: String,
     body_len: usize,
     body_sha256: String,
+    preview: Option<String>,
     /// The one service and tool this call maps to, if it maps to one.
     target: Option<Target>,
     /// Present only for a permission hold that supports standing approval.
@@ -285,6 +287,8 @@ pub struct ApprovalView {
     pub query: String,
     pub body_len: usize,
     pub body_sha256: String,
+    // Display only on the gated waiting page, never on the admin socket.
+    preview: Option<String>,
     /// The tool this call maps to, when it maps to exactly one.
     pub tool: Option<String>,
     /// Approve for N minutes and Approve and remember are offered.
@@ -1067,6 +1071,10 @@ impl Console {
         body: &[u8],
     ) -> Start {
         let mut matched = None;
+        let body = preview::Body {
+            bytes: body,
+            headers: &[],
+        };
         self.start_inner(token, method, host, path, client_query, body, &mut matched)
     }
 
@@ -1079,7 +1087,7 @@ impl Console {
         host: &str,
         path: &str,
         client_query: &str,
-        body: &[u8],
+        body: preview::Body<'_>,
     ) -> (Start, &metrics::ServiceMetrics) {
         let mut matched = None;
         let start = self.start_inner(token, method, host, path, client_query, body, &mut matched);
@@ -1098,7 +1106,7 @@ impl Console {
         host: &str,
         path: &str,
         client_query: &str,
-        body: &[u8],
+        body: preview::Body<'_>,
         matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
         let now = unix_now();
@@ -1192,8 +1200,13 @@ impl Console {
                 let (target, basis) = held.map_or((None, None), |h| (h.target, h.basis));
                 let (tx, rx) = oneshot::channel();
                 let id = random_hex(16);
-                let body_len = body.len();
-                let body_sha256 = body_sha256(body);
+                let body_len = body.bytes.len();
+                let body_sha256 = body_sha256(body.bytes);
+                let preview = body.preview();
+                let summary = preview
+                    .as_deref()
+                    .map(|s| format!("\n{}", preview::shorten(s, 200)))
+                    .unwrap_or_default();
                 let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
                 let pending = Pending {
@@ -1207,6 +1220,7 @@ impl Console {
                     query: query.to_string(),
                     body_len,
                     body_sha256: body_sha256.clone(),
+                    preview,
                     target,
                     basis,
                     deadline: Instant::now() + self.approval_wait,
@@ -1226,7 +1240,7 @@ impl Console {
                     notifier.send(Push {
                         title: "boopie: approval needed".into(),
                         body: format!(
-                            "{} wants {method} {host}{shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
+                            "{} wants {method} {host}{shown} ({}), body {body_len} bytes, sha256 {body_sha256}{summary}",
                             session.label, injection.service
                         ),
                         priority: Priority::High,
@@ -1825,6 +1839,7 @@ fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
         query: pending.query.clone(),
         body_len: pending.body_len,
         body_sha256: pending.body_sha256.clone(),
+        preview: pending.preview.clone(),
         tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
         standing: pending.basis.as_ref().is_some_and(|basis| {
             inner
@@ -1862,6 +1877,7 @@ fn decided_view(item: &Decided) -> ApprovalView {
         query: item.query.clone(),
         body_len: item.body_len,
         body_sha256: item.body_sha256.clone(),
+        preview: None,
         tool: item.target.as_ref().and_then(|t| t.tool.clone()),
         standing: false,
         state,

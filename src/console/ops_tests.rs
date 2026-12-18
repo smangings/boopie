@@ -1108,9 +1108,24 @@ async fn the_operator_socket_answers_each_request() {
     assert_eq!(got.services, vec!["up".to_string()]);
     assert!(got.grants.is_empty());
 
-    // Approvals: listed with what each can offer, then approved for a window.
-    let hold = held(start(&f, "GET", "/v1/a"));
+    // Body context is confined to the waiting page, not the operator socket.
+    let (start_call, _) = f.console.start_metered(
+        &f.token,
+        "GET",
+        HOST,
+        "/v1/a",
+        "",
+        preview::Body {
+            bytes: br#"{"action":"deploy","token":"canary-approval"}"#,
+            headers: &[("content-type".into(), "application/json".into())],
+        },
+    );
+    let hold = held(start_call);
+    let approval = f.console.approval(&hold.approval_id).expect("waiting");
+    assert!(approval.preview.expect("masked").contains("deploy"));
     let approvals = ask(&path, Request::ApprovalsList).await;
+    let result = approvals.result.as_ref().expect("result").to_string();
+    assert!(!result.contains("deploy") && !result.contains("canary-approval"));
     let approvals: Vec<admin_api::ApprovalInfo> =
         serde_json::from_value(approvals.result.expect("result")).expect("approvals");
     let waiting = approvals
@@ -1132,6 +1147,7 @@ async fn the_operator_socket_answers_each_request() {
     assert_eq!(approved.state, "approved");
     assert_eq!(approved.mode.as_deref(), Some("window"));
     assert_eq!(approved.by, me);
+    assert!(forwarded(start(&f, "GET", "/v1/b")).via_window);
     let windows = ask(&path, Request::WindowsList).await;
     let windows: Vec<admin_api::WindowInfo> =
         serde_json::from_value(windows.result.expect("result")).expect("windows");

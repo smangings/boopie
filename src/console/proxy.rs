@@ -350,7 +350,10 @@ async fn dispatch<'a>(
         &request.host,
         &request.path,
         &request.query,
-        &request.body,
+        super::preview::Body {
+            bytes: &request.body,
+            headers: &request.headers,
+        },
     );
     sock.series = series;
     let Request {
@@ -1535,7 +1538,8 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
                 break;
             }
         }
-        let text = String::from_utf8_lossy(&buf);
+        let end = header_end(&buf).expect("complete test request");
+        let text = String::from_utf8_lossy(&buf[..end]);
         let request_line = text.lines().next().unwrap_or("");
         if request_line.contains(" /huge ") {
             hits.fetch_add(1, Ordering::SeqCst);
@@ -1595,7 +1599,12 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         let body = format!(
             "auth={auth}\nkey={key}\nfrom={from}\nleaked={leaked}\noverride={override_present}\nhex={hex}\ntarget={target}\nnames={names}\nmarker={marker}\nenc={enc}\n"
         );
-        seen.lock().expect("seen").push(body.clone());
+        let length = header("content-length").and_then(|s| s.parse().ok());
+        let payload = read_body(&mut sock, buf[end..].to_vec(), length)
+            .await
+            .expect("request body");
+        let received = format!("{body}{}", String::from_utf8_lossy(&payload));
+        seen.lock().expect("seen").push(received);
         if target.starts_with("/partial-") {
             let status = match target {
                 "/partial-status" => "206 Partial Content",
@@ -2121,7 +2130,32 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     #[tokio::test]
     async fn an_unanswered_approval_times_out_without_a_forward() {
         let run = running(Duration::from_millis(200)).await;
-        let resp = call(&run, "POST", "/v1/items", "Content-Length: 0\r\n").await;
+        // Malformed JSON must produce neither a prefix nor a parser diagnostic.
+        let payload = r#"{"action":"delete","password":"timeout-canary""#;
+        let request = format!(
+            "POST http://{}:{}/v1/items HTTP/1.1\r\nProxy-Authorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            run.proxy.ip(),
+            run.port,
+            run.token,
+            payload.len()
+        );
+        // Capture the same error stream the listener sends to stderr.
+        let listener = TcpListener::bind((run.proxy.ip(), 0))
+            .await
+            .expect("listen");
+        let addr = listener.local_addr().expect("addr");
+        let (resp, handled) = tokio::join!(raw(addr, &request), async {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle(&run.console, stream).await
+        });
+        let log = handled.err().map(|e| log_line(&e)).unwrap_or_default();
+        let push = run.push.take().pop().expect("timeout push");
+        assert!(!push.body.contains("JSON (masked)"));
+        let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+        for output in [&log, &resp, &push.body, &audit] {
+            assert!(!output.contains("timeout-canary") && !output.contains(&run.token));
+        }
+        assert!(log.is_empty());
         assert!(resp.contains("approval timed out"), "{resp}");
         assert_eq!(decision(&resp).as_deref(), Some("approval_timeout"));
         assert_eq!(run.hits.load(Ordering::SeqCst), 0);
@@ -2179,6 +2213,75 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(metrics.contains("boopie_approvals_total{outcome=\"denied\"} 1\n"));
         assert!(metrics.contains("service=\"up\",outcome=\"approval_denied\"} 1\n"));
         assert!(!metrics.contains(&approval.body_sha256));
+    }
+
+    #[tokio::test]
+    async fn masked_json_only_reaches_the_waiting_page_and_push_on_both_routes() {
+        let run = running(Duration::from_secs(5)).await;
+        let body = format!(
+            r#"{{ "query":"mutation UpdateItem {{ save(value: \"canary-literal\") }}", "operationName":"UpdateItem", "variables":{{"name":"canary-variable"}}, "action":"update", "items":[{{"p\u0061ssword":"<b>canary-body"}},"{}"], "{}":"file-token" }}"#,
+            run.token, run.token
+        );
+        let digest = crate::console::body_sha256(body.as_bytes());
+        let host = format!("{}:{}", run.proxy.ip(), run.port);
+        for (target, auth, allow) in [
+            (
+                format!("http://{host}/v1/items"),
+                "Proxy-Authorization",
+                true,
+            ),
+            (format!("/r/{host}/v1/items"), "Authorization", false),
+        ] {
+            let request = format!(
+                "POST {target} HTTP/1.1\r\nHost: {host}\r\n{auth}: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                run.token,
+                body.len()
+            );
+            let proxy = run.proxy;
+            let task = tokio::spawn(async move { raw(proxy, &request).await });
+            let approval = waiting_approval(&run.console).await;
+            let path = format!("/approvals/{}", approval.id);
+            let page = admin_page(&run.console, &path).await;
+            let push = run.push.take().pop().expect("notification");
+            assert!(push.click.as_ref().is_some_and(|url| url.ends_with(&path)));
+            assert!(page.contains("&quot;action&quot;:&quot;update&quot;"));
+            assert!(push.body.contains(r#""action":"update""#));
+            for output in [&page, &push.body] {
+                assert!(output.contains("GraphQL operation: UpdateItem"));
+                assert!(output.contains("[redacted]") && output.contains(&digest));
+            }
+            run.console
+                .decide_approval(&approval.id, "approver", allow)
+                .expect("decide");
+            let response = task.await.expect("reply");
+            if allow {
+                assert!(response.starts_with("HTTP/1.1 200 "));
+                assert!(last_seen(&run.seen).ends_with(&body));
+            } else {
+                assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
+            }
+            let history = admin_page(&run.console, &path).await;
+            let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+            let metrics = run.console.render_metrics(0);
+            for output in [&history, &audit, &metrics, &response] {
+                assert!(!output.contains("UpdateItem") && !output.contains("JSON (masked)"));
+            }
+            for output in [
+                &page,
+                &push.title,
+                &push.body,
+                &push.click.expect("click"),
+                &history,
+                &response,
+                &audit,
+                &metrics,
+            ] {
+                for secret in ["canary-", "file-token", &run.token] {
+                    assert!(!output.contains(secret));
+                }
+            }
+        }
+        assert_eq!(run.hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

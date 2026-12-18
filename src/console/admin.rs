@@ -1368,6 +1368,13 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
     );
     match view.state {
         ApprovalState::Waiting => {
+            if let Some(preview) = &view.preview {
+                let _ = write!(
+                    body,
+                    "<p>Request preview (untrusted)</p><p><code>{}</code></p>",
+                    esc(preview)
+                );
+            }
             let _ = write!(
                 body,
                 "<p>About {}s left. If nobody answers, the request is not sent.</p>",

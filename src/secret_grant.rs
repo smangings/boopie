@@ -388,6 +388,7 @@ impl SecretService {
         if self.write_grant(&grant).is_err() {
             return Outcome::Deny(reply);
         }
+        let body = format!("Command (client-reported, masked): {}", grant.command_line);
         st.waiters.insert(
             id.clone(),
             Waiter {
@@ -397,7 +398,7 @@ impl SecretService {
         );
         self.notifier.send(Push {
             title: "Secret grant".into(),
-            body: self.page_url(&id),
+            body,
             priority: Priority::High,
             click: Some(self.page_url(&id)),
         });
@@ -708,14 +709,17 @@ fn denied() -> CredentialRequestReply {
 
 fn to_view(grant: &Stored, now: u64) -> GrantView {
     let secs_left = grant.expires_unix.saturating_sub(now);
+    // Old grant files may predate masking. Don't mutate the binding used by settle.
+    let (command_line, command_line_len) =
+        secret_protocol::reported_command(&grant.command_line, grant.command_line_len);
     GrantView {
         id: grant.id.clone(),
         identity: grant.identity.clone(),
         bundle: grant.bundle.clone(),
         secrets: grant.secrets(),
         command_sha256: grant.command_sha256.clone(),
-        command_line: grant.command_line.clone(),
-        command_line_len: grant.command_line_len,
+        command_line,
+        command_line_len,
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
@@ -996,7 +1000,7 @@ mod tests {
             cmd: cmd.into(),
             nonce: nonce.into(),
             id_hash: hash.into(),
-            line: "my-tool".into(),
+            line: "cargo test".into(),
             line_len: None,
         };
         CredentialQuery::Id(secret_protocol::encode(&q).expect("encode"))
@@ -1391,7 +1395,8 @@ mod tests {
         };
         let pushes = w.push.take();
         assert_eq!(pushes.len(), 1);
-        assert_eq!(pushes[0].body, format!("https://aac.example.com/g/{id}"));
+        assert_eq!(pushes[0].click, Some(w.svc.page_url(&id)));
+        assert_eq!(pushes[0].body, "Command (client-reported, masked): cargo test");
         assert!(!pushes[0].body.contains("value-bar"));
 
         let (_submit, mut rx_b) = ask(&w, "identity-b", &w.hash_b, &["OTHER"], CMD_A, &"33".repeat(16));
@@ -1711,6 +1716,57 @@ mod tests {
     }
 
     #[test]
+    fn an_older_client_cannot_put_raw_argv_in_grants_or_notifications() {
+        let w = world();
+        let mut wire = serde_json::json!({
+            "v": 1, "names": ["BAR"], "cmd": CMD_A, "nonce": "cd".repeat(16),
+            "id_hash": w.hash_a, "line": "curl --fail -H 'Authorization: Bearer canary-argv' <script>"
+        });
+        let encode = |value: &serde_json::Value| {
+            format!("{}{}", secret_protocol::PREFIX, hex::encode(value.to_string()))
+        };
+        let request = CredentialQuery::Id(encode(&wire));
+        let (tx, rx) = oneshot::channel();
+        let Submit::Pending(id) = w.svc.handle("identity-a", &request, tx) else {
+            panic!("expected hold")
+        };
+        let view = w.svc.view(&id).expect("view");
+        assert_eq!(view.command_line, "curl --fail [redacted]");
+        assert_eq!(view.command_sha256, CMD_A);
+        let file = std::fs::read_to_string(w.dir.join("secret-grants").join(file_name(&id)))
+            .expect("grant");
+        let push = w.push.take().pop().expect("push");
+        assert!(push.body.contains(&view.command_line));
+        assert_eq!(push.click, Some(w.svc.page_url(&id)));
+        for text in [file, format!("{view:?}"), push.body, push.title] {
+            for private in ["canary-argv", "Authorization", "<script>", "value-bar"] {
+                assert!(!text.contains(private));
+            }
+        }
+        // File reads mask pre-upgrade grants too, without changing the
+        // exact comparison that rejects a tampered binding.
+        let mut grant = w.svc.read_grant(&id).expect("grant");
+        grant.command_line = "curl --fail --user canary-argv".into();
+        w.svc.write_grant(&grant).expect("replace");
+        assert_eq!(
+            w.svc.view(&id).expect("masked").command_line,
+            view.command_line
+        );
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed);
+        assert!(!rx.blocking_recv().expect("denied").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+
+        wire["line"] = format!("git push {}", "x".repeat(191)).into();
+        let legacy = secret_protocol::decode(&encode(&wire)).expect("legacy");
+        assert_eq!(legacy.line, "git push [redacted] [possibly truncated]");
+        wire["line"] = "curl \u{202e}canary-argv".into();
+        assert_eq!(
+            secret_protocol::decode(&encode(&wire)).expect_err("control"),
+            "malformed secret request"
+        );
+    }
+
+    #[test]
     fn the_page_view_keeps_the_command_line_and_the_full_digest() {
         let w = world();
         let (submit, _rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"25".repeat(16));
@@ -1718,7 +1774,7 @@ mod tests {
             panic!("pending")
         };
         let view = w.svc.view(&id).expect("view");
-        assert_eq!(view.command_line, "my-tool");
+        assert_eq!(view.command_line, "cargo test");
         assert_eq!(view.command_sha256, CMD_A);
     }
 
@@ -1762,7 +1818,7 @@ mod tests {
             &w.hash_a,
             "BAR",
             "value-bar",
-            "my-tool",
+            "cargo test",
             CMD_A,
             "approver@example.com",
         ] {

@@ -1294,16 +1294,22 @@ then fetches those names from the secret store. Several names are one
 request: the strictest of their permissions decides it, so one `approval`
 name puts the whole request behind one approval. Bitwarden Secrets Manager
 is the current implementation of that role. `always` releases.
-`approval` pushes the page URL (`/g/{id}`) and waits. `never`, or a name
+`approval` sends a push linking to `/g/{id}` and waits. `never`, or a name
 with no grant, refuses the whole request and fetches nothing. The approval
 page shows each variable and the secret it holds. The approval is bound to
 that identity, those exact secrets and the variables they are set as, and
 that command digest. It expires after 100 seconds and is single use. The
 client writes the values only into the command's environment.
 
-The approval page shows a **client-reported** preview, not a verified command.
-It warns when only the first 200 characters are shown. For the command, the
-digest alone binds the full argument list. Anyone who can read the identity
+The grant page and push show a **client-reported**, masked command, not a
+verified command. For both `--secret` and `--bundle`, the client sends only
+a summary alongside the digest. The broker masks it again before saving
+the grant, including for older clients. Recognized programs, subcommands and
+switches can appear, for example `cargo publish --dry-run`. Unknown programs
+and the first ambiguous argument and everything after it are hidden. Shell
+scripts appear as, for example, `sh -c [redacted]`. The preview is capped at
+200 characters and marks truncation. Don't put secrets in command arguments.
+The digest alone binds the full argument list. Anyone who can read the identity
 credential can write a different client, report a misleading command and use
 the returned values elsewhere. Keep the credential out of untrusted hands.
 
@@ -2358,7 +2364,24 @@ Slack, set `BOOPIE_NOTIFIERS=slack` (or `ntfy,slack`) and provide a credential
 file named `slack_webhook_url`. A new approval is pushed at high priority with
 a link to its page. The text names the session, method, host, path, query,
 service, body length, and the SHA-256 of the body. It does not include the
-credential.
+injected credential.
+
+For held requests on either proxy route, the waiting page and push also
+show a masked preview of complete, uncompressed JSON objects or arrays
+(`application/json` or `application/*+json`, UTF-8). The limits are 16 KiB,
+8 levels of nesting and 128 JSON values. Malformed, duplicate-key, unsupported
+or over-limit bodies get only the byte count and digest. The proxy does not
+know which command used a session.
+
+The preview shows selected fields, such as `action`, `dryRun` and `limit`,
+with only known actions, booleans and small counts. It hides free text,
+unknown keys and sensitive subtrees before shortening the result to 800 bytes
+on the page and 200 in the push. A GraphQL `operationName` can appear if it
+is a short, non-sensitive alphabetic name matching a unique operation in the
+query. Query source and variables stay hidden. Operation names are untrusted
+and visible to notifiers: never put secrets in them. The preview is not a
+policy check. It changes neither the bytes forwarded nor what a window covers,
+and isn't copied to approval history, the admin CLI, metrics or audit logs.
 
 ### Admin CLI
 
