@@ -15,6 +15,7 @@
 mod templates;
 
 use super::issuer::CredentialIssuer;
+use super::spend::{Limits, Meter};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -171,6 +172,8 @@ pub enum ServiceAuth {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) spend: Option<Meter>,
     /// Keep existing service fingerprints when the option is absent.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub two_person: bool,
@@ -213,6 +216,7 @@ impl Service {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub name: String,
+    pub(super) session_spend: Option<Limits>,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
     pub anomalies: Anomalies,
@@ -253,6 +257,14 @@ fn parse_hours<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Hour
 fn anomaly_object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<T, D::Error> {
+    object(input).map_err(|_| {
+        serde::de::Error::custom("invalid anomalies: check new_host, requests_per_minute and off_hours_utc (start and end)")
+    })
+}
+
+pub(super) fn object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
     use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
     struct Object<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
@@ -264,9 +276,7 @@ fn anomaly_object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
             T::deserialize(MapAccessDeserializer::new(map))
         }
     }
-    input.deserialize_map(Object(std::marker::PhantomData)).map_err(|_| {
-        serde::de::Error::custom("invalid anomalies: check new_host, requests_per_minute and off_hours_utc (start and end)")
-    })
+    input.deserialize_map(Object(std::marker::PhantomData))
 }
 
 /// How boopie proves to the token endpoint that it is the OAuth client.
@@ -543,6 +553,8 @@ impl Approvers {
 #[serde(deny_unknown_fields)]
 struct RawVault {
     name: String,
+    #[serde(default, deserialize_with = "super::spend::setting")]
+    session_spend: Option<Limits>,
     #[serde(default, deserialize_with = "anomaly_object")]
     anomalies: Anomalies,
     #[serde(default)]
@@ -557,6 +569,8 @@ struct RawVault {
 #[serde(deny_unknown_fields)]
 struct RawService {
     name: String,
+    #[serde(default, deserialize_with = "super::spend::setting")]
+    spend: Option<Meter>,
     #[serde(default)]
     two_person: bool,
     #[serde(default)]
@@ -967,6 +981,14 @@ impl RawVault {
             if service.two_person && self.approvers.0.len() == 1 {
                 return Err(format!("{slabel}: two_person needs at least two approvers"));
             }
+            if let Some(meter) = service.spend {
+                if service.scheme != "https" && !loopback(host_port(&service.host).0) {
+                    return Err(format!("{slabel}.spend requires https except on loopback"));
+                }
+                meter
+                    .validate(&service, self.session_spend)
+                    .map_err(|e| format!("{slabel}.spend: {e}"))?;
+            }
             service.basis = super::policy::basis(&service, &self.approvers.0);
             if !hosts.insert(service.host.clone()) {
                 return Err(format!(
@@ -991,8 +1013,17 @@ impl RawVault {
                 "{label}.anomalies.off_hours_utc: start and end must be different hours from 0 to 23"
             ));
         }
+        if self
+            .session_spend
+            .is_some_and(|limits| limits.empty() || !services.iter().any(|s| s.spend.is_some()))
+        {
+            return Err(format!(
+                "{label}.session_spend needs a cap and a metered service"
+            ));
+        }
         Ok(Vault {
             name: self.name,
+            session_spend: self.session_spend,
             approvers: self.approvers,
             anomalies: self.anomalies,
             services,
@@ -1050,6 +1081,7 @@ impl RawService {
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
         Ok(Service {
+            spend: self.spend,
             two_person: self.two_person,
             basis: String::new(),
             name: self.name,

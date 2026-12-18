@@ -183,6 +183,44 @@ async fn tls_injects_scrubs_and_charges_only_the_inner_request() {
 }
 
 #[tokio::test]
+async fn intercepted_spend_counts_only_the_inner_response() {
+    let mut config: serde_json::Value = serde_json::from_str(CONFIG).expect("config");
+    let api = &mut config["vaults"][0]["services"][0];
+    api["spend"] = serde_json::json!({"shared":{"tokens":2}});
+    api["rules"] = serde_json::json!([]);
+    let lab = Lab::new(&config.to_string(), true).await;
+    let upstream = async {
+        let (stream, _) = lab.upstream.accept().await.expect("upstream");
+        let mut tls = lab.tls.accept(stream).await.expect("TLS");
+        let bytes = super::read_headers(&mut tls).await.ok().expect("headers");
+        let body = bytes[super::header_end(&bytes).expect("header end")..].to_vec();
+        super::read_body(&mut tls, body, Some(2))
+            .await
+            .expect("body");
+        let data = r#"{"usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+            data.len()
+        );
+        tls.write_all(response.as_bytes()).await.expect("reply");
+        tls.shutdown().await.expect("shutdown");
+    };
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let ((), reply) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(upstream, lab.call(&request))
+    })
+    .await
+    .expect("forward");
+    assert!(reply.starts_with("HTTP/1.1 200 "));
+    assert!(lab.console.session(&lab.id).expect("session").stopped);
+    let audit = std::fs::read_to_string(lab.state.join("audit.log")).expect("audit");
+    assert_eq!(audit.matches("spend_alert").count(), 1);
+    assert!(!audit.contains(&lab.token) && !audit.contains(SECRET));
+}
+
+#[tokio::test]
 async fn connect_requires_one_live_bearer_and_an_included_https_service() {
     let lab = Lab::new(CONFIG, true).await;
     let good = format!("Proxy-Authorization: Bearer {}\r\n", lab.token);

@@ -65,7 +65,11 @@ impl Pending {
         !self.protected(old)
             && !self.protected(new)
             && new.service(&self.vault, &self.service).is_some_and(|s| {
-                !s.two_person && super::config::canonical_host(&self.host).as_ref() == Ok(&s.host)
+                !s.two_person
+                    && old
+                        .service(&self.vault, &self.service)
+                        .is_some_and(|prior| prior.spend == s.spend)
+                    && super::config::canonical_host(&self.host).as_ref() == Ok(&s.host)
             })
     }
 }

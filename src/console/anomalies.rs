@@ -179,6 +179,7 @@ pub(super) const QUEUE_LEN: usize = 32;
 
 enum Report {
     Batch(Vec<Alert>),
+    Spend(Push),
     #[cfg(test)]
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
@@ -280,6 +281,13 @@ impl PushQueue {
                             notifier.send(first.push(&alerts));
                         }
                     }
+                    Report::Spend(push) => {
+                        if !stopped.load(Ordering::Acquire)
+                            && let Some(notifier) = notifier.upgrade()
+                        {
+                            notifier.send(push);
+                        }
+                    }
                     #[cfg(test)]
                     Report::Barrier(done) => {
                         let _ = done.send(());
@@ -308,6 +316,17 @@ impl Drop for PushQueue {
 }
 
 impl Console {
+    pub(super) fn enqueue_spend(&self, push: Push) {
+        let reporter = self
+            .reporter
+            .get_or_init(|| Reporter::new(self.notifier.as_ref()));
+        if let Some(pushes) = &reporter.pushes
+            && pushes.queue.try_send(Report::Spend(push)).is_err()
+        {
+            reporter.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn enqueue_anomalies(&self, alerts: Vec<Alert>) {
         if !alerts.is_empty() {
             self.reporter

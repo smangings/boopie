@@ -2095,6 +2095,86 @@ reload or restart invalidates the request. The audit log records machine
 changes, session creation, connection requests, decisions, expiry, redemption
 and refusals without keys, polling secrets or session tokens.
 
+### Spend caps for model APIs
+
+Metering is off unless a service has `spend` in the trust config. For example,
+this vault gives each session 50,000 tokens or one currency unit, whichever
+comes first. All sessions together may use 200,000 tokens on `model`:
+
+```json
+{
+  "vaults": [{
+    "name": "agents",
+    "session_spend": {"tokens": 50000, "cost_micros": 1000000},
+    "services": [{
+      "name": "model", "host": "api.example.com", "scheme": "https",
+      "credential": {"header": "authorization", "prefix": "Bearer ", "value_file": "model-key"},
+      "permission": "approval",
+      "spend": {
+        "shared": {"tokens": 200000}, "reset": 0,
+        "input_micros_per_million": 2000000,
+        "output_micros_per_million": 8000000
+      }
+    }]
+  }]
+}
+```
+
+- `session_spend` is a lifetime budget across **metered services only** in
+  this vault. All issuers use it. The New agent session form can lower either
+  configured limit; blank uses the default. Adding defaults covers existing
+  uncapped sessions from then on. Already assigned limits and totals stay
+  with a session, even across expiry extensions and changes to defaults.
+- `spend.shared` belongs to the vault and service name, not the session,
+  key file or host. Either budget can stand alone. For just a session token
+  cap, use `"spend": {}` on each participating service. Use `tokens`,
+  `cost_micros`, or both in a budget. Caps and prices are positive integers.
+  Do not expose the same key through an unmetered service.
+- One million micros is one currency unit. For **any** cost cap, set both
+  prices on each applicable service, in micros per million tokens in the
+  same currency. Here input costs 2 and output costs 8 per million. Boopie
+  sums exact fractions of a micro across calls and uses the prices in force
+  at dispatch. It does not consult client prices, infer model or cache rates,
+  or include other fees. Restrict policy to trusted completion endpoints
+  reporting accurate counts, with prices that cover every allowed model.
+
+Forward, reverse and intercepted HTTPS use the same accounting. The upstream
+must use HTTPS except on loopback. Use a file, secret store or OAuth
+credential and a non-streaming `application/json` POST
+object without a client query. Omit `stream` or set it to `false`. The
+bounded JSON response must have a top-level `usage` object with nonnegative
+integer `input_tokens` and `output_tokens`, or `prompt_tokens` and
+`completion_tokens`. `total_tokens`, if present, must equal their sum and
+is not added again. The proxy's 1 MiB limit and the JSON inspection bounds
+(32 levels, 8192 values, no duplicate keys) apply. Boopie accounts before
+scrubbing the response, even if the client disconnects.
+
+**The final call can overshoot.** Usage arrives after the upstream runs.
+Boopie allows only one outstanding call per capped scope; competing calls
+get 403, not a queue. Checks and approval prompts reserve nothing. At or
+above a cap, Boopie ends the spending session, closes its windows and blocks
+that shared service if its budget ran out. Other sessions keep unrelated
+access. Each budget queues a best-effort notifier push at 80% and at the
+cap (`spend_alert` in the audit log); crossing both at once sends only the
+cap alert. Only identifiers, scope and reason are reported, never prompts,
+responses or keys. Notification failures do not relax enforcement.
+
+Reservations and totals live in `sessions.json`. Missing or ambiguous usage
+(including an upstream error without counts), overflow, a truncated response
+or an interrupted reservation blocks affected spending rather than counting
+zero. A failed settlement write leaves the reservation in force. Fix storage
+and restart to recover interrupted reservations; inspect upstream charges
+before issuing replacement sessions or resetting a shared budget. Import
+keeps local shared ledgers and blocks newly restored ones because a snapshot
+may omit later charges. Older binaries cannot read metered state.
+
+To start a new shared budget or change its limits, wait for calls to finish,
+**increase** `spend.reset` (default `0`) and reload the trust config. Do not
+roll the number back. This clears only that shared budget, never reopens a
+session, and, like other service definition changes, retires stale grants
+and windows. Restarting, reloading unchanged settings, removing and adding
+back a service or rotating its key does not reset the counters.
+
 ### Unusual activity alerts
 
 Add `anomalies` to a vault in the trust config to get advisory pushes. Each

@@ -328,7 +328,10 @@ async fn create_session(
         Ok(chosen) => chosen,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    match console.create_session(&label, &approver.email, &vault, &services, hours) {
+    let limits = super::spend::Limits::form(field(&pairs, "tokens"), field(&pairs, "cost_micros"))
+        .map_err(err_bad_request)?;
+    match console.create_limited_session(&label, &approver.email, &vault, &services, hours, limits)
+    {
         Ok(id) => {
             let (location, body) = redirect(&format!("/sessions/{id}/token"));
             Ok(output::CreateSessionOutput { location, body })
@@ -1140,6 +1143,14 @@ fn render_new(console: &Console, email: &str) -> String {
     body.push_str(
         "<label>Hours until it ends <input name=\"hours\" value=\"24\" required></label>",
     );
+    if console
+        .config()
+        .vaults
+        .iter()
+        .any(|v| v.session_spend.is_some())
+    {
+        body.push_str(r#"<fieldset><legend>Lower session spend caps (optional)</legend><p>Leave blank to use the vault limits.</p><label>Tokens <input name="tokens" type="number" min="1"></label><label>Cost (millionths) <input name="cost_micros" type="number" min="1"></label></fieldset>"#);
+    }
     service_picker(&mut body, console);
     body.push_str("<button type=\"submit\">Create session</button></form>");
     page("New agent session", &body)
@@ -1704,6 +1715,31 @@ mod tests {
                 .map(|v| v.as_bytes()),
             Some(&b"same-origin"[..])
         );
+    }
+
+    #[tokio::test]
+    async fn session_spend_form_can_only_reduce_a_configured_limit() {
+        let fix = fixture(
+            r#"{"vaults":[{"name":"agents","session_spend":{"tokens":10},"services":[{"name":"api","host":"example.com","scheme":"https","spend":{},"credential":{"header":"authorization","value_file":"up.token"},"permission":"always"}]}]}"#,
+        );
+        for (fields, expected) in [
+            ("tokens=11", 400),
+            ("tokens=0", 400),
+            ("cost_micros=1", 400),
+            ("tokens=4", 303),
+        ] {
+            let html = text(send(&fix.console, get("/session/new", Some(EMAIL))).await).await;
+            assert!(html.contains("name=\"tokens\""));
+            let csrf = csrf_for(&html, "/sessions");
+            let body = format!("csrf={csrf}&label=agent&hours=1&service=agents/api&{fields}");
+            let created = send(&fix.console, post("/sessions", true, true, &body)).await;
+            assert_eq!(created.status(), expected);
+        }
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fix.state.join("sessions.json")).expect("sessions"),
+        )
+        .expect("session state");
+        assert_eq!(stored["sessions"][0]["spend"]["limits"]["tokens"], 4);
     }
 
     #[tokio::test]

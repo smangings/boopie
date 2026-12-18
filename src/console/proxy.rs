@@ -622,8 +622,11 @@ async fn forward(
     };
     let (scrubber, expires, revoke) = match issued {
         Issued::Certificate { public, expires } => {
-            let Some((_dispatch, alerts)) =
-                console.register_dispatch(permit, method, path, Some(expires))
+            let Some(super::Dispatch {
+                guard: _dispatch,
+                alerts,
+                ..
+            }) = console.register_dispatch(permit, method, path, Some(expires))
             else {
                 return write_text_ref(
                     sock,
@@ -656,7 +659,11 @@ async fn forward(
     };
     #[cfg(test)]
     console.before_dispatch().await;
-    let Some((dispatch, alerts)) = console.register_dispatch(permit, method, path, Some(expires))
+    let Some(super::Dispatch {
+        guard: dispatch,
+        alerts,
+        reservation,
+    }) = console.register_dispatch(permit, method, path, Some(expires))
     else {
         if let Some(revoke) = revoke {
             revoke.send(console.http()).await;
@@ -794,6 +801,18 @@ async fn forward(
         .await;
     }
     drop(response);
+    // Only the original, fully buffered upstream response is evidence. The
+    // client may have disconnected; settle before attempting any delivery.
+    if reservation.is_some_and(|r| !r.finish(&bytes)) {
+        return write_text_ref(
+            sock,
+            502,
+            "cannot account for upstream usage",
+            None,
+            Decision::UpstreamError,
+        )
+        .await;
+    }
     let permit = SCRUB_SLOTS
         .acquire()
         .await
@@ -1515,6 +1534,7 @@ mod tests {
     mod issuer;
 
     mod anomalies;
+    mod spend;
 
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};

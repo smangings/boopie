@@ -29,6 +29,7 @@ mod quorum;
 mod reload;
 mod scrub;
 pub(crate) mod sessions;
+mod spend;
 mod url_privacy;
 mod windows;
 
@@ -374,6 +375,12 @@ pub(crate) struct ForwardNow {
     evidence: Arc<body::Evidence>,
 }
 
+struct Dispatch<'a> {
+    guard: tokio::sync::watch::Receiver<()>,
+    alerts: Vec<anomalies::Alert>,
+    reservation: Option<spend::Reservation<'a>>,
+}
+
 pub(crate) struct HoldNow {
     pub original: Injection,
     pub approval_id: String,
@@ -669,8 +676,21 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<String, OpError> {
+        self.create_limited_session(label, by, vault, services, hours, spend::Limits::default())
+    }
+
+    fn create_limited_session(
+        &self,
+        label: &str,
+        by: &str,
+        vault: &str,
+        services: &[String],
+        hours: u64,
+        limits: spend::Limits,
+    ) -> Result<String, OpError> {
         let mut inner = lock(&self.inner);
-        let (id, token) = self.new_session(&mut inner, label, by, vault, services, hours)?;
+        let (id, token) =
+            self.new_session(&mut inner, label, by, vault, services, hours, limits)?;
         inner.reveals.insert(
             id.clone(),
             Reveal {
@@ -692,9 +712,18 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<(String, Zeroizing<String>), OpError> {
-        self.new_session(&mut lock(&self.inner), label, by, vault, services, hours)
+        self.new_session(
+            &mut lock(&self.inner),
+            label,
+            by,
+            vault,
+            services,
+            hours,
+            spend::Limits::default(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_session(
         &self,
         inner: &mut Inner,
@@ -703,13 +732,19 @@ impl Console {
         vault: &str,
         services: &[String],
         hours: u64,
+        limits: spend::Limits,
     ) -> Result<(String, Zeroizing<String>), OpError> {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
-        let (session, token) =
+        let (mut session, token) =
             sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
                 .map_err(OpError::invalid)?;
+        if !limits.empty() {
+            session.spend = limits
+                .tighten(inner.config.vault(vault).and_then(|v| v.session_spend))
+                .map_err(OpError::invalid)?;
+        }
         self.insert_session(inner, session, token)
     }
 
@@ -718,10 +753,17 @@ impl Console {
     fn insert_session(
         &self,
         inner: &mut Inner,
-        session: Session,
+        mut session: Session,
         token: String,
     ) -> Result<(String, Zeroizing<String>), OpError> {
         self.require_running(inner)?;
+        if session.spend.is_none() {
+            session.spend = inner
+                .config
+                .vault(&session.vault)
+                .and_then(|v| v.session_spend)
+                .map(spend::Budget::new);
+        }
         let id = session.id.clone();
         let token = Zeroizing::new(token);
         let fields = json!({
@@ -921,13 +963,17 @@ impl Console {
                 .sessions
                 .update(id, |session| sessions::stop(session, now))
                 .map_err(OpError::invalid)?;
-            inner.generation += 1;
-            inner.anomalies.remove(id);
-            inner.windows.close(|session, _, _| session == id)
+            self.close_session_access(&mut inner, id)
         };
         self.audit("session_end", json!({"id": id, "by": by}));
         self.audit_closed(&closed, "window_revoke", by, "session_end");
         Ok(())
+    }
+
+    fn close_session_access(&self, inner: &mut Inner, id: &str) -> Vec<Closed> {
+        inner.generation += 1;
+        inner.anomalies.remove(id);
+        inner.windows.close(|session, _, _| session == id)
     }
 
     /// Open approval windows, the one that ends first first.
@@ -1335,6 +1381,13 @@ impl Console {
         } else {
             None
         };
+        let metered_request = snapshot.as_ref().is_some_and(|(config, session)| {
+            config.vault(&session.vault).is_some_and(|v| {
+                v.services
+                    .iter()
+                    .any(|s| s.host == host && s.spend.is_some())
+            }) && spend::supported(method, client_query, &body)
+        });
         let evidence = Arc::new(
             snapshot.map_or_else(body::Evidence::default, |(config, session)| {
                 policy::inspect(&config, &session, call, input)
@@ -1380,6 +1433,25 @@ impl Console {
         let config = Arc::clone(&inner.config);
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         *matched = Some((session.vault.clone(), why.service.clone()));
+        if let Verdict::Hold(injection) | Verdict::Forward(injection) = &verdict
+            && injection.spend.is_some()
+            && !metered_request
+        {
+            drop(inner);
+            return Start::Stop(self.refusal(
+                &session.id,
+                &session.vault,
+                query,
+                Some(&why),
+                None,
+                Stop {
+                    status: 400,
+                    message: "metered calls require non-streaming JSON POST without a query".into(),
+                    retry_after: None,
+                    decision: Decision::BadRequest,
+                },
+            ));
+        }
         let window_until = match (&verdict, &held) {
             (Verdict::Forward(_), Some(held)) => held.window_until,
             _ => None,
@@ -1739,22 +1811,25 @@ impl Console {
         path: &str,
     ) -> Option<tokio::sync::watch::Receiver<()>> {
         self.register_dispatch(forward, method, path, None)
-            .map(|(guard, _)| guard)
+            .map(|dispatch| dispatch.guard)
     }
 
     // Observe only a final send, never the pre-fetch or issuance probes.
-    fn register_dispatch(
-        &self,
-        forward: &ForwardNow,
+    fn register_dispatch<'a>(
+        &'a self,
+        forward: &'a ForwardNow,
         method: &str,
         path: &str,
         expires: Option<u64>,
-    ) -> Option<(tokio::sync::watch::Receiver<()>, Vec<anomalies::Alert>)> {
+    ) -> Option<Dispatch<'a>> {
         let permit = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
-            let now = unix_now();
-            let allowed = inner.sessions.get(&forward.session_id).filter(|session| {
+            let allowed = |inner: &Inner| {
+                let Some(session) = inner.sessions.get(&forward.session_id) else {
+                    return false;
+                };
+                let now = unix_now();
                 if expires.is_some_and(|end| end <= now)
                     || !session.is_open(now)
                     || self.require_running(inner).is_err()
@@ -1779,27 +1854,50 @@ impl Console {
                 };
                 let (verdict, _, _) = decide_with_windows(inner, session, query, None);
                 matches!(verdict, Verdict::Forward(current) if current == forward.injection)
-            });
-            if let Some(session) = allowed {
+            };
+            let permit = (|| {
+                if !allowed(inner) {
+                    return None;
+                }
+                let mut reservation = None;
+                if let Some(&meter) = forward.injection.spend.as_deref() {
+                    let session = inner.sessions.get(&forward.session_id)?;
+                    if !inner
+                        .sessions
+                        .spend_available(session, &forward.injection.service, meter)
+                    {
+                        return None;
+                    }
+                    if expires.is_some() {
+                        reservation = Some(spend::Reservation::reserve(
+                            self, inner, forward, meter, allowed,
+                        )?);
+                    }
+                }
                 let alerts = if expires.is_some() {
                     inner.anomalies.observe(
                         &inner.config,
-                        &session.id,
-                        &session.vault,
+                        &forward.session_id,
+                        &forward.vault,
                         &forward.injection.service,
                         &forward.injection.host,
-                        now,
+                        unix_now(),
                     )
                 } else {
                     Vec::new()
                 };
-                Some((inner.dispatches.subscribe(), alerts))
-            } else {
-                if let Some(approval) = &forward.approval {
-                    inner.cancel_history(&approval.id);
-                }
-                None
+                Some(Dispatch {
+                    guard: inner.dispatches.subscribe(),
+                    alerts,
+                    reservation,
+                })
+            })();
+            if permit.is_none()
+                && let Some(approval) = &forward.approval
+            {
+                inner.cancel_history(&approval.id);
             }
+            permit
         };
         if permit.is_none() {
             let mut fields = json!({
@@ -2121,7 +2219,26 @@ fn decide_with_windows(
     rates: Option<&policy::Rates>,
 ) -> (Verdict, policy::Why, Option<Held>) {
     let config = &inner.config;
-    let (verdict, why) = policy::decide(config, session, query, rates);
+    let (verdict, mut why) = policy::decide(config, session, query, rates);
+    // Live requests and dry runs check availability. Final dispatch checks
+    // separately so that its post-sync recheck can see its own reservation.
+    if rates.is_some()
+        && let Verdict::Forward(injection) | Verdict::Hold(injection) = &verdict
+        && let Some(&meter) = injection.spend.as_deref()
+        && !inner
+            .sessions
+            .spend_available(session, &injection.service, meter)
+    {
+        why.reason = "spend_unavailable";
+        return (
+            Verdict::Deny {
+                status: 403,
+                message: "spend budget unavailable".into(),
+            },
+            why,
+            None,
+        );
+    }
     let Verdict::Hold(injection) = verdict else {
         return (verdict, why, None);
     };
