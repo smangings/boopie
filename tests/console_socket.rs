@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 #[path = "console_socket/issuance.rs"]
 mod issuance;
+#[path = "console_socket/polling.rs"]
+mod polling;
 
 const CREDENTIAL: &str = "console-socket-credential-canary";
 

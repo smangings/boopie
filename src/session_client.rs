@@ -10,6 +10,9 @@ use zeroize::Zeroizing;
 
 use crate::safe_file::{self, ReadFile};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const START: &str = "/connect/start";
 pub(crate) const POLL: &str = "/connect/poll";
 pub(crate) const CREATE: &str = "/sessions/create";
@@ -48,10 +51,73 @@ fn lower_hex(text: &str) -> bool {
 pub enum Error {
     Usage(&'static str),
     Failed(&'static str),
+    Temporary(&'static str),
     Denied,
 }
 
-use Error::{Denied, Failed, Usage};
+use Error::{Denied, Failed, Temporary, Usage};
+
+// `is_connect()` also covers invalid certificates. Only retry known transport
+// failures, never arbitrary TLS, protocol or response validation errors.
+fn transport_error(err: reqwest::Error) -> Error {
+    use std::io::ErrorKind::*;
+    const MESSAGE: &str = "cannot reach the session issuer over HTTPS";
+    if err.is_timeout() {
+        return Temporary(MESSAGE);
+    }
+    let mut cause: &(dyn std::error::Error + 'static) = &err;
+    while let Some(source) = cause.source() {
+        if source.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ConnectionRefused
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | UnexpectedEof
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | TimedOut
+                    | Interrupted
+            )
+        }) || source
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|e| e.is_incomplete_message() || e.is_closed())
+        {
+            return Temporary(MESSAGE);
+        }
+        cause = source;
+    }
+    Failed(MESSAGE)
+}
+
+async fn wait_for_token(
+    mut poll: impl AsyncFnMut() -> Result<Option<Zeroizing<String>>, Error>,
+) -> Result<Zeroizing<String>, Error> {
+    // A failed reply may already have consumed the ticket. Never restart or
+    // extend the deadline; the same ticket can only redeem once.
+    tokio::time::timeout(Duration::from_secs(300), async {
+        let mut delay = 2;
+        let mut backoff = 2;
+        loop {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            match poll().await {
+                Ok(Some(token)) => return Ok(token),
+                Ok(None) => {
+                    delay = 2;
+                    backoff = 2;
+                }
+                Err(Temporary(_)) => {
+                    delay = backoff;
+                    backoff = (backoff * 2).min(8);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await
+    .map_err(|_| Denied)?
+}
 
 pub struct Client {
     http: reqwest::Client,
@@ -65,6 +131,7 @@ impl Client {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12));
         if let Some(path) = ca {
@@ -94,25 +161,28 @@ impl Client {
             .body(body)
             .send()
             .await
-            .map_err(|_| Failed("cannot reach the session issuer over HTTPS"))?;
+            .map_err(transport_error)?;
         match res.status() {
-            StatusCode::ACCEPTED if path == POLL => return Ok(None),
+            StatusCode::ACCEPTED if path == POLL => (),
             StatusCode::FORBIDDEN => return Err(Denied),
-            StatusCode::TOO_MANY_REQUESTS => return Err(Failed("issuer rate limit reached")),
+            StatusCode::TOO_MANY_REQUESTS => return Err(Temporary("issuer rate limit reached")),
             StatusCode::OK => (),
             _ => return Err(Failed("unexpected issuer status")),
         }
         let invalid = Failed("invalid issuer response");
         let mut bytes = Vec::new();
-        while let Some(chunk) = res
-            .chunk()
-            .await
-            .map_err(|_| Failed("incomplete issuer response"))?
-        {
+        while let Some(chunk) = res.chunk().await.map_err(transport_error)? {
             if bytes.len() + chunk.len() > 1024 {
                 return Err(invalid);
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if res.status() == StatusCode::ACCEPTED {
+            return if bytes.is_empty() {
+                Ok(None)
+            } else {
+                Err(invalid)
+            };
         }
         let text = Zeroizing::new(String::from_utf8(bytes).map_err(|_| invalid)?);
         if path != START && !valid_token(&text) {
@@ -166,25 +236,17 @@ impl Client {
             return Err(Failed("invalid connect response"));
         }
         show(ticket.code);
-        tokio::time::timeout(Duration::from_secs(300), async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Some(token) = self
-                    .post(
-                        POLL,
-                        Poll {
-                            id: ticket.id,
-                            secret: ticket.secret,
-                        },
-                    )
-                    .await?
-                {
-                    return Ok(token);
-                }
-            }
+        wait_for_token(async || {
+            self.post(
+                POLL,
+                Poll {
+                    id: ticket.id,
+                    secret: ticket.secret,
+                },
+            )
+            .await
         })
         .await
-        .map_err(|_| Denied)?
     }
 }
 

@@ -1629,12 +1629,20 @@ variable from the child environment does not isolate files from the same UID.
 - `POST /machines/{id}/pause` stops issuance but leaves existing sessions
   alone. `POST /machines/{id}/resume` only works before expiry. `POST
   /machines/{id}/revoke` ends all sessions from that machine and permanently
-  removes the key. Reusing the name creates a different identity.
+  removes the key. Reusing the name creates a different identity. Revocation
+  blocks future authorization but cannot recall an in-flight request that
+  already passed the proxy's final authorization check.
 - `STATE_DIRECTORY/machines.json` (version 1, 0600, at most 200 machines and
   1 MiB) stores only key SHA-256 hashes and metadata. Expired rows are pruned
   on creation. `sessions.json` links children by immutable `machine_id`.
   State export does not include machine keys or their hashes. Provision new
   machines after restoring to a fresh console.
+
+**Upgrade and downgrade:** Older console binaries reject `sessions.json`
+while any row has `machine_id`. Ending or revoking machine sessions does not
+remove the field. Before downgrading, stop machine issuance, end those sessions
+and let the current console purge the ended rows after seven days. Verify that
+no `machine_id` rows remain before starting the older binary.
 
 **Connect.** Configure a console notifier (see *Admin page*). `boopie connect`
 prints an eight-character comparison code on stderr. The push links to
@@ -1648,8 +1656,19 @@ CSRF tokens as session forms.
 The issuer accepts JSON POSTs to `/sessions/create`, `/connect/start` and
 `/connect/poll`. Requests are limited to 16 KiB, 32 concurrent connections
 and 10 seconds each. Limits per rolling minute are 60 creations, 4 starts and
-600 polls across all agents. At most 16 connect requests wait in memory for
-five minutes. The ID and code cannot redeem one. A separate random polling
+600 polls across all agents, and 30 creations, 2 starts and 150 polls per peer.
+At most 16 connect requests (4 per peer) wait in memory for five minutes.
+The issuer uses the TCP peer IP, not forwarded headers. Agents sharing a NAT
+or reverse proxy share its limits. Multiple addresses can still exhaust global
+capacity, so restrict network access even with these limits.
+
+The CLI polls every two seconds. After HTTP 429 or a transient connection
+failure it retries only the same poll, waiting 2, 4, then at most 8 seconds
+between attempts. A pending reply resets the delay. Retries never extend the
+five-minute deadline or repeat a start or machine creation. Denial, certificate
+validation failure and malformed responses stop the command.
+
+The ID and code cannot redeem a request. A separate random polling
 secret (only its hash held by the console) claims the approved session once.
 The token is issued at redemption, not on the page. Denial, timeout, trust
 reload or restart invalidates the request. The audit log records machine
@@ -2672,6 +2691,9 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
 | `BOOPIE_METRICS_BIND` | Optional separate `ip:port` for [metrics](#metrics). Requires `metrics_token`. |
+| `BOOPIE_ISSUER_BIND` | Optional specific `ip:port` for the separate [HTTPS session issuer](#machine-sessions-and-agent-connect). Off when unset. |
+| `BOOPIE_ISSUER_CERT_FILE` | Required when the issuer is enabled. Absolute path to the private PEM certificate chain file, leaf first. |
+| `BOOPIE_ISSUER_KEY_FILE` | Required when the issuer is enabled. Absolute path to the matching unencrypted PEM private key file. |
 | `BOOPIE_CONFIG` | Path to the trust JSON. `boopie config` reads it when `--config` is not given |
 | `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |

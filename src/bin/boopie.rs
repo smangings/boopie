@@ -161,7 +161,7 @@ fn main() -> ExitCode {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(Error::Denied) => (5, "session denied or expired"),
                 Err(Error::Usage(message)) => (2, message),
-                Err(Error::Failed(message)) => (1, message),
+                Err(Error::Failed(message) | Error::Temporary(message)) => (1, message),
             };
             eprintln!("boopie: {message}");
             ExitCode::from(code)

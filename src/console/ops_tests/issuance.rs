@@ -1,5 +1,156 @@
 use super::*;
 use crate::console::connections::Scope;
+use crate::console::issuance::{Limits, handle};
+use crate::session_client::{CREATE, POLL, START};
+use std::net::{IpAddr, Ipv4Addr};
+
+const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+#[tokio::test]
+async fn issuer_recovers_from_an_accept_error_on_the_same_listener() {
+    let f = fixture(FULL);
+    let cert =
+        rcgen::generate_simple_self_signed(vec![Ipv4Addr::LOCALHOST.to_string()]).expect("cert");
+    let listener = tokio::net::TcpListener::bind((PEER, 0))
+        .await
+        .expect("listen");
+    let addr = listener.local_addr().expect("address");
+    let issuer = Issuer::new(
+        listener,
+        cert.cert.pem().as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+    )
+    .expect("issuer");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_der(cert.cert.der()).expect("root"))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client");
+    let mut failed_at = None;
+    let server = issuer.serve_with(f.console, async |listener| {
+        let Some(start): Option<Instant> = failed_at else {
+            failed_at = Some(Instant::now());
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        };
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "accept spun without backoff"
+        );
+        listener.accept().await
+    });
+    tokio::select! {
+        _ = server => panic!("issuer exited"),
+        reply = client.post(format!("https://{addr}{POLL}")).header("Content-Type", "application/json").body("{}").send() => {
+            assert_eq!(reply.expect("TLS response").status(), StatusCode::FORBIDDEN);
+        }
+    }
+}
+
+async fn request(f: &Fix, limits: &Arc<Mutex<Limits>>, peer: IpAddr, path: &str) -> StatusCode {
+    let body = match path {
+        CREATE => r#"{"key":"invalid","services":["up"],"hours":1}"#,
+        POLL => r#"{"id":"unknown","secret":"invalid"}"#,
+        _ => "{}",
+    };
+    issue(f, limits, peer, path, Bytes::from_static(body.as_bytes())).await
+}
+
+async fn issue(
+    f: &Fix,
+    limits: &Arc<Mutex<Limits>>,
+    peer: IpAddr,
+    path: &str,
+    body: Bytes,
+) -> StatusCode {
+    let req = HttpRequest::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Forwarded-For", random_hex(8))
+        .body(Full::new(body))
+        .expect("request");
+    handle(f.console.clone(), limits.clone(), peer, req)
+        .await
+        .expect("reply")
+        .status()
+}
+
+#[tokio::test(start_paused = true)]
+async fn bogus_polls_and_invalid_keys_leave_room_for_other_peers() {
+    let mut f = fixture(FULL);
+    capture(&mut f);
+    let limits = Arc::new(Mutex::new(Limits::default()));
+    let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let other = IpAddr::from([127, 0, 0, 2]);
+    for (path, quota) in [(POLL, 150), (CREATE, 30)] {
+        for _ in 0..quota {
+            assert_eq!(
+                request(&f, &limits, PEER, path).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        for _ in 0..600 {
+            assert_eq!(
+                request(&f, &limits, mapped, path).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+    }
+    let (_, key) = machine(&f.console);
+    let ticket = f.console.start_connection(other).expect("ticket");
+    f.console
+        .decide_connection(&ticket.id, EMAIL, scope())
+        .expect("approve");
+    let poll = json!({"id": ticket.id, "secret": ticket.secret.as_str()});
+    let create = json!({"key": key.as_str(), "services":["up"], "hours":1});
+    for (path, body) in [(POLL, poll), (CREATE, create)] {
+        assert_eq!(
+            issue(&f, &limits, other, path, Bytes::from(body.to_string())).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(request(&f, &limits, PEER, START).await, StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for path in [POLL, CREATE] {
+        assert_eq!(
+            request(&f, &limits, PEER, path).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_limits_charge_only_admitted_starts_and_bound_pending_pushes() {
+    let mut f = fixture(FULL);
+    let pushes = capture(&mut f);
+    let limits = Arc::new(Mutex::new(Limits::default()));
+    let start = |n| request(&f, &limits, IpAddr::from([127, 0, 0, n]), START);
+    let minute = Duration::from_secs(60);
+    for _ in 0..2 {
+        assert_eq!(start(1).await, StatusCode::OK);
+        assert_eq!(start(1).await, StatusCode::OK);
+        assert_eq!(start(1).await, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::advance(minute).await;
+    }
+    // Four pending for peer 1, but the minute budget has reset. Its rejected
+    // starts must not count against the four available to other peers.
+    for _ in 0..5 {
+        assert_eq!(start(1).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    for pair in [[2, 3], [4, 5], [6, 7]] {
+        for peer in pair {
+            assert_eq!(start(peer).await, StatusCode::OK);
+            assert_eq!(start(peer).await, StatusCode::OK);
+        }
+        assert_eq!(start(8).await, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::advance(minute).await;
+    }
+    assert_eq!(lock(&pushes.0).len(), 16);
+    // The oldest two requests are now five minutes old.
+    assert_eq!(start(1).await, StatusCode::OK);
+    assert_eq!(start(1).await, StatusCode::OK);
+    assert_eq!(start(8).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(lock(&pushes.0).len(), 18);
+}
 
 fn restart(mut f: Fix) -> Fix {
     drop(f.console);
@@ -167,7 +318,7 @@ fn scope() -> Option<Scope> {
 async fn connect_needs_a_gated_decision_and_a_separate_one_use_secret() {
     let mut f = fixture(FULL);
     let notifier = capture(&mut f);
-    let ticket = f.console.start_connection().expect("ticket");
+    let ticket = f.console.start_connection(PEER).expect("ticket");
     let id = &ticket.id;
     let path = format!("/connect/{id}");
     let approve = format!("{path}/approve");
@@ -211,7 +362,7 @@ async fn connect_needs_a_gated_decision_and_a_separate_one_use_secret() {
 async fn an_approved_but_unclaimed_connection_expires_without_a_session() {
     let mut f = fixture(FULL);
     capture(&mut f);
-    let ticket = f.console.start_connection().expect("ticket");
+    let ticket = f.console.start_connection(PEER).expect("ticket");
     f.console
         .decide_connection(&ticket.id, EMAIL, scope())
         .expect("approve");
@@ -266,7 +417,7 @@ fn trust_reload_and_restart_invalidate_pending_redemptions() {
         .console
         .create_machine(EMAIL, "build", "lab".into(), vec!["other".into()], 1, 90)
         .expect("key");
-    let ticket = f.console.start_connection().expect("ticket");
+    let ticket = f.console.start_connection(PEER).expect("ticket");
     f.console
         .decide_connection(&ticket.id, EMAIL, scope())
         .expect("approve");
@@ -282,7 +433,7 @@ fn trust_reload_and_restart_invalidate_pending_redemptions() {
             .machine_session(&key, &["other".into()], 1)
             .is_err()
     );
-    let ticket = f.console.start_connection().expect("ticket");
+    let ticket = f.console.start_connection(PEER).expect("ticket");
     f = restart(f);
     assert!(
         f.console
