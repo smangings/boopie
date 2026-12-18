@@ -509,6 +509,8 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
     for key in [
         "BWS_ACCESS_TOKEN",
         "BOOPIE_BWS_TOKEN_FILE",
+        "BOOPIE_SECRET_STORES_FILE",
+        "SOPS_AGE_KEY",
         "BOOPIE_IDENTITY_FILE",
         "BOOPIE_IDENTITIES_FILE",
         "BOOPIE_SESSION_FILE",
@@ -621,6 +623,8 @@ pub fn relay_url_var() -> &'static str {
 pub fn secret_env_names() -> &'static [&'static str] {
     &[
         "BWS_ACCESS_TOKEN",
+        "BOOPIE_SECRET_STORES_FILE",
+        "SOPS_AGE_KEY",
         "BOOPIE_IDENTITY_FILE",
         "BOOPIE_IDENTITIES_FILE",
     ]
@@ -658,7 +662,7 @@ mod tests {
             secrets: vec![("FOO".into(), Zeroizing::new(secret.into()))],
             inherit_env: true,
         };
-        let script = "printf %s \"$FOO|$HTTP_PROXY|$http_proxy|$BOOPIE_SESSION|$BWS_ACCESS_TOKEN|$BOOPIE_IDENTITY_FILE\"";
+        let script = "printf %s \"$FOO|$HTTP_PROXY|$http_proxy|$BOOPIE_SESSION|$BWS_ACCESS_TOKEN|$BOOPIE_IDENTITY_FILE$BOOPIE_SECRET_STORES_FILE$SOPS_AGE_KEY\"";
         let cmd_env = env;
         // Plant a parent variable the child must not keep.
         let output = {
@@ -668,6 +672,8 @@ mod tests {
                 .arg(script)
                 .current_dir(&dir)
                 .env("BWS_ACCESS_TOKEN", token)
+                .env("SOPS_AGE_KEY", "age-key-marker")
+                .env("BOOPIE_SECRET_STORES_FILE", "/private/readers.json")
                 .env("BOOPIE_IDENTITY_FILE", "/tmp/id");
             prepare(&mut probe, &cmd_env);
             probe.output().expect("run")

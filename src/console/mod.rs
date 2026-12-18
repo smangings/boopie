@@ -58,10 +58,10 @@ use zeroize::Zeroizing;
 use crate::admin_api::GrantInfo;
 use crate::agent_api::Decision;
 use crate::audit::AuditFile;
-use crate::bws::SecretSource;
 use crate::canary::{self, Hit};
 use crate::config::check_origin;
 use crate::push::{FanOut, Notifier, NotifierSettings, Priority, Push};
+use crate::secret_store::SecretSource;
 use crate::util::{ct_eq, random_hex, unix_now};
 
 use config::{Action, Credential, Permission, Source};
@@ -398,7 +398,7 @@ impl Console {
         let state_dir = crate::safe_file::open_dir(state).map_err(state_error)?;
         crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
         let state_lock = lock_console(&state_dir).map_err(state_error)?;
-        check_credentials(&config, creds, opts.secret_store.is_some())?;
+        check_credentials(&config, creds, opts.secret_store.as_deref())?;
         check_metrics_token(&config, opts.metrics_bind.is_some())?;
         let metrics = metrics::Metrics::new(&config);
         let http = reqwest::Client::builder()
@@ -2170,7 +2170,17 @@ fn check_canaries(config: &TrustConfig, response: Option<&canary::Response>) -> 
 }
 
 /// Every `value_file` can be read, and a `secret` has a store to come from.
-fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Result<(), String> {
+fn check_credentials(
+    config: &TrustConfig,
+    creds: &Path,
+    store: Option<&dyn SecretSource>,
+) -> Result<(), String> {
+    let check_mapping = |name: &str| {
+        if store.is_some_and(|reader| !reader.supports(name)) {
+            return Err("credential has no secret-store mapping".to_string());
+        }
+        Ok(())
+    };
     for vault in &config.vaults {
         for service in &vault.services {
             let Some(credential) = service.credential() else {
@@ -2180,14 +2190,20 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
                 Source::File(name) => {
                     let _ = read_credential(creds, name)?;
                 }
-                Source::SecretStore(_) if !has_store => {
+                Source::SecretStore(_) if store.is_none() => {
                     return Err(format!(
                         "{}/{}: the credential names a secret, and no secret store is configured",
                         vault.name, service.name
                     ));
                 }
-                Source::SecretStore(_) | Source::OAuth(_) => {}
-                Source::Mint(issuer) => issuer.check_key(creds, has_store)?,
+                Source::SecretStore(name) => check_mapping(name)?,
+                Source::OAuth(_) => {}
+                Source::Mint(issuer) => {
+                    issuer.check_key(creds, store.is_some())?;
+                    if let issuer::Key::Secret(name) = issuer.key() {
+                        check_mapping(name)?;
+                    }
+                }
             }
         }
     }
@@ -2196,12 +2212,13 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
             Some(Source::File(name)) => {
                 let _ = read_credential(creds, name)?;
             }
-            Some(Source::SecretStore(_)) if !has_store => {
+            Some(Source::SecretStore(_)) if store.is_none() => {
                 return Err(format!(
                     "OAuth app {}: the client secret names a secret, and no secret store is configured",
                     app.name
                 ));
             }
+            Some(Source::SecretStore(name)) => check_mapping(name)?,
             _ => {}
         }
     }
@@ -2472,7 +2489,10 @@ pub fn notifier(
 /// Read again on each call. Both are held to the same text rules.
 pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
     use std::os::unix::fs::PermissionsExt;
-    if !crate::secrets::valid_name(name) || name == crate::sealed::KEY_FILE {
+    if !crate::secrets::valid_name(name)
+        || name == crate::sealed::KEY_FILE
+        || crate::secret_store::reserved(name)
+    {
         return Err(format!("{name}: not a credential file name"));
     }
     let bytes = match crate::sealed::read_if_sealed(dir, name)? {

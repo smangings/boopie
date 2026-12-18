@@ -46,12 +46,12 @@ ring = "0.17.14"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 semver = "1.0.28"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 serde_urlencoded = "0.7"
 sha2 = "0.10.9"
 ssh-key = { version = "0.6.7", default-features = false, features = ["ed25519", "std"] }
 time = { version = "0.3", features = ["macros", "parsing"] }
-tokio = { version = "1.36", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1.36", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "process"] }
 tokio-native-tls = "0.3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }

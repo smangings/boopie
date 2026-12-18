@@ -1528,10 +1528,10 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::bws::SecretSource;
     use crate::console::config::TrustConfig;
     use crate::console::{Console, OpenOpts};
     use crate::push::{Notifier, Recorder};
+    use crate::secret_store::SecretSource;
     use crate::testutil::temp_dir;
 
     #[test]
@@ -2818,7 +2818,28 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     async fn placements_with_collector(collector: Option<(&str, &str)>) -> Placements {
-        placements_with(HEADER_VALUE, collector).await
+        // Run the page, push, audit and response redaction checks with a real
+        // mapped reader. The console must not load the named broker token.
+        let dir = temp_dir("console-secret-store");
+        for (file, value) in [
+            ("store-value-h", HEADER_VALUE),
+            ("store-value-q", QUERY_VALUE),
+            ("store-value-b", PATH_VALUE),
+        ] {
+            crate::testutil::write_private(&dir.join(file), value.as_bytes());
+        }
+        let path = dir.join("readers.json");
+        crate::testutil::write_private(&path, br#"{
+            "default":{"type":"systemd","credentials":{
+                "HDR_KEY":"store-value-h","QRY_KEY":"store-value-q","BOT_TOKEN":"store-value-b",
+                "MISSING":"store-value-missing","BAD":"store-value-bad","PLAIN_KEY":"store-value-plain"}},
+            "named":{"other":{"type":"kv_v2","origin":"https://example.com","token_file":"store-token-unused","mount":"kv","path":"other"}}
+        }"#);
+        configured_placements(HEADER_VALUE, collector, "{}", |opts| {
+            opts.secret_store =
+                Some(crate::secret_store::console_fixture(&dir, &path).expect("default store"));
+        })
+        .await
     }
 
     async fn placements_with(header_value: &str, collector: Option<(&str, &str)>) -> Placements {

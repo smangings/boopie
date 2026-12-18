@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aac_broker::broker::Broker;
-use aac_broker::bws::BwsSource;
 use aac_broker::config::{Endpoints, Settings};
 use aac_broker::identities;
 use aac_broker::push::Notifier;
 use aac_broker::secret_grant::SecretService;
+use aac_broker::secret_store;
 use aac_broker::secrets::{self, Secrets};
 use aac_broker::util::{fp_grouped, fp_hex, fp_short};
 use aac_broker::{push, relay, web};
@@ -267,9 +267,16 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     let identity_count = identities.as_ref().map(|ids| ids.len()).unwrap_or(0);
     if let Some(identities) = identities {
         broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
-        let token = BwsSource::read_token(&creds.join("bws_token"))?;
-        let sources = BwsSource::scoped_from_env(token)?;
-        let svc = SecretService::open_scoped(&state, identities, sources, notifier, &origin, broker.audit_log(), Some(broker.canary_response(None)))?;
+        let sources = secret_store::broker(&creds)?;
+        let svc = SecretService::open_scoped(
+            &state,
+            identities,
+            sources,
+            notifier,
+            &origin,
+            broker.audit_log(),
+            Some(broker.canary_response(None)),
+        )?;
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,

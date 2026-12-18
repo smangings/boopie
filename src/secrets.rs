@@ -184,7 +184,7 @@ fn json_error(file: &str, e: &serde_json::Error) -> String {
 
 /// A JSON object read as a list, so duplicate keys are seen instead of the
 /// last one silently winning.
-struct Entries<V>(Vec<(String, V)>);
+pub(crate) struct Entries<V>(pub(crate) Vec<(String, V)>);
 
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
