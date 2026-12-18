@@ -851,6 +851,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tick.tick().await;
+            keeper.reconcile_pause().await;
             keeper.housekeeping();
         }
     });

@@ -209,6 +209,26 @@ impl Control {
             .ok_or_else(|| UNAVAILABLE.to_owned())
     }
 
+    /// A canary may withdraw the running receipt, never issue one. Both
+    /// processes refuse releases immediately, even if the console is offline.
+    /// Only the console can complete the drain, audit the pause or resume.
+    pub(crate) fn canary_pause(&self) -> crate::canary::Activate {
+        let path = self.path.clone();
+        let id = self.id.clone();
+        let shared = self.shared;
+        std::sync::Arc::new(move || {
+            let dir = locked(&path, FlockOperation::LockExclusive)?;
+            let state = State::read(&dir, SWITCH)?
+                .filter(|s| s.id == id && s.shared == shared)
+                .ok_or(UNAVAILABLE)?;
+            if !state.paused {
+                safe_file::unlink_in_dir(&dir, COMMIT)?;
+                fsync(&dir).map_err(|_| UNAVAILABLE)?;
+            }
+            Ok(())
+        })
+    }
+
     fn exclusive(&self) -> Result<OwnedFd, String> {
         if self.writer.is_none() {
             return Err(UNAVAILABLE.into());

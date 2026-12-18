@@ -17,6 +17,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::canary::Canary;
 use crate::permission::Permission;
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{
@@ -41,6 +42,7 @@ pub struct IdentityGrant {
     pub permission: Permission,
     /// Opt in to requesting a one-time stdout disclosure, never automatic.
     pub readable: bool,
+    pub canary: Option<Canary>,
 }
 
 /// Secrets released together. Every member is a secret this identity has a
@@ -90,6 +92,26 @@ impl Identity {
         self.grants.iter().any(|grant| {
             grant.secret == secret && grant.readable && grant.permission != Permission::Never
         })
+    }
+
+    /// Match configured secret names, never the requested environment aliases.
+    /// A single request triggers once, with kill taking precedence over alert.
+    pub(crate) fn canary<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Option<(Canary, &str)> {
+        let mut hit = None;
+        for name in names {
+            if let Some(grant) = self.grants.iter().find(|g| g.secret == name)
+                && let Some(action) = grant.canary
+            {
+                hit = Some((action, grant.secret.as_str()));
+                if action == Canary::Kill {
+                    break;
+                }
+            }
+        }
+        hit
     }
 
     pub fn bundle(&self, name: &str) -> Option<&Bundle> {
@@ -217,6 +239,8 @@ struct RawGrant {
     // Reject explicit null rather than silently choosing the default store.
     #[serde(default, deserialize_with = "parse_scope")]
     scope: Option<String>,
+    #[serde(default, deserialize_with = "crate::canary::parse")]
+    canary: Option<Canary>,
     /// Omitted grants are `approval`, not `always`.
     #[serde(default)]
     permission: Option<Permission>,
@@ -302,6 +326,7 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
                 two_person: protected.contains(&grant.secret),
                 secret: grant.secret,
                 scope: grant.scope,
+                canary: grant.canary,
                 permission: grant.permission.unwrap_or(Permission::Approval),
                 readable: grant.readable,
             });
@@ -585,6 +610,30 @@ mod tests {
             r#"{{"version":1,"identities":[{{"name":"ci","credential_hash":"{hash}","grants":{grants},"bundles":{bundles}}}]}}"#
         );
         parse_identities(text.as_bytes()).map(|mut ids| ids.remove(0))
+    }
+
+    #[test]
+    fn canaries_are_strict_and_not_disclosed_in_listings() {
+        let id = parse_one(
+            r#"[{"secret":"KEY","canary":"alert"},{"secret":"TOKEN","canary":"kill"}]"#,
+            "[]",
+        )
+        .expect("decoys");
+        assert_eq!(
+            id.canary(["KEY", "TOKEN"].into_iter()),
+            Some((Canary::Kill, "TOKEN"))
+        );
+        assert_eq!(
+            id.listing(),
+            parse_one(r#"[{"secret":"KEY"},{"secret":"TOKEN"}]"#, "[]")
+                .expect("ordinary")
+                .listing()
+        );
+        for bad in ["null", "true", r#""misplaced-value""#] {
+            let err = parse_one(&format!(r#"[{{"secret":"KEY","canary":{bad}}}]"#), "[]")
+                .expect_err("bad action");
+            assert!(!err.contains("misplaced-value"));
+        }
     }
 
     const GRANTS: &str = r#"[{"secret":"NPM_TOKEN","permission":"always"},

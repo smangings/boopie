@@ -61,7 +61,7 @@ pub struct ServiceSummary {
     pub credential: CredentialName,
 }
 
-/// The file, store name, OAuth app or issuer kind, never a value.
+/// A credential source and name, or `canary` and its action for a decoy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CredentialName {
     pub source: &'static str,
@@ -80,23 +80,38 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                 .services
                 .iter()
                 .map(|service| {
-                    let credential = &service.credential;
-                    let name = match &credential.source {
-                        Source::File(name) => {
-                            files.push(name.clone());
-                            name.clone()
-                        }
-                        Source::SecretStore(name) => {
-                            secrets.push(name.clone());
-                            name.clone()
-                        }
-                        Source::OAuth(app) => app.clone(),
-                        Source::Mint(issuer) => {
-                            match issuer.key() {
-                                super::issuer::Key::Secret(name) => secrets.push(name.clone()),
-                                super::issuer::Key::ValueFile(name) => files.push(name.clone()),
-                            }
-                            issuer.kind().into()
+                    let (source, name) = match &service.auth {
+                        super::config::ServiceAuth::Canary(action) => (
+                            "canary",
+                            match action {
+                                crate::canary::Canary::Alert => "alert".into(),
+                                crate::canary::Canary::Kill => "kill".into(),
+                            },
+                        ),
+                        super::config::ServiceAuth::Credential(credential) => {
+                            let name = match &credential.source {
+                                Source::File(name) => {
+                                    files.push(name.clone());
+                                    name.clone()
+                                }
+                                Source::SecretStore(name) => {
+                                    secrets.push(name.clone());
+                                    name.clone()
+                                }
+                                Source::OAuth(app) => app.clone(),
+                                Source::Mint(issuer) => {
+                                    match issuer.key() {
+                                        super::issuer::Key::Secret(name) => {
+                                            secrets.push(name.clone())
+                                        }
+                                        super::issuer::Key::ValueFile(name) => {
+                                            files.push(name.clone())
+                                        }
+                                    }
+                                    issuer.kind().into()
+                                }
+                            };
+                            (credential.source_kind(), name)
                         }
                     };
                     ServiceSummary {
@@ -106,10 +121,7 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                         permission: service.effective_permission(service.permission),
                         tools: service.tools.len(),
                         rules: service.rules.len(),
-                        credential: CredentialName {
-                            source: credential.source_kind(),
-                            name,
-                        },
+                        credential: CredentialName { source, name },
                     }
                 })
                 .collect(),

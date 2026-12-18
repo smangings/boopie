@@ -150,6 +150,69 @@ fn read() -> Target {
     }
 }
 
+#[test]
+fn only_live_in_scope_canary_attempts_activate_even_when_notifications_are_lost() {
+    struct Offline;
+    impl Notifier for Offline {
+        fn send(&self, _: Push) {}
+    }
+
+    let state = temp_dir("canary-state");
+    let creds = temp_dir("canary-creds");
+    write_private(&creds.join("other.token"), b"other-value\n");
+    let parse = |action: &str| {
+        let json = FULL.replace(
+            r#""credential":{"header":"authorization","value_file":"up.token"}"#,
+            &format!(r#""canary":"{action}""#),
+        );
+        TrustConfig::parse(json.as_bytes()).expect("config")
+    };
+    let mut opts = OpenOpts::new(ORIGIN, "proxy");
+    assert!(Console::open(parse("alert"), &state, &creds, opts).is_err());
+    opts = OpenOpts::new(ORIGIN, "proxy");
+    opts.notifier = Some(Arc::new(Offline));
+    // A callback can re-enter the console to revoke access. A weak reference
+    // avoids a cycle; try_lock turns a lock-order regression into a test failure.
+    let owner = Arc::new(std::sync::OnceLock::<std::sync::Weak<Console>>::new());
+    let target = owner.clone();
+    opts.activate = Some(Arc::new(move || {
+        let console = target.get().expect("owner").upgrade().expect("live");
+        assert!(console.inner.try_lock().is_ok());
+        for session in console.sessions().0 {
+            console.stop_session(&session.id, "operator").expect("stop");
+        }
+        Ok(())
+    }));
+    let console = Console::open(parse("kill"), &state, &creds, opts).expect("console");
+    owner.set(Arc::downgrade(&console)).expect("bind");
+    let session = |service: &str| {
+        console
+            .create_session_with_token("agent", EMAIL, "lab", &[service.into()], 2)
+            .expect("session")
+    };
+    let (id, token) = session("up");
+    let (_, excluded) = session("other");
+    let (ended_id, ended) = session("up");
+    console.stop_session(&ended_id, EMAIL).expect("stop");
+    let attempt = |token: &str| {
+        assert!(matches!(
+            console.start_request(token, "POST", HOST, "/v1/danger", "", b"private-body"),
+            Start::Stop(_)
+        ));
+    };
+    for invalid in ["invalid", &excluded, &ended] {
+        attempt(invalid);
+    }
+    assert!(console.session(&id).expect("session").open);
+    attempt(&token);
+    assert!(!console.session(&id).expect("session").open);
+    attempt(&token);
+    let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    assert_eq!(audit.matches(r#""event":"canary""#).count(), 1);
+    assert!(audit.contains(r#""switch":"paused""#));
+    assert!(!audit.contains(token.as_str()) && !audit.contains("private-body"));
+}
+
 // ---- windows ---------------------------------------------------------------
 
 #[test]

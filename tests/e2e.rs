@@ -700,6 +700,7 @@ mod secret_release {
             secret: secret.into(),
             permission,
             readable: secret != "DEPLOY_KEY",
+            canary: None,
         };
         let identity = Identity {
             name: "ci".into(),
@@ -710,6 +711,10 @@ mod secret_release {
                 grant("OLD_KEY", Permission::Never),
                 grant("UNAVAILABLE", Permission::Approval),
                 grant("AUDIT_FAILURE", Permission::Approval),
+                IdentityGrant {
+                    canary: Some(aac_broker::canary::Canary::Alert),
+                    ..grant("ARCHIVE_KEY", Permission::Always)
+                },
             ],
             bundles: vec![Bundle {
                 name: "deploy".into(),
@@ -740,6 +745,7 @@ mod secret_release {
             Arc::clone(&push) as Arc<dyn Notifier>,
             ORIGIN,
             broker.audit_log(),
+            Some(broker.canary_response(None)),
         )
         .expect("secret service");
         svc.set_release_gate(broker.release_gate());
@@ -782,7 +788,8 @@ mod secret_release {
                 ("NPM_TOKEN", Permission::Always),
                 ("DEPLOY_KEY", Permission::Approval),
                 ("UNAVAILABLE", Permission::Approval),
-                ("AUDIT_FAILURE", Permission::Approval)
+                ("AUDIT_FAILURE", Permission::Approval),
+                ("ARCHIVE_KEY", Permission::Always)
             ]
         );
         assert_eq!(listing.bundles.len(), 1);
@@ -811,6 +818,37 @@ mod secret_release {
             run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
         assert_eq!(refused.err(), Some(RelayError::Denied));
         assert_eq!(store.calls.lock().expect("calls").len(), calls);
+
+        // A decoy denies the entire set before even the ordinary member is fetched.
+        push.take();
+        let decoy = Release::Secrets(vec![
+            Mapping::same("NPM_TOKEN"),
+            Mapping::same("ARCHIVE_KEY"),
+        ]);
+        let private = ["private-command-sentinel".into()];
+        let digest = run::command_line_digest(&private).expect("digest");
+        let error = run::fetch_secrets(Box::new(hub.client()), &pairing, &decoy, &digest, &private)
+            .await
+            .err();
+        assert_eq!(error, Some(RelayError::Denied));
+        assert_eq!(store.calls.lock().expect("calls").len(), calls);
+        assert!(svc.list_pending().is_empty());
+        let alerts = push.take();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].priority, aac_broker::push::Priority::High);
+        assert!(alerts[0].click.is_none());
+        let (_, index) = page(&broker, EMAIL, "/", None).await;
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
+        let shown = format!("{alerts:?}{error:?}{index}{log}");
+        for value in [
+            NPM_VALUE,
+            DEPLOY_VALUE,
+            &ci.to_hex(),
+            "private-command-sentinel",
+            &digest,
+        ] {
+            assert!(!shown.contains(value), "private request data escaped");
+        }
 
         // An ordinary run grant, a never grant and an absent grant are not
         // stdout permissions. No output, push, or fetch on these paths.
@@ -1034,6 +1072,7 @@ mod secret_release {
         // Two stdout reads and two environment releases; the listing is neither.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
+        assert_eq!(count("canary"), 1, "{events:?}");
         assert_eq!(count("secret_vote"), if two_person { 6 } else { 5 });
         assert_eq!(count("secret_list"), 1, "{events:?}");
         assert_eq!(count("secret_read_release_authorized"), 2, "{events:?}");
@@ -1196,6 +1235,7 @@ esac
             scope: Some(scope.into()),
             two_person: false,
             readable: false,
+            canary: None,
             permission,
         };
         let identity = Identity {
@@ -1227,6 +1267,7 @@ esac
             Arc::clone(&push) as Arc<dyn Notifier>,
             ORIGIN,
             broker.audit_log(),
+            None,
         )
         .expect("secret service");
         broker.set_secret_service(Arc::clone(&svc));

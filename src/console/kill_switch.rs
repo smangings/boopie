@@ -44,6 +44,27 @@ impl Console {
         }
     }
 
+    /// Finish an externally requested pause. Admission is already closed by
+    /// the missing receipt. A racing operator transition takes precedence.
+    pub async fn reconcile_pause(&self) {
+        let revision = {
+            let inner = lock(&self.inner);
+            if inner.switch.paused || inner.switch_failed {
+                return;
+            }
+            let Ok((_, state)) = self.control.read() else {
+                return;
+            };
+            if !state.paused || !state.incomplete {
+                return;
+            }
+            inner.switch.revision
+        };
+        let _ = self
+            .kill_switch(SwitchAction::On, Some(revision), "control")
+            .await;
+    }
+
     pub(crate) async fn kill_switch(
         &self,
         action: SwitchAction,

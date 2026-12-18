@@ -241,6 +241,7 @@ fn check_table(path: &str, summary: &ConfigSummary) -> String {
                 "file" => "file",
                 "oauth" => "oauth",
                 "mint" => "mint",
+                "canary" => "canary",
                 _ => "secret",
             };
             rows.push(vec![

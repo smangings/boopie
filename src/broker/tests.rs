@@ -909,6 +909,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
             scope: None,
             permission: Permission::Always,
             readable: false,
+            canary: None,
         }],
         bundles: vec![],
     };
@@ -919,6 +920,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         f.push.clone(),
         ORIGIN,
         f.broker.audit_log(),
+        Some(f.broker.canary_response(None)),
     )
     .expect("secret service");
     f.broker.set_identity_names(["client".into()]);

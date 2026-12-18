@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::audit::AuditFile;
 use crate::broker::Decision;
 use crate::bws::{SecretSource, SecretSources};
+use crate::canary::{Canary, Hit, Response};
 use crate::identities::{self, Identity};
 use crate::metrics::Counter;
 use crate::permission::Permission;
@@ -282,6 +283,7 @@ pub struct SecretService {
     identities: Vec<Identity>,
     sources: Arc<SecretSources>,
     notifier: Arc<dyn Notifier>,
+    canaries: Option<Response>,
     origin: String,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
@@ -297,6 +299,7 @@ impl SecretService {
         notifier: Arc<dyn Notifier>,
         origin: &str,
         audit: Arc<AuditFile>,
+        canaries: Option<Response>,
     ) -> Result<Arc<Self>, String> {
         Self::open_scoped(
             state_dir,
@@ -308,6 +311,7 @@ impl SecretService {
             notifier,
             origin,
             audit,
+            canaries,
         )
     }
 
@@ -318,7 +322,15 @@ impl SecretService {
         notifier: Arc<dyn Notifier>,
         origin: &str,
         audit: Arc<AuditFile>,
+        canaries: Option<Response>,
     ) -> Result<Arc<Self>, String> {
+        Response::check(
+            canaries.as_ref(),
+            identities
+                .iter()
+                .flat_map(|id| &id.grants)
+                .filter_map(|grant| grant.canary),
+        )?;
         if identities.is_empty() {
             return Err("no identities".into());
         }
@@ -357,6 +369,7 @@ impl SecretService {
             identities,
             sources: Arc::new(sources),
             notifier,
+            canaries,
             origin: origin.trim_end_matches('/').to_owned(),
             state: Mutex::new(State {
                 waiters: HashMap::new(),
@@ -447,6 +460,12 @@ impl SecretService {
             }
             match parsed {
                 Request::Release(q) => self.decide(&mut st, revision, identity, &q, reply),
+                Request::Read(q) if identity.grant(&q.name).is_some_and(|grant| grant.canary.is_some()) => {
+                    Outcome::Canary {
+                        action: identity.grant(&q.name).and_then(|g| g.canary).expect("matched decoy"),
+                        identity: identity.name.clone(), secret: q.name, reply,
+                    }
+                }
                 Request::Read(q) if identity.may_request_read(&q.name) => {
                     // No path from a read to the command's automatic release.
                     let Some(grant) = identity.grant(&q.name) else {
@@ -550,6 +569,14 @@ impl SecretService {
             },
             Release::Secrets(list) => (list, None, Permission::Always),
         };
+        if let Some((action, secret)) = identity.canary(secrets.iter().map(|m| m.secret.as_str())) {
+            return Outcome::Canary {
+                action,
+                identity: identity.name.clone(),
+                secret: secret.to_owned(),
+                reply,
+            };
+        }
         let mut targets = Vec::with_capacity(secrets.len());
         for mapping in secrets {
             let Some(grant) = identity.grant(&mapping.secret) else {
@@ -634,13 +661,33 @@ impl SecretService {
         Outcome::Parked(id)
     }
 
+    fn refuse(&self, reply: oneshot::Sender<CredentialRequestReply>) -> Submit {
+        self.metrics.refused.inc();
+        let _ = reply.send(denied());
+        Submit::Replied
+    }
+
     fn finish(&self, outcome: Outcome) -> Submit {
         match outcome {
-            Outcome::Deny(reply) => {
-                self.metrics.refused.inc();
-                let _ = reply.send(denied());
-                Submit::Replied
+            Outcome::Canary {
+                action,
+                identity,
+                secret,
+                reply,
+            } => {
+                // handle has dropped the state lock: activation may revoke grants.
+                if let Some(response) = &self.canaries {
+                    response.fire(
+                        action,
+                        Hit::Grant {
+                            identity: &identity,
+                            secret: &secret,
+                        },
+                    );
+                }
+                self.refuse(reply)
             }
+            Outcome::Deny(reply) => self.refuse(reply),
             Outcome::Parked(id) => {
                 self.metrics.held.inc();
                 Submit::Pending(id)
@@ -947,6 +994,12 @@ impl SecretService {
 
 enum Outcome {
     Deny(oneshot::Sender<CredentialRequestReply>),
+    Canary {
+        action: Canary,
+        identity: String,
+        secret: String,
+        reply: oneshot::Sender<CredentialRequestReply>,
+    },
     Release(Job),
     Parked(String),
 }
@@ -1237,6 +1290,7 @@ mod tests {
                     scope: None,
                     permission: *permission,
                     readable: *secret != "OTHER",
+                    canary: None,
                 })
                 .collect(),
             bundles: Vec::new(),
@@ -1305,6 +1359,7 @@ mod tests {
             Arc::clone(&push) as Arc<dyn Notifier>,
             "https://aac.example.com",
             Arc::new(AuditFile::open(&dir).expect("audit")),
+            None,
         )
         .expect("open");
         svc.set_now(1_700_000_000);
@@ -1522,7 +1577,7 @@ mod tests {
         let mut sources = SecretSources::default();
         sources.named.insert("build".into(), w.source.clone());
         let open = |id, sources| {
-            SecretService::open_scoped(&w.dir, vec![id], sources, w.push.clone(), "", w.svc.audit.clone())
+            SecretService::open_scoped(&w.dir, vec![id], sources, w.push.clone(), "", w.svc.audit.clone(), None)
                 .err()
                 .expect("invalid scope configuration")
         };
@@ -1563,7 +1618,7 @@ mod tests {
         }
         b.bundles
             .push(bundle("both", &[("FOO", "FOO"), ("KEY", "BAR")]));
-        w.svc = SecretService::open_scoped(&w.dir, vec![a, b], sources, w.push.clone(), "", w.svc.audit.clone())
+        w.svc = SecretService::open_scoped(&w.dir, vec![a, b], sources, w.push.clone(), "", w.svc.audit.clone(), None)
             .expect("mixed scopes");
         assert!(list(&w, "identity-b", &w.hash_b).approved);
 
@@ -1671,6 +1726,121 @@ mod tests {
                 true
             }));
         assert!(!list(&w, "identity-a", &w.hash_a).approved);
+    }
+
+    #[test]
+    fn canaries_deny_whole_requests_once_after_identity_and_replay_checks() {
+        let mut w = world();
+        let mut id = w.svc.identities[0].clone();
+        id.grants[0].canary = Some(Canary::Alert);
+        id.grants[1].canary = Some(Canary::Kill);
+        id.grants.push(crate::identities::IdentityGrant {
+            secret: "OTHER".into(),
+            scope: None,
+            two_person: false,
+            readable: false,
+            permission: Permission::Always,
+            canary: None,
+        });
+        let log = w.svc.audit.clone();
+        let open = |activate| {
+            let _enter = w.rt.enter();
+            SecretService::open(
+                &w.dir,
+                vec![id.clone()],
+                w.source.clone(),
+                w.push.clone(),
+                "",
+                log.clone(),
+                Some(Response::new(log.clone(), w.push.clone(), activate)),
+            )
+        };
+        assert!(open(None).is_err());
+        let pauses = Arc::new(StdMutex::new(0));
+        let counter = pauses.clone();
+        w.svc = open(Some(Arc::new(move || {
+            *counter.lock().expect("counter") += 1;
+            Err("private-switch-error".into())
+        })))
+        .expect("open");
+        let listing = list(&w, "identity-a", &w.hash_a);
+        assert!(listing.approved);
+        assert!(!password(&listing).contains("canary"));
+        let nonce = "12".repeat(16);
+        let attempt = |name: &str| {
+            let (submit, rx) = ask(&w, name, &w.hash_a, &["FOO"], CMD_A, &nonce);
+            assert!(matches!(submit, Submit::Replied));
+            assert!(!rx.blocking_recv().expect("denial").approved);
+        };
+        attempt("identity-b");
+        assert!(w.push.take().is_empty());
+        attempt("identity-a");
+        attempt("identity-a");
+        assert_eq!(w.push.take().len(), 1);
+        let mapped = Release::Secrets(vec![
+            Mapping::same("OTHER"),
+            Mapping::same("UNKNOWN"),
+            Mapping {
+                env: "PRIVATE_ALIAS".into(),
+                secret: "BAR".into(),
+            },
+            Mapping::same("FOO"),
+        ]);
+        for (i, request) in [mapped, Release::Bundle("deploy".into())]
+            .into_iter()
+            .enumerate()
+        {
+            let (submit, rx) = ask_release(&w, request, CMD_A, &format!("{i:032x}"));
+            assert!(matches!(submit, Submit::Replied));
+            let reply = rx.blocking_recv().expect("denial");
+            assert!(!reply.approved && reply.credential.is_none() && reply.credential_id.is_none());
+        }
+        assert_eq!(*pauses.lock().expect("counter"), 2);
+        assert!(w.svc.list_pending().is_empty());
+        assert!(safe_file::list_names(&w.svc.grants).expect("grant files").is_empty());
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        let pushes = w.push.take();
+        assert_eq!(pushes.len(), 2);
+        assert!(pushes.iter().all(|p| p.priority == Priority::High
+            && p.click.is_none()
+            && p.body.contains("pause failed")));
+        let audit = std::fs::read_to_string(w.dir.join("audit.log")).expect("audit");
+        assert_eq!(
+            audit
+                .lines()
+                .filter(|line| line.contains(r#""event":"canary""#))
+                .count(),
+            3
+        );
+        let shown = format!("{audit}{pushes:?}");
+        for hidden in [
+            "value-foo",
+            "value-bar",
+            "my-tool",
+            "PRIVATE_ALIAS",
+            "UNKNOWN",
+            "private-switch-error",
+            &w.hash_a,
+            &nonce,
+        ] {
+            assert!(!shown.contains(hidden));
+        }
+        let (tx, rx) = oneshot::channel();
+        w.svc.handle("identity-a", &read_query(&w.hash_a, "FOO", 42), tx);
+        assert!(!rx.blocking_recv().expect("stdout denied").approved);
+        assert_eq!(w.push.take().len(), 1);
+        assert!(w.source.calls.lock().expect("no fetch").is_empty());
+        // An environment alias alone is not an attempt on the decoy.
+        let ordinary = Release::Secrets(vec![Mapping {
+            env: "FOO".into(),
+            secret: "OTHER".into(),
+        }]);
+        let (_, rx) = ask_release(&w, ordinary, CMD_A, &"34".repeat(16));
+        assert_eq!(
+            values(&rx.blocking_recv().expect("reply"))["FOO"],
+            "value-other"
+        );
+        assert!(w.push.take().is_empty());
     }
 
     #[test]
@@ -1808,6 +1978,7 @@ mod tests {
                         w.push.clone(),
                         "",
                         audit,
+                        None,
                     )
                     .expect("restart");
                     svc.set_now(1_700_000_001);
@@ -2241,6 +2412,7 @@ mod tests {
             Arc::clone(&push) as Arc<dyn Notifier>,
             "https://aac.example.com",
             Arc::clone(&audit),
+            None,
         )
         .expect("oversized nonce file still starts");
         assert_eq!(svc.nonce_count(), 0);
@@ -2262,6 +2434,7 @@ mod tests {
             push,
             "https://aac.example.com",
             audit,
+            None,
         )
         .expect("malformed nonce file still starts");
         assert_eq!(svc.nonce_count(), 0);
@@ -2339,6 +2512,7 @@ mod tests {
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
             w.svc.audit.clone(),
+            None,
         )
         .expect("open");
         let (tx, mut rx) = oneshot::channel();
@@ -2440,7 +2614,7 @@ mod tests {
         drop(w.svc);
         {
             let _enter = w.rt.enter();
-            w.svc = SecretService::open(&w.dir, identities, w.source.clone(), w.push.clone(), &origin, audit)?;
+            w.svc = SecretService::open(&w.dir, identities, w.source.clone(), w.push.clone(), &origin, audit, None)?;
         }
         Ok(w)
     }
@@ -2771,6 +2945,7 @@ mod tests {
             w.push.clone(),
             ORIGIN,
             b.audit_log(),
+            None,
         )
         .expect("service");
         b.set_secret_service(svc.clone());
@@ -2853,6 +3028,7 @@ mod tests {
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
             w.svc.audit.clone(),
+            None,
         )
         .expect("open");
         let f = crate::broker::tests::fixture();

@@ -381,6 +381,15 @@ impl Broker {
         }))
     }
 
+    /// Reuse the broker's writer (and its audit chain) for grant alerts.
+    pub fn canary_response(
+        &self,
+        activate: Option<crate::canary::Activate>,
+    ) -> crate::canary::Response {
+        let activate = activate.or_else(|| self.control.as_ref().map(|c| c.canary_pause()));
+        crate::canary::Response::new(self.audit.clone(), self.push.clone(), activate)
+    }
+
     pub fn set_secret_service(self: &Arc<Self>, svc: Arc<crate::secret_grant::SecretService>) {
         svc.set_release_gate(self.release_gate());
         *lock(&self.secrets) = Some(svc);

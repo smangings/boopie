@@ -427,7 +427,10 @@ impl Console {
                             .services
                             .iter()
                             .filter(|service| {
-                                matches!(&service.credential.source, Source::OAuth(name) if *name == app.name)
+                                matches!(
+                                    service.credential().map(|c| &c.source),
+                                    Some(Source::OAuth(name)) if *name == app.name
+                                )
                             })
                             .map(move |service| format!("{}/{}", vault.name, service.name))
                     })

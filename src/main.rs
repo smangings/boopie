@@ -271,7 +271,7 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
         let token = BwsSource::read_token(&creds.join("bws_token"))?;
         let sources = BwsSource::scoped_from_env(token)?;
-        let svc = SecretService::open_scoped(&state, identities, sources, notifier, &origin, broker.audit_log())?;
+        let svc = SecretService::open_scoped(&state, identities, sources, notifier, &origin, broker.audit_log(), Some(broker.canary_response(None)))?;
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,

@@ -141,6 +141,56 @@ async fn the_resume_button_is_bound_to_its_action_and_revision() {
 }
 
 #[tokio::test]
+async fn either_canary_closes_admission_in_both_processes_before_cleanup() {
+    use crate::canary::{Canary, Hit};
+    for broker_hit in [false, true] {
+        let f = fixture(FULL);
+        let shared = temp_dir("canary-control");
+        let mut opts = OpenOpts::new(ORIGIN, "proxy");
+        opts.control_directory = Some(shared.clone());
+        opts.notifier = Some(Arc::new(Recorder::default()));
+        let c = Console::open(
+            TrustConfig::load(&f.config_path).expect("config"),
+            &temp_dir("canary-console"),
+            &f.creds,
+            opts,
+        )
+        .expect("console");
+        let mut settings = crate::config::Settings::new(ORIGIN);
+        settings.control_directory = Some(shared);
+        let b = crate::broker::tests::fixture_with(temp_dir("canary-broker"), settings).broker;
+        let start = || c.create_session("agent", EMAIL, "lab", &["up".into()], 1);
+        let id = start().expect("session");
+        assert!(b.release_unless_psk_denied("mac", &mut || {}));
+        if broker_hit {
+            b.canary_response(None).fire(
+                Canary::Kill,
+                Hit::Grant {
+                    identity: "ci",
+                    secret: "TRAP",
+                },
+            );
+        } else {
+            c.canaries.as_ref().expect("notifier").fire(
+                Canary::Kill,
+                Hit::Service {
+                    session: &id,
+                    service: "trap",
+                },
+            );
+        }
+        assert!(start().is_err());
+        assert!(!b.release_unless_psk_denied("mac", &mut || panic!("released")));
+        assert!(c.kill_switch(Off, None, EMAIL).await.is_err());
+        c.reconcile_pause().await;
+        assert!(c.switch_status().expect("paused").paused);
+        assert!(c.session(&id).expect("old").stopped);
+        c.kill_switch(Off, None, EMAIL).await.expect("resume");
+        assert!(start().is_ok());
+    }
+}
+
+#[tokio::test]
 async fn a_shared_switch_rejects_unbinding_and_catches_up_an_offline_console() {
     let f = fixture(FULL);
     let shared = temp_dir("shared-control");
