@@ -615,6 +615,70 @@ async fn text_from_the_proxy_cannot_print_the_token_or_move_the_cursor() {
     }
 }
 
+#[tokio::test]
+async fn request_parses_one_target_and_never_prints_a_reflected_failure() {
+    let args = [
+        "--service",
+        "api",
+        "--for",
+        "1m",
+        "--reason",
+        "Review inventory",
+        "-o",
+        "json",
+    ]
+    .map(str::to_owned);
+    let parsed = parse_args("request", &args).expect("request");
+    assert_eq!(parsed.format, Some(Format::Json));
+    assert!(!format!("{parsed:?}").contains("inventory"));
+    for duplicate in ["--service", "--reason", "--for", "--output"] {
+        let mut bad = args.to_vec();
+        bad.extend([duplicate.into(), "private".into()]);
+        let error = parse_args("request", &bad).expect_err("duplicate");
+        assert!(!error.contains("private") && !error.contains("inventory"));
+    }
+    let token = crate::util::random_hex(32);
+    let mut bad = args.clone();
+    bad[5] = token.clone();
+    assert!(
+        !parse_args("request", &bad)
+            .expect_err("token")
+            .contains(&token)
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let env = AgentEnv {
+        proxy_url: Some(format!(
+            "http://{}",
+            listener.local_addr().expect("address")
+        )),
+        session: Some(token.clone()),
+        session_file: None,
+    };
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("request");
+        let mut buf = vec![];
+        let mut chunk = [0; 4096];
+        while !buf.ends_with(b"}") {
+            let n = sock.read(&mut chunk).await.expect("read");
+            assert_ne!(n, 0);
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = format!("{token} {CREDENTIAL} Review inventory");
+        let reply = format!(
+            "HTTP/1.1 403 Forbidden\r\nX-Boopie-Decision: approval_timeout\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(reply.as_bytes()).await.expect("reply");
+    });
+    let out = ran(&env, parsed.command, Format::Json).await;
+    task.await.expect("server");
+    assert_eq!(out.code, exit::DENIED);
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, "boopie: approval timed out\n");
+}
+
 #[test]
 fn replies_are_parsed_strictly() {
     let reply = parse_reply(

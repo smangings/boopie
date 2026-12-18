@@ -16,6 +16,7 @@ boopie connect
 boopie status [-o FORMAT]
 boopie services [NAME] [-o FORMAT]
 boopie check METHOD URL [-o FORMAT]
+boopie request --service NAME [--tool NAME] --for 30m --reason TEXT [-o FORMAT]
 boopie attach <claude|codex|generic> [--dry-run]
 boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie secrets [-o FORMAT]
@@ -29,7 +30,7 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   with `BOOPIE_MACHINE_KEY_FILE` (default one hour) or `connect` with a
   human comparing the code on stderr. Both need `BOOPIE_ISSUER_URL` and
   write `BOOPIE_SESSION_FILE`, **not** stdout. Don't use an old file on failure.
-- **Client options** for `status`, `services`, `check`, `exec`, `secrets`,
+- **Client options** for `status`, `services`, `check`, `request`, `exec`, `secrets`,
   `secret read` and `run`: put `--profile NAME` or `--identity-file PATH`
   before or after the command name, before `--`. See [profile precedence
   and proxy binding](proxy.md#select-a-client-profile). Not for issuance or admin.
@@ -38,6 +39,10 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   starts a session-only child. Set `BOOPIE_PROXY_URL` and `BOOPIE_SESSION_FILE`
   (fallback `BOOPIE_SESSION`) or select a profile. `BOOPIE_PROXY_CA_FILE`
   opts a proxied child into [HTTPS interception](proxy.md#use-an-https-client).
+- [Request an approval window](proxy.md#request-an-approval-window) before a call:
+  `request` waits for a decision on the same session. Choose 1–120 whole
+  minutes (`1m` to `120m`), one tool if the service has tools, and a short
+  non-secret reason. Success prints the expiry (`until_unix` in JSON).
 - [Identity commands](broker.md#run-with-secrets): `secrets` lists names and
   permissions; `run` can additionally release up to 16 mappings **or** one
   bundle, never both. [Secret read](broker.md#read-one-value) takes one name,
@@ -158,7 +163,7 @@ create`). Errors go to stderr. Don't merge stderr into parsed output.
 | 2 | Usage, missing required session/settings or invalid admin request. `audit-verify` also uses 2 for I/O errors. |
 | 3 | Named service or admin object not found. |
 | 4 | Policy expectation failed or required coverage missing. |
-| 5 | Denied or rate-limited preview, refused secret request, refused/expired issuance or unauthorized operator. |
+| 5 | Refused, cancelled or timed-out window request, denied or rate-limited preview, refused secret request, refused/expired issuance or unauthorized operator. |
 
 After launch, `run` and `exec` return the child's code (128 plus signal if
 killed). A missing executable gives 127; permission denied gives 126.

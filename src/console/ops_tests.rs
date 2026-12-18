@@ -13,6 +13,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod break_glass;
+mod elevation;
 mod grants;
 mod scheduling;
 mod issuance;

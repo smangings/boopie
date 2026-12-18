@@ -542,7 +542,7 @@ struct ApproveForm {
     csrf: String,
     #[serde(default)]
     assertion: String,
-    /// `once` (the default), `window`, or `remember`.
+    /// `once` (the default), `window`, `remember`, or `requested`.
     #[serde(default)]
     mode: String,
     #[serde(default)]
@@ -558,6 +558,23 @@ async fn approve(
         return Err(err_not_found("Unknown approval.").into());
     }
     let form: ApproveForm = parse_form(&approver, &input.form)?;
+    if form.mode == "requested" {
+        if !form.minutes.is_empty() || !form.assertion.is_empty() {
+            return Err(err_bad_request("Use the requested duration.").into());
+        }
+        if !console.take_csrf(
+            &form.csrf,
+            &format!("approval:{}", input.id),
+            &approver.email,
+        ) {
+            return Err(err_forbidden("Reload the approval page.").into());
+        }
+        console
+            .approve_requested(&input.id, &approver.email)
+            .map_err(fail::<error::ApproveProxyRequestError>)?;
+        let (location, body) = redirect(&format!("/approvals/{}", input.id));
+        return Ok(output::ApproveProxyRequestOutput { location, body });
+    }
     let mode = match form.mode.as_str() {
         "" | "once" => ApproveMode::Once,
         "remember" => ApproveMode::Remember,
@@ -1524,6 +1541,41 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         Some(tool) => format!("{} (tool {tool})", view.service),
         None => view.service.clone(),
     };
+    if let Some(minutes) = view.requested_minutes {
+        let breadth = if view.tool.is_some() {
+            "this tool only"
+        } else {
+            "the whole service"
+        };
+        let _ = write!(
+            body,
+            "<h1>Approval window</h1><p>Session <a href=\"/sessions/{}\">{} ({})</a> requested up to {minutes} minutes for <strong>{}</strong> ({breadth}).</p>\
+            <p>No call is waiting. All holders of this session can make repeated matching calls without a permission prompt until the window or session ends. Rules and limits still apply.</p>",
+            esc(&view.session_id),
+            esc(&view.session_label),
+            esc(&view.session_id),
+            esc(&via)
+        );
+        if view.state == ApprovalState::Waiting {
+            let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
+            let id = esc(&view.id);
+            let _ = write!(
+                body,
+                "<p>Requester reason (untrusted): <bdi>{}</bdi></p><p>About {}s left to decide.</p>\
+                <form method=\"post\" action=\"/approvals/{id}/approve\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"requested\"><button type=\"submit\">Approve for up to {minutes} minutes</button></form>\
+                <form method=\"post\" action=\"/approvals/{id}/deny\">{csrf}<button type=\"submit\">Deny</button></form>",
+                esc(view.preview.as_deref().unwrap_or_default()),
+                view.secs_left
+            );
+        } else {
+            let _ = write!(
+                body,
+                "<p>Decision: {:?}. Check current windows on the session page.</p>",
+                view.state
+            );
+        }
+        return page("Approval window", &body);
+    }
     let _ = write!(
         body,
         "<h1>Approval</h1><p>{} wants <code>{} {}</code> via {}.</p>\

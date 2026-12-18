@@ -279,6 +279,31 @@ not identity checks. The offline decoy result differs from agent `check`.
    sessions; closed rows age out after seven days or sooner for machines.
    Don't delete `sessions.json` to make space.
 
+## Operate requested windows
+
+Upgrade the console before the CLI; no new configuration, issuer, key or
+state file is required. Keep the proxy private, protect the console with a
+[login gate](install.md#protect-the-pages) and configure a notifier for phone
+links. A [window request](proxy.md#request-an-approval-window) shares the
+held-call queue (16 total, four per session). A disconnected request loses
+its authority but still occupies capacity until its original deadline.
+Use the gated `/approvals/{id}` page, not the operator approval commands.
+The existing `POST /approvals/{id}/approve` form uses `mode=requested` with
+no duration override; denial uses `POST /approvals/{id}/deny`. Both require
+the usual origin and CSRF checks and vault access.
+
+Check `approval_request` (`mode=request`) and its `id` against `approve`,
+`deny`, `approval_timeout` or `approval_cancelled`. A failed decision audit
+cannot authorize a window. Confirm `window_open` and the current window list;
+`window_open`, `window_revoke` and `window_end` use `approval` for the same
+ID. Expiry is enforced on use, even before housekeeping records the end.
+Body checks, block and approval rules, rates and spend limits still apply.
+A changed trust configuration, an affected grant edit, service removal or
+session end can cancel a pending decision. A window never changes persisted
+grants. Check `boopie admin windows list` and use `boopie admin windows revoke
+SESSION SERVICE[/TOOL]` to end one early. Restart or rollback loses pending
+requests and windows; it doesn't undo calls already sent.
+
 ## Obtain a session over HTTPS
 
 For interactive setup without transferring a token, use `connect`. For an
