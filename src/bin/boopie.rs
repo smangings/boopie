@@ -119,7 +119,12 @@ command's own code.
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
-    let _argv0 = args.next();
+    if args
+        .next()
+        .is_some_and(|arg| Path::new(&arg).ends_with("git-remote-https"))
+    {
+        return run::git_remote_https();
+    }
     let Some(first) = args.next() else {
         return serve();
     };
@@ -624,6 +629,13 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         }
     }
 
+    let prepared = match run::prepare_child(&parsed, &child) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(2);
+        }
+    };
     if let Some(release) = &parsed.release {
         let Relay {
             pairing,
@@ -647,7 +659,7 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         drop(pairing);
         child.secrets = values;
     }
-    run::run_child(&parsed, &child)
+    prepared.run(&child.secrets)
 }
 
 fn serve() -> ExitCode {

@@ -10,6 +10,10 @@
 mod git;
 mod https;
 
+pub use git::git_remote_https;
+#[cfg(test)]
+pub(crate) use https::prepare_with_ca;
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -561,27 +565,50 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
     }
 }
 
-pub fn run_child(args: &RunArgs, env: &ChildEnv) -> ExitCode {
-    let argv = &args.argv;
-    let Some(program) = argv.first() else {
-        eprintln!("boopie: missing command");
-        return ExitCode::from(2);
-    };
+/// Keep the authenticated adapter and transport guard alive for exactly the
+/// launch. Finish all local setup before asking anyone to release secrets.
+pub struct PreparedChild {
+    cmd: Command,
+    _https: Option<tokio::runtime::Runtime>,
+    git: Option<git::Guard>,
+}
+
+pub fn prepare_child(args: &RunArgs, env: &ChildEnv) -> Result<PreparedChild, &'static str> {
+    let (program, rest) = args.argv.split_first().ok_or("missing command")?;
     let mut cmd = Command::new(program);
-    cmd.args(&argv[1..]);
+    cmd.args(rest);
     prepare(&mut cmd, env);
-    let _https = match https::prepare(&mut cmd, env, args.git_host.as_deref()) {
-        Ok(runtime) => runtime,
-        Err(message) => {
+    let https = https::prepare(&mut cmd, env, args.git_host.as_deref())?;
+    let git = if args.git_host.is_some() {
+        git::check_release(&env.secrets)?;
+        Some(git::Guard::install(&mut cmd)?)
+    } else {
+        None
+    };
+    Ok(PreparedChild {
+        cmd,
+        _https: https,
+        git,
+    })
+}
+
+impl PreparedChild {
+    pub fn run(mut self, secrets: &[(String, Zeroizing<String>)]) -> ExitCode {
+        if self.git.is_some()
+            && let Err(message) = git::check_release(secrets)
+        {
             eprintln!("boopie: {message}");
             return ExitCode::from(2);
         }
-    };
-    match cmd.status() {
-        Ok(status) => ExitCode::from(child_exit_code(status)),
-        Err(err) => {
-            eprintln!("boopie: cannot start the command ({})", err.kind());
-            ExitCode::from(start_failure_code(err.kind()))
+        for (name, value) in secrets {
+            self.cmd.env(name, value.as_str());
+        }
+        match self.cmd.status() {
+            Ok(status) => ExitCode::from(child_exit_code(status)),
+            Err(err) => {
+                eprintln!("boopie: cannot start the command ({})", err.kind());
+                ExitCode::from(start_failure_code(err.kind()))
+            }
         }
     }
 }

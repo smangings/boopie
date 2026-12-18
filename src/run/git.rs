@@ -1,6 +1,11 @@
 //! Child-only Git and gh defaults. The HTTPS adapter owns proxy auth; the
 //! console, not a URL rewrite or credential helper, owns service auth.
 
+mod guard;
+
+pub(super) use guard::Guard;
+pub use guard::git_remote_https;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -25,10 +30,6 @@ pub(super) fn prepare(
     host: &str,
     ca: &Path,
 ) -> Result<(), &'static str> {
-    // The broker chooses bundle targets. Never silently overwrite a grant.
-    for (name, _) in &env.secrets {
-        check_target(name)?;
-    }
     if env.inherit_env {
         for (key, _) in std::env::vars_os() {
             let bytes = key.as_encoded_bytes();
@@ -58,18 +59,32 @@ pub(super) fn prepare(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
 
-    let rewrite = format!("url.https://{host}/.insteadOf");
-    let entries = [
-        (rewrite.as_str(), format!("git@{host}:")),
-        (rewrite.as_str(), format!("ssh://git@{host}/")),
-        ("credential.helper", String::new()),
-        ("http.sslVerify", "true".into()),
-        ("http.extraHeader", String::new()),
-    ];
+    let entries = entries(host);
     cmd.env("GIT_CONFIG_COUNT", entries.len().to_string());
     for (index, (key, value)) in entries.into_iter().enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{index}"), key)
             .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+    Ok(())
+}
+
+fn entries(host: &str) -> [(String, String); 5] {
+    let rewrite = format!("url.https://{host}/.insteadof");
+    [
+        (rewrite.clone(), format!("git@{host}:")),
+        (rewrite, format!("ssh://git@{host}/")),
+        ("credential.helper".into(), String::new()),
+        ("http.sslverify".into(), "true".into()),
+        ("http.extraheader".into(), String::new()),
+    ]
+}
+
+pub(super) fn check_release(
+    secrets: &[(String, zeroize::Zeroizing<String>)],
+) -> Result<(), &'static str> {
+    // The broker chooses bundle targets. Never silently overwrite a grant.
+    for (name, _) in secrets {
+        check_target(name)?;
     }
     Ok(())
 }
@@ -133,20 +148,8 @@ mod tests {
             let args =
                 ["--secret", &spec, "--git-host", "example.com", "--", "cmd"].map(Into::into);
             assert!(parse_run_args(&args, true).is_err());
-            let env = ChildEnv {
-                profile: None,
-                proxy: None,
-                session: None,
-                inherit_env: false,
-                secrets: vec![(key.into(), Zeroizing::new("private-value".into()))],
-            };
-            let err = prepare(
-                &mut Command::new("cmd"),
-                &env,
-                "example.com",
-                Path::new("/ca"),
-            )
-            .expect_err("bundle conflict");
+            let err = check_release(&[(key.into(), Zeroizing::new("private-value".into()))])
+                .expect_err("bundle conflict");
             assert!(!err.contains("private-value"));
         }
         let args = [

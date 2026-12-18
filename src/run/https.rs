@@ -46,10 +46,18 @@ pub(super) fn prepare(
             Ok(None)
         };
     };
+    prepare_with_ca(cmd, env, git_host, Path::new(&path)).map(Some)
+}
+
+pub(crate) fn prepare_with_ca(
+    cmd: &mut Command,
+    env: &ChildEnv,
+    git_host: Option<&str>,
+    path: &Path,
+) -> Result<Runtime, &'static str> {
     let (Some(proxy), Some(token)) = (&env.proxy, &env.session) else {
         return Err("BOOPIE_PROXY_CA_FILE requires a proxy and session");
     };
-    let path = Path::new(&path);
     if !valid_bundle(path) {
         return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
     }
@@ -92,7 +100,7 @@ pub(super) fn prepare(
     ] {
         cmd.env(name, path);
     }
-    Ok(Some(runtime))
+    Ok(runtime)
 }
 
 fn valid_bundle(path: &Path) -> bool {
@@ -262,7 +270,7 @@ mod tests {
 
     #[test]
     fn missing_ca_only_blocks_a_proxied_child() {
-        use crate::run::{parse_run_args, run_child};
+        use crate::run::{parse_run_args, prepare_child};
         use std::process::ExitCode;
 
         // Isolate the environment from other tests without mutating it in-process.
@@ -296,13 +304,18 @@ mod tests {
             )
             .expect("command")
         };
-        assert_eq!(run_child(&command(check), &env), ExitCode::SUCCESS);
+        assert_eq!(
+            prepare_child(&command(check), &env)
+                .expect("unproxied")
+                .run(&[]),
+            ExitCode::SUCCESS
+        );
         let forbidden = command("exit 99");
         env.proxy = Some("http://127.0.0.1:9".into());
-        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        assert!(prepare_child(&forbidden, &env).is_err());
         env.session = Some(Zeroizing::new(random_hex(32)));
-        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        assert!(prepare_child(&forbidden, &env).is_err());
         env.proxy = None;
-        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        assert!(prepare_child(&forbidden, &env).is_err());
     }
 }

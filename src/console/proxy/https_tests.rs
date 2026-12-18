@@ -188,6 +188,65 @@ async fn tls_injects_scrubs_and_charges_only_the_inner_request() {
 }
 
 #[tokio::test]
+async fn git_smart_http_gets_basic_only_on_the_upstream_tls_leg() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let config = CONFIG.replace(
+        r#""header":"x-api-key""#,
+        r#""placement":"basic","user":"git""#,
+    );
+    let lab = Lab::new(&config, true).await;
+    let encoded = STANDARD.encode(format!("git:{SECRET}"));
+    let upstream = async {
+        let (stream, _) = lab.upstream.accept().await.expect("upstream");
+        let mut tls = lab.tls.accept(stream).await.expect("TLS");
+        let head = super::read_headers(&mut tls).await.ok().expect("headers");
+        let head = String::from_utf8(head).expect("headers");
+        assert!(head.starts_with("GET /org/repo.git/info/refs?service=git-upload-pack HTTP/1.1"));
+        assert!(head.contains(&format!("authorization: Basic {encoded}\r\n")));
+        assert!(!head.contains(&lab.token) && !head.contains("proxy-authorization"));
+        let body = "001e# service=git-upload-pack\n00000000";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tls.write_all(reply.as_bytes()).await.expect("advertise");
+        tls.shutdown().await.expect("close");
+    };
+    // Use the real adapter and Git here. The CLI integration tests separately
+    // exercise helper dispatch, which needs the installed binary as argv[0].
+    let ca = lab.state.join("proxy-ca.pem");
+    let env = crate::run::ChildEnv {
+        profile: None,
+        proxy: Some(format!("http://{}", lab.proxy)),
+        session: Some(zeroize::Zeroizing::new(lab.token.clone())),
+        secrets: Vec::new(),
+        inherit_env: false,
+    };
+    let git = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(temp_dir("git-client"))
+            .args(["ls-remote", "git@api.example.com:org/repo.git"]);
+        crate::run::prepare(&mut cmd, &env);
+        let _adapter =
+            crate::run::prepare_with_ca(&mut cmd, &env, Some(HOST), &ca).expect("adapter");
+        cmd.output().expect("Git")
+    });
+    let ((), output) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(upstream, git)
+    })
+    .await
+    .expect("forward");
+    let output = output.expect("client");
+    assert!(output.status.success());
+    let audit = std::fs::read(lab.state.join("audit.log")).expect("audit");
+    for bytes in [output.stdout, output.stderr, audit] {
+        for marker in [SECRET, &encoded, &lab.token] {
+            assert!(!String::from_utf8_lossy(&bytes).contains(marker));
+        }
+    }
+}
+
+#[tokio::test]
 async fn api_placeholder_is_replaced_only_after_approval_and_never_published() {
     let config = CONFIG.replace(
         r#""header":"x-api-key""#,

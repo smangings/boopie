@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "console_socket/git.rs"]
+mod git;
 #[path = "console_socket/issuance.rs"]
 mod issuance;
 #[path = "console_socket/polling.rs"]
