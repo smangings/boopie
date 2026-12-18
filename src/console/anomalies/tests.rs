@@ -351,9 +351,10 @@ fn ending_or_reopening_an_expired_session_clears_its_history() {
         else {
             panic!("expected forward")
         };
-        let (_guard, alerts) = console
+        let alerts = console
             .register_dispatch(&permit, "GET", "/", Some(u64::MAX))
-            .expect("allowed");
+            .expect("allowed")
+            .alerts;
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].reason, Reason::NewHost);
     };

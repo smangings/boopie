@@ -181,7 +181,7 @@ fn operation(json: &Value, has_query: bool) -> Option<String> {
     Some(name)
 }
 
-fn parse_json(bytes: &[u8]) -> Option<Value> {
+pub(super) fn parse_json(bytes: &[u8]) -> Option<Value> {
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     let mut left = MAX_VALUES;
     let root = Node {

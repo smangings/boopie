@@ -46,6 +46,7 @@ pub(super) fn basis(service: &Service, approvers: &std::collections::BTreeSet<St
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Injection {
+    pub(super) spend: Option<Box<super::spend::Meter>>,
     pub service: String,
     pub scheme: String,
     pub host: String,
@@ -295,6 +296,7 @@ fn decide_inner<'a>(
             super::config::ServiceAuth::Canary(action) => return Err(*action),
         };
         Ok(Injection {
+            spend: service.spend.map(Box::new),
             service: service.name.clone(),
             scheme: service.scheme.clone(),
             host: service.host.clone(),
@@ -793,6 +795,7 @@ mod tests {
             id: "a".repeat(32),
             token_hash: "b".repeat(64),
             machine_id: None,
+            spend: None,
             label: "agent".into(),
             started_by: "a@example.com".into(),
             vault: "agents".into(),

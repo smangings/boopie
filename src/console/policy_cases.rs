@@ -397,6 +397,7 @@ fn build_session(
         id: "0".repeat(32),
         token_hash: "0".repeat(64),
         machine_id: None,
+        spend: None,
         label: "policy test".into(),
         started_by: "policy test".into(),
         vault: vault.name.clone(),
