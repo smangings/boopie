@@ -7,8 +7,8 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::time::timeout;
+use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
+use tokio::time::{sleep, timeout};
 
 use super::{ChildEnv, child_exit_code, https, prepare, start_failure_code};
 use crate::session_client::{Client, Error, RunScope};
@@ -68,23 +68,17 @@ pub fn run_temporary(
         .map_err(|_| Failed("cannot start session client"))?;
     runtime.block_on(async {
         let issuer = Client::from_env()?;
-        let stop = termination().map_err(|_| Failed("cannot monitor signals"))?;
-        tokio::pin!(stop);
-        // Don't cancel an in-flight issuance on signal: collect the reply so
-        // we can end the session, without ever starting the child.
-        let start = issuer.start_run(Path::new(&key), scope);
-        tokio::pin!(start);
-        let (token, interrupted) = tokio::select! {
-            biased;
-            sig = &mut stop => (start.await?, Some(sig)),
-            token = &mut start => (token?, None),
-        };
+        // Register before issuance. Collect the reply even on interruption so
+        // we can self-end, then check queued signals before starting a child.
+        let mut signals = Signals::new().map_err(|_| Failed("cannot monitor signals"))?;
+        let token = issuer.start_run(Path::new(&key), scope).await?;
         // No early returns between receiving the token and self-end.
-        let result = match interrupted {
-            Some(sig) => Ok(signal_exit(sig)),
-            None => match https::bind(&mut cmd, proxy, &token, true, tls).await {
+        let result = tokio::select! {
+            biased;
+            sig = signals.before_spawn() => Ok(signal_exit(sig)),
+            bound = https::bind(&mut cmd, proxy, &token, true, tls) => match bound {
                 Ok((listener, adapter)) => {
-                    supervise(cmd, stop, https::serve(listener, adapter)).await
+                    supervise(cmd, signals.termination(), https::serve(listener, adapter)).await
                 }
                 Err(message) => Err(Failed(message)),
             },
@@ -102,19 +96,40 @@ pub fn run_temporary(
     })
 }
 
-fn termination() -> std::io::Result<impl Future<Output = Signal>> {
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    let mut quit = signal(SignalKind::quit())?;
-    Ok(async move {
+struct Signals {
+    term: SignalStream,
+    hup: SignalStream,
+    int: SignalStream,
+    quit: SignalStream,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+            int: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+
+    async fn before_spawn(&mut self) -> Signal {
         tokio::select! {
-            _ = term.recv() => Signal::TERM,
-            _ = int.recv() => Signal::INT,
-            _ = hup.recv() => Signal::HUP,
-            _ = quit.recv() => Signal::QUIT,
+            _ = self.term.recv() => Signal::TERM,
+            _ = self.hup.recv() => Signal::HUP,
+            _ = self.int.recv() => Signal::INT,
+            _ = self.quit.recv() => Signal::QUIT,
         }
-    })
+    }
+
+    // The foreground child receives terminal INT/QUIT directly. Keep our
+    // handlers installed, but let the child decide whether to continue.
+    async fn termination(&mut self) -> Signal {
+        tokio::select! {
+            _ = self.term.recv() => Signal::TERM,
+            _ = self.hup.recv() => Signal::HUP,
+        }
+    }
 }
 
 fn signal_exit(sig: Signal) -> ExitCode {
@@ -141,25 +156,29 @@ async fn supervise(
             return Ok(ExitCode::from(start_failure_code(err.kind())));
         }
     };
-    // The select owns the relay. Drop it (and all connections) before
-    // waiting for a signalled child or attempting the HTTPS end request.
-    let sig = tokio::select! {
+    // Forward once. Keep polling the same relay and wait future throughout
+    // the grace period, including while the child makes cleanup requests.
+    let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
+    let deadline = async {
+        let sig = stop.await;
+        if let Some(pid) = pid {
+            let _ = kill_process(pid, sig);
+        }
+        sleep(Duration::from_secs(2)).await;
+        sig
+    };
+    let result = tokio::select! {
+        biased;
         status = child.wait() => return status.map(|s| ExitCode::from(child_exit_code(s)))
             .map_err(|_| Failed("cannot wait for the command")),
-        sig = stop => sig,
-        _ = relay => {
-            let _ = child.kill().await;
-            return Err(Failed("local proxy stopped"));
-        }
+        sig = deadline => Ok(signal_exit(sig)),
+        _ = relay => Err(Failed("local proxy stopped")),
     };
-    if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32)) {
-        let _ = kill_process(pid, sig);
-    }
-    if !matches!(
-        timeout(Duration::from_secs(2), child.wait()).await,
-        Ok(Ok(_))
-    ) {
-        let _ = child.kill().await;
-    }
-    Ok(signal_exit(sig))
+    // Deadline or relay failure: stop serving, force termination and reap
+    // before the caller asks the issuer to end the session.
+    child
+        .kill()
+        .await
+        .map_err(|_| Failed("cannot stop the command"))?;
+    result
 }

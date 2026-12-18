@@ -1451,11 +1451,17 @@ connection, with a `Content-Length` for a body (up to 1 MiB). It rejects
 chunking, `Authorization`, `X-Boopie-Session`, proxy control routes and reverse
 routes. It only connects to the fixed console.
 
-On child exit, failed launch, or HUP, INT, QUIT or TERM, boopie closes the
-listener and relays and asks the issuer to end the session. The parent
-forwards a termination signal to the child and allows two seconds before
-forcing it to exit. It waits up to five seconds for end confirmation and
-warns on failure. A lost reply, network outage or uncatchable kill can leave
+Before launch, INT, QUIT, TERM or HUP cancels the run. Once the command
+starts, the terminal sends INT (Ctrl-C) and QUIT directly to the foreground
+process group. Boopie does not repeat them. If the command handles an
+interrupt and continues, its proxy and session stay available. Boopie
+forwards TERM or HUP once and keeps serving for up to two seconds. It
+returns the command's exit status if it exits during that time; otherwise
+it kills the command and returns 128 plus the original signal number.
+
+On exit or failed launch, boopie closes the listener and relays and asks
+the issuer to end the session. It waits up to five seconds for confirmation
+and warns on failure. A lost reply, network outage or uncatchable kill can leave
 a session open. The console enforces **one hour or machine key expiry,
 whichever comes first**, even if the command is still running. No renewal.
 Ending cannot undo a call already authorized for forwarding.

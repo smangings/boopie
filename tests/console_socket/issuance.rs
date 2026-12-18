@@ -215,6 +215,75 @@ async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
     let _ = server.await;
 }
 
+// Keep stdin open so the shell waits in a builtin, not an external sleep
+// that would delay a trap. The address line is the readiness handshake.
+async fn check_run_signals(
+    mut cmd: Command,
+    case: &str,
+    console: &Console,
+    pushes: &mut mpsc::UnboundedReceiver<Push>,
+) {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    use std::os::unix::process::CommandExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let script = r#"
+        request() {
+            reply=$(curl -q -sS -i --max-time 5 http://api.example.com/cleanup) || exit 90
+            case "$reply" in *approval_denied*) exit "$1";; *) exit 91;; esac
+        }
+        case "$1" in
+            interrupt) trap 'request 7' INT;;
+            graceful) trap 'request 0' TERM;;
+            ignore) trap '' TERM;;
+        esac
+        echo "${HTTP_PROXY##*@}"
+        read -r unused
+        exit 92
+    "#;
+    cmd.process_group(0)
+        .stdin(Stdio::piped())
+        .args(["--", "sh", "-c", script, "sh", case]);
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run");
+    let _stdin = child.stdin.take().expect("hold input open");
+    let mut output = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let addr = output.next_line().await.expect("ready").expect("address");
+    assert!(addr.starts_with("127.0.0.1:"));
+    let sessions = console.sessions().0;
+    assert_eq!(sessions.len(), 1);
+    let pid = Pid::from_raw(child.id().expect("pid") as i32).expect("pid");
+    let start = Instant::now();
+    if case == "interrupt" {
+        kill_process_group(pid, Signal::INT).expect("terminal interrupt");
+    } else {
+        kill_process(pid, Signal::TERM).expect("terminate parent");
+    }
+    let expected = match case {
+        "interrupt" | "graceful" => {
+            let push = pushes.recv().await.expect("request after signal");
+            let link = push.click.expect("approval link");
+            let id = link.rsplit('/').next().expect("approval id");
+            assert_eq!(
+                console.approval(id).expect("pending").session_id,
+                sessions[0].id
+            );
+            console.deny(id, "approver@example.com").expect("deny");
+            if case == "interrupt" { 7 } else { 0 }
+        }
+        _ => 143,
+    };
+    let status = child.wait().await.expect("reap");
+    assert_eq!(status.code(), Some(expected), "{case}");
+    if case == "ignore" {
+        assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+    assert!(std::net::TcpStream::connect(addr).is_err());
+    assert!(console.session(&sessions[0].id).expect("session").stopped);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
     use rustix::process::{Pid, Signal, kill_process};
@@ -275,6 +344,14 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
         assert_eq!(out.status.code(), Some(code));
         surfaces.push_str(&String::from_utf8_lossy(&out.stderr));
         assert!(console.sessions().0.is_empty());
+    }
+    for case in ["interrupt", "graceful", "default", "ignore"] {
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            check_run_signals(command(&[]), case, &console, &mut pushes),
+        )
+        .await
+        .expect("bounded signal handling");
     }
     for case in ["http", "https", "signal", "offline"] {
         let scheme = if case == "https" { "https" } else { "http" };
@@ -342,7 +419,7 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
         surfaces.push_str(&stdout);
         surfaces.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    assert_eq!(console.sessions().1.len(), 6);
+    assert_eq!(console.sessions().1.len(), 10);
     assert_eq!(console.sessions().0.len(), 1);
     surfaces.push_str(&std::fs::read_to_string(state.join("audit.log")).expect("audit"));
     assert!(!surfaces.contains(&key) && !surfaces.contains(CREDENTIAL));
