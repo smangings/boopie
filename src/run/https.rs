@@ -20,7 +20,7 @@ use super::ChildEnv;
 use crate::console::proxy::{AdapterError, AdapterRequest, adapter_request};
 use crate::util::random_hex;
 
-const CA_FILE: &str = "BOOPIE_PROXY_CA_FILE";
+pub(super) const CA_FILE: &str = "BOOPIE_PROXY_CA_FILE";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Adapter {
@@ -33,18 +33,25 @@ pub(super) struct Adapter {
 
 /// The runtime and all its sockets live only until the child exits. There
 /// is no unauthenticated fallback when the bundle or listener is unavailable.
-pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtime>, &'static str> {
+pub(super) fn prepare(
+    cmd: &mut Command,
+    env: &ChildEnv,
+    ca: Option<&Path>,
+) -> Result<Option<Runtime>, &'static str> {
     // A secrets-only run has no proxy hop, even if the parent has a CA set.
     if env.proxy.is_none() && env.session.is_none() {
         return Ok(None);
     }
-    if std::env::var_os(CA_FILE).is_none() {
+    let Some(path) = ca else {
         return Ok(None);
     };
     let (Some(proxy), Some(token)) = (&env.proxy, &env.session) else {
         return Err("BOOPIE_PROXY_CA_FILE requires a proxy and session");
     };
-    configure_ca(cmd)?;
+    if !valid_bundle(path) {
+        return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
+    }
+    set_ca(cmd, path);
     let failed = "cannot start the local HTTPS proxy";
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -105,18 +112,22 @@ pub(super) fn configure_ca(cmd: &mut Command) -> Result<bool, &'static str> {
     let Some(path) = ca_bundle()? else {
         return Ok(false);
     };
+    set_ca(cmd, &path);
+    Ok(true)
+}
+
+fn set_ca(cmd: &mut Command, path: &Path) {
     for name in [
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
         "NODE_EXTRA_CA_CERTS",
         "CURL_CA_BUNDLE",
     ] {
-        cmd.env(name, &path);
+        cmd.env(name, path);
     }
-    Ok(true)
 }
 
-fn valid_bundle(path: &Path) -> bool {
+pub(super) fn valid_bundle(path: &Path) -> bool {
     const LIMIT: u64 = 2 * 1024 * 1024;
     if !path.is_absolute() || !path.is_file() {
         return false;

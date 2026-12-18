@@ -7,6 +7,7 @@
 //! file. The identity credential and the secret-store token are not given to
 //! the command.
 
+pub mod attach;
 mod https;
 mod temporary;
 
@@ -49,6 +50,7 @@ pub struct ChildEnv {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunArgs {
     pub services: Option<Vec<String>>,
+    pub attachment: Option<attach::Target>,
     pub release: Option<Release>,
     pub inherit_env: bool,
     /// What runs: the command as given, or `[shell, "-c", string]` with
@@ -62,6 +64,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let mut secrets: Vec<Mapping> = Vec::new();
     let mut bundle: Option<String> = None;
     let mut services = None;
+    let mut attachment = None;
     let mut inherit_env = true;
     let mut shell: Option<OsString> = None;
     let mut i = 0;
@@ -86,6 +89,16 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
                     return Err("give --services once with comma-separated service names".into());
                 }
                 services = Some(value.split(',').map(str::to_owned).collect());
+            }
+            value if value.starts_with("--attached=") => {
+                return Err("give --attached TARGET as separate arguments".into());
+            }
+            "--attached" => {
+                if allow_secrets || attachment.is_some() {
+                    return Err("give --attached once, with exec only".into());
+                }
+                attachment = Some(attach::Target::parse(args.get(i).and_then(|s| s.to_str()))?);
+                i += 1;
             }
             "--secret" | "--bundle" if !allow_secrets => {
                 return Err(
@@ -174,6 +187,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     };
     Ok(RunArgs {
         services,
+        attachment,
         release,
         inherit_env,
         argv,
@@ -551,6 +565,14 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
 }
 
 pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
+    run_child_with_attachment(argv, env, None)
+}
+
+pub fn run_child_with_attachment(
+    argv: &[OsString],
+    env: &ChildEnv,
+    attachment: Option<attach::Target>,
+) -> ExitCode {
     let Some(program) = argv.first() else {
         eprintln!("boopie: missing command");
         return ExitCode::from(2);
@@ -558,7 +580,20 @@ pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]);
     prepare(&mut cmd, env);
-    let _https = match https::prepare(&mut cmd, env) {
+    let ca = match attachment {
+        Some(target) => match target.ca_for(env.proxy.as_deref()) {
+            Ok(path) => {
+                cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+                path
+            }
+            Err(message) => {
+                eprintln!("boopie: {message}");
+                return ExitCode::from(2);
+            }
+        },
+        None => std::env::var_os(https::CA_FILE).map(std::path::PathBuf::from),
+    };
+    let _https = match https::prepare(&mut cmd, env, ca.as_deref()) {
         Ok(runtime) => runtime,
         Err(message) => {
             eprintln!("boopie: {message}");

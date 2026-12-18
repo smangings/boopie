@@ -127,13 +127,10 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
     let lab = lab("console-https");
     let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"never"}]}]}"#).expect("config");
     let state = lab.dir.join("state");
-    let console = Console::open(
-        config,
-        &state,
-        &lab.dir.join("creds"),
-        OpenOpts::new("https://example.com", "proxy"),
-    )
-    .expect("console");
+    let pushes = std::sync::Arc::new(aac_broker::push::Recorder::default());
+    let mut opts = OpenOpts::new("https://example.com", "proxy");
+    opts.notifier = Some(pushes.clone());
+    let console = Console::open(config, &state, &lab.dir.join("creds"), opts).expect("console");
     let (_, token) = console
         .create_session_with_token("agent", "a@example.com", "agents", &["up".into()], 1)
         .expect("session");
@@ -141,8 +138,24 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
         .await
         .expect("listener");
     let addr = listener.local_addr().expect("address");
-    tokio::spawn(serve_proxy(console, listener));
-    for mode in ["exec", "run"] {
+    tokio::spawn(serve_proxy(console.clone(), listener));
+    let audit = || std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    let before = audit();
+    let install = boopie(&["attach", "generic"], &[])
+        .env("HOME", &lab.dir)
+        .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+        .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
+        .env("BOOPIE_SESSION", token.as_str())
+        .output()
+        .expect("attach");
+    assert!(install.status.success());
+    assert_quiet(&install);
+    for stream in [&install.stdout, &install.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(token.as_str()));
+    }
+    assert!(audit() == before);
+    assert!(console.approvals().is_empty() && pushes.take().is_empty());
+    for mode in ["exec", "run", "attached"] {
         let script = r#"set -eu
             test "$HTTPS_PROXY" = "$https_proxy"
             test "$SSL_CERT_FILE" = "$REQUESTS_CA_BUNDLE"
@@ -150,15 +163,23 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
             test "$SSL_CERT_FILE" = "$CURL_CA_BUNDLE"
             case "$HTTPS_PROXY" in *"$BOOPIE_SESSION"*) exit 1;; esac
             exec curl -q -sS --max-time 5 --suppress-connect-headers -i https://api.example.com/"#;
-        let mut cmd = boopie(&[mode], &[]);
-        if mode == "exec" {
+        let mut cmd = if mode == "attached" {
+            // No ambient CA: only the installed settings can enable HTTPS.
+            let mut cmd = boopie(&["exec", "--attached", "generic"], &[]);
+            cmd.env("HOME", &lab.dir);
+            cmd
+        } else {
+            let mut cmd = boopie(&[mode], &[]);
+            cmd.env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"));
+            cmd
+        };
+        if mode != "run" {
             cmd.arg("--no-inherit-env");
         }
         let out = cmd
             .args(["--", "sh", "-c", script])
             .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
             .env("BOOPIE_SESSION", token.as_str())
-            .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
             .env("NO_PROXY", "*")
             .env("no_proxy", "*")
             .output()
@@ -178,6 +199,9 @@ async fn run_and_exec_set_up_authenticated_https_for_curl() {
             "{reply}"
         );
     }
+    let log = audit();
+    assert!(!log.contains(token.as_str()) && !log.contains(CREDENTIAL));
+    assert!(console.approvals().is_empty() && pushes.take().is_empty());
 }
 
 #[test]
