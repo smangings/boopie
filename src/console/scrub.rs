@@ -85,6 +85,10 @@ fn compile(header_name: bool) -> Regex {
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| compile(false));
 static NAME_TOKENS: LazyLock<Regex> = LazyLock::new(|| compile(true));
 
+pub(super) fn contains_token(text: &str) -> bool {
+    NAME_TOKENS.is_match(text.as_bytes())
+}
+
 /// The names of the token formats, for the docs and the tests.
 #[cfg(test)]
 pub(crate) fn pattern_names() -> Vec<&'static str> {

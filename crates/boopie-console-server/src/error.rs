@@ -635,6 +635,121 @@ impl ::std::convert::From<crate::error::ValidationException> for crate::error::D
     }
 }
 
+/// Error type for the `GetActivity` operation.
+/// Each variant represents an error that can occur for the `GetActivity` operation.
+#[derive(::std::fmt::Debug)]
+pub enum GetActivityError {
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+}
+impl ::std::fmt::Display for GetActivityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            GetActivityError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            GetActivityError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl GetActivityError {
+    /// Returns `true` if the error kind is `GetActivityError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, GetActivityError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `GetActivityError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, GetActivityError::InternalError(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            GetActivityError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            GetActivityError::InternalError(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for GetActivityError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            GetActivityError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            GetActivityError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for GetActivityError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            GetActivityError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            GetActivityError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            GetActivityError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            GetActivityError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for GetActivityError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            GetActivityError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            GetActivityError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::GetActivity as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for GetActivityError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::GetActivityError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::GetActivityError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::GetActivityError {
+    fn from(variant: crate::error::InternalError) -> crate::error::GetActivityError {
+        Self::InternalError(variant)
+    }
+}
+
 
 /// Error type for the `CreateSession` operation.
 /// Each variant represents an error that can occur for the `CreateSession` operation.

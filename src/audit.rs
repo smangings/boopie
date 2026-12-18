@@ -4,6 +4,7 @@
 //! each up to `MAX_BYTES`: 176 MiB in all. Refusals go through [`Throttle`].
 
 mod chain;
+mod history;
 mod sink;
 pub use chain::verify_command;
 use chain::{Head, Repair, digest};
@@ -34,6 +35,9 @@ pub struct AuditFile {
     _lock: File,
     initial: Head,
     changed: watch::Sender<u64>,
+    readers: std::sync::Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    append_during_snapshot: std::sync::atomic::AtomicBool,
 }
 
 struct Inner {
@@ -104,6 +108,9 @@ impl AuditFile {
             _lock: lock,
             initial,
             changed: watch::channel(0).0,
+            readers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(test)]
+            append_during_snapshot: false.into(),
         };
         if let Some(repair) = start {
             let (event, fields) = repair.fields(0);

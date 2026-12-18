@@ -2009,7 +2009,8 @@ an agent deliberately disguising its token or sending it in the body.
 A block writes `proxy_deny` and a spent rate limit writes
 `proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
 (`global`, `vault`, or `service`) along with the session ID, method, host,
-path and message. Repeated refusals on arrival for the same session and rule
+path and message. Refusals record `service` whenever policy matched a service,
+regardless of rule scope. Repeated refusals on arrival for the same session and rule
 write at most one line in 60 seconds, across all proxy forms. A refusal on
 rechecking policy after human approval always gets a separate line with
 `approved: true`. Denials without a matching rule omit the rule fields. A
@@ -2507,7 +2508,7 @@ take that URL.
 
 Every response goes through `src/gate.rs`, the same checks as the phone page:
 `X-Approver-Email`, an exact `Origin`, `Sec-Fetch-Site: same-origin`, a
-single-use CSRF token on each form, and on every response the security headers
+single-use CSRF token on each POST form, and on every response the security headers
 and CSP. Request bodies are limited to 16 KiB and must arrive within 30
 seconds. The listener is a unix socket, `http1_only`: the one systemd passes
 in (`LISTEN_FDS=1`), or else one it binds at `BOOPIE_SOCKET`. It has no TCP
@@ -2540,6 +2541,34 @@ file named `slack_webhook_url`. A new approval is pushed at high priority with
 a link to its page. The text names the session, method, host, path, query,
 service, body length, and the SHA-256 of the body. It does not include the
 credential.
+
+#### Activity
+
+Open **Activity** from the overview, or **Session activity** from a session.
+`GET /activity` is read-only and requires the same login gate. It lists the
+newest 100 matching decisions in the console's `audit.log` and retained
+rotations, in reverse append order. Combine any of these filters (empty means
+all):
+
+| Parameter | Match |
+|---|---|
+| `session` | Exact session ID (32 lowercase hex characters), **not** a token |
+| `service` | Exact, case-sensitive service name |
+| `outcome` | `allowed`, `blocked` (including approval timeouts), `held`, or `rate_limited` |
+| `since`, `until` | UTC `YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, inclusive start and exclusive end |
+
+A hold and its later decision are separate records. **Allowed** means the
+proxy decided to forward, not that a human approved or that the upstream
+succeeded. Repeated refusals are throttled. Older refusals and those without
+a service match still appear without a service filter. They never match a
+service filter, even if the host matches a service today. Missing or unsafe
+identifiers show as **not recorded**. The page omits request URLs, queries,
+values and identities.
+Use only non-secret identifiers as filters: the browser puts them in the URL.
+
+The page flags additional matches and incomplete reads. It cannot show
+records that were never written or have rotated out. It does not verify the
+hash chain; use `boopie audit-verify` for that.
 
 ### Admin CLI
 

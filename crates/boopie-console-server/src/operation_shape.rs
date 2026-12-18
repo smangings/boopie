@@ -215,6 +215,42 @@ impl ::aws_smithy_http_server::operation::SchemaOperationShape for DecideConnect
                 }
 
 
+/// Recorded proxy decisions, newest first. UTC range is \[since, until).
+pub struct GetActivity;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for GetActivity {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::GetActivityInput;
+                type Output = crate::output::GetActivityOutput;
+                type Error = crate::error::GetActivityError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for GetActivity {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for GetActivity {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_GET_ACTIVITY;
+                }
+
+
 #[allow(missing_docs)] // documentation missing in model
 pub struct ListSessions;
 

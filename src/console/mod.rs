@@ -1610,6 +1610,9 @@ impl Console {
             "path": query.path,
             "message": stop.message,
         });
+        if let Some(service) = why.and_then(|why| why.service.as_deref()) {
+            fields["service"] = json!(service);
+        }
         // A session belongs to one vault. Only service rules need the service
         // in the key; a global or vault rule spans all services in the session.
         let key = if let Some(why) = why

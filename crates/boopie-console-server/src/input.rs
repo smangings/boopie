@@ -621,6 +621,173 @@ impl crate::constrained::Constrained for crate::input::DecideConnectionInput {
 
 #[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct GetActivityInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub session: ::std::option::Option<::std::string::String>,
+    #[allow(missing_docs)] // documentation missing in model
+    pub service: ::std::option::Option<::std::string::String>,
+    #[allow(missing_docs)] // documentation missing in model
+    pub outcome: ::std::option::Option<::std::string::String>,
+    #[allow(missing_docs)] // documentation missing in model
+    pub since: ::std::option::Option<::std::string::String>,
+    #[allow(missing_docs)] // documentation missing in model
+    pub until: ::std::option::Option<::std::string::String>,
+}
+impl  GetActivityInput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn session(&self) -> ::std::option::Option<&str> {
+        self.session.as_deref()
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn service(&self) -> ::std::option::Option<&str> {
+        self.service.as_deref()
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn outcome(&self) -> ::std::option::Option<&str> {
+        self.outcome.as_deref()
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn since(&self) -> ::std::option::Option<&str> {
+        self.since.as_deref()
+    }
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn until(&self) -> ::std::option::Option<&str> {
+        self.until.as_deref()
+    }
+}
+static SHAPE_GET_ACTIVITY_INPUT_MEMBER_SESSION: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetActivityInput$session",
+                                "com.smangings.boopie.console",
+                                "GetActivityInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "session",
+                            0,
+                        )
+    .with_http_query("session");
+static SHAPE_GET_ACTIVITY_INPUT_MEMBER_SERVICE: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetActivityInput$service",
+                                "com.smangings.boopie.console",
+                                "GetActivityInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "service",
+                            1,
+                        )
+    .with_http_query("service");
+static SHAPE_GET_ACTIVITY_INPUT_MEMBER_OUTCOME: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetActivityInput$outcome",
+                                "com.smangings.boopie.console",
+                                "GetActivityInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "outcome",
+                            2,
+                        )
+    .with_http_query("outcome");
+static SHAPE_GET_ACTIVITY_INPUT_MEMBER_SINCE: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetActivityInput$since",
+                                "com.smangings.boopie.console",
+                                "GetActivityInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "since",
+                            3,
+                        )
+    .with_http_query("since");
+static SHAPE_GET_ACTIVITY_INPUT_MEMBER_UNTIL: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#GetActivityInput$until",
+                                "com.smangings.boopie.console",
+                                "GetActivityInput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "until",
+                            4,
+                        )
+    .with_http_query("until");
+static SHAPE_GET_ACTIVITY_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#GetActivityInput", "com.smangings.boopie.console", "GetActivityInput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_GET_ACTIVITY_INPUT_MEMBER_SESSION, &SHAPE_GET_ACTIVITY_INPUT_MEMBER_SERVICE, &SHAPE_GET_ACTIVITY_INPUT_MEMBER_OUTCOME, &SHAPE_GET_ACTIVITY_INPUT_MEMBER_SINCE, &SHAPE_GET_ACTIVITY_INPUT_MEMBER_UNTIL],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("GET", "/activity", None))
+    .with_no_body_members()
+    .with_original_name("GetActivityInput");
+impl crate::input::GetActivityInput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_GET_ACTIVITY_INPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::input::GetActivityInput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    if let Some(ref val) = self.session {
+                                ser.write_string(&SHAPE_GET_ACTIVITY_INPUT_MEMBER_SESSION, val)?;
+                            }
+if let Some(ref val) = self.service {
+                                ser.write_string(&SHAPE_GET_ACTIVITY_INPUT_MEMBER_SERVICE, val)?;
+                            }
+if let Some(ref val) = self.outcome {
+                                ser.write_string(&SHAPE_GET_ACTIVITY_INPUT_MEMBER_OUTCOME, val)?;
+                            }
+if let Some(ref val) = self.since {
+                                ser.write_string(&SHAPE_GET_ACTIVITY_INPUT_MEMBER_SINCE, val)?;
+                            }
+if let Some(ref val) = self.until {
+                                ser.write_string(&SHAPE_GET_ACTIVITY_INPUT_MEMBER_UNTIL, val)?;
+                            }
+                    Ok(())
+                }
+            }
+impl GetActivityInput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::input::GetActivityInput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::input::get_activity_input::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?; builder.session = None; } else { builder.session = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?; builder.service = None; } else { builder.service = Some(deser.read_string(member)?); } }
+Some(2) => { if deser.is_null() { deser.read_null()?; builder.outcome = None; } else { builder.outcome = Some(deser.read_string(member)?); } }
+Some(3) => { if deser.is_null() { deser.read_null()?; builder.since = None; } else { builder.since = Some(deser.read_string(member)?); } }
+Some(4) => { if deser.is_null() { deser.read_null()?; builder.until = None; } else { builder.until = Some(deser.read_string(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    Ok(builder.build())
+                }
+            }
+impl ::aws_smithy_http_server::schema::DeserializableShape for GetActivityInput {
+                fn deserialize(deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer) -> ::std::result::Result<Self, ::aws_smithy_http_server::schema::DeserializeError> {
+                    let value = Self::deserialize_schema(deserializer)?;
+                    Ok(value)
+                }
+            }
+impl  GetActivityInput  {
+    /// Creates a new builder-style object to manufacture [`GetActivityInput`](crate::input::GetActivityInput).
+    pub fn builder() -> crate::input::get_activity_input::Builder  {
+        crate::input::get_activity_input::Builder::default()
+    }
+}
+impl crate::constrained::Constrained for crate::input::GetActivityInput {
+                type Unconstrained = crate::input::get_activity_input::Builder;
+            }
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct ListSessionsInput  {
 }
 static SHAPE_LIST_SESSIONS_INPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
@@ -3182,6 +3349,108 @@ pub mod decide_connection_input {
                     ,
                 }
             )
+        }
+    }
+
+
+
+
+}
+/// See [`GetActivityInput`](crate::input::GetActivityInput).
+pub mod get_activity_input {
+
+    impl ::std::convert::From<Builder > for crate::input::GetActivityInput  {
+                    fn from(builder: Builder) -> Self {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`GetActivityInput`](crate::input::GetActivityInput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) session: ::std::option::Option<::std::string::String>,
+        pub(crate) service: ::std::option::Option<::std::string::String>,
+        pub(crate) outcome: ::std::option::Option<::std::string::String>,
+        pub(crate) since: ::std::option::Option<::std::string::String>,
+        pub(crate) until: ::std::option::Option<::std::string::String>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn session(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
+            self.session =
+                input
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_session(mut self, input: Option<impl ::std::convert::Into<::std::string::String>>) -> Self {
+            self.session = input.map(|v| v.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn service(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
+            self.service =
+                input
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_service(mut self, input: Option<impl ::std::convert::Into<::std::string::String>>) -> Self {
+            self.service = input.map(|v| v.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn outcome(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
+            self.outcome =
+                input
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_outcome(mut self, input: Option<impl ::std::convert::Into<::std::string::String>>) -> Self {
+            self.outcome = input.map(|v| v.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn since(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
+            self.since =
+                input
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_since(mut self, input: Option<impl ::std::convert::Into<::std::string::String>>) -> Self {
+            self.since = input.map(|v| v.into());
+                            self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn until(mut self, input: ::std::option::Option<::std::string::String>) -> Self {
+            self.until =
+                input
+            ; self
+        }
+        #[allow(missing_docs)] // documentation missing in model
+        #[allow(dead_code)]
+        pub(crate) fn set_until(mut self, input: Option<impl ::std::convert::Into<::std::string::String>>) -> Self {
+            self.until = input.map(|v| v.into());
+                            self
+        }
+        /// Consumes the builder and constructs a [`GetActivityInput`](crate::input::GetActivityInput).
+        pub fn build(self) -> crate::input::GetActivityInput {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> crate::input::GetActivityInput {
+            crate::input::GetActivityInput {
+                session: self.session
+                ,
+                service: self.service
+                ,
+                outcome: self.outcome
+                ,
+                since: self.since
+                ,
+                until: self.until
+                ,
+            }
         }
     }
 

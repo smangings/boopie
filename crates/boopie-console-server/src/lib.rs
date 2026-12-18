@@ -185,6 +185,7 @@
 //!        .disconnect_oauth_app(disconnect_oauth_app)
 //!        .end_session(end_session)
 //!        .finish_oauth_consent(finish_oauth_consent)
+//!        .get_activity(get_activity)
 //!        .get_approval(get_approval)
 //!        .get_connection(get_connection)
 //!        .get_overview(get_overview)
@@ -254,6 +255,10 @@
 //! }
 //!
 //! async fn finish_oauth_consent(input: input::FinishOauthConsentInput) -> Result<output::FinishOauthConsentOutput, error::FinishOauthConsentError> {
+//!     todo!()
+//! }
+//!
+//! async fn get_activity(input: input::GetActivityInput) -> Result<output::GetActivityOutput, error::GetActivityError> {
 //!     todo!()
 //! }
 //!
