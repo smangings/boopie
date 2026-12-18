@@ -937,8 +937,8 @@ mod secret_release {
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("<strong>deploy</strong>"), "{html}");
         assert!(html.contains("<code>NPM_CONFIG_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
-        assert!(html.contains("/bin/sh -c deploy.sh --prod"));
-        assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
+        assert!(html.contains("sh -c [redacted]"));
+        assert!(!html.contains("deploy.sh"));
         assert!(!html.contains(&script));
         assert!(!html.contains(NPM_VALUE) && !html.contains(DEPLOY_VALUE));
         let csrf = vote_form(&html, &action);
@@ -1317,15 +1317,17 @@ esac
 
         // --bundle deploy: one member needs approval, so the whole bundle
         // waits for one approval on the page, which shows the mapping.
-        let script = format!("deploy.sh --prod #{}", "x".repeat(1006));
+        let script = format!("deploy.sh --prod #{}", "command-canary".repeat(72));
+        let script = &script[..1024];
         assert_eq!(script.len(), 1024);
         let argv = run::parse_run_args(
-            &["--shell", "/bin/sh", "--", &script].map(std::ffi::OsString::from),
+            &["--shell", "/bin/sh", "--", script].map(std::ffi::OsString::from),
             true,
         )
         .expect("shell")
         .argv;
         let bundle_cmd = run::command_line_digest(&argv).expect("digest");
+        let expected_digest = bundle_cmd.clone();
         let client = hub.client();
         let waiting = tokio::spawn(async move {
             run::fetch_secrets(
@@ -1349,9 +1351,13 @@ esac
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("<strong>deploy</strong>"), "{html}");
         assert!(html.contains("<code>NPM_CONFIG_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
-        assert!(html.contains("/bin/sh -c deploy.sh --prod"));
-        assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
-        assert!(!html.contains(&script));
+        assert!(html.contains("sh -c [redacted]"));
+        assert!(html.contains(&expected_digest));
+        assert!(!html.contains("deploy.sh") && !html.contains("command-canary"));
+        let file =
+            std::fs::read_to_string(dir.join(format!("secret-grants/{id}.json"))).expect("grant");
+        assert!(!file.contains("command-canary") && !file.contains("deploy.sh"));
+        assert!(!html.contains(NPM_VALUE) && !html.contains(DEPLOY_VALUE));
         assert_clean(&html);
         let at = html
             .find(&format!("action=\"/g/{id}/approve\""))
@@ -1382,17 +1388,19 @@ esac
             ]
         );
         let pushes = push.take();
-        assert!(!pushes.is_empty());
+        assert!(pushes.iter().any(|p| {
+            p.body.contains("sh -c [redacted]")
+                && p.click
+                    .as_ref()
+                    .is_some_and(|url| url.ends_with(&format!("/g/{id}")))
+                && !p.body.contains(&id)
+        }));
         assert_clean(&format!("{pushes:?}"));
-        let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit log");
-        for value in [NPM_VALUE, DEPLOY_VALUE, &pairing_secret] {
-            assert!(!html.contains(value), "the page holds a value");
-            assert!(
-                pushes.iter().all(|p| !p.body.contains(value)
-                    && !p.title.contains(value)
-                    && !p.click.as_deref().unwrap_or_default().contains(value)),
-                "a push holds a value"
-            );
+        let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
+        for value in [NPM_VALUE, DEPLOY_VALUE, "command-canary", "deploy.sh", &pairing_secret] {
+            assert!(pushes.iter().all(|p| !p.body.contains(value)
+                && !p.title.contains(value)
+                && !p.click.as_deref().unwrap_or_default().contains(value)));
             assert!(!audit.contains(value), "the audit log holds a value");
         }
         assert_clean(&audit);
@@ -1804,6 +1812,21 @@ mod agent_commands {
         outputs.push(split);
 
         // secrets needs the relay and an identity credential.
+        let missing_identity = boopie(
+            &[
+                "run",
+                "--secret",
+                "API_TOKEN",
+                "--",
+                "curl",
+                "--user",
+                "argv-canary",
+            ],
+            &env,
+        )
+        .await;
+        assert!(!missing_identity.status.success());
+        outputs.push(missing_identity);
         let unset = boopie(&["secrets"], &[]).await;
         assert_eq!(unset.status.code(), Some(2));
         outputs.push(unset);
@@ -1840,6 +1863,7 @@ mod agent_commands {
                 assert!(!text.contains(&other_token), "the other token was printed");
                 assert!(!text.contains(CREDENTIAL), "the credential was printed");
                 assert!(!text.contains("up.token"), "the credential file was named");
+                assert!(!text.contains("argv-canary"), "an argument was printed");
             }
         }
         let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");

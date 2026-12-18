@@ -884,7 +884,7 @@ fn render_command_grant(b: &mut String, view: &crate::secret_grant::GrantView) {
     let _ = write!(
         b,
         "</td></tr>\
-<tr><th>Command (client-reported)</th><td><code>{}</code>",
+<tr><th>Command (client-reported, masked)</th><td><code>{}</code>",
         esc(&view.command_line),
     );
     let shown = view.command_line.chars().count();
