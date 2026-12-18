@@ -592,7 +592,8 @@ not contain `..`, and must not be symlinks.
 | `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory shared with the console for the [kill switch](#emergency-kill-switch). Contains `kill-switch.json`, `kill-switch.commit`, `kill-switch.writer` and optionally `kill-switch.staged`. Never share the state directories. |
 | `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). Holds `kill-switch.binding` when using shared control. The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
-| `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, `gotify`, `pushover`, `matrix`, `signal`, `email`, `webhook`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
+| `AAC_BROKER_APPROVAL_SCHEDULE` | Optional JSON [approval schedule](#approval-scheduling) for items and secret grants. |
+| `AAC_BROKER_NOTIFIERS` | Optional. The primary notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, `gotify`, `pushover`, `matrix`, `signal`, `email`, `webhook`. Default `ntfy`, so a setup from before this setting works unchanged. Only these and an optional scheduled backup are started. Other settings and files are ignored. See *Pushes*. |
 | `AAC_BROKER_NTFY_URL` | Required when ntfy is a notifier. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
 | `AAC_BROKER_NTFY_TOPIC` | Required when ntfy is a notifier. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
 | `AAC_BROKER_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes. Unset or empty, nobody is mentioned. |
@@ -992,7 +993,8 @@ first `::`. It denies at once and reports the refusal (see *Pushes*) when:
 - the fingerprint proved a different PSK name before (see *Pairing*);
 - 16 requests are already waiting.
 
-Otherwise it pushes (priority high) and waits. Each request runs in its own task:
+Otherwise it pushes (priority high) and waits. Each request runs in its own task.
+By default, without an [approval schedule](#approval-scheduling):
 
 - **45 s** after receipt, a reminder push if nobody answered.
 - **100 s** after receipt, a hard expiry: the reply is dropped (the SDK sends
@@ -1098,7 +1100,8 @@ must add `X-Approver-Email` from its login session and strip any copy a client s
 
 ### Pushes
 
-Every push goes to each notifier in `AAC_BROKER_NOTIFIERS`. The text names
+Except for [backup prompts](#approval-scheduling), each broker push goes to
+every notifier in `AAC_BROKER_NOTIFIERS`. The usual prompt names
 the requester, the item label and the reason, never a value. High priority
 for new requests, reminders, denials made by the broker and new pairings;
 default for approvals, releases under a window, expiries and page actions.
@@ -1165,6 +1168,71 @@ Each send times out after 10 s. A 429
 logged by notifier name and status, such as
 `push failed: slack answered 404 (no_service)`, never with the URL or a
 token.
+
+### Approval scheduling
+
+By default approvals ring immediately, with no backup or daily summary.
+Set `BOOPIE_APPROVAL_SCHEDULE` for console calls and connection requests,
+or `AAC_BROKER_APPROVAL_SCHEDULE` for broker items, secret grants and stdout
+reads. Each takes one JSON object at startup. All four fields are optional.
+For example, with `email` as the primary notifier and `webhook` reserved for
+the backup:
+
+```json
+{
+  "quiet": {"start":"22:00", "end":"07:00", "action":"queue"},
+  "auto_deny_seconds": 90,
+  "backup": {"after_seconds":30, "notifier":"webhook", "approver":"backup"},
+  "digest": "08:00"
+}
+```
+
+- Times are `HH:MM` **UTC**, every day. Quiet hours include `start` but not
+  `end`; the times must differ and may cross midnight.
+  `deny` refuses a new approval immediately. `queue` holds it in the usual
+  bounded pending slots, hidden and not actionable until the next nonquiet
+  tick. Only requests close enough to the end of quiet hours will ring.
+  A queued request that runs out of time expires silently. No queue survives
+  a restart. Replay protection and audit still apply.
+- `auto_deny_seconds` caps the **whole** wait, including queue time. Use a
+  positive integer up to 180 for the console or 100 for the broker. Without
+  the cap, connections have 300 seconds, console calls 180 and broker requests
+  100. Expiry never grants access. Neither escalation nor a first vote buys
+  extra time. An approved connection must also be redeemed before its deadline.
+- `backup` sends one high-priority gated page link if still waiting after
+  `after_seconds` from the first prompt (a positive integer below the effective
+  wait). This replaces the broker item reminder. Set `approver` to the backup's
+  existing login-gate identity. Boopie checks vault membership and skips a
+  backup who already voted. It does not add a voter or change the quorum.
+  Use one notifier **not** in the primary list. Configure its usual settings
+  and [credential file](#pushes) for a private destination controlled by that
+  approver. Check the destination yourself: Boopie cannot verify who receives
+  a message. Both backup and deferred prompts omit request details.
+- `digest` sends one default-priority summary to the primary notifiers of
+  that process. It counts final approval decisions (approved, denied including
+  cancellations, timed out), not votes, retries, releases or automatic access.
+  Up to eight public labels have counts: unrestricted service names (1–40
+  ASCII letters, digits, `_` or `-`) and the categories `connection` and `item`.
+  Protected calls and secret grants contribute only to totals. No values,
+  identities, commands, reasons, IDs or links. A changed trust config clears
+  the label breakdown. Counts cover the time since startup or the last summary;
+  restart loses counts and starts at the next scheduled time, without backfill.
+
+Backup and digest require a primary notifier. Invalid settings or missing
+selected credentials stop startup. Restart to change the schedule. The
+scheduler checks about once per second. Quiet hours defer the digest and
+backup, not decisions on already presented requests. Before each delivery
+attempt, including a retry after a 429, each notifier drops a queued deferred
+or backup prompt if the request is no longer live, the recipient is no longer
+eligible or quiet hours have begun. A message already handed to the provider
+cannot be recalled. Unrelated alerts (including canaries and pairing notices),
+automatic permissions and open windows are not scheduled. A dropped push
+never authorizes a request.
+
+With `quiet` or `backup` configured, **any change to the console trust config
+cancels all held calls** on reload, even if only an unrelated service changed.
+The caller receives a denial and must retry under the new policy. A reload
+with identical trust settings does not cancel held calls.
 
 ### State and audit log
 
@@ -2095,11 +2163,13 @@ service requires two. Without a list, any two distinct gate identities qualify.
 
 Each person opens the same link. Only **Approve once** and **Deny** apply
 to two-person requests. The first vote leaves the page at **1 of 2**; it
-fetches nothing and does not extend the original deadline (3 minutes on the
-console, 100 seconds for broker secrets). One eligible denial ends the request.
+fetches nothing and does not extend the original deadline (by default 3 minutes
+on the console, 100 seconds for broker secrets). One eligible denial ends the request.
 Only the second distinct approval can release it. Block, never and rate limits
 are checked again at release. Partial votes do not survive a restart, a
 change to a session grant on that service, or removal of the service.
+With [quiet hours or backup prompts](#approval-scheduling), a changed trust
+config also cancels ordinary holds, including those on unchanged services.
 
 Each vote must reach the local audit log before it counts: `approval_vote`
 on the console or `secret_vote` on the broker, with `id`, `by`, `count` and
@@ -3926,6 +3996,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory for the [kill switch](#emergency-kill-switch). Holds `kill-switch.json`, `kill-switch.writer`, `kill-switch.commit` and temporary `kill-switch.staged`; defaults to the console state directory for console-only control. |
 | `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `kill-switch.binding`, the switch files when standalone, `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, temporary `sessions.tmp` and `sessions.rollback` (see *Remember and recovery*), `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
+| `BOOPIE_APPROVAL_SCHEDULE` | Optional JSON [approval schedule](#approval-scheduling) for calls and connections. |
 | `BOOPIE_NOTIFIERS` | Optional. Same comma-separated choices as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither. Both are required when `BOOPIE_NOTIFIERS` lists `ntfy` |
 | `BOOPIE_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes |

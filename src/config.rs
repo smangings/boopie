@@ -112,6 +112,7 @@ fn check_authority(host: &str) -> Result<(), String> {
 
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub schedule: crate::schedule::Schedule,
     pub control_directory: Option<std::path::PathBuf>,
     pub origin: String,
     /// Hard expiry after receipt. Below `aac run`'s 120 s default timeout.
@@ -137,6 +138,7 @@ impl Settings {
     pub fn new(origin: impl Into<String>) -> Self {
         Self {
             origin: origin.into(),
+            schedule: Default::default(),
             control_directory: None,
             expiry: Duration::from_secs(100),
             reminder: Duration::from_secs(45),

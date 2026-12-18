@@ -13,6 +13,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod grants;
+mod scheduling;
 mod issuance;
 mod voters;
 mod kill_switch;

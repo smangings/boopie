@@ -838,6 +838,13 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
     let notifiers =
         NotifierSettings::from_lookup(&Vars::CONSOLE, false, |k| std::env::var(k).ok())?;
+    opts.schedule = aac_broker::schedule::Schedule::from_env(
+        "BOOPIE_APPROVAL_SCHEDULE",
+        &Vars::CONSOLE,
+        &notifiers,
+        opts.approval_wait,
+        |backup| notifier(&creds, backup)?.ok_or_else(|| "missing backup notifier".into()),
+    )?;
     opts.notifier = notifier(&creds, &notifiers)?;
     let notifier_names = if notifiers.is_empty() {
         "(none)".to_string()
@@ -907,10 +914,16 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let keeper = std::sync::Arc::clone(&console);
     let mut keeper_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut prompts = tokio::time::interval(Duration::from_secs(1));
+        prompts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tick.tick().await;
-            keeper.reconcile_pause().await;
-            keeper.housekeeping();
+            tokio::select! {
+                _ = tick.tick() => {
+                    keeper.reconcile_pause().await;
+                    keeper.housekeeping();
+                }
+                _ = prompts.tick() => keeper.schedule_tick(),
+            }
         }
     });
 

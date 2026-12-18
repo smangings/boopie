@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use super::{DELIVERY_TIMEOUT, Deliver, Failure, Notifier, Priority, Push};
+use super::{
+    DELIVERY_TIMEOUT, Deliver, Failure, Notifier, Priority, Push, QueuedPush, ScheduledPush,
+};
 
 /// Pushes held for one implementation while it is busy.
 pub const QUEUE_LEN: usize = 32;
@@ -25,7 +27,12 @@ type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 // A pairing notice links to the bare origin, not a pending decision.
 // A flood of new fingerprints must not give those notices prompt rank.
-fn rank(push: &Push) -> u8 {
+fn rank(item: &QueuedPush) -> u8 {
+    // Ranking runs under the queue lock. Never consult a request lock here.
+    let push = match item {
+        QueuedPush::Ordinary(push) => push,
+        QueuedPush::Scheduled(prompt) => &prompt.push,
+    };
     match push.priority {
         Priority::Default => 0,
         Priority::High => match push.click.as_deref().and_then(|url| url.split_once("://")) {
@@ -37,7 +44,7 @@ fn rank(push: &Push) -> u8 {
 
 #[derive(Default)]
 struct Pending {
-    pushes: VecDeque<Push>,
+    pushes: VecDeque<QueuedPush>,
     closed: bool,
 }
 
@@ -49,7 +56,8 @@ struct Queue {
 
 impl Queue {
     /// Returns true if either the incoming push or an older one was dropped.
-    fn enqueue(&self, push: Push) -> bool {
+    fn enqueue(&self, push: impl Into<QueuedPush>) -> bool {
+        let push = push.into();
         let mut pending = self.pending.lock().expect("push queue");
         let pushes = &mut pending.pushes;
         let full = pushes.len() == QUEUE_LEN;
@@ -66,7 +74,7 @@ impl Queue {
         full
     }
 
-    async fn next(&self) -> Option<Push> {
+    async fn next(&self) -> Option<QueuedPush> {
         loop {
             {
                 let mut pending = self.pending.lock().expect("push queue");
@@ -134,10 +142,8 @@ impl FanOut {
     pub fn names(&self) -> Vec<&'static str> {
         self.lanes.iter().map(|lane| lane.name).collect()
     }
-}
 
-impl Notifier for FanOut {
-    fn send(&self, push: Push) {
+    fn enqueue(&self, push: QueuedPush) {
         for lane in &self.lanes {
             let why = if lane.worker.is_finished() {
                 "worker stopped"
@@ -148,6 +154,16 @@ impl Notifier for FanOut {
             };
             (self.log)(&format!("push dropped: {} {why}", lane.name));
         }
+    }
+}
+
+impl Notifier for FanOut {
+    fn send(&self, push: Push) {
+        self.enqueue(push.into());
+    }
+
+    fn send_scheduled(&self, prompt: ScheduledPush) {
+        self.enqueue(QueuedPush::Scheduled(prompt));
     }
 }
 
@@ -170,11 +186,19 @@ async fn work(notifier: Arc<dyn Deliver>, queue: Arc<Queue>, log: Log) {
     }
 }
 
-async fn attempt(notifier: &dyn Deliver, push: &Push) -> Result<(), Failure> {
+async fn attempt(notifier: &dyn Deliver, item: &QueuedPush) -> Result<(), Failure> {
+    // Both the first attempt and the post-429 attempt pass here, outside
+    // the queue lock. Release every request lock before calling the provider.
+    let Some(push) = item.current() else {
+        return Ok(());
+    };
     tokio::time::timeout(DELIVERY_TIMEOUT, notifier.deliver(push))
         .await
         .unwrap_or(Err(Failure::Timeout))
 }
+
+#[cfg(test)]
+pub(crate) mod test_lane;
 
 #[cfg(test)]
 mod tests {
@@ -491,11 +515,21 @@ mod tests {
         assert!(queue.enqueue(alert(102))); // cannot replace an equal rank
         // Close before draining so a lost entry fails the test instead of waiting.
         queue.pending.lock().expect("queue").closed = true;
-        assert_eq!(queue.next().await.expect("prompt").title, push(100).title);
+        let next = async || {
+            queue
+                .next()
+                .await
+                .expect("queued")
+                .current()
+                .expect("live")
+                .title
+                .clone()
+        };
+        assert_eq!(next().await, push(100).title);
         for n in 2..QUEUE_LEN {
-            assert_eq!(queue.next().await.expect("notice").title, push(n).title);
+            assert_eq!(next().await, push(n).title);
         }
-        assert_eq!(queue.next().await.expect("alert").title, push(101).title);
+        assert_eq!(next().await, push(101).title);
         assert!(queue.next().await.is_none());
     }
 

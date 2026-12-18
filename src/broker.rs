@@ -46,6 +46,7 @@ use crate::config::Settings;
 use crate::persist::{DenyEntry, DenyList, DenyName, Observed, Pairings, ReplayCheck, ReplaySet};
 use crate::push::{Notifier, Priority, Push};
 use crate::secret_grant::RequestOrigin;
+use crate::schedule::{Audience, Outcome, Prompt, recheck};
 use crate::secret_protocol;
 use crate::secrets::Item;
 use crate::util::{clean_text, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now};
@@ -102,7 +103,7 @@ struct Seen {
 }
 
 enum State {
-    Waiting(Reply),
+    Waiting(Reply, Prompt),
     Approved { by: String, minutes: Option<u32> },
     AutoReleased { until_unix: u64 },
     Denied { by: String, why: String },
@@ -128,7 +129,11 @@ pub struct Request {
 
 impl Request {
     fn is_waiting(&self) -> bool {
-        matches!(*lock(&self.state), State::Waiting(_))
+        matches!(*lock(&self.state), State::Waiting(..))
+    }
+
+    fn queued(&self) -> bool {
+        matches!(*lock(&self.state), State::Waiting(_, Prompt::Queued))
     }
 }
 
@@ -362,6 +367,8 @@ impl Broker {
         let state_lock = crate::safe_file::lock_state(state_dir, LOCK_FILE)?;
         let control =
             crate::kill_switch::Control::broker(state_dir, settings.control_directory.as_deref())?;
+        let mut settings = settings;
+        settings.expiry = settings.schedule.wait(settings.expiry);
         let inner = Inner {
             revision: 0,
             retired: false,
@@ -407,6 +414,7 @@ impl Broker {
     }
 
     pub fn set_secret_service(self: &Arc<Self>, svc: Arc<crate::secret_grant::SecretService>) {
+        svc.set_schedule(self.settings.schedule.clone());
         svc.set_release_gate(self.release_gate());
         *lock(&self.secrets) = Some(svc);
     }
@@ -565,12 +573,13 @@ impl Broker {
         inner.csrf.clear();
         for req in inner.requests.values() {
             let mut state = lock(&req.state);
-            if matches!(*state, State::Waiting(_)) {
+            if matches!(*state, State::Waiting(..)) {
                 let denied = State::Denied {
                     by: "broker".into(),
                     why: "releases paused".into(),
                 };
-                if let State::Waiting(reply) = std::mem::replace(&mut *state, denied) {
+                if let State::Waiting(reply, _) = std::mem::replace(&mut *state, denied) {
+                    self.settings.schedule.record(Outcome::Denied, Some("item"));
                     let _ = reply.send(deny_reply());
                     self.metrics.denied.inc();
                     self.metrics.wait.observe(req.received_at.elapsed());
@@ -866,6 +875,19 @@ impl Broker {
                             reply,
                         )
                     } else {
+                        let Some(prompt) = self.settings.schedule.start() else {
+                            drop(inner);
+                            self.settings.schedule.record(Outcome::Denied, Some("item"));
+                            self.metrics.denied.inc();
+                            let _ = reply.send(deny_reply());
+                            self.audit_limited(
+                                Some(&fp),
+                                "quiet hours",
+                                "deny",
+                                json!({"by":"broker","why":"quiet hours"}),
+                            );
+                            return;
+                        };
                         let req = Arc::new(Request {
                             id: random_hex(16),
                             request_id: seen.request_id.clone(),
@@ -878,7 +900,7 @@ impl Broker {
                             psk: seen.name.clone(),
                             received_at: seen.at,
                             deadline: seen.at + self.settings.expiry,
-                            state: Mutex::new(State::Waiting(reply)),
+                            state: Mutex::new(State::Waiting(reply, prompt)),
                         });
                         let logged = self.audit(
                             "request",
@@ -894,7 +916,6 @@ impl Broker {
                             return;
                         }
                         inner.requests.insert(req.id.clone(), Arc::clone(&req));
-                        drop(inner);
                         return self.announce(req);
                     }
                 }
@@ -918,6 +939,16 @@ impl Broker {
             req.requester,
             fp_short(&req.fp)
         );
+        self.spawn_expiry(req.clone());
+        let mut state = lock(&req.state);
+        let State::Waiting(reply, Prompt::Sent(at)) = &mut *state else {
+            return;
+        };
+        if reply.is_closed() || Instant::now() >= req.deadline {
+            return;
+        }
+        // The request audit can block. Start the escalation delay at enqueue.
+        *at = Instant::now();
         let secs = self.settings.expiry.as_secs();
         self.push.send(Push {
             title: format!("Approve {}?", req.requester),
@@ -928,7 +959,6 @@ impl Broker {
             priority: Priority::High,
             click: Some(self.page_url(&req.id)),
         });
-        self.spawn_expiry(req);
     }
 
     /// Record that `fp` proved PSK `name`. True if it had proved another
@@ -1126,17 +1156,90 @@ impl Broker {
         inner.requests.insert(req.id.clone(), Arc::new(req));
     }
 
+    fn item_prompt_live(&self, id: &str, deadline: Instant, audience: Audience) -> bool {
+        // Same lock order as approval: broker, switch permit, request state.
+        let inner = lock(&self.inner);
+        let Some(req) = inner.requests.get(id) else {
+            return false;
+        };
+        let Ok(_permit) = self.permit(&inner) else {
+            return false;
+        };
+        let state = lock(&req.state);
+        matches!(&*state, State::Waiting(reply, _) if !reply.is_closed())
+            && inner.denied(&req.fp, req.psk.as_deref()).is_none()
+            && self.settings.schedule.permits(audience, |_| true)
+            && req.deadline == deadline
+            && Instant::now() < deadline
+    }
+
+    pub fn schedule_tick(self: &Arc<Self>) {
+        let schedule = &self.settings.schedule;
+        if !schedule.enabled() {
+            return;
+        }
+        schedule.digest(self.push.as_ref());
+        if schedule.scheduled() {
+            let inner = lock(&self.inner);
+            if let Ok(_permit) = self.permit(&inner) {
+                for req in inner.requests.values() {
+                    let mut state = lock(&req.state);
+                    let State::Waiting(reply, prompt) = &mut *state else {
+                        continue;
+                    };
+                    if Instant::now() >= req.deadline {
+                        continue;
+                    }
+                    if reply.is_closed() {
+                        *state = State::Denied {
+                            by: "broker".into(),
+                            why: "request ended".into(),
+                        };
+                        schedule.record(Outcome::Denied, Some("item"));
+                        self.metrics.denied.inc();
+                        self.metrics.wait.observe(req.received_at.elapsed());
+                        let _ = self.audit(
+                            "deny",
+                            json!({"id":req.id,"by":"broker","why":"request ended"}),
+                        );
+                    } else if schedule.due(*prompt)
+                        && inner.denied(&req.fp, req.psk.as_deref()).is_none()
+                    {
+                        schedule.dispatch(
+                            prompt,
+                            Some(self.push.as_ref()),
+                            self.page_url(&req.id),
+                            |_| true,
+                            recheck(self, &req.id, req.deadline, Self::item_prompt_live),
+                        );
+                    }
+                }
+            }
+        }
+        // The grant gate takes the broker lock; never nest it in reverse.
+        if let Some(svc) = self.secret_service() {
+            svc.schedule_tick();
+        }
+    }
+
     fn spawn_expiry(self: &Arc<Self>, req: Arc<Request>) {
         // Weak, so a dropped broker releases its state-directory lock even
         // while this sleep is still pending. The task does nothing once the
         // owner is gone.
-        let reminder_at = req.received_at + self.settings.reminder;
+        let reminder_at = (req.received_at + self.settings.reminder).min(req.deadline);
         let deadline = req.deadline;
         let broker = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep_until(reminder_at).await;
-            if req.is_waiting()
-                && let Some(broker) = broker.upgrade()
+            if let Some(broker) = broker.upgrade()
+                && !broker.settings.schedule.has_backup()
+                && let inner = lock(&broker.inner)
+                && let Ok(_permit) = broker.permit(&inner)
+                && inner.denied(&req.fp, req.psk.as_deref()).is_none()
+                && let State::Waiting(reply, Prompt::Sent(_)) = &*lock(&req.state)
+                && !reply.is_closed()
+                && Instant::now() < req.deadline
+                && !broker.settings.schedule.quiet()
             {
                 let left = req
                     .deadline
@@ -1160,13 +1263,16 @@ impl Broker {
                 let mut st = lock(&req.state);
                 expire_locked(&mut st)
             };
-            if expired {
-                broker.after_expiry(&req, "timer");
+            if let Some(prompt) = expired {
+                broker.after_expiry(&req, "timer", prompt);
             }
         });
     }
 
-    fn after_expiry(&self, req: &Request, via: &str) {
+    fn after_expiry(&self, req: &Request, via: &str, prompt: Prompt) {
+        self.settings
+            .schedule
+            .record(Outcome::Expired, Some("item"));
         self.metrics.expired.inc();
         self.metrics.wait.observe(req.received_at.elapsed());
         eprintln!("request {} from {} expired", req.id, req.requester);
@@ -1175,6 +1281,9 @@ impl Broker {
             json!({"id": req.id, "request_id": req.request_id, "requester": req.requester,
                    "fingerprint": fp_grouped(&req.fp), "via": via}),
         );
+        if prompt.queued() || self.settings.schedule.quiet() {
+            return;
+        }
         self.push.send(Push {
             title: format!("Expired: {}", req.requester),
             body: format!(
@@ -1211,7 +1320,7 @@ impl Broker {
             return Decision::AlreadyDecided;
         }
         let mut st = lock(&req.state);
-        if !matches!(*st, State::Waiting(_)) {
+        if !matches!(*st, State::Waiting(..)) {
             return if matches!(*st, State::Expired) {
                 Decision::Expired
             } else {
@@ -1222,11 +1331,14 @@ impl Broker {
         // `inner` past the deadline is late, even if the timer has not run.
         let now = Instant::now();
         if now >= req.deadline {
-            expire_locked(&mut st);
+            let prompt = expire_locked(&mut st).expect("waiting");
             drop(st);
             drop(inner);
-            self.after_expiry(&req, "late tap");
+            self.after_expiry(&req, "late tap", prompt);
             return Decision::Expired;
+        }
+        if matches!(*st, State::Waiting(_, Prompt::Queued)) {
+            return Decision::NotFound;
         }
         let logged = self.audit(
             "approve",
@@ -1241,8 +1353,17 @@ impl Broker {
         let Ok(permit) = self.permit(&inner) else {
             return Decision::Failed;
         };
-        self.metrics.approved.inc();
-        self.metrics.wait.observe(req.received_at.elapsed());
+        if Instant::now() >= req.deadline {
+            let prompt = expire_locked(&mut st).expect("waiting");
+            drop(st);
+            drop(permit);
+            drop(inner);
+            self.after_expiry(&req, "late commit", prompt);
+            return Decision::Expired;
+        }
+        if matches!(&*st, State::Waiting(reply, _) if reply.is_closed()) {
+            return Decision::Failed;
+        }
         let previous = std::mem::replace(
             &mut *st,
             State::Approved {
@@ -1250,13 +1371,29 @@ impl Broker {
                 minutes,
             },
         );
-        if let State::Waiting(reply) = previous {
-            let _ = reply.send(CredentialRequestReply {
-                approved: true,
-                credential: Some(self.item.credential()),
-                credential_id: Some(self.item.id.clone()),
-            });
+        if let State::Waiting(reply, _) = previous
+            && reply
+                .send(CredentialRequestReply {
+                    approved: true,
+                    credential: Some(self.item.credential()),
+                    credential_id: Some(self.item.id.clone()),
+                })
+                .is_err()
+        {
+            *st = State::Denied {
+                by: "broker".into(),
+                why: "request ended".into(),
+            };
+            self.settings.schedule.record(Outcome::Denied, Some("item"));
+            self.metrics.denied.inc();
+            self.metrics.wait.observe(req.received_at.elapsed());
+            return Decision::Failed;
         }
+        self.settings
+            .schedule
+            .record(Outcome::Approved, Some("item"));
+        self.metrics.approved.inc();
+        self.metrics.wait.observe(req.received_at.elapsed());
         drop(st);
         // Still under `inner`, so the deny-list check above still holds. No
         // window for a request whose PSK the broker didn't see.
@@ -1303,7 +1440,7 @@ impl Broker {
             return Decision::NotFound;
         };
         let mut st = lock(&req.state);
-        if !matches!(*st, State::Waiting(_)) {
+        if !matches!(*st, State::Waiting(..)) {
             return if matches!(*st, State::Expired) {
                 Decision::Expired
             } else {
@@ -1311,9 +1448,9 @@ impl Broker {
             };
         }
         if Instant::now() >= req.deadline {
-            expire_locked(&mut st);
+            let prompt = expire_locked(&mut st).expect("waiting");
             drop(st);
-            self.after_expiry(&req, "late tap");
+            self.after_expiry(&req, "late tap", prompt);
             return Decision::Expired;
         }
         let previous = std::mem::replace(
@@ -1323,9 +1460,10 @@ impl Broker {
                 why: "denied on the page".into(),
             },
         );
-        if let State::Waiting(reply) = previous {
+        if let State::Waiting(reply, _) = previous {
             let _ = reply.send(deny_reply());
         }
+        self.settings.schedule.record(Outcome::Denied, Some("item"));
         drop(st);
         self.metrics.denied.inc();
         self.metrics.wait.observe(req.received_at.elapsed());
@@ -1426,7 +1564,7 @@ impl Broker {
         self.audit_closed(&closed, by);
         for req in waiting {
             let mut st = lock(&req.state);
-            if matches!(*st, State::Waiting(_)) {
+            if matches!(*st, State::Waiting(..)) {
                 let previous = std::mem::replace(
                     &mut *st,
                     State::Denied {
@@ -1434,7 +1572,8 @@ impl Broker {
                         why: "deny-listed".into(),
                     },
                 );
-                if let State::Waiting(reply) = previous {
+                if let State::Waiting(reply, _) = previous {
+                    self.settings.schedule.record(Outcome::Denied, Some("item"));
                     let _ = reply.send(deny_reply());
                 }
                 drop(st);
@@ -1580,7 +1719,7 @@ impl Broker {
 
     fn view(&self, req: &Request, now: Instant) -> RequestView {
         let status = match &*lock(&req.state) {
-            State::Waiting(_) => Status::Waiting,
+            State::Waiting(..) => Status::Waiting,
             State::Approved { by, minutes } => Status::Approved {
                 by: by.clone(),
                 minutes: *minutes,
@@ -1608,14 +1747,20 @@ impl Broker {
     }
 
     pub fn request_view(&self, id: &str) -> Option<RequestView> {
-        self.lookup(id).map(|r| self.view(&r, Instant::now()))
+        self.lookup(id)
+            .filter(|r| !r.queued())
+            .map(|r| self.view(&r, Instant::now()))
     }
 
     pub fn overview(&self) -> Overview {
         let now = Instant::now();
         let inner = lock(&self.inner);
-        let mut requests: Vec<RequestView> =
-            inner.requests.values().map(|r| self.view(r, now)).collect();
+        let mut requests: Vec<RequestView> = inner
+            .requests
+            .values()
+            .filter(|r| !r.queued())
+            .map(|r| self.view(r, now))
+            .collect();
         requests.sort_by_key(|r| std::cmp::Reverse(r.received_unix));
         let mut windows: Vec<WindowView> = inner
             .windows
@@ -1796,15 +1941,13 @@ impl Broker {
 }
 
 /// Mark a waiting request expired and drop its reply sender (the SDK then
-/// sends a deny). Returns false if it was already settled.
-fn expire_locked(st: &mut State) -> bool {
-    if matches!(st, State::Waiting(_)) {
-        let previous = std::mem::replace(st, State::Expired);
-        drop(previous);
-        true
-    } else {
-        false
-    }
+/// sends a deny). Only the caller winning the transition counts the expiry.
+fn expire_locked(st: &mut State) -> Option<Prompt> {
+    let State::Waiting(_, prompt) = *st else {
+        return None;
+    };
+    *st = State::Expired;
+    Some(prompt)
 }
 
 /// The `AuditLog` the SDK calls from its event loop.

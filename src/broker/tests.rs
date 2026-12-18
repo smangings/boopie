@@ -6,6 +6,8 @@ use tokio::time::advance;
 
 use super::*;
 use crate::push::Recorder;
+
+mod scheduling;
 use crate::testutil::temp_dir;
 
 pub const ITEM: &str = "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37";

@@ -424,11 +424,21 @@ async fn dispatch<'a>(
         Start::Forward(permit) => permit,
         Start::Hold(hold) => {
             let HoldNow {
+                deadline,
                 approval_id,
                 rx,
                 original,
             } = hold;
-            let decision = tokio::time::timeout(console.approval_wait(), rx).await;
+            // This connection carries only one request. Do not ring a backup
+            // for a caller that hung up while the request was held.
+            let mut extra = [0u8; 1];
+            let decision = tokio::select! {
+                result = tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()), rx) => result,
+                _ = sock.stream.read(&mut extra), if console.schedule.scheduled() => {
+                    console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == approval_id);
+                    return Ok(());
+                }
+            };
             let proof = match decision {
                 Ok(Ok(Some(proof))) => proof,
                 Ok(Ok(None)) => {
@@ -1944,6 +1954,16 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         vault: &str,
         setup: impl FnOnce(&std::path::Path),
     ) -> Running {
+        running_scheduled(wait, global, vault, setup, Default::default()).await
+    }
+
+    async fn running_scheduled(
+        wait: Duration,
+        global: &str,
+        vault: &str,
+        setup: impl FnOnce(&std::path::Path),
+        schedule: crate::schedule::Schedule,
+    ) -> Running {
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Seen::default();
         let port = spawn_upstream(Arc::clone(&hits), Arc::clone(&seen)).await;
@@ -1956,6 +1976,7 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
         let config = TrustConfig::parse(json.as_bytes()).expect("config");
         let mut opts = OpenOpts::new("https://boopie.example.com", "127.0.0.1:9");
         opts.approval_wait = wait;
+        opts.schedule = schedule;
         opts.config_path = Some(state.join("trust.json"));
         let push = Arc::new(Recorder::default());
         opts.notifier = Some(push.clone());
@@ -2347,6 +2368,43 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(last_seen(&run.seen).contains("auth=Bearer file-token"));
         assert!(resp.contains("auth=Bearer [redacted]"), "{resp}");
         assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_denials_and_expiry_never_reach_the_upstream() {
+        for action in ["deny", "queue"] {
+            let schedule = crate::schedule::Schedule::test(
+                &format!(
+                    r#"{{"quiet":{{"start":"23:00","end":"01:00","action":"{action}"}},"auto_deny_seconds":1}}"#
+                ),
+                0,
+                Arc::new(Recorder::default()),
+            );
+            let run = running_scheduled(
+                Duration::from_secs(30),
+                "[]",
+                "[]",
+                |creds| write_secret(creds, "up.token", "file-token"),
+                schedule,
+            )
+            .await;
+            let response = call(&run, "POST", "/write", "Content-Length: 0\r\n").await;
+            assert!(response.starts_with("HTTP/1.1 403"));
+            assert_eq!(
+                decision(&response).as_deref(),
+                Some(if action == "queue" {
+                    "approval_timeout"
+                } else {
+                    "denied"
+                })
+            );
+            assert!(run.push.take().is_empty());
+            assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+            let audit = std::fs::read_to_string(run.state.join("audit.log")).expect("audit");
+            for text in [&audit, &response] {
+                assert!(!text.contains(&run.token) && !text.contains("file-token"));
+            }
+        }
     }
 
     #[tokio::test]
