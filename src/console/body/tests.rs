@@ -93,6 +93,8 @@ fn json_is_bounded_strict_and_typed() {
         b"".as_slice(),
         b"\xff",
         b"{}{}",
+        br#"{"action":"issues.create","Action":"repo.delete"}"#,
+        br#"{"nested":{"Key":1,"key":2}}"#,
         br#"{"x":{"k":1,"\u006b":2}}"#,
         format!("{}0{}", "[".repeat(33), "]".repeat(33)).as_bytes(),
         format!("[{}0]", "0,".repeat(MAX_VALUES)).as_bytes(),

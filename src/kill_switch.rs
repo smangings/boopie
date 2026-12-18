@@ -5,6 +5,10 @@
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use rustix::fs::{FlockOperation, flock, fsync, renameat};
 use serde::{Deserialize, Serialize};
@@ -88,6 +92,9 @@ pub(crate) struct Control {
     id: String,
     shared: bool,
     writer: Option<File>,
+    // A failed receipt withdrawal cannot alert a peer via broken storage.
+    // Refuse releases locally even if the old running receipt is readable.
+    canary_failed: Arc<AtomicBool>,
     #[cfg(test)]
     pub fail_resume_at: std::sync::Mutex<Option<&'static str>>,
 }
@@ -176,6 +183,7 @@ impl Control {
                 id: state.id.clone(),
                 shared: state.shared,
                 writer: owner,
+                canary_failed: Arc::default(),
                 #[cfg(test)]
                 fail_resume_at: Default::default(),
             },
@@ -187,7 +195,11 @@ impl Control {
     pub fn applied(&self, state: &State) -> Result<(), String> {
         state
             .save(&self.local, BINDING)
-            .map_err(|_| UNAVAILABLE.to_owned())
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        if self.writer.is_none() && !state.paused {
+            self.canary_failed.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn read(&self) -> Result<(OwnedFd, State), String> {
@@ -197,6 +209,13 @@ impl Control {
         if binding.id != self.id
             || binding.shared != self.shared
             || binding.revision > state.revision
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        // Only a completed operator pause clears the console latch. A
+        // broker may rejoin only after observing a newer running revision.
+        if self.canary_failed.load(Ordering::Acquire)
+            && (self.writer.is_some() || state.paused || state.revision <= binding.revision)
         {
             return Err(UNAVAILABLE.into());
         }
@@ -212,7 +231,16 @@ impl Control {
     /// A canary may withdraw the running receipt, never issue one. Both
     /// processes refuse releases immediately, even if the console is offline.
     /// Only the console can complete the drain, audit the pause or resume.
-    pub(crate) fn canary_pause(&self) -> crate::canary::Activate {
+    pub(crate) fn canary_pause(
+        &self,
+        activate: Option<crate::canary::Activate>,
+    ) -> crate::canary::Activate {
+        let failed = Arc::clone(&self.canary_failed);
+        let activate = activate.unwrap_or_else(|| self.withdraw_receipt());
+        Arc::new(move || activate().inspect_err(|_| failed.store(true, Ordering::Release)))
+    }
+
+    fn withdraw_receipt(&self) -> crate::canary::Activate {
         let path = self.path.clone();
         let id = self.id.clone();
         let shared = self.shared;
@@ -261,6 +289,7 @@ impl Control {
             return Err(UNAVAILABLE.into());
         }
         raw.save(&dir, COMMIT)?;
+        self.canary_failed.store(false, Ordering::Release);
         *state = raw;
         Ok(())
     }

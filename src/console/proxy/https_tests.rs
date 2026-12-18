@@ -230,8 +230,36 @@ async fn connect_requires_one_live_bearer_and_an_included_https_service() {
         let reply = super::tests::raw(lab.proxy, &head).await;
         assert!(reply.starts_with("HTTP/1.1 400 "));
     }
+    let (other, token) = lab
+        .console
+        .create_session_with_token("second", "b@example.com", "lab", &["api".into()], 1)
+        .expect("session");
+    let head = format!(
+        "CONNECT unknown.example.com:443 HTTP/1.1\r\nHost: unknown.example.com:443\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+        token.as_str()
+    );
+    assert!(
+        super::tests::raw(lab.proxy, &head)
+            .await
+            .starts_with("HTTP/1.1 403 ")
+    );
     let audit = std::fs::read_to_string(lab.state.join("audit.log")).expect("audit");
-    assert!(audit.contains("CONNECT") && !audit.contains(&lab.token));
+    assert!(
+        audit.contains("CONNECT") && !audit.contains(&lab.token) && !audit.contains(token.as_str())
+    );
+    assert!(!audit.contains("unknown.example.com"));
+    let denied: Vec<serde_json::Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("row"))
+        .filter(|r: &serde_json::Value| r["method"] == "CONNECT" && r["event"] == "proxy_deny")
+        .collect();
+    for id in [&lab.id, &other] {
+        assert!(
+            denied
+                .iter()
+                .any(|r| r["session"] == *id && r["vault"] == "lab")
+        );
+    }
     let disabled = Lab::new(&CONFIG.replace("\"intercept_https\":true,", ""), true).await;
     let request = format!(
         "CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}\r\nProxy-Authorization: Bearer {}\r\n\r\n",
@@ -268,6 +296,10 @@ async fn tls_binds_sni_host_session_and_origin_form() {
         "GET /.boopie/v1/session HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
         "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
         &format!("GET /?token={} HTTP/1.1\r\nHost: {HOST}\r\n\r\n", lab.token),
+        &format!(
+            "GET / HTTP/1.1\r\nHost: {HOST}\r\nX-Custom: {}\r\n\r\n",
+            lab.token.to_ascii_uppercase()
+        ),
         &format!(
             "GET / HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Bearer {}\r\n\r\n",
             lab.token

@@ -887,6 +887,9 @@ fn render_command_grant(b: &mut String, view: &crate::secret_grant::GrantView) {
 <tr><th>Command (client-reported, masked)</th><td><code>{}</code>",
         esc(&view.command_line),
     );
+    if view.command_line.contains("[redacted]") {
+        b.push_str("<br><strong>Command details are hidden. Verify the command independently or deny this request.</strong>");
+    }
     let shown = view.command_line.chars().count();
     match view.command_line_len {
         Some(total) if total > shown => {

@@ -229,7 +229,7 @@ fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     f = restart(f);
     assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
     assert!(f.console.machine_session(&key, &up, 1).is_err());
-    assert!(f.console.session(sid).expect("session").stopped);
+    assert!(f.console.session(sid).is_none(), "revocation freed the row");
     for token in [token, second] {
         assert!(matches!(
             f.console
@@ -242,6 +242,61 @@ fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     assert_ne!(new_id, id);
     assert!(f.console.machine_session(&key, &up, 1).is_err());
     assert_eq!(events(&audit(&f), "machine_change").len(), 3);
+}
+
+#[test]
+fn machine_capacity_isolated_across_restart_recycles_closed_slots_and_reclaims_on_revoke() {
+    let mut f = fixture(FULL);
+    let (id, key) = machine(&f.console);
+    let up = ["up".to_string()];
+    for _ in 0..sessions::PER_MACHINE {
+        f.console.machine_session(&key, &up, 1).expect("issue");
+    }
+    f = restart(f);
+    let c = &f.console;
+    assert!(c.machine_session(&key, &up, 1).is_err());
+    let other = c
+        .create_machine(EMAIL, "other-worker", "lab".into(), up.to_vec(), 2, 90)
+        .expect("other");
+    c.machine_session(&other, &up, 1).expect("other machine");
+    c.create_session("interactive", EMAIL, "lab", &up, 1)
+        .expect("operator");
+    let children = || {
+        lock(&c.inner)
+            .sessions
+            .list()
+            .iter()
+            .filter(|s| s.machine_id.as_ref() == Some(&id))
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>()
+    };
+    c.stop_session(&children()[0], EMAIL).expect("end");
+    c.machine_session(&key, &up, 1).expect("reuse stopped row");
+    assert_eq!(children().len(), sessions::PER_MACHINE);
+    c.stop_session(&children()[0], EMAIL).expect("end");
+    c.change_machine(EMAIL, &id, "revoke").expect("revoke");
+    assert!(children().is_empty());
+    assert_eq!(c.sessions().0.len(), 3, "other sessions remained open");
+}
+
+#[test]
+fn machines_cannot_consume_the_interactive_reserve() {
+    let f = fixture(FULL);
+    let c = &f.console;
+    let (_, key) = machine(c);
+    let up = ["up".into()];
+    let config = c.config();
+    let sessions = (0..180)
+        .map(|_| {
+            sessions::new_session(&config, "active", EMAIL, "lab", &up, 1, unix_now())
+                .expect("row")
+                .0
+        })
+        .collect();
+    lock(&c.inner).sessions.replace_all(sessions).expect("fill");
+    assert!(c.machine_session(&key, &up, 1).is_err());
+    c.create_session("human", EMAIL, "lab", &up, 1)
+        .expect("interactive slot");
 }
 
 #[test]

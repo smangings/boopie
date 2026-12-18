@@ -63,9 +63,9 @@ pub struct RateDeny {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Forward(Injection),
-    Hold(Injection),
+pub enum Verdict<T = Injection> {
+    Forward(T),
+    Hold(T),
     Deny { status: u16, message: String },
     RateLimited(RateDeny),
 }
@@ -289,6 +289,43 @@ fn decide_inner<'a>(
     rates: Option<&Rates>,
     rate_rules: &mut Vec<MatchedRate<'a>>,
 ) -> (Verdict, Why) {
+    evaluate_with(config, session, query, rates, rate_rules, |service| {
+        let credential = match &service.auth {
+            super::config::ServiceAuth::Credential(credential) => credential,
+            super::config::ServiceAuth::Canary(action) => return Err(*action),
+        };
+        Ok(Injection {
+            service: service.name.clone(),
+            scheme: service.scheme.clone(),
+            host: service.host.clone(),
+            credential: credential.clone(),
+            scrub_patterns: service.scrub_patterns,
+        })
+    })
+}
+
+/// Only the agent's dry run sees the policy a decoy advertises. The unit
+/// payload cannot be used for a real dispatch or an approval. Decoys never
+/// acquire approval windows or spend rates on live requests.
+pub(super) fn preview_canary(
+    config: &TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: &Rates,
+) -> (Verdict<()>, Why) {
+    evaluate_with(config, session, query, Some(rates), &mut Vec::new(), |_| {
+        Ok(())
+    })
+}
+
+fn evaluate_with<'a, T>(
+    config: &'a TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: Option<&Rates>,
+    rate_rules: &mut Vec<MatchedRate<'a>>,
+    prepare: impl FnOnce(&Service) -> Result<T, crate::canary::Canary>,
+) -> (Verdict<T>, Why) {
     let Query {
         method,
         host,
@@ -335,10 +372,10 @@ fn decide_inner<'a>(
         );
     }
 
-    let credential = match &service.auth {
-        super::config::ServiceAuth::Credential(credential) => credential,
-        super::config::ServiceAuth::Canary(action) => {
-            why.canary = Some(*action);
+    let injection = match prepare(service) {
+        Ok(injection) => injection,
+        Err(action) => {
+            why.canary = Some(action);
             return (
                 deny(403, "permission is never"),
                 why.at(8, "service_permission")
@@ -347,7 +384,7 @@ fn decide_inner<'a>(
         }
     };
 
-    if let super::Source::Mint(issuer) = &credential.source
+    if let Some(super::Source::Mint(issuer)) = service.credential().map(|c| &c.source)
         && !issuer.allows(method, path)
     {
         return (
@@ -405,13 +442,6 @@ fn decide_inner<'a>(
     let allow = matched
         .iter()
         .find(|hit| hit.scope == RuleScope::Service && matches!(hit.rule.action, Action::Allow));
-    let injection = Injection {
-        service: service.name.clone(),
-        scheme: service.scheme.clone(),
-        host: service.host.clone(),
-        credential: credential.clone(),
-        scrub_patterns: service.scrub_patterns,
-    };
     // Only hold calls that could be sent. Never turn a denial into access,
     // and never let a standing approval or allow rule substitute for quorum.
     let releasable = perm != Permission::Never || allow.is_some();
@@ -728,7 +758,7 @@ fn bound_grant<'a>(
         .find(|g| g.tool.as_deref() == tool && g.bound_to(service))
 }
 
-fn deny(status: u16, message: impl Into<String>) -> Verdict {
+fn deny<T>(status: u16, message: impl Into<String>) -> Verdict<T> {
     Verdict::Deny {
         status,
         message: message.into(),

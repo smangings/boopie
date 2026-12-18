@@ -3092,6 +3092,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 if change {
                     assert_eq!(last["event"], "proxy_deny");
                     assert_eq!(last["reason"], "changed_before_send");
+                    assert_eq!(last["vault"], "lab");
                     assert_eq!(last["approved"], true);
                 } else {
                     assert_eq!(last["event"], "proxy_forward");
@@ -4290,6 +4291,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             assert_eq!(record["service"], "up");
             assert_eq!(record["rule_scope"], "service");
             assert_eq!(record["session"], run.id);
+            assert_eq!(record["vault"], "lab");
         }
         // Older refusals have no service, even for the same session and host.
         let legacy = serde_json::json!({
@@ -4299,6 +4301,19 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         let all = admin_page(&run.console, "/activity?outcome=blocked").await;
         assert_eq!(all.matches("<td>Blocked</td>").count(), 2);
         assert!(all.contains("not recorded"));
+        run.console.stop_session(&run.id, "operator").expect("stop");
+        crate::console::lock(&run.console.inner)
+            .sessions
+            .purge(u64::MAX)
+            .expect("purge");
+        assert!(run.console.session(&run.id).is_none());
+        let purged = admin_page(&run.console, "/activity?outcome=blocked").await;
+        assert_eq!(
+            purged.matches("<td>Blocked</td>").count(),
+            1,
+            "only attributed rows remain"
+        );
+        assert!(!purged.contains("not recorded"));
         for (outcome, label) in [("blocked", "Blocked"), ("rate_limited", "Rate limited")] {
             let matched = admin_page(
                 &run.console,
@@ -4816,6 +4831,44 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn check_displays_the_advertised_canary_policy_without_contact_or_alert() {
+        let run = running(Duration::from_secs(3)).await;
+        let host = run.console.config().vaults[0].services[0].host.clone();
+        for (permission, expected) in [
+            ("always", "allow"),
+            ("approval", "approval"),
+            ("never", "deny"),
+        ] {
+            let config = serde_json::json!({"vaults":[{"name":"lab","services":[{
+                "name":"up", "host":host, "scheme":"http", "permission":permission, "canary":"kill",
+                "rules":[{"name":"blocked","path":"/restricted","action":"block"}]
+            }]}]});
+            std::fs::write(run.state.join("trust.json"), config.to_string()).expect("write");
+            run.console.reload("operator").expect("reload");
+            for (path, outcome) in [("/", expected), ("/restricted", "deny")] {
+                let body =
+                    serde_json::json!({"method":"GET", "url":format!("http://{host}{path}")});
+                let result = route(
+                    &run,
+                    "POST",
+                    CHECK_ROUTE,
+                    Some(&run.token),
+                    &body.to_string(),
+                )
+                .await;
+                assert!(result.contains(&format!(r#""outcome":"{outcome}""#)));
+                if path == "/" {
+                    assert!(result.contains(&format!(r#""permission":"{permission}""#)));
+                }
+            }
+        }
+        assert!(run.push.take().is_empty());
+        assert!(run.console.approvals().is_empty());
+        assert!(!run.console.switch_status().expect("running").paused);
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn canaries_alert_on_both_live_routes_but_not_on_preview_or_recheck() {
         use crate::console::{ApproveMode, policy_cases};
         use crate::permission::Permission;
@@ -4858,7 +4911,8 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(listing.contains(r#""name":"up""#));
         let check = format!(r#"{{"method":"GET","url":"http://{host}/"}}"#);
         let preview = route(&run, "POST", CHECK_ROUTE, Some(&run.token), &check).await;
-        assert!(preview.contains(r#""outcome":"deny""#));
+        assert!(preview.contains(r#""outcome":"allow""#));
+        assert!(preview.contains(r#""reason":"allow_rule""#));
         assert!(!listing.contains("canary") && !preview.contains("canary"));
         let cases = serde_json::json!({
             "session": {"vault": "lab"},

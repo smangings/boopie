@@ -386,7 +386,10 @@ impl Broker {
         &self,
         activate: Option<crate::canary::Activate>,
     ) -> crate::canary::Response {
-        let activate = activate.or_else(|| self.control.as_ref().map(|c| c.canary_pause()));
+        let activate = match &self.control {
+            Some(control) => Some(control.canary_pause(activate)),
+            None => activate,
+        };
         crate::canary::Response::new(self.audit.clone(), self.push.clone(), activate)
     }
 

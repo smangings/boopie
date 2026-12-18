@@ -248,7 +248,7 @@ structure DecideConnectionInput with [FormRequestFields] {
 @output
 structure DecideConnectionOutput with [SeeOtherFields] {}
 
-/// Explicit pause or resume, bound to the overview's switch revision.
+/// Pause at the overview's switch revision. Resume requires the operator socket.
 @suppress(["HttpResponseCodeSemantics"])
 @http(method: "POST", uri: "/kill-switch", code: 303)
 operation SetKillSwitch {

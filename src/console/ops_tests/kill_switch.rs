@@ -69,7 +69,11 @@ async fn overview_and_operator_share_one_revision_and_never_restore_old_access()
     c.reload(EMAIL).expect("reload does not resume");
     let paused = text(send(c, get("/")).await).await;
     assert!(paused.contains("Releases paused"));
-    let resume = format!("csrf={}&revision=1&action=off", csrf_for(&paused, route));
+    assert!(!paused.contains(r#"action="/kill-switch""#));
+    let resume = format!(
+        "csrf={}&revision=1&action=off",
+        c.issue_csrf("kill-switch:off:1", EMAIL)
+    );
     let cli = |action| admin_socket::dispatch(c, Request::KillSwitch { action }, "uid:0");
     assert_eq!(cli(On).await.result.expect("already paused")["revision"], 1);
     assert_eq!(cli(Off).await.result.expect("resume")["revision"], 2);
@@ -116,28 +120,88 @@ async fn overview_and_operator_share_one_revision_and_never_restore_old_access()
 }
 
 #[tokio::test]
-async fn the_resume_button_is_bound_to_its_action_and_revision() {
+async fn even_a_valid_gate_identity_and_resume_csrf_cannot_reopen_releases() {
     let f = fixture(FULL);
     let c = &f.console;
     c.kill_switch(On, None, EMAIL).await.expect("pause");
-    let route = "/kill-switch";
-    for (fields, expected) in [
-        ("revision=1&action=on", StatusCode::FORBIDDEN),
-        ("revision=3&action=off", StatusCode::FORBIDDEN),
-        ("revision=1&action=off", StatusCode::SEE_OTHER),
-    ] {
-        let page = text(send(c, get("/")).await).await;
-        assert!(page.contains("Releases paused"));
-        let body = format!("csrf={}&{fields}", csrf_for(&page, route));
-        assert_eq!(status(c, post(route, true, true, &body)).await, expected);
-    }
-    assert!(
-        !c.kill_switch(Status, None, EMAIL)
-            .await
-            .expect("status")
-            .paused
+    let page = text(send(c, get("/")).await).await;
+    assert!(page.contains("Releases paused") && page.contains("operator socket"));
+    assert!(!page.contains(r#"action="/kill-switch""#));
+    let csrf = c.issue_csrf("kill-switch:off:1", EMAIL);
+    let body = format!("csrf={csrf}&revision=1&action=off");
+    assert_eq!(
+        status(c, post("/kill-switch", true, true, &body)).await,
+        StatusCode::FORBIDDEN
     );
+    assert!(c.switch_status().expect("status").paused);
+    assert!(
+        admin_socket::dispatch(c, Request::KillSwitch { action: Off }, "uid:0")
+            .await
+            .ok
+    );
+    assert!(!c.switch_status().expect("status").paused);
     assert!(c.session(&f.id).expect("ended").stopped);
+}
+
+#[tokio::test]
+async fn failed_canary_withdrawal_latches_locally_until_operator_recovery() {
+    use crate::canary::{Canary, Hit};
+    let f = fixture(FULL);
+    let shared = temp_dir("canary-failure");
+    let mut opts = OpenOpts::new(ORIGIN, "proxy");
+    opts.control_directory = Some(shared.clone());
+    opts.notifier = Some(Arc::new(Recorder::default()));
+    let fail: crate::canary::Activate = Arc::new(|| Err("write failed".into()));
+    opts.activate = Some(fail.clone());
+    let c = Console::open(
+        TrustConfig::load(&f.config_path).expect("config"),
+        &temp_dir("canary-console"),
+        &f.creds,
+        opts,
+    )
+    .expect("console");
+    let mut settings = crate::config::Settings::new(ORIGIN);
+    settings.control_directory = Some(shared);
+    let b = crate::broker::tests::fixture_with(temp_dir("canary-broker"), settings).broker;
+    let (id, token) = c
+        .create_session_with_token("agent", EMAIL, "lab", &["up".into()], 1)
+        .expect("session");
+    c.grant(&id, EMAIL, "up", Some("read".into()), Permission::Always)
+        .expect("grant");
+    let forward = forwarded(c.start_request(&token, "GET", HOST, "/v1/a", "", b""));
+    c.canaries.as_ref().expect("notifier").fire(
+        Canary::Kill,
+        Hit::Service {
+            session: &id,
+            service: "trap",
+        },
+    );
+    assert!(!c.fence(&forward, "GET", "/v1/a"));
+    assert!(matches!(
+        c.start_request(&token, "GET", HOST, "/v1/a", "", b""),
+        Start::Stop(_)
+    ));
+    assert!(c.kill_switch(Off, None, EMAIL).await.is_err());
+    // The shared file never changed: the peer has to fail closed locally too.
+    assert!(b.release_unless_psk_denied("mac", &mut || {}));
+    b.canary_response(Some(fail)).fire(
+        Canary::Kill,
+        Hit::Grant {
+            identity: "ci",
+            secret: "TRAP",
+        },
+    );
+    assert!(!b.release_unless_psk_denied("mac", &mut || panic!("released")));
+    assert!(!b.new_session());
+    c.kill_switch(On, None, EMAIL)
+        .await
+        .expect("complete pause");
+    c.kill_switch(Off, None, EMAIL).await.expect("resume");
+    assert!(b.new_session());
+    assert!(
+        c.create_session("new", EMAIL, "lab", &["up".into()], 1)
+            .is_ok()
+    );
 }
 
 #[tokio::test]

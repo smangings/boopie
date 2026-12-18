@@ -742,6 +742,10 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
     assert!(!html.contains("<th>Bundle</th>"));
 
     let mut legacy = view;
+    legacy.command_line = "bash -c [redacted]".into();
+    assert!(
+        super::render_grant(&f.broker, &legacy, EMAIL).contains("Verify the command independently")
+    );
     legacy.command_line = "x".repeat(crate::secret_protocol::MAX_COMMAND_LINE);
     assert!(super::render_grant(&f.broker, &legacy, EMAIL).contains("may be truncated"));
     legacy.command_line_len = Some(crate::secret_protocol::MAX_COMMAND_LINE);

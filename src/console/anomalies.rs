@@ -22,6 +22,7 @@ struct History {
     hosts: HashSet<String>,
     recent: VecDeque<Instant>,
     last_interval: Option<u64>,
+    last_spike: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -62,9 +63,19 @@ impl History {
                 self.recent.pop_front();
             }
             match self.recent.len().cmp(&usize::from(limit)) {
-                std::cmp::Ordering::Equal => reasons.push(Reason::VolumeSpike {
-                    requests_per_minute: limit,
-                }),
+                std::cmp::Ordering::Equal => {
+                    // At a steady pace, one old timestamp can expire before
+                    // every new call. Coalesce those crossings for a minute.
+                    if self
+                        .last_spike
+                        .is_none_or(|last| at.duration_since(last) >= Duration::from_secs(60))
+                    {
+                        self.last_spike = Some(at);
+                        reasons.push(Reason::VolumeSpike {
+                            requests_per_minute: limit,
+                        });
+                    }
+                }
                 std::cmp::Ordering::Greater => {
                     self.recent.pop_front();
                 }
@@ -152,6 +163,7 @@ impl Tracker {
             });
             if before.anomalies.requests_per_minute != after.anomalies.requests_per_minute {
                 history.recent = VecDeque::new();
+                history.last_spike = None;
             }
             if before.anomalies.off_hours_utc != after.anomalies.off_hours_utc {
                 history.last_interval = None;
@@ -261,14 +273,11 @@ impl PushQueue {
                 // directory or audit handle is reachable from this worker.
                 let task = tokio::task::spawn_blocking(move || match report {
                     Report::Batch(alerts) => {
-                        for alert in alerts {
-                            if stopped.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let Some(notifier) = notifier.upgrade() else {
-                                break;
-                            };
-                            notifier.send(alert.push());
+                        if !stopped.load(Ordering::Acquire)
+                            && let Some(notifier) = notifier.upgrade()
+                            && let Some(first) = alerts.first()
+                        {
+                            notifier.send(first.push(&alerts));
                         }
                     }
                     #[cfg(test)]
@@ -325,15 +334,27 @@ impl Console {
     }
 }
 
-impl Alert {
-    fn push(self) -> Push {
-        let message = match self.reason {
+impl Reason {
+    fn message(self) -> String {
+        match self {
             Reason::NewHost => "First use of a destination".to_owned(),
             Reason::VolumeSpike {
                 requests_per_minute,
             } => format!("More than {requests_per_minute} calls in 60 seconds"),
             Reason::OffHours => "Activity during off-hours".to_owned(),
-        };
+        }
+    }
+}
+
+impl Alert {
+    // Every batch describes a single dispatch. Keep the audit detections
+    // separate but spend at most one notifier queue slot on that call.
+    fn push(&self, batch: &[Alert]) -> Push {
+        let message = batch
+            .iter()
+            .map(|alert| alert.reason.message())
+            .collect::<Vec<_>>()
+            .join("; ");
         Push {
             title: "boopie: unusual activity".into(),
             body: format!(

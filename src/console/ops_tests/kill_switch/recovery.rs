@@ -64,7 +64,7 @@ async fn page_only_retry_after_failed_pause_and_restart() {
         StatusCode::FORBIDDEN
     );
     let page = text(send(&c, get("/")).await).await;
-    assert!(page.contains("Resume without") && !page.contains("Retry pause"));
+    assert!(page.contains("operator socket") && !page.contains("Retry pause"));
     assert!(c.switch_status().expect("confirmed").paused);
 }
 

@@ -18,16 +18,28 @@ pub(super) struct Binding {
     pub config: Arc<TrustConfig>,
 }
 
+struct Refusal {
+    stop: Stop,
+    // Only authenticated session metadata, never a caller-chosen authority.
+    session: Option<(String, String)>,
+}
+
 impl Binding {
-    fn select(console: &Console, name: &str, token: &str) -> Result<Self, Stop> {
+    fn select(console: &Console, name: &str, token: &str) -> Result<Self, Refusal> {
         let inner = lock(&console.inner);
-        let session = inner.sessions.find_token(token).ok_or_else(|| Stop {
-            status: 407,
-            message: "session refused".into(),
-            retry_after: None,
-            decision: Decision::Unauthenticated,
+        let session = inner.sessions.find_token(token).ok_or_else(|| Refusal {
+            stop: Stop {
+                status: 407,
+                message: "session refused".into(),
+                retry_after: None,
+                decision: Decision::Unauthenticated,
+            },
+            session: None,
         })?;
-        let denied = || deny_stop(403, "HTTPS service unavailable".into());
+        let denied = || Refusal {
+            stop: deny_stop(403, "HTTPS service unavailable".into()),
+            session: Some((session.id.clone(), session.vault.clone())),
+        };
         if !session.is_open(unix_now()) {
             return Err(denied());
         }
@@ -50,7 +62,7 @@ impl Binding {
     pub(super) fn check_headers(&self, headers: &[(String, String)]) -> Result<(), &'static str> {
         let mut host = None;
         for (name, value) in headers {
-            if value.contains(&self.token) {
+            if super::reject_token_in_url(value, &self.token).is_err() {
                 return Err("session token in a service header");
             }
             match name.as_str() {
@@ -179,12 +191,19 @@ pub(super) async fn accept<'a>(
     };
     let binding = match Binding::select(console, &name, &token) {
         Ok(binding) => binding,
-        Err(stop) => {
-            // Do not record an unauthenticated, caller-chosen authority.
+        Err(Refusal { stop, session }) => {
+            let mut fields = serde_json::json!({"method": "CONNECT", "message": stop.message});
+            let actor = if let Some((id, vault)) = session {
+                fields["session"] = serde_json::json!(id);
+                fields["vault"] = serde_json::json!(vault);
+                id
+            } else {
+                "anon".to_owned()
+            };
             console.audit_throttled(
                 "proxy_deny",
-                &format!("CONNECT\t{}", stop.status),
-                serde_json::json!({"method": "CONNECT", "message": stop.message}),
+                &format!("CONNECT\t{actor}\t{}", stop.status),
+                fields,
             );
             write_stop(sock, &stop, Via::Proxy).await?;
             return Ok(None);

@@ -200,9 +200,10 @@ fn summarize<'a>(mut words: impl Iterator<Item = &'a str>) -> (String, usize) {
     const HIDDEN: &str = "[redacted]";
     const PROGRAMS: &[&str] = &[
         "sh", "bash", "zsh", "fish", "dash", "env", "curl", "wget", "npx", "node", "python",
-        "python3", "pip", "uv", "ruby", "make", "ansible",
+        "python3", "pip", "uv", "ruby", "ansible",
     ];
     const WITH_SUBCOMMAND: &[&str] = &[
+        "make",
         "git",
         "gh",
         "npm",
@@ -232,16 +233,17 @@ fn summarize<'a>(mut words: impl Iterator<Item = &'a str>) -> (String, usize) {
         "--fail",
         "--json",
     ];
-    let program = words.next().unwrap_or_default();
-    let program = program
+    let executable = words.next().unwrap_or_default();
+    let program = executable
         .strip_prefix("/usr/local/bin/")
-        .or_else(|| program.strip_prefix("/usr/bin/"))
-        .or_else(|| program.strip_prefix("/bin/"))
-        .unwrap_or(program);
+        .or_else(|| executable.strip_prefix("/usr/bin/"))
+        .or_else(|| executable.strip_prefix("/bin/"))
+        .unwrap_or(executable);
     if !PROGRAMS.contains(&program) && !WITH_SUBCOMMAND.contains(&program) {
         return (HIDDEN.into(), HIDDEN.len());
     }
-    let mut line = program.to_string();
+    // Keep an explicitly supplied, allowlisted path distinct from a PATH lookup.
+    let mut line = executable.to_string();
     for (index, word) in words.enumerate() {
         line.push(' ');
         let subcommand =
@@ -1000,6 +1002,22 @@ mod tests {
     }
 
     #[test]
+    fn masked_commands_preserve_safe_paths_and_distinguish_known_make_targets() {
+        for (argv, expected) in [
+            (["make", "test"], "make test"),
+            (["make", "deploy"], "make deploy"),
+            (["make", "private-target"], "make [redacted]"),
+            (["/usr/local/bin/git", "push"], "/usr/local/bin/git push"),
+            (["git", "push"], "git push"),
+            (["/private/bin/git", "push"], "[redacted]"),
+        ] {
+            let (line, total) = command_line(&argv);
+            assert_eq!(line, expected);
+            assert_eq!(reported_command(&line, Some(total)).0, expected);
+        }
+    }
+
+    #[test]
     fn the_wire_preview_omits_untrusted_values_before_truncation() {
         for arg in [
             "--token=canary",
@@ -1014,7 +1032,7 @@ mod tests {
         ] {
             let args = ["/usr/bin/curl", "--silent", arg, "--verbose"];
             let (preview, _) = command_line(&args);
-            assert_eq!(preview, "curl --silent [redacted]");
+            assert_eq!(preview, "/usr/bin/curl --silent [redacted]");
             let mut request = release(Release::Bundle("deploy".into()));
             request.cmd = command_digest(&args).expect("digest");
             request.line = preview;

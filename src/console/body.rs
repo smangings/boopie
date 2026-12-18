@@ -247,8 +247,10 @@ impl<'de> Visitor<'de> for Node<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = serde_json::Map::new();
+        let mut names = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if fields.contains_key(&key) {
+            // Reject ambiguous objects even on case-insensitive upstreams.
+            if !names.insert(key.to_ascii_lowercase()) {
                 return Err(A::Error::custom("duplicate key"));
             }
             fields.insert(

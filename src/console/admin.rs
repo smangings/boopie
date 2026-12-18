@@ -241,7 +241,7 @@ async fn set_kill_switch(
     let form: SwitchForm = parse_form(&approver, &input.form)?;
     let action = match form.action.as_str() {
         "on" => SwitchAction::On,
-        "off" => SwitchAction::Off,
+        "off" => return Err(err_forbidden("Resume requires the operator socket.").into()),
         _ => return Err(err_bad_request("Invalid switch action.").into()),
     };
     let binding = format!("kill-switch:{}:{}", form.action, form.revision);
@@ -911,34 +911,37 @@ fn render_index(console: &Console, email: &str) -> String {
     );
     let approvals = console.approvals_for(email);
     render_cleanup_warning(&mut body, console, &approvals);
-    let (state, scope, revision, action, label) = match console.switch_status() {
-        Ok(s) if s.paused => (
-            "Releases paused",
-            s.scope(),
-            s.revision,
-            "off",
-            "Resume without restoring sessions",
-        ),
-        Ok(s) => (
-            "Releases enabled",
-            s.scope(),
-            s.revision,
-            "on",
-            "End all sessions, close windows and pause releases",
-        ),
-        Err(_) => (
-            "Pause incomplete",
-            "Protection unconfirmed. Isolate the broker and check storage before retrying",
-            super::lock(&console.inner).switch.revision,
-            "on",
-            "Retry pause",
-        ),
-    };
-    let csrf = csrf_input(console, &format!("kill-switch:{action}:{revision}"), email);
-    let _ = write!(
-        body,
-        r#"<section><h2>Kill switch</h2><p><strong>{state}</strong> · {scope} · revision {revision}</p><form method="post" action="/kill-switch">{csrf}<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="action" value="{action}"><button class="warn" type="submit">{label}</button></form></section>"#
-    );
+    match console.switch_status() {
+        Ok(s) if s.paused => {
+            let _ = write!(
+                body,
+                "<section><h2>Kill switch</h2><p><strong>Releases paused</strong> · {} · revision {}</p><p>Only the operator socket can resume releases: <code>boopie admin kill-switch off</code>.</p></section>",
+                s.scope(),
+                s.revision
+            );
+        }
+        status => {
+            let (state, scope, revision, label) = match status {
+                Ok(s) => (
+                    "Releases enabled",
+                    s.scope(),
+                    s.revision,
+                    "End all sessions, close windows and pause releases",
+                ),
+                Err(_) => (
+                    "Pause incomplete",
+                    "Protection unconfirmed. Isolate the broker and check storage before retrying",
+                    super::lock(&console.inner).switch.revision,
+                    "Retry pause",
+                ),
+            };
+            let csrf = csrf_input(console, &format!("kill-switch:on:{revision}"), email);
+            let _ = write!(
+                body,
+                r#"<section><h2>Kill switch</h2><p><strong>{state}</strong> · {scope} · revision {revision}</p><form method="post" action="/kill-switch">{csrf}<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="action" value="on"><button class="warn" type="submit">{label}</button></form></section>"#
+            );
+        }
+    }
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");

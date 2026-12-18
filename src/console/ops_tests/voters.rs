@@ -152,6 +152,27 @@ async fn the_gate_identity_controls_visibility_decisions_and_grants() {
 }
 
 #[test]
+fn only_a_vault_approver_can_extend_or_revive_a_restricted_session() {
+    let f = fixture(&protected().to_string());
+    assert!(f.console.set_hours(&f.id, OUTSIDE, 3).is_err());
+    lock(&f.console.inner)
+        .sessions
+        .update(&f.id, |s| {
+            s.ends_unix = 1;
+            Ok(())
+        })
+        .expect("expire");
+    for actor in [OUTSIDE, "uid:0"] {
+        assert!(f.console.set_hours(&f.id, actor, 1).is_err());
+        assert!(!f.console.session(&f.id).expect("session").open);
+    }
+    f.console
+        .set_hours(&f.id, SECOND, 1)
+        .expect("vault approver");
+    assert!(f.console.session(&f.id).expect("session").open);
+}
+
+#[test]
 fn two_votes_are_atomic_and_neither_allow_nor_always_can_skip_them() {
     let mut config = protected();
     config["vaults"][0]["services"][0]["rules"] =

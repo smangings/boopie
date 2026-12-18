@@ -188,22 +188,28 @@ impl Console {
                 rows[pos].paused = false;
             }
             "revoke" => {
-                // Stop children first: a crash between saves can never leave
-                // a successfully revoked key with usable sessions.
+                // Forget all children before deleting the key, including
+                // stopped rows that would otherwise occupy slots for a week.
                 let mut sessions = inner.sessions.list().to_vec();
                 let mut ended = Vec::new();
-                for session in &mut sessions {
-                    if session.machine_id.as_deref() == Some(id) && !session.stopped {
-                        sessions::stop(session, now).map_err(OpError::failed)?;
-                        ended.push(session.id.clone());
+                sessions.retain(|s| {
+                    if s.machine_id.as_deref() != Some(id) {
+                        return true;
                     }
-                }
-                if !ended.is_empty() {
+                    if !s.stopped {
+                        ended.push(s.id.clone());
+                    }
+                    false
+                });
+                if sessions.len() != inner.sessions.list().len() {
                     inner
                         .sessions
                         .replace_all(sessions)
                         .map_err(OpError::failed)?;
                     inner.generation += 1;
+                    self.cancel_pending(&mut inner, "machine_revoke", |p| {
+                        ended.contains(&p.session_id)
+                    });
                     let closed = inner
                         .windows
                         .close(|sid, _, _| ended.iter().any(|s| s == sid));

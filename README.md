@@ -1478,14 +1478,19 @@ that identity, those exact secrets and the variables they are set as, and
 that command digest. It expires after 100 seconds and is single use. The
 client writes the values only into the command's environment.
 
-The grant page and push show a **client-reported**, masked command, not a
-verified command. For both `--secret` and `--bundle`, the client sends only
+The grant page shows a **client-reported**, masked command, not a verified
+command. Ordinary pushes include the summary; two-person pushes carry only
+the link. For both `--secret` and `--bundle`, the client sends only
 a summary alongside the digest. The broker masks it again before saving
 the grant, including for older clients. Recognized programs, subcommands and
 switches can appear, for example `cargo publish --dry-run`. Unknown programs
 and the first ambiguous argument and everything after it are hidden. Shell
 scripts appear as, for example, `sh -c [redacted]`. The preview is capped at
-200 characters and marks truncation. Don't put secrets in command arguments.
+200 characters and marks truncation. Known absolute executable paths stay
+distinct from bare names. Raw arguments may contain credentials, so even the
+gated page does not receive them. Verify the expected command independently;
+if the summary is insufficient, deny the request. The digest binds the
+reported request but does not prove what the client will execute.
 
 A pending grant needs its original, in-memory requester. When the secret
 service starts, it removes old grant entries (`secret-grants/<id>.json`)
@@ -1664,7 +1669,9 @@ Or use `canary` **instead of** `credential` on a service in `BOOPIE_CONFIG`:
 
 - Omit `canary` for normal access. Agent listings show the configured names
   and permissions, not the canary flag. Listing, `boopie check` and policy
-  tests do not trigger alerts. A policy preview shows an ordinary denial.
+  tests do not trigger alerts. Agent checks evaluate the advertised policy,
+  including rules and grants, without revealing a decoy through a forced
+  denial. Operator config tests still show the actual denial.
 - A fresh authenticated request for a decoy grant denies the **whole set**
   before approval or fetch. This includes stdout reads, bundles and `--secret VAR=NAME`:
   the secret name counts, not the variable. No store entry is needed for
@@ -1687,7 +1694,10 @@ Or use `canary` **instead of** `credential` on a service in `BOOPIE_CONFIG`:
   running receipt immediately. The console completes cleanup and drains active
   sends on its next housekeeping pass (normally within 15 seconds). If the
   console was offline or cleanup failed, use `kill-switch on` to complete
-  recovery before resuming. An activation failure never permits the request.
+  recovery before resuming. If activation fails, the triggering process
+  blocks releases in memory. Broken storage may leave peers running and a
+  restart can lose this local protection. Isolate the services, repair the
+  storage and complete a durable pause before resuming.
 
 ### Trust model
 
@@ -1800,6 +1810,7 @@ one `Content-Type: application/json` (optionally `charset=utf-8`) and no
 `Content-Encoding` except a single `identity`. `Content-Transfer-Encoding`
 is not accepted. The UTF-8 JSON limit is
 256 KiB, 32 levels below the root and 8192 values including containers.
+Duplicate keys include names differing only in ASCII case, at any depth.
 Malformed, missing, duplicate-key, ambiguous or unsupported input denies
 before approval, charging or credential lookup, even with a broader allow
 or open window. `boopie check` has no request body and reports `deny` with
@@ -1848,7 +1859,7 @@ services.
 #### Vault approvers and two-person approval
 
 In the trust config, set `approvers` on a vault to restrict who can see and
-decide its approvals and change session grants or their service list. This
+decide its approvals and change session grants, services or expiry. This
 is not general admin isolation: the login gate still controls access to
 session creation, session metadata and other console operations. Omit the
 list to keep the existing audience. Set `two_person` on a service (default
@@ -1967,8 +1978,9 @@ as 64 hex characters, and only its SHA-256 is stored. For a session created
 on the admin page, it is kept in memory for the creator for 5 minutes, and the create form redirects
 to the page that shows it so a refresh does not create another session.
 Ending a session is final. Moving the end time (1 to 2160 hours) reopens a
-session that only expired, except for machine sessions. At most 200 sessions are stored. Closed sessions
-are removed after 7 days. A damaged or inconsistent `sessions.json` stops
+session that only expired, except for machine sessions. At most 200 sessions
+are stored. Closed sessions are removed after 7 days, or earlier for machine
+sessions as described below. A damaged or inconsistent `sessions.json` stops
 startup. Changes to the trust config are handled separately: startup and
 reload both remove obsolete services and revalidate grants before serving
 (see *Reload the trust config*).
@@ -2031,11 +2043,14 @@ variable from the child environment does not isolate files from the same UID.
   unknown service, an excessive lifetime or an end past key expiry refuses
   the whole request. Normal call policy still applies, including approvals.
   Machine sessions can be shortened or narrowed, not extended or expanded.
+  Each machine can have at most 16 open sessions. At its limit or when 180
+  total rows are stored, it can only reuse its own closed or expired rows.
+  Machines cannot consume the final 20 slots reserved for interactive use.
 - `POST /machines/{id}/pause` stops issuance but leaves existing sessions
   alone. `POST /machines/{id}/resume` only works before expiry. `POST
   /machines/{id}/revoke` ends all sessions from that machine and permanently
-  removes the key. Reusing the name creates a different identity. Revocation
-  blocks future authorization but cannot recall an in-flight request that
+  removes the key and all its session rows. Reusing the name creates a different
+  identity. Revocation blocks future authorization but cannot recall an in-flight request that
   already passed the proxy's final authorization check.
 - `STATE_DIRECTORY/machines.json` (version 1, 0600, at most 200 machines and
   1 MiB) stores only key SHA-256 hashes and metadata. Expired rows are pruned
@@ -2044,8 +2059,8 @@ variable from the child environment does not isolate files from the same UID.
   machines after restoring to a fresh console.
 
 **Upgrade and downgrade:** Older console binaries reject `sessions.json`
-while any row has `machine_id`. Ending or revoking machine sessions does not
-remove the field. Before downgrading, stop machine issuance, end those sessions
+while any row has `machine_id`. Revoking a machine removes its rows.
+Alternatively, before downgrading, stop machine issuance, end those sessions
 and let the current console purge the ended rows after seven days. Verify that
 no `machine_id` rows remain before starting the older binary.
 
@@ -2100,7 +2115,8 @@ that vault, but each session has its own history across all its services.
   its non-default port), including the session's first destination.
 - `requests_per_minute` (1–10000): alert when the rolling 60-second count
   **exceeds** the limit. Here call 121 triggers the alert. Further calls
-  don't trigger another until the count falls back to 120 or below.
+  don't trigger another until the count falls back to 120 or below and
+  at least 60 seconds have passed since that session's last spike alert.
 - `off_hours_utc`: alert on the first call in each daily interval. Use two
   different whole UTC hours from 0 to 23. Start is inclusive and end is
   exclusive. This example covers 22:00 through just before 06:00, with no
@@ -2115,7 +2131,8 @@ reload resets changed checks and forgets destinations removed from the vault.
 
 Pushes go straight to a separate queue at default priority, behind approval
 prompts. The proxy never waits for delivery. One worker handles up to 32
-queued batches per console, one batch per alerting call. A full or closed
+queued batches per console. Multiple detections on the same call share one
+push, with separate audit entries in the summary. A full or closed
 queue drops the incoming push batch, not the detection. Neither pushes nor
 detection summaries include the session label, host, URL, request contents
 or credentials.
@@ -3215,7 +3232,7 @@ neither of them, and the operator socket is not served by the reverse proxy.
 A socket UID is not a login-gate identity. `boopie admin approvals` omits
 and cannot decide approvals with a vault list or a two-person requirement.
 Use the gated console for those decisions and for changing grants or the
-service list on sessions in vaults with an approver list.
+service list or expiry on sessions in vaults with an approver list.
 
 On top of the peer check, the socket is mode 0600, in a directory that must
 belong to the console's user and be mode 0700, or the console does not start.
@@ -3284,9 +3301,12 @@ grant and, if configured, attempts revocation at the provider without following
 redirects. A provider failure does not restore the grant. Consent, minting and
 forwarding stay blocked.
 `off` allows **new** sessions and requests only. Neither command toggles:
-repeating the same action does nothing. The overview posts `action=on` or
-`off`, `revision` and a single-use `csrf` to `POST /kill-switch`, behind the
-usual login, Origin and Fetch Metadata checks. No agent route controls it.
+repeating the same action does nothing. The overview can **pause only**:
+it posts `action=on`, `revision` and a single-use `csrf` to `POST /kill-switch`
+behind the usual login, Origin and Fetch Metadata checks. No agent route
+controls it. **Resume requires the local operator socket** and the command
+`boopie admin kill-switch off`. Set up `BOOPIE_ADMIN_SOCKET` in advance. If it is not
+configured, enable it and restart the console before attempting to resume.
 
 **Check scope first.** Without `BOOPIE_CONTROL_DIRECTORY`, the switch covers
 only this console and its proxy. A separate `aac-broker` is **not** stopped.

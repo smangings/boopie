@@ -406,6 +406,7 @@ impl SecretService {
     pub(crate) fn cancel_pending(&self) {
         let mut st = lock(&self.state);
         for (_, waiter) in st.waiters.drain() {
+            waiter.record("cancelled", "broker");
             let mut grant = waiter.original;
             grant.status = "denied".into();
             grant.by = "broker".into();
@@ -646,7 +647,7 @@ impl SecretService {
         } else {
             "Secret grant"
         };
-        let body = if grant.read.is_some() {
+        let body = if grant.read.is_some() || waiter.two_person {
             self.page_url(&id)
         } else {
             format!("Command (client-reported, masked): {}", grant.command_line)
@@ -1916,6 +1917,7 @@ mod tests {
             assert!(w.source.calls.lock().expect("calls").is_empty());
             let pushes = w.push.take();
             assert_eq!(pushes.len(), 1);
+            assert_eq!(pushes[0].body, w.svc.page_url(&id));
             assert_eq!(w.svc.approve(&id, "two"), Decision::Done);
             assert!(rx.blocking_recv().expect("released").approved);
             assert_ne!(w.svc.approve(&id, "three"), Decision::Done);
@@ -2961,6 +2963,13 @@ mod tests {
         };
         let parked = send("deploy", "51");
         let pending = svc.list_pending().pop().expect("pending");
+        let parked_read = ask_query(
+            b,
+            fp(1),
+            "identity-a",
+            read_query(&w.hash_a, "FOO", 5),
+            "read-before-pause",
+        );
         let slow = send("fast", "52");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !seen.load(Ordering::SeqCst) {
@@ -2976,13 +2985,16 @@ mod tests {
         assert!(!b.relay_current());
         assert!(b.new_session());
         go.store(true, Ordering::SeqCst);
-        for rx in [parked, slow] {
+        for rx in [parked, parked_read, slow] {
             let reply = rx.blocking_recv().expect("denied");
             assert!(!reply.approved && reply.credential.is_none());
         }
         assert_ne!(svc.approve(&pending.id, "operator"), Decision::Done);
         assert!(send("fast", "54").blocking_recv().expect("fresh").approved);
         let audit = std::fs::read_to_string(f.dir.join("audit.log")).expect("audit");
+        assert!(audit.lines().any(|line| {
+            line.contains("read-before-pause") && line.contains("cancelled")
+        }));
         for surface in [
             audit,
             format!("{:?}", w.push.take()),

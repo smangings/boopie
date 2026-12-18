@@ -21,6 +21,9 @@ pub const SESSION_FILE: &str = "sessions.json";
 const ROLLBACK: &str = "sessions.rollback";
 const VERSION: u32 = 1;
 const MAX_SESSIONS: usize = 200;
+pub(super) const PER_MACHINE: usize = 16;
+// Do not let unattended issuers take the last slots from interactive callers.
+const INTERACTIVE_RESERVE: usize = 20;
 const MAX_HOURS: u64 = 2160;
 const MAX_BYTES: u64 = 1024 * 1024;
 const KEEP_CLOSED_SECS: u64 = 7 * 24 * 3600;
@@ -583,17 +586,29 @@ pub fn valid_id(id: &str) -> bool {
 /// publishes the new list, so a failed write leaves the previous list.
 impl SessionStore {
     pub fn insert(&mut self, session: Session) -> Result<(), String> {
-        if self.sessions.len() >= MAX_SESSIONS {
-            return Err("200 sessions are already stored; end one first".into());
-        }
         let mut next = self.sessions.clone();
-        next.push(session);
-        self.sessions = next;
-        if let Err(e) = self.save() {
-            self.sessions.pop();
-            return Err(e);
+        if let Some(machine) = &session.machine_id {
+            let now = session.created_unix;
+            let own = |s: &&Session| s.machine_id.as_ref() == Some(machine);
+            let count = next.iter().filter(own).count();
+            if count >= PER_MACHINE || next.len() >= MAX_SESSIONS - INTERACTIVE_RESERVE {
+                // Recycle only this machine's inactive rows. Never evict a
+                // human session or another machine's history to admit a call.
+                if next.iter().filter(own).filter(|s| s.is_open(now)).count() >= PER_MACHINE {
+                    return Err("machine session limit reached".into());
+                }
+                let before = next.len();
+                next.retain(|s| s.machine_id.as_ref() != Some(machine) || s.is_open(now));
+                if next.len() == before {
+                    return Err("machine session capacity exhausted".into());
+                }
+            }
         }
-        Ok(())
+        if next.len() >= MAX_SESSIONS {
+            return Err("200 sessions are already stored".into());
+        }
+        next.push(session);
+        self.replace_all(next)
     }
 
     pub fn update<F>(&mut self, id: &str, change: F) -> Result<(), String>

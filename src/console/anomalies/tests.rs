@@ -64,6 +64,50 @@ fn volume_uses_a_bounded_rolling_window_and_not_wall_time() {
 }
 
 #[test]
+fn sustained_spikes_alert_at_most_once_per_session_per_minute() {
+    let at = Instant::now();
+    let mut history = History::default();
+    let settings = Anomalies {
+        requests_per_minute: Some(120),
+        ..Default::default()
+    };
+    // 121 calls every 60 seconds. After the first crossing, one call ages
+    // out on each subsequent arrival, including under a backwards wall clock.
+    let mut spikes = Vec::new();
+    for i in 0..500 {
+        let now = at + Duration::from_millis(i * 496);
+        if !history.observe(settings, "a", now, 500 - i).is_empty() {
+            spikes.push(i);
+        }
+    }
+    assert_eq!(spikes, [120, 241, 362, 483]);
+}
+
+#[tokio::test]
+async fn simultaneous_detections_share_one_push_but_not_one_audit_record() {
+    let pushes = Arc::new(crate::push::Recorder::default());
+    let console = open(&temp_dir("anomaly-batch"), Some(pushes.clone()));
+    console.enqueue_anomalies(vec![
+        alert(),
+        Alert {
+            reason: Reason::OffHours,
+            ..alert()
+        },
+    ]);
+    console.flush_anomalies().await;
+    let sent = pushes.take();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body.contains("10000") && sent[0].body.contains("off-hours"));
+    let summary = console
+        .reporter
+        .get()
+        .expect("reporter")
+        .take_summary()
+        .expect("summary");
+    assert_eq!(summary.detections.len(), 2);
+}
+
+#[test]
 fn utc_intervals_are_half_open_and_can_cross_midnight() {
     let mut history = History::default();
     let at = Instant::now();

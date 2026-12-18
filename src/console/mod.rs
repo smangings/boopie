@@ -365,6 +365,7 @@ pub(crate) struct ResponseNote<'a> {
 }
 
 pub(crate) struct ForwardNow {
+    vault: String,
     pub injection: Injection,
     pub session_id: String,
     generation: u64,
@@ -417,7 +418,7 @@ impl Console {
         let (control, switch, cleanup) =
             crate::kill_switch::Control::console(state, opts.control_directory.as_deref())?;
         let canaries = opts.notifier.as_ref().map(|notifier| {
-            let activate = opts.activate.or_else(|| Some(control.canary_pause()));
+            let activate = Some(control.canary_pause(opts.activate));
             canary::Response::new(audit.clone(), notifier.clone(), activate)
         });
         check_canaries(&config, canaries.as_ref())?;
@@ -894,6 +895,7 @@ impl Console {
         {
             let mut inner = lock(&self.inner);
             self.require_running(&inner)?;
+            quorum::authorize_change(&inner, id, by)?;
             let expired = inner.sessions.get(id).is_some_and(|s| !s.is_open(now));
             inner
                 .sessions
@@ -1133,6 +1135,7 @@ impl Console {
             // waiter leaves the staged grant uncommitted and rolls it back.
             let pending = inner.pending.get_mut(id).expect("checked under lock");
             let proof = quorum::Proof {
+                vault: pending.vault.clone(),
                 evidence: Arc::clone(&pending.evidence),
                 id: pending.id.clone(),
                 session_id: pending.session_id.clone(),
@@ -1367,6 +1370,7 @@ impl Console {
             drop(inner);
             return Start::Stop(self.refusal(
                 &session.id,
+                &session.vault,
                 query,
                 None,
                 None,
@@ -1387,6 +1391,7 @@ impl Console {
                     let why = why.rate_limited(&limit);
                     return Start::Stop(self.refusal(
                         &session.id,
+                        &session.vault,
                         query,
                         Some(&why),
                         None,
@@ -1409,6 +1414,7 @@ impl Console {
                 }
                 self.audit("proxy_forward", fields);
                 Start::Forward(ForwardNow {
+                    vault: session.vault,
                     injection,
                     session_id,
                     generation,
@@ -1540,6 +1546,7 @@ impl Console {
                 }
                 Start::Stop(self.refusal(
                     &session.id,
+                    &session.vault,
                     query,
                     Some(&why),
                     None,
@@ -1548,7 +1555,14 @@ impl Console {
             }
             Verdict::RateLimited(limit) => {
                 drop(inner);
-                Start::Stop(self.refusal(&session.id, query, Some(&why), None, rate_stop(limit)))
+                Start::Stop(self.refusal(
+                    &session.id,
+                    &session.vault,
+                    query,
+                    Some(&why),
+                    None,
+                    rate_stop(limit),
+                ))
             }
         }
     }
@@ -1599,6 +1613,7 @@ impl Console {
             drop(inner);
             return Err(self.refusal(
                 session_id,
+                &proof.vault,
                 query,
                 None,
                 Some((&proof.id, reason)),
@@ -1609,6 +1624,7 @@ impl Console {
             drop(inner);
             return Err(self.refusal(
                 session_id,
+                &proof.vault,
                 query,
                 None,
                 Some((id, "session_ended")),
@@ -1619,6 +1635,7 @@ impl Console {
             drop(inner);
             return Err(self.refusal(
                 session_id,
+                &proof.vault,
                 query,
                 None,
                 Some((id, "service_changed")),
@@ -1641,6 +1658,7 @@ impl Console {
             {
                 Err(self.refusal(
                     session_id,
+                    &proof.vault,
                     query,
                     Some(&why),
                     Some((id, "issuer_changed")),
@@ -1662,6 +1680,7 @@ impl Console {
                     }),
                 );
                 Ok(ForwardNow {
+                    vault: session.vault,
                     injection,
                     session_id: session_id.to_string(),
                     generation,
@@ -1680,6 +1699,7 @@ impl Console {
             }
             Verdict::Deny { status, message } => Err(self.refusal(
                 session_id,
+                &proof.vault,
                 query,
                 Some(&why),
                 Some((id, why.reason)),
@@ -1687,6 +1707,7 @@ impl Console {
             )),
             Verdict::RateLimited(limit) => Err(self.refusal(
                 session_id,
+                &proof.vault,
                 query,
                 Some(&why),
                 Some((id, why.reason)),
@@ -1695,6 +1716,7 @@ impl Console {
             // An approved call should never be held again. Do not forward if it is.
             Verdict::Hold(_) => Err(self.refusal(
                 session_id,
+                &proof.vault,
                 query,
                 Some(&why),
                 Some((id, "approval_required")),
@@ -1781,7 +1803,7 @@ impl Console {
         };
         if permit.is_none() {
             let mut fields = json!({
-                "session": forward.session_id, "service": forward.injection.service,
+                "session": forward.session_id, "vault": forward.vault, "service": forward.injection.service,
                 "method": method, "path": path, "reason": "changed_before_send",
             });
             if let Some(approval) = &forward.approval {
@@ -1960,6 +1982,7 @@ impl Console {
     fn refusal(
         &self,
         session: &str,
+        vault: &str,
         query: policy::Query<'_>,
         why: Option<&policy::Why>,
         approval: Option<(&str, &'static str)>,
@@ -1972,6 +1995,7 @@ impl Console {
         };
         let mut fields = json!({
             "session": session,
+            "vault": vault,
             "method": query.method,
             "host": query.host,
             "path": query.path,

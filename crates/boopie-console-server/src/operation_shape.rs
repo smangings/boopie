@@ -251,7 +251,7 @@ impl ::aws_smithy_http_server::operation::SchemaOperationShape for GetActivity {
                 }
 
 
-/// Explicit pause or resume, bound to the overview's switch revision.
+/// Pause at the overview's switch revision. Resume requires the operator socket.
 pub struct SetKillSwitch;
 
             impl ::aws_smithy_http_server::operation::OperationShape for SetKillSwitch {

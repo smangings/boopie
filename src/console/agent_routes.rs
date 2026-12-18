@@ -59,17 +59,32 @@ impl Console {
         host: &str,
         path: &str,
     ) -> Result<CheckReport, Stop> {
-        let (verdict, mut why, held) = self.with_session(token, route, |inner, session| {
-            decide_now(inner, session, method, host, path, None, unix_now())
-        })?;
-        // An open approval window lets this call through without asking.
-        if let Some(until) = held.and_then(|held| held.window_until) {
-            why.reason = "approval_window";
-            let mut report = check_report(verdict, why, method, host, path);
-            report.message = format!("allowed by an approval window until {}", rfc3339(until));
-            return Ok(report);
-        }
-        Ok(check_report(verdict, why, method, host, path))
+        self.with_session(token, route, |inner, session| {
+            let now = unix_now();
+            let (verdict, mut why, held) =
+                decide_now(inner, session, method, host, path, None, now);
+            if why.canary.is_some() {
+                let query = policy::Query {
+                    method,
+                    host,
+                    path,
+                    now,
+                    evidence: None,
+                    approved: false,
+                    standing: false,
+                };
+                let (verdict, why) =
+                    policy::preview_canary(&inner.config, session, query, &inner.rates);
+                return check_report(verdict, why, method, host, path);
+            }
+            if let Some(until) = held.and_then(|held| held.window_until) {
+                why.reason = "approval_window";
+                let mut report = check_report(verdict, why, method, host, path);
+                report.message = format!("allowed by an approval window until {}", rfc3339(until));
+                return report;
+            }
+            check_report(verdict, why, method, host, path)
+        })
     }
 
     // Never combine a session's pre-reload grants with the post-reload policy.
@@ -136,8 +151,8 @@ fn service_info(session: &Session, service: &config::Service) -> ServiceInfo {
 
 /// The check route's answer for one decision. `boopie config test` reports
 /// each case with this too.
-pub(super) fn check_report(
-    verdict: Verdict,
+pub(super) fn check_report<T>(
+    verdict: Verdict<T>,
     why: Why,
     method: &str,
     host: &str,
