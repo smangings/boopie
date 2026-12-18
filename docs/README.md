@@ -1,0 +1,46 @@
+# Boopie handbook
+
+Start with **who should hold the credential**. You can run the console and
+broker independently. Neither needs an account on the other.
+
+| Job | Requester needs | Who gets the value? |
+| --- | --- | --- |
+| [Call an HTTP API](proxy.md) | A console session and a protected route to the proxy | The proxy adds the credential on the upstream hop. The requester holds only a session token. |
+| [Use one copied item](broker.md#request-an-item) | `aac`, the wrapper, a requester pairing token and the relay URL | The paired requester gets the item. The command receives the selected fields. |
+| [Run with named secrets](broker.md#run-with-secrets) | `boopie`, an identity pairing token and the relay URL | The requester gets the approved values and sets them on the child process. |
+
+Prefer the proxy when possible. An environment variable can be read or
+copied by the program that receives it. Neither a session nor a pairing
+token is safe to publish. A **vault** here groups proxy services; it isn't
+a password database. The broker holds no vault login. MCP hosting isn't
+implemented.
+
+## Start here
+
+- **Operator:** [Build and try a loopback request](first-request.md), then
+  [choose a deployment and login gate](install.md). For the single-item
+  broker with Compose, go straight to [self-hosting](self-hosting.md).
+- **Approver:** [Check the prompt and choose the narrowest decision](approvals.md).
+  [Close a window](approvals.md#stop-standing-access) or
+  [revoke compromised access](operations.md#revoke-access) if something looks wrong.
+- **Requester:** Given a session? [Inspect it and preview the call](proxy.md#inspect-your-access).
+  Given a pairing token? Ask which kind: [item](broker.md#request-an-item)
+  and [identity](broker.md#run-with-secrets) tokens look alike but aren't interchangeable.
+
+## Feature index
+
+| Area | Guides and references |
+| --- | --- |
+| Install and update | [Source, signed binaries and upgrades](install.md#install-the-binaries) · [Compose](self-hosting.md) · [systemd and Helm](install.md#run-the-services) · [Helm values](../deploy/helm/boopie/README.md#values) · [Releasing](releasing.md) |
+| Connections | [Sockets, files and environment](install.md#run-the-services) · [Basic auth, OIDC, private network identity](install.md#protect-the-pages) · [Relay](broker.md#pair-a-requester) · [Postgres sibling](self-hosting.md#postgres) |
+| Decisions | [Notifications](install.md#send-notifications) · [Phone and admin pages](approvals.md) · [Windows vs remembered approvals](approvals.md#proxy-calls) · [Pairings and deny-list](broker.md#suspend-or-revoke-a-pairing) |
+| Broker | [Item and wrapper](broker.md) · [Secret store](broker.md#connect-a-secret-store) · [Identity grants and bundles](broker.md#grant-named-secrets) · [Command environment and shell](broker.md#run-with-secrets) |
+| Console | [Create and manage sessions](console.md#issue-a-session) · [Admin socket](console.md#operator-socket) · [Vaults, services and templates](console.md#describe-a-vault) · [Permissions, rules and rates](console.md#predict-the-decision) · [Offline tests](console.md#test-before-deploying) · [Reload and migration](console.md#change-a-running-policy) |
+| Credentials | [Sources and placements](console.md#choose-a-credential) · [OAuth consent and renewal](oauth.md) · [Sealing and key rotation](operations.md#seal-credentials) |
+| Requests | [Agent discovery and checks](proxy.md#inspect-your-access) · [Forward proxy and reverse route](proxy.md#send-a-call) · [Response scrubbing](proxy.md#what-comes-back) · [HTTP failures](proxy.md#diagnose-a-failure) |
+| Operations | [Health and troubleshooting](operations.md) · [Metrics](operations.md#scrape-metrics) · [Verify and ship audit logs](operations.md#verify-and-ship-audit-logs) · [Backup and recovery](operations.md#back-up-and-restore) |
+| Automation | [CLI and flags](commands.md) · [Python and TypeScript page clients](clients.md) · [Trust example](../examples/trust.json) · [Policy cases](../examples/policy-tests.json) |
+
+This handbook follows the code in this checkout. Use the matching revision
+for older binaries. [Keeping the handbook current](maintaining.md) is part
+of each merge, not a separate edition.
