@@ -3,8 +3,8 @@
 //! The HTTP service is generated from `model/console.smithy`. Requests pass
 //! through the same gate as the phone page: approver header, exact `Origin`,
 //! `Sec-Fetch-Site`, the 16 KiB body limit, the 30 s read timeout, and the
-//! security headers. State changes still need a single-use CSRF token. There
-//! is no script.
+//! security headers. State changes still need a single-use CSRF token. Only
+//! passkey forms run the hash-pinned WebAuthn helper.
 
 mod activity;
 
@@ -138,9 +138,17 @@ where
     }
 
     fn call(&mut self, req: Request<B>) -> Self::Future {
-        let origin = self.console.origin().to_owned();
+        let console = Arc::clone(&self.console);
         let inner = self.inner.clone();
-        Box::pin(async move { Ok(gate::dispatch(&origin, inner, req).await) })
+        Box::pin(async move {
+            Ok(gate::dispatch_with_passkeys(
+                console.origin(),
+                console.passkeys.as_ref(),
+                inner,
+                req,
+            )
+            .await)
+        })
     }
 }
 
@@ -529,6 +537,8 @@ async fn approval_page(
 #[derive(Deserialize)]
 struct ApproveForm {
     csrf: String,
+    #[serde(default)]
+    assertion: String,
     /// `once` (the default), `window`, or `remember`.
     #[serde(default)]
     mode: String,
@@ -559,7 +569,7 @@ async fn approve(
         &approver.email,
         &input.id,
         &form.csrf,
-        Some(mode),
+        Some((mode, &form.assertion)),
     )?;
     Ok(output::ApproveProxyRequestOutput { location, body })
 }
@@ -589,7 +599,7 @@ fn decide_fields<E>(
     email: &str,
     id: &str,
     csrf: &str,
-    mode: Option<ApproveMode>,
+    mode: Option<(ApproveMode, &str)>,
 ) -> Result<(String, Blob), E>
 where
     E: From<error::BadRequest>
@@ -603,7 +613,12 @@ where
         );
     }
     let result = match mode {
-        Some(mode) => console.approve(id, email, mode),
+        Some((mode, assertion)) => console.approve_with(
+            id,
+            email,
+            mode,
+            Some(crate::passkey::Answer { csrf, assertion }),
+        ),
         None => console.deny(id, email),
     };
     match result {
@@ -1077,6 +1092,9 @@ fn render_vault(body: &mut String, vault: &VaultView) {
 
 fn render_service_row(body: &mut String, service: &ServiceView) {
     let mut extra = String::new();
+    if service.step_up {
+        extra.push_str("<strong>Passkey required</strong> ");
+    }
     if service.two_person {
         extra.push_str("<strong>Two different approvers required</strong>");
     }
@@ -1474,6 +1492,20 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
     }
 }
 
+fn passkey_form(console: &Console, id: &str, email: &str, action: &str) -> Option<String> {
+    let csrf = console.issue_csrf(&format!("approval:{id}"), email);
+    let mut inner = super::lock(&console.inner);
+    console.check_live(&mut inner, id, email).ok()?;
+    let pending = inner.pending.get_mut(id)?;
+    let lifetime = pending
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    pending
+        .step_up
+        .as_mut()?
+        .form(console.passkeys.as_ref(), email, &csrf, action, lifetime)
+}
+
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
     render_cleanup_warning(&mut body, console, std::slice::from_ref(view));
@@ -1516,10 +1548,15 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
             }
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
             let action = format!("/approvals/{}/approve", esc(&view.id));
-            let _ = write!(
-                body,
-                "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
-            );
+            if view.step_up {
+                let form = passkey_form(console, &view.id, email, &action);
+                body.push_str(form.as_deref().unwrap_or(crate::passkey::UNAVAILABLE));
+            } else {
+                let _ = write!(
+                    body,
+                    "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
+                );
+            }
             if view.standing {
                 let _ = write!(
                     body,
@@ -1528,7 +1565,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     esc(&via),
                     esc(&via)
                 );
-            } else if view.quorum_votes.is_none() {
+            } else if view.quorum_votes.is_none() && !view.step_up {
                 body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
             }
             let _ = write!(

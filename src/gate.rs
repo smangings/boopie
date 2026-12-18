@@ -41,6 +41,19 @@ where
     B: HttpBody<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
+    dispatch_with_passkeys(origin, None, inner, req).await
+}
+
+pub(crate) async fn dispatch_with_passkeys<B>(
+    origin: &str,
+    keys: Option<&crate::passkey::Passkeys>,
+    inner: BoxCloneService<Request<RequestBody>, Response<BoxBody>, Infallible>,
+    req: Request<B>,
+) -> Response<BoxBody>
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
     let method = req.method().clone();
     let is_head = method == Method::HEAD;
     let path = req.uri().path().to_owned();
@@ -83,7 +96,7 @@ where
                 .headers
                 .get(header::ORIGIN)
                 .is_some_and(|o| o.as_bytes() == origin.as_bytes());
-            if !origin_ok {
+            if !origin_ok || parts.headers.get_all(header::ORIGIN).iter().count() != 1 {
                 return finalize_early(
                     refuse_response(StatusCode::FORBIDDEN, "Cross-origin request refused."),
                     is_head,
@@ -93,7 +106,7 @@ where
                 .headers
                 .get("sec-fetch-site")
                 .is_some_and(|v| v.as_bytes() == b"same-origin");
-            if !site_ok {
+            if !site_ok || parts.headers.get_all("sec-fetch-site").iter().count() != 1 {
                 return finalize_early(
                     refuse_response(StatusCode::FORBIDDEN, "Cross-site request refused."),
                     is_head,
@@ -145,9 +158,34 @@ where
     }
 
     let req = Request::from_parts(parts, req_body);
-    let resp = match inner.oneshot(req).await {
-        Ok(response) => response,
-        Err(inf) => match inf {},
+    let resp = if path == "/passkeys"
+        && let Some(keys) = keys
+    {
+        let (parts, body) = req.into_parts();
+        let post = if method == Method::POST {
+            // Already collected and limited above.
+            Some(
+                body.collect()
+                    .await
+                    .map(|b| b.to_bytes())
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        match parts
+            .extensions
+            .get::<Approver>()
+            .and_then(|user| keys.enrollment(user, post.as_deref()))
+        {
+            Some(html) => Response::new(from_bytes(Bytes::from(html))),
+            None => refuse_response(StatusCode::FORBIDDEN, "Passkey registration refused."),
+        }
+    } else {
+        match inner.oneshot(req).await {
+            Ok(response) => response,
+            Err(inf) => match inf {},
+        }
     };
 
     let resp = normalize_response(resp, &path, &method, is_head).await;
@@ -259,6 +297,12 @@ async fn normalize_response(
         parts.headers.insert(header::CONTENT_LENGTH, len);
     }
 
+    if !is_head
+        && status == StatusCode::OK
+        && memchr::memmem::find(&final_bytes, crate::passkey::SCRIPT.as_bytes()).is_some()
+    {
+        parts.extensions.insert(PasskeyPage);
+    }
     let out_body = if is_head {
         empty()
     } else {
@@ -267,14 +311,23 @@ async fn normalize_response(
     Response::from_parts(parts, out_body)
 }
 
+#[derive(Clone)]
+struct PasskeyPage;
+
 fn security_headers(mut resp: Response<BoxBody>) -> Response<BoxBody> {
+    const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+    let policy = if resp.extensions_mut().remove::<PasskeyPage>().is_some() {
+        use base64::Engine;
+        use sha2::Digest;
+        let hash = base64::engine::general_purpose::STANDARD
+            .encode(sha2::Sha256::digest(crate::passkey::SCRIPT));
+        HeaderValue::from_str(&format!("{CSP}; script-src 'sha256-{hash}'"))
+            .expect("static CSP and base64 digest")
+    } else {
+        HeaderValue::from_static(CSP)
+    };
     let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        ),
-    );
+    h.insert(header::CONTENT_SECURITY_POLICY, policy);
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(

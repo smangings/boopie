@@ -18,6 +18,7 @@ pub mod gate;
 pub mod identities;
 mod kill_switch;
 pub mod metrics;
+mod passkey;
 pub mod permission;
 pub mod persist;
 pub mod push;

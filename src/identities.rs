@@ -37,6 +37,7 @@ const VERSION: u32 = 1;
 pub struct IdentityGrant {
     pub secret: String,
     pub two_person: bool,
+    pub step_up: bool,
     /// Broker-local store alias. Only an omitted scope uses the default.
     pub scope: Option<String>,
     pub permission: Permission,
@@ -65,7 +66,7 @@ pub struct Identity {
 
 impl IdentityGrant {
     pub(crate) fn effective(&self) -> Permission {
-        if self.two_person {
+        if self.two_person || self.step_up {
             self.permission.stricter(Permission::Approval)
         } else {
             self.permission
@@ -201,6 +202,8 @@ struct RawFile {
     version: u32,
     #[serde(default)]
     two_person: Vec<String>,
+    #[serde(default)]
+    step_up: Vec<String>,
     identities: Vec<RawIdentity>,
 }
 
@@ -277,14 +280,17 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
     if raw.identities.len() > MAX_IDENTITIES {
         return Err(format!("{FILE_VAR}: too many identities"));
     }
-    let mut protected = std::collections::HashSet::new();
-    for name in raw.two_person {
-        if !valid_env_name(&name) || !protected.insert(name) {
-            return Err(format!(
-                "{FILE_VAR}: invalid or duplicate two_person secret"
-            ));
+    let names = |field: &str, values: Vec<String>| {
+        let mut names = std::collections::HashSet::new();
+        for name in values {
+            if !valid_env_name(&name) || !names.insert(name) {
+                return Err(format!("{FILE_VAR}: invalid or duplicate {field} secret"));
+            }
         }
-    }
+        Ok(names)
+    };
+    let two_person = names("two_person", raw.two_person)?;
+    let step_up = names("step_up", raw.step_up)?;
     let mut out = Vec::new();
     for raw in raw.identities {
         if !secrets::valid_name(&raw.name) {
@@ -323,7 +329,8 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
                 return Err(format!("{FILE_VAR}: secret {:?} given twice", grant.secret));
             }
             grants.push(IdentityGrant {
-                two_person: protected.contains(&grant.secret),
+                two_person: two_person.contains(&grant.secret),
+                step_up: step_up.contains(&grant.secret),
                 secret: grant.secret,
                 scope: grant.scope,
                 canary: grant.canary,
@@ -339,11 +346,13 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
             bundles,
         });
     }
-    if protected
-        .iter()
-        .any(|name| !out.iter().any(|id| id.permission(name).is_some()))
-    {
-        return Err(format!("{FILE_VAR}: two_person secret has no grant"));
+    for (field, names) in [("two_person", two_person), ("step_up", step_up)] {
+        if names
+            .iter()
+            .any(|name| !out.iter().any(|id| id.permission(name).is_some()))
+        {
+            return Err(format!("{FILE_VAR}: {field} secret has no grant"));
+        }
     }
     Ok(out)
 }
@@ -538,14 +547,23 @@ mod tests {
         assert_eq!(ids[0].listing().secrets[0].permission, Permission::Approval);
         assert!(ids[1].listing().secrets.is_empty());
         assert_eq!(ids[1].permission("KEY"), Some(Permission::Never));
+        file["two_person"] = json!([]);
+        file["step_up"] = json!(["KEY"]);
+        let ids = parse_identities(file.to_string().as_bytes()).expect("step-up identities");
+        assert!(ids.iter().all(|id| id.grants[0].step_up));
+        assert_eq!(ids[0].listing().secrets[0].permission, Permission::Approval);
+        assert_eq!(ids[1].permission("KEY"), Some(Permission::Never));
         for invalid in [
             json!(["KEY", "KEY"]),
             json!(["missing"]),
             json!(["bad name"]),
             json!(null),
         ] {
-            file["two_person"] = invalid;
-            assert!(parse_identities(file.to_string().as_bytes()).is_err());
+            for field in ["two_person", "step_up"] {
+                file[field] = invalid.clone();
+                assert!(parse_identities(file.to_string().as_bytes()).is_err());
+                file[field] = json!([]);
+            }
         }
     }
 

@@ -817,6 +817,7 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
         read: None,
         bundle: None,
         quorum_votes: None,
+        step_up: false,
         secrets: vec![crate::secret_protocol::Mapping::same("FOO")],
         command_sha256: digest.clone(),
         command_line: "tool --flag <in>".into(),
@@ -853,6 +854,7 @@ fn the_grant_page_shows_the_bundle_and_each_variable() {
         read: None,
         bundle: Some("deploy".into()),
         quorum_votes: Some(1),
+        step_up: false,
         secrets: vec![
             Mapping::same("NPM_TOKEN"),
             Mapping {

@@ -67,6 +67,7 @@ pub struct GrantView {
     pub secs_left: u64,
     pub by: String,
     pub quorum_votes: Option<u8>,
+    pub step_up: bool,
 }
 
 impl GrantView {
@@ -186,6 +187,7 @@ struct Waiter {
     original: Stored,
     // Never persisted: neither a restarted broker nor an edited file can vote.
     two_person: bool,
+    step_up: Option<crate::passkey::StepUp>,
     first: Option<String>,
 }
 
@@ -284,6 +286,7 @@ pub(crate) struct SecretMetrics {
 }
 
 pub struct SecretService {
+    pub(crate) passkeys: Option<crate::passkey::Passkeys>,
     pub(crate) metrics: Arc<SecretMetrics>,
     grants: OwnedFd,
     audit: Arc<AuditFile>,
@@ -370,6 +373,7 @@ impl SecretService {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| "secret grants need a running async runtime".to_string())?;
         Ok(Arc::new(Self {
+            passkeys: crate::passkey::Passkeys::open(state_dir, origin)?,
             metrics: Arc::default(),
             grants,
             audit,
@@ -492,6 +496,7 @@ impl SecretService {
                             original,
                             targets,
                             two_person: grant.two_person,
+                            step_up: grant.step_up.then(crate::passkey::StepUp::default),
                             first: None,
                             reply,
                             audit,
@@ -528,11 +533,35 @@ impl SecretService {
     }
 
     pub fn approve(&self, id: &str, by: &str) -> Decision {
-        self.settle(id, by, true)
+        self.settle(id, by, true, None)
+    }
+
+    pub(crate) fn approve_with(
+        &self,
+        id: &str,
+        by: &str,
+        answer: crate::passkey::Answer<'_>,
+    ) -> Decision {
+        self.settle(id, by, true, Some(answer))
     }
 
     pub fn deny(&self, id: &str, by: &str) -> Decision {
-        self.settle(id, by, false)
+        self.settle(id, by, false, None)
+    }
+
+    pub(crate) fn passkey_form(&self, id: &str, by: &str, csrf: &str) -> Option<String> {
+        let mut st = lock(&self.state);
+        let grant = self.checked_grant(&mut st, id).ok()?;
+        let lifetime =
+            std::time::Duration::from_secs(grant.expires_unix.saturating_sub(now_of(&st)));
+        let waiter = st.waiters.get_mut(id)?;
+        waiter.step_up.as_mut()?.form(
+            self.passkeys.as_ref(),
+            by,
+            csrf,
+            &format!("/g/{id}/approve"),
+            lifetime,
+        )
     }
 
     pub fn view(&self, id: &str) -> Option<GrantView> {
@@ -591,11 +620,13 @@ impl SecretService {
                 reply,
             };
         }
+        let mut step_up = false;
         let mut targets = Vec::with_capacity(secrets.len());
         for mapping in secrets {
             let Some(grant) = identity.grant(&mapping.secret) else {
                 return Outcome::Deny(reply);
             };
+            step_up |= grant.step_up;
             permission = permission.stricter(grant.effective());
             targets.push(Target {
                 mapping: mapping.clone(),
@@ -635,6 +666,7 @@ impl SecretService {
                 origin,
                 original: grant,
                 two_person: identity.requires_two(secrets),
+                step_up: step_up.then(crate::passkey::StepUp::default),
                 first: None,
                 reply,
                 audit: None,
@@ -660,7 +692,7 @@ impl SecretService {
         } else {
             "Secret grant"
         };
-        let body = if grant.read.is_some() || waiter.two_person {
+        let body = if grant.read.is_some() || waiter.two_person || waiter.step_up.is_some() {
             self.page_url(&id)
         } else {
             format!("Command (client-reported, masked): {}", grant.command_line)
@@ -713,7 +745,13 @@ impl SecretService {
         }
     }
 
-    fn settle(&self, id: &str, by: &str, allow: bool) -> Decision {
+    fn settle(
+        &self,
+        id: &str,
+        by: &str,
+        allow: bool,
+        answer: Option<crate::passkey::Answer<'_>>,
+    ) -> Decision {
         if !valid_id(id) || by.is_empty() || by.len() > 254 {
             return Decision::NotFound;
         }
@@ -727,6 +765,20 @@ impl SecretService {
             let Some(waiter) = st.waiters.get_mut(id) else {
                 return Decision::Failed;
             };
+            if let Some(step_up) = &mut waiter.step_up {
+                if crate::gate::voter_key(by).is_none()
+                    || (allow && (waiter.reply.is_closed()
+                        || step_up.verify(self.passkeys.as_ref(), by, answer).is_none()))
+                {
+                    return Decision::NotFound;
+                }
+                // Verification can take time. Recheck the persisted binding and
+                // expiry before auditing or retaining even the first vote.
+                if !matches!(self.checked_grant(&mut st, id), Ok(g) if g == grant) {
+                    return Decision::Failed;
+                }
+            }
+            let waiter = st.waiters.get(id).expect("checked under lock");
             let allow = allow && !self.release_denied(waiter.origin, &grant.identity);
             let key = if waiter.two_person {
                 let Some(key) = crate::gate::voter_key(by) else {
@@ -745,15 +797,18 @@ impl SecretService {
                 .write(
                     if allow { "secret_vote" } else { "secret_deny" },
                     serde_json::json!({"id": id, "by": by, "count": count,
-                    "required": if waiter.two_person { 2 } else { 1 }}),
+                    "required": if waiter.two_person { 2 } else { 1 },
+                    "step_up": waiter.step_up.is_some()}),
                 )
                 .is_ok();
-            if logged && allow && waiter.two_person && count == 1 {
-                waiter.first = key;
+            let live = now_of(&st) < grant.expires_unix
+                && (waiter.step_up.is_none() || !waiter.reply.is_closed());
+            if logged && allow && live && waiter.two_person && count == 1 {
+                st.waiters.get_mut(id).expect("checked under lock").first = key;
                 return Decision::Done;
             }
             let waiter = st.waiters.remove(id).expect("checked under lock");
-            if !logged || !allow || now_of(&st) >= grant.expires_unix {
+            if !logged || !allow || !live {
                 self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
@@ -1097,6 +1152,7 @@ fn to_view(grant: &Stored, now: u64, waiter: Option<&Waiter>) -> Option<GrantVie
     }
     let secs_left = grant.expires_unix.saturating_sub(now);
     Some(GrantView {
+        step_up: waiter.is_some_and(|w| w.step_up.is_some()),
         quorum_votes: waiter
             .filter(|w| w.two_person)
             .map(|w| u8::from(w.first.is_some())),
@@ -1243,6 +1299,7 @@ fn save_nonces(path: &Path, nonces: &HashMap<String, NonceRec>) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
+    mod passkeys;
     use std::os::unix::fs::{OpenOptionsExt, symlink};
     use std::sync::Mutex as StdMutex;
 
@@ -1300,6 +1357,7 @@ mod tests {
                 .iter()
                 .map(|(secret, permission)| crate::identities::IdentityGrant {
                     two_person: false,
+                    step_up: false,
                     secret: (*secret).into(),
                     scope: None,
                     permission: *permission,
@@ -1676,7 +1734,7 @@ mod tests {
                 panic!("expected approval");
             };
             assert_eq!(*second.calls.lock().expect("calls"), ["FOO"]);
-            assert_eq!(w.svc.settle(&id, "approver", approve), Decision::Done);
+            assert_eq!(w.svc.settle(&id, "approver", approve, None), Decision::Done);
             let reply = rx.blocking_recv().expect("denial");
             assert!(!reply.approved && reply.credential.is_none());
         }
@@ -1752,6 +1810,7 @@ mod tests {
             secret: "OTHER".into(),
             scope: None,
             two_person: false,
+            step_up: false,
             readable: false,
             permission: Permission::Always,
             canary: None,

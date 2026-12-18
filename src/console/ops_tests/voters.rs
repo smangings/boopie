@@ -1,6 +1,7 @@
 use super::*;
 
 mod outcomes;
+mod passkeys;
 use outcomes::{approval, terminal};
 
 const SECOND: &str = "b@example.com";
