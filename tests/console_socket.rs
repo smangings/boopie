@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "console_socket/issuance.rs"]
+mod issuance;
+#[path = "console_socket/polling.rs"]
+mod polling;
+
 const CREDENTIAL: &str = "console-socket-credential-canary";
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -116,6 +121,65 @@ fn assert_quiet(out: &Output) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_and_exec_set_up_authenticated_https_for_curl() {
+    use aac_broker::console::{Console, OpenOpts, TrustConfig, serve_proxy};
+    let lab = lab("console-https");
+    let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"never"}]}]}"#).expect("config");
+    let state = lab.dir.join("state");
+    let console = Console::open(
+        config,
+        &state,
+        &lab.dir.join("creds"),
+        OpenOpts::new("https://example.com", "proxy"),
+    )
+    .expect("console");
+    let (_, token) = console
+        .create_session_with_token("agent", "a@example.com", "agents", &["up".into()], 1)
+        .expect("session");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(serve_proxy(console, listener));
+    for mode in ["exec", "run"] {
+        let script = r#"set -eu
+            test "$HTTPS_PROXY" = "$https_proxy"
+            test "$SSL_CERT_FILE" = "$REQUESTS_CA_BUNDLE"
+            test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"
+            test "$SSL_CERT_FILE" = "$CURL_CA_BUNDLE"
+            case "$HTTPS_PROXY" in *"$BOOPIE_SESSION"*) exit 1;; esac
+            exec curl -q -sS --max-time 5 --suppress-connect-headers -i https://api.example.com/"#;
+        let mut cmd = boopie(&[mode], &[]);
+        if mode == "exec" {
+            cmd.arg("--no-inherit-env");
+        }
+        let out = cmd
+            .args(["--", "sh", "-c", script])
+            .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+            .env("BOOPIE_SESSION", token.as_str())
+            .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"))
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .output()
+            .expect("command");
+        assert_quiet(&out);
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains(token.as_str()));
+        }
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply = String::from_utf8(out.stdout).expect("reply");
+        assert!(
+            reply.starts_with("HTTP/1.1 403 ") && reply.contains("permission is never"),
+            "{reply}"
+        );
+    }
+}
+
 #[test]
 fn binds_boopie_socket_and_answers_the_healthcheck() {
     let lab = lab("console-socket");
@@ -159,6 +223,171 @@ fn binds_boopie_socket_and_answers_the_healthcheck() {
         .output()
         .expect("healthcheck");
     assert_eq!(down.status.code(), Some(1), "{down:?}");
+    let _ = std::fs::remove_dir_all(&lab.dir);
+}
+
+#[test]
+fn kill_switch_cli_controls_a_separate_broker_and_survives_restart_and_import() {
+    use aac_broker::{broker::Broker, config::Settings, push::Recorder, secrets};
+    use ap_proxy_protocol::IdentityFingerprint;
+    use std::sync::Arc;
+    let mut lab = lab("switch");
+    let shared = temp_dir("control");
+    let admin = lab.dir.join("run/operator.sock");
+    lab.env
+        .push(("BOOPIE_ADMIN_SOCKET".into(), admin.display().to_string()));
+    lab.env.push((
+        "BOOPIE_CONTROL_DIRECTORY".into(),
+        shared.display().to_string(),
+    ));
+    let start = || {
+        let _ = std::fs::remove_file(&admin);
+        let mut server = boopie(&[], &lab.env).spawn().expect("console");
+        wait_for_socket(&admin, &mut server);
+        server
+    };
+    let invoke = |args: &[&str]| boopie(args, &lab.env).output().expect("command");
+    let switch = |action: &str| {
+        let out = invoke(&["admin", "kill-switch", action, "-o", "json"]);
+        assert_quiet(&out);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("switch report")
+    };
+    let first = start();
+    let created = invoke(&["admin", "sessions", "create", "agent", "agents", "up"]);
+    let session: serde_json::Value = serde_json::from_slice(&created.stdout).expect("session");
+    let token = session["token"].as_str().expect("token");
+    let backup = lab.dir.join("backup");
+    let file = backup.to_str().expect("path");
+    assert!(invoke(&["state", "export", "--to", file]).status.success());
+    let broker_state = temp_dir("broker-state");
+    let broker = || {
+        let mut settings = Settings::new("https://example.com");
+        settings.control_directory = Some(shared.clone());
+        let item = secrets::parse_items(format!(r#"{{"5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37":{{"label":"example","fields":{{"password":"{CREDENTIAL}"}}}}}}"#).as_bytes()).expect("item");
+        Broker::new(
+            settings,
+            item,
+            Vec::new(),
+            &IdentityFingerprint([1; 32]),
+            &broker_state,
+            Arc::new(Recorder::default()),
+        )
+        .expect("broker")
+    };
+    let b = broker();
+    assert!(b.new_session());
+    let report = switch("on");
+    assert_eq!(report["shared"], true);
+    assert_eq!(report["paused"], true);
+    assert_eq!(switch("on"), report);
+    assert!(!b.release_unless_psk_denied("agent", &mut || panic!("released")));
+    drop(b);
+    let logs = stop(first);
+    assert!(invoke(&["state", "import", file]).status.success());
+    let b = broker();
+    assert!(!b.new_session());
+    let second = start();
+    assert_eq!(switch("status"), report);
+    let denied = invoke(&["admin", "sessions", "create", "new", "agents", "up"]);
+    assert!(!denied.status.success());
+    assert_eq!(switch("off")["paused"], false);
+    assert!(b.new_session());
+    assert!(b.release_unless_psk_denied("agent", &mut || {}));
+    let sessions = invoke(&["admin", "sessions", "list", "-o", "json"]);
+    let rows: serde_json::Value = serde_json::from_slice(&sessions.stdout).expect("sessions");
+    let logs2 = stop(second);
+    assert_eq!(rows[0]["state"], "ended");
+    for out in [logs, logs2, denied, sessions] {
+        assert_quiet(&out);
+        for stream in [out.stdout, out.stderr] {
+            assert!(!String::from_utf8_lossy(&stream).contains(token));
+        }
+    }
+    for path in [
+        lab.dir.join("state/audit.log"),
+        shared.join("kill-switch.json"),
+        backup,
+    ] {
+        let text = std::fs::read_to_string(path).expect("state");
+        assert!(!text.contains(token) && !text.contains(CREDENTIAL));
+    }
+}
+
+#[test]
+fn notifier_credentials_stay_out_of_startup_logs_pages_and_audit() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let mut lab = lab("console-notifiers");
+    let names = "gotify,pushover,matrix,signal,email,webhook";
+    lab.env.push(("BOOPIE_NOTIFIERS".into(), names.into()));
+    for (name, data) in [
+        (
+            "gotify",
+            r#"{"url":"https://example.com/message","token":"private-gotify"}"#,
+        ),
+        (
+            "pushover",
+            r#"{"url":"https://example.com/1/messages.json","token":"private-app","user":"private-user"}"#,
+        ),
+        (
+            "matrix",
+            r#"{"url":"https://example.com","token":"private-matrix","room":"!private-room"}"#,
+        ),
+        (
+            "signal",
+            r#"{"url":"https://example.com/v2/send","token":"private-signal","number":"+123","recipients":["+456"]}"#,
+        ),
+        (
+            "email",
+            r#"{"host":"example.com","port":465,"username":"private-login","password":"private-password","from":"private-from@example.com","to":"private-to@example.com"}"#,
+        ),
+        ("webhook", r#"{"url":"https://example.com/private-hook"}"#),
+    ] {
+        write_private(&lab.dir.join(format!("creds/{name}.json")), data);
+    }
+    let mut child = boopie(&[], &lab.env).spawn().expect("start");
+    wait_for_socket(&lab.socket, &mut child);
+    let mut socket = UnixStream::connect(&lab.socket).expect("admin");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    socket.write_all(b"GET / HTTP/1.1\r\nHost: boopie.example.com\r\nX-Approver-Email: approver@example.com\r\nConnection: close\r\n\r\n").expect("request");
+    let mut page = String::new();
+    let read = socket.read_to_string(&mut page);
+    let output = stop(child);
+    read.expect("page");
+    assert!(page.starts_with("HTTP/1.1 200 "));
+    let audit = std::fs::read_to_string(lab.dir.join("state").join(aac_broker::audit::AUDIT_FILE))
+        .expect("audit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&names.replace(',', ", ")));
+    for surface in [
+        &*stderr,
+        &String::from_utf8_lossy(&output.stdout),
+        &audit,
+        &page,
+    ] {
+        for marker in [
+            CREDENTIAL,
+            "private-gotify",
+            "private-app",
+            "private-user",
+            "private-matrix",
+            "private-room",
+            "private-signal",
+            "+123",
+            "+456",
+            "private-login",
+            "private-password",
+            "private-from",
+            "private-to",
+            "private-hook",
+        ] {
+            assert!(!surface.contains(marker));
+        }
+    }
     let _ = std::fs::remove_dir_all(&lab.dir);
 }
 

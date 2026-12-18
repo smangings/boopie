@@ -219,10 +219,8 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         identity,
         mut psks,
     } = secrets::load(&creds)?;
-    let notifiers = push::FanOut::new(notifiers.build(
-        || secrets::load_ntfy_token(&creds),
-        || secrets::load_slack_webhook_url(&creds),
-    )?);
+    let notifiers =
+        push::FanOut::new(notifiers.build(|name| secrets::load_notifier(&creds, name))?);
     let notifier_names = notifiers.names().join(", ");
     let notifier: Arc<dyn Notifier> = Arc::new(notifiers);
 
@@ -256,8 +254,10 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
         "fields": item.field_names(), "psk_names": psk_names, "relay": relay,
         "origin": origin, "metrics": metrics.address(),
     });
+    let mut settings = Settings::new(origin.clone());
+    settings.control_directory = std::env::var_os("BOOPIE_CONTROL_DIRECTORY").map(Into::into);
     let broker = Broker::new(
-        Settings::new(origin.clone()),
+        settings,
         item,
         psk_names.clone(),
         &own_fp,
@@ -268,10 +268,8 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     if let Some(identities) = identities {
         broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
         let token = BwsSource::read_token(&creds.join("bws_token"))?;
-        let source = BwsSource::from_env(token)?;
-        let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
-        let svc = SecretService::open(&state, identities, source, notifier, &origin)?;
-        svc.set_release_gate(broker.release_gate());
+        let sources = BwsSource::scoped_from_env(token)?;
+        let svc = SecretService::open_scoped(&state, identities, sources, notifier, &origin, broker.audit_log(), Some(broker.canary_response(None)))?;
         broker.set_secret_service(svc);
     }
     // After the state directory is known-good, and before `start` is audited,

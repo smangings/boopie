@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 
 use crate::admin_api::{
     ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REPLY, Reply, Request, SOCKET_VAR,
-    SessionInfo, WindowInfo,
+    SessionInfo, SwitchAction, SwitchStatus, WindowInfo,
 };
 use crate::agent_cli::{
     Format, Ran, exit, grid, json_line, kv_table, kv_tsv, permission_text, tsv,
@@ -33,6 +33,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 pub const USAGE: &str = "\
 usage: boopie admin [--socket PATH] [-o FORMAT] <command>
 
+  kill-switch on|off|status         pause releases and end sessions, resume, or inspect
   sessions list
   sessions get ID
   sessions create [--hours N] LABEL VAULT SERVICE...
@@ -124,6 +125,14 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     }
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let request = match words.as_slice() {
+        ["kill-switch", action] => Request::KillSwitch {
+            action: match *action {
+                "on" => SwitchAction::On,
+                "off" => SwitchAction::Off,
+                "status" => SwitchAction::Status,
+                _ => return Err("kill-switch needs on, off or status".into()),
+            },
+        },
         ["sessions", "list"] => Request::SessionsList,
         ["sessions", "get", id] => Request::SessionGet { id: id.to_string() },
         ["sessions", "create", label, vault, services @ ..] if !services.is_empty() => {
@@ -306,6 +315,21 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
     }
     let tsv_out = format == Format::Tsv;
     let rendered = match request {
+        Request::KillSwitch { .. } => decode::<SwitchStatus>(result).map(|status| {
+            let fields = [
+                ("paused", status.paused.to_string()),
+                ("revision", status.revision.to_string()),
+                ("scope", status.scope().to_string()),
+            ];
+            (
+                if tsv_out {
+                    kv_tsv(&fields)
+                } else {
+                    kv_table(&fields)
+                },
+                String::new(),
+            )
+        }),
         Request::SessionsList => decode::<Vec<SessionInfo>>(result).map(|list| {
             let rows = session_rows(&list);
             (

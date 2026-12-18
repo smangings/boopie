@@ -190,7 +190,7 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 		# Only copy listed notifier credentials. Copy both forms if present,
 		# so the broker refuses conflicting files rather than using a stale one.
 		notifiers=$(printf '%s' "${AAC_BROKER_NOTIFIERS:-ntfy}" | tr -d '[:space:]')
-		for notifier in ntfy slack; do
+		for notifier in ntfy slack gotify pushover matrix signal email webhook; do
 			case ",$notifiers," in
 			*,"$notifier",*) ;;
 			*) continue ;;
@@ -198,6 +198,7 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 			case $notifier in
 			ntfy) file=ntfy_token ;;
 			slack) file=slack_webhook_url ;;
+			*) file=$notifier.json ;;
 			esac
 			for name in "$file" "$file.sealed"; do
 				if [ -L "$cred/$name" ] || { [ -e "$cred/$name" ] && [ ! -f "$cred/$name" ]; }; then
@@ -205,6 +206,15 @@ if [ "$cred" != "$privdir" ] && is_tmpfs "$privdir"; then
 					exit 1
 				fi
 				if [ -f "$cred/$name" ]; then
+					case $file in
+					*.json)
+						mode=$(stat -c %a -- "$cred/$name")
+						if [ "$((0$mode & 077))" -ne 0 ]; then
+							printf 'aac-broker: %s must be private\n' "$name" >&2
+							exit 1
+						fi
+						;;
+					esac
 					copy_in "$cred/$name" "$name"
 				fi
 			done

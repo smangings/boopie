@@ -4,6 +4,8 @@
 //! grant changes the permission for that session only. Ending a session is
 //! final; moving the end time reopens a session that merely expired.
 
+use rustix::fs::{FlockOperation, flock};
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -16,8 +18,12 @@ use crate::secrets::valid_name;
 use crate::util::{ct_eq, random_hex};
 
 pub const SESSION_FILE: &str = "sessions.json";
+const ROLLBACK: &str = "sessions.rollback";
 const VERSION: u32 = 1;
 const MAX_SESSIONS: usize = 200;
+pub(super) const PER_MACHINE: usize = 16;
+// Do not let unattended issuers take the last slots from interactive callers.
+const INTERACTIVE_RESERVE: usize = 20;
 const MAX_HOURS: u64 = 2160;
 const MAX_BYTES: u64 = 1024 * 1024;
 const KEEP_CLOSED_SECS: u64 = 7 * 24 * 3600;
@@ -51,6 +57,8 @@ impl Grant {
 pub struct Session {
     pub id: String,
     pub token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
     pub label: String,
     pub started_by: String,
     pub vault: String,
@@ -96,6 +104,23 @@ impl SessionFile {
     }
 
     pub(crate) fn snapshot(dir: &std::os::fd::OwnedFd) -> Result<Self, String> {
+        // Export may run alongside the console. Never snapshot a provisional
+        // grant, including after a crash but before startup recovery.
+        let guard = rustix::fs::openat(
+            dir,
+            ".",
+            rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| "cannot open session directory")?;
+        flock(&guard, FlockOperation::NonBlockingLockShared)
+            .map_err(|_| "session update in progress")?;
+        if !matches!(
+            crate::safe_file::read_in_dir(dir, ROLLBACK, MAX_BYTES)?,
+            crate::safe_file::ReadFile::Missing
+        ) {
+            return Err("session recovery required".into());
+        }
         let file: Self = crate::state_backup::read(dir, SESSION_FILE, MAX_BYTES)?;
         file.validate_backup(None)?;
         Ok(file)
@@ -125,6 +150,9 @@ impl SessionFile {
         use serde_json::json;
         self.validate_backup(Some(config))?;
         let mut current = Self::snapshot(dir)?;
+        // An offline import, like startup, must not write over a rollback
+        // whose removal was never durably recorded by the previous process.
+        rustix::fs::fsync(dir).map_err(|_| "cannot sync session directory")?;
         let now = crate::util::unix_now();
         let previous = current.sessions.len();
         let open_before = current.sessions.iter().filter(|s| s.is_open(now)).count();
@@ -154,14 +182,136 @@ impl SessionFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupFailure {
+    Unlink,
+    Sync,
+}
+
+impl CleanupFailure {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Unlink => "rollback_unlink_failed",
+            Self::Sync => "rollback_sync_failed",
+        }
+    }
+}
+
 pub struct SessionStore {
     path: PathBuf,
     sessions: Vec<Session>,
+    // A failed sync can leave no visible marker. Keep writes disabled until
+    // startup has recovered and synced the directory, even in that case.
+    pub(super) cleanup_warning: Option<(String, CleanupFailure)>,
+    #[cfg(test)]
+    pub(super) before_retire: Option<Box<dyn FnOnce() -> Option<CleanupFailure> + Send>>,
+}
+
+/// A synced, private candidate. It is never an input to startup or export.
+struct Staged(Option<PathBuf>);
+
+impl Staged {
+    fn publish(&mut self, live: &Path) -> std::io::Result<()> {
+        fs::rename(self.0.as_ref().expect("unpublished candidate"), live)?;
+        // The temporary name no longer belongs to this candidate.
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.0 {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+/// The console lock excludes other writers. The directory lock also excludes
+/// snapshots while sessions.json is provisional. A crash at any point before
+/// retirement of the rollback file favors the previous restrictions.
+pub(super) struct Remember {
+    next: Vec<Session>,
+    staged: Staged,
+    dir: File,
+    live: PathBuf,
+    rollback: PathBuf,
+    restore: bool,
+}
+
+impl Remember {
+    /// Both renames are reversible until the caller has rechecked liveness.
+    pub(super) fn install(&mut self) -> std::io::Result<()> {
+        fs::rename(&self.live, &self.rollback)?;
+        self.restore = true;
+        self.dir.sync_all()?;
+        self.staged.publish(&self.live)?;
+        self.dir.sync_all()
+    }
+
+    /// The in-memory commit runs under the request lock, with no blocking
+    /// operations between the last live check and the grant taking effect.
+    pub(super) fn commit(&mut self, store: &mut SessionStore) {
+        store.sessions = std::mem::take(&mut self.next);
+        self.restore = false;
+    }
+
+    /// Post-commit cleanup only. Until retirement completes, a restart may
+    /// lose the new grant but can never acquire an unapproved one.
+    pub(super) fn retire(self, store: &mut SessionStore, id: &str) -> Result<(), CleanupFailure> {
+        #[cfg(test)]
+        let fault = store.before_retire.take().and_then(|hook| hook());
+        let cleanup = || {
+            #[cfg(test)]
+            if fault == Some(CleanupFailure::Unlink) {
+                return Err(CleanupFailure::Unlink);
+            }
+            fs::remove_file(&self.rollback).map_err(|_| CleanupFailure::Unlink)?;
+            #[cfg(test)]
+            if fault == Some(CleanupFailure::Sync) {
+                return Err(CleanupFailure::Sync);
+            }
+            self.dir.sync_all().map_err(|_| CleanupFailure::Sync)
+        };
+        cleanup().inspect_err(|&failure| store.cleanup_warning = Some((id.to_owned(), failure)))
+    }
+}
+
+impl Drop for Remember {
+    fn drop(&mut self) {
+        if self.restore
+            && fs::rename(&self.rollback, &self.live)
+                .and_then(|()| self.dir.sync_all())
+                .is_err()
+        {
+            eprintln!("boopie: session rollback incomplete; restart to recover");
+        }
+    }
 }
 
 impl SessionStore {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(SESSION_FILE);
+        // An interrupted publication must be undone *before* loading the
+        // file. Refuse to start rather than guess at an unsafe journal.
+        let rollback = dir.join(ROLLBACK);
+        let directory = File::open(dir).map_err(|_| "cannot open session directory")?;
+        match crate::safe_file::read_path(&rollback, MAX_BYTES)? {
+            // A previous process may have unlinked the recovery file but
+            // failed to sync that unlink. Establish a durable baseline first.
+            crate::safe_file::ReadFile::Missing => directory
+                .sync_all()
+                .map_err(|_| "cannot sync session directory")?,
+            crate::safe_file::ReadFile::Skip(_) => return Err("unsafe session rollback".into()),
+            crate::safe_file::ReadFile::Bytes(_) => {
+                flock(&directory, FlockOperation::NonBlockingLockExclusive)
+                    .map_err(|_| "cannot lock session directory")?;
+                fs::rename(rollback, &path)
+                    .and_then(|()| directory.sync_all())
+                    .map_err(|_| "cannot recover previous sessions")?;
+            }
+        }
+        let _ = fs::remove_file(path.with_extension("tmp"));
         let sessions = match std::fs::read(&path) {
             Ok(bytes) => {
                 if bytes.len() as u64 > MAX_BYTES {
@@ -186,7 +336,13 @@ impl SessionStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{SESSION_FILE}: cannot read ({})", e.kind())),
         };
-        Ok(Self { path, sessions })
+        Ok(Self {
+            path,
+            sessions,
+            cleanup_warning: None,
+            #[cfg(test)]
+            before_retire: None,
+        })
     }
 
     /// Startup reports every limit. Reload reports only newly stale grants.
@@ -236,25 +392,69 @@ impl SessionStore {
         found
     }
 
-    fn save(&self) -> Result<(), String> {
-        let file = SessionFile {
+    fn stage(&self, sessions: &[Session]) -> Result<Staged, String> {
+        // Never overwrite a previous recovery point or let it resurrect
+        // state after a subsequent revocation.
+        if self.cleanup_warning.is_some()
+            || self
+                .path
+                .with_file_name(ROLLBACK)
+                .try_exists()
+                .unwrap_or(true)
+        {
+            return Err("session recovery required".into());
+        }
+        let bytes = SessionFile {
             version: VERSION,
-            sessions: self.sessions.clone(),
-        };
-        let bytes = file.encode()?;
+            sessions: sessions.to_vec(),
+        }
+        .encode()?;
         let tmp = self.path.with_extension("tmp");
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
-        };
-        write().map_err(|e| format!("{SESSION_FILE}: cannot write ({})", e.kind()))
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|_| "cannot stage sessions")?;
+        let staged = Staged(Some(tmp));
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|_| "cannot sync sessions")?;
+        Ok(staged)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let mut staged = self.stage(&self.sessions)?;
+        staged
+            .publish(&self.path)
+            .map_err(|e| format!("{SESSION_FILE}: cannot write ({})", e.kind()))
+    }
+
+    pub(super) fn prepare_remember(
+        &self,
+        config: &TrustConfig,
+        id: &str,
+        grant: Grant,
+    ) -> Result<Remember, String> {
+        let mut next = self.sessions.clone();
+        let session = next
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or("unknown session")?;
+        apply_grant(config, session, grant)?;
+        check_session_shape(session, config)?;
+        let dir = File::open(self.path.parent().ok_or("missing state directory")?)
+            .map_err(|_| "cannot open session directory")?;
+        flock(&dir, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| "cannot lock session directory")?;
+        Ok(Remember {
+            staged: self.stage(&next)?,
+            next,
+            dir,
+            live: self.path.clone(),
+            rollback: self.path.with_file_name(ROLLBACK),
+            restore: false,
+        })
     }
 }
 
@@ -268,6 +468,9 @@ fn validate_loaded(sessions: &[Session], config: Option<&TrustConfig>) -> Result
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for session in sessions {
+        if session.machine_id.as_ref().is_some_and(|id| !valid_id(id)) {
+            return Err("invalid session machine id".into());
+        }
         if !valid_id(&session.id) {
             return Err(format!(
                 "{SESSION_FILE}: a session id is not 32 hex characters"
@@ -383,17 +586,29 @@ pub fn valid_id(id: &str) -> bool {
 /// publishes the new list, so a failed write leaves the previous list.
 impl SessionStore {
     pub fn insert(&mut self, session: Session) -> Result<(), String> {
-        if self.sessions.len() >= MAX_SESSIONS {
-            return Err("200 sessions are already stored; end one first".into());
-        }
         let mut next = self.sessions.clone();
-        next.push(session);
-        self.sessions = next;
-        if let Err(e) = self.save() {
-            self.sessions.pop();
-            return Err(e);
+        if let Some(machine) = &session.machine_id {
+            let now = session.created_unix;
+            let own = |s: &&Session| s.machine_id.as_ref() == Some(machine);
+            let count = next.iter().filter(own).count();
+            if count >= PER_MACHINE || next.len() >= MAX_SESSIONS - INTERACTIVE_RESERVE {
+                // Recycle only this machine's inactive rows. Never evict a
+                // human session or another machine's history to admit a call.
+                if next.iter().filter(own).filter(|s| s.is_open(now)).count() >= PER_MACHINE {
+                    return Err("machine session limit reached".into());
+                }
+                let before = next.len();
+                next.retain(|s| s.machine_id.as_ref() != Some(machine) || s.is_open(now));
+                if next.len() == before {
+                    return Err("machine session capacity exhausted".into());
+                }
+            }
         }
-        Ok(())
+        if next.len() >= MAX_SESSIONS {
+            return Err("200 sessions are already stored".into());
+        }
+        next.push(session);
+        self.replace_all(next)
     }
 
     pub fn update<F>(&mut self, id: &str, change: F) -> Result<(), String>
@@ -405,6 +620,18 @@ impl SessionStore {
         };
         let mut next = self.sessions.clone();
         change(&mut next[pos])?;
+        // Even a grant can implicitly add a service. Machine sessions may
+        // only narrow their original scope, through any editing interface.
+        let before = &self.sessions[pos];
+        if before.machine_id.is_some()
+            && (next[pos].ends_unix > before.ends_unix
+                || next[pos]
+                    .services
+                    .iter()
+                    .any(|s| !before.services.contains(s)))
+        {
+            return Err("cannot expand a machine session; request a new one".into());
+        }
         let old = self.sessions.clone();
         self.sessions = next;
         if let Err(e) = self.save() {
@@ -412,6 +639,24 @@ impl SessionStore {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Expired sessions can still be extended; end them too. Sync the directory
+    /// before the switch can be cleared, even when retrying a previous save.
+    pub(super) fn stop_all(&mut self, now: u64) -> Result<usize, String> {
+        let mut next = self.sessions.clone();
+        let mut count = 0;
+        for session in next.iter_mut().filter(|s| !s.stopped) {
+            stop(session, now)?;
+            count += 1;
+        }
+        if count != 0 {
+            self.replace_all(next)?;
+        }
+        let parent = self.path.parent().ok_or("missing state directory")?;
+        rustix::fs::fsync(crate::safe_file::open_dir(parent)?)
+            .map_err(|_| "cannot sync sessions")?;
+        Ok(count)
     }
 
     /// Replace every session at once, as a config reload does. Saved first,
@@ -485,6 +730,7 @@ pub fn new_session(
     let session = Session {
         id: random_hex(16),
         token_hash: hash_token(&token),
+        machine_id: None,
         label: label.to_string(),
         started_by: started_by.to_string(),
         vault: vault.to_string(),

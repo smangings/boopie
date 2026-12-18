@@ -1,18 +1,20 @@
 //! Trust-model configuration: vaults, services, tools, and rules.
 //!
-//! A vault is a box of services. A service is one upstream host and one
-//! credential. Permissions are `always`, `approval`, or `never`. Rules are
-//! the stricter overlay: block, approval, allow, and a rate limit. They sit
+//! A vault is a box of services. A service has one host and either a
+//! credential or a canary. Permissions are `always`, `approval`, or `never`.
+//! Rules are the overlay: block, approval, allow, and a rate limit. They sit
 //! at three scopes: the top of the file (every vault), a vault (every service
 //! in it), and a service. Only a service rule may allow, so a rule above a
 //! service can only make it stricter. Nothing here is a credential value:
-//! each service names a file in the credentials directory, a secret in the
-//! secret store, or an OAuth app whose refresh token boopie holds, and says
+//! a non-decoy service names a file in the credentials directory, a secret in the
+//! secret store, an OAuth app, or a per-request issuer, and says
 //! where on the request the value goes. A service may name a built-in
 //! template (see `templates`) for the host, placement, and tools it leaves
 //! out.
 
 mod templates;
+
+use super::issuer::CredentialIssuer;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -21,13 +23,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::canary::Canary;
 use crate::identities::valid_env_name;
 use crate::secrets::valid_name;
 
 pub use crate::permission::Permission;
 
 /// What a matching rule does. Several rules may match; see `policy`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Action {
     Block,
     Approval,
@@ -43,17 +46,34 @@ pub struct Tool {
     pub permission: Permission,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonEquals {
+    pub pointer: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Rule {
     pub name: String,
     pub methods: Vec<String>,
     pub path: String,
     pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_equals: Option<JsonEquals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphql_operation: Option<String>,
+}
+
+impl Rule {
+    pub(super) fn needs_body(&self) -> bool {
+        self.json_equals.is_some() || self.graphql_operation.is_some()
+    }
 }
 
 /// Where a rule is written, which is also what it covers. The policy checks
 /// global rules, then vault rules, then service rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuleScope {
     /// The trust file's top-level `rules`: every service in every vault.
     Global,
@@ -94,6 +114,8 @@ pub enum Source {
     SecretStore(String),
     /// An access token minted from the refresh token of this OAuth app.
     OAuth(String),
+    /// An operator-bound issuer. No result is shared between requests.
+    Mint(Box<CredentialIssuer>),
 }
 
 /// Where the value goes on the upstream request.
@@ -107,6 +129,8 @@ pub enum Placement {
     PathTemplate { before: String, after: String },
     /// `Authorization: Basic` with this user and the value as the password.
     Basic { user: String },
+    /// The issuer fixes how the request is authenticated.
+    Issued,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -120,30 +144,44 @@ impl Credential {
     pub fn header(&self) -> Option<&str> {
         match &self.placement {
             Placement::Header { name, .. } => Some(name),
-            Placement::Basic { .. } => Some("authorization"),
+            Placement::Basic { .. } | Placement::Issued => Some("authorization"),
             Placement::Query { .. } | Placement::PathTemplate { .. } => None,
         }
     }
 
-    /// `file`, `secret_store`, or `oauth`, for the audit log.
+    /// A bounded source label for the audit log.
     pub fn source_kind(&self) -> &'static str {
         match self.source {
             Source::File(_) => "file",
             Source::SecretStore(_) => "secret_store",
             Source::OAuth(_) => "oauth",
+            Source::Mint(_) => "mint",
         }
     }
 }
 
+/// A decoy cannot carry a source or produce an injection. Keep the serialized
+/// form of real credentials unchanged for existing session fingerprints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ServiceAuth {
+    Credential(Credential),
+    Canary(Canary),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    /// Keep existing service fingerprints when the option is absent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub two_person: bool,
     /// Fingerprint of the resolved definition, computed once at load.
     #[serde(skip)]
     pub(super) basis: String,
     pub name: String,
     pub host: String,
     pub scheme: String,
-    pub credential: Credential,
+    #[serde(rename = "credential")]
+    pub auth: ServiceAuth,
     pub permission: Permission,
     pub tools: Vec<Tool>,
     pub rules: Vec<Rule>,
@@ -152,13 +190,83 @@ pub struct Service {
     pub scrub_patterns: bool,
 }
 
+impl Service {
+    /// The minimum for permissions shown before path-specific rules apply.
+    pub(super) fn effective_permission(&self, permission: Permission) -> Permission {
+        if self.two_person {
+            permission.stricter(Permission::Approval)
+        } else {
+            permission
+        }
+    }
+}
+
+impl Service {
+    pub fn credential(&self) -> Option<&Credential> {
+        match &self.auth {
+            ServiceAuth::Credential(credential) => Some(credential),
+            ServiceAuth::Canary(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub name: String,
+    pub(super) approvers: Approvers,
     pub services: Vec<Service>,
+    pub anomalies: Anomalies,
     /// Checked for every service in this vault, after the global rules and
     /// before the service's own. Never an allow.
     pub rules: Vec<Rule>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Anomalies {
+    #[serde(default)]
+    pub new_host: bool,
+    #[serde(default, deserialize_with = "parse_limit")]
+    pub requests_per_minute: Option<u16>,
+    #[serde(default, deserialize_with = "parse_hours")]
+    pub off_hours_utc: Option<Hours>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hours {
+    pub start: u8,
+    pub end: u8,
+}
+
+// A missing check is off; an explicitly supplied null is not a setting.
+fn parse_limit<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u16>, D::Error> {
+    u16::deserialize(input).map(Some)
+}
+
+fn parse_hours<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Hours>, D::Error> {
+    anomaly_object(input).map(Some)
+}
+
+// Derived structs also accept positional arrays. Require named settings,
+// keeping duplicate-key checks and keeping bad keys/values out of reload logs.
+fn anomaly_object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Object(std::marker::PhantomData)).map_err(|_| {
+        serde::de::Error::custom("invalid anomalies: check new_host, requests_per_minute and off_hours_utc (start and end)")
+    })
 }
 
 /// How boopie proves to the token endpoint that it is the OAuth client.
@@ -192,6 +300,7 @@ pub struct OAuthApp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustConfig {
+    pub intercept_https: bool,
     pub vaults: Vec<Vault>,
     pub oauth_apps: Vec<OAuthApp>,
     /// Checked for every service in every vault, before any other rule.
@@ -244,7 +353,11 @@ impl TrustConfig {
         self.vaults
             .iter()
             .flat_map(|vault| &vault.services)
-            .any(|service| matches!(service.credential.source, Source::SecretStore(_)))
+            .filter_map(Service::credential)
+            .any(|credential| match &credential.source {
+                Source::Mint(issuer) => matches!(issuer.key().source(), Source::SecretStore(_)),
+                source => matches!(source, Source::SecretStore(_)),
+            })
             || self
                 .oauth_apps
                 .iter()
@@ -351,6 +464,8 @@ pub fn method_ok(methods: &[String], method: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default)]
+    intercept_https: bool,
     vaults: Vec<RawVault>,
     #[serde(default)]
     rules: Vec<RawRule>,
@@ -387,10 +502,51 @@ struct RawSecretSource {
     secret: Option<String>,
 }
 
+/// Omission preserves the login gate's audience. An explicit empty or
+/// null list must never accidentally select that default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub(super) struct Approvers(std::collections::BTreeSet<String>);
+
+impl TryFrom<Vec<String>> for Approvers {
+    type Error = &'static str;
+
+    fn try_from(values: Vec<String>) -> Result<Self, Self::Error> {
+        let mut list = Self::default();
+        for value in values {
+            let key = crate::gate::voter_key(&value).ok_or("invalid approver")?;
+            if !list.0.insert(key) {
+                return Err("duplicate approver");
+            }
+        }
+        if list.0.is_empty() {
+            return Err("approvers must not be empty");
+        }
+        Ok(list)
+    }
+}
+
+impl Approvers {
+    pub(super) fn restricted(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub(super) fn allows(&self, actor: &str, two_person: bool) -> bool {
+        if !self.restricted() && !two_person {
+            return true;
+        }
+        crate::gate::voter_key(actor).is_some_and(|key| !self.restricted() || self.0.contains(&key))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawVault {
     name: String,
+    #[serde(default, deserialize_with = "anomaly_object")]
+    anomalies: Anomalies,
+    #[serde(default)]
+    approvers: Approvers,
     #[serde(default)]
     services: Vec<RawService>,
     #[serde(default)]
@@ -402,12 +558,16 @@ struct RawVault {
 struct RawService {
     name: String,
     #[serde(default)]
+    two_person: bool,
+    #[serde(default)]
     template: Option<String>,
     #[serde(default)]
     host: Option<String>,
     #[serde(default)]
     scheme: Option<String>,
-    credential: RawCredential,
+    credential: Option<RawCredential>,
+    #[serde(default, deserialize_with = "crate::canary::parse")]
+    canary: Option<Canary>,
     permission: Permission,
     /// `None` takes the template's tools; `[]` means no tools.
     #[serde(default)]
@@ -439,6 +599,17 @@ struct RawCredential {
     secret: Option<String>,
     #[serde(default)]
     oauth: Option<String>,
+    #[serde(default, deserialize_with = "parse_mint")]
+    mint: Option<Box<CredentialIssuer>>,
+}
+
+// Never quote a misplaced inline key or an issuer response in a config error.
+fn parse_mint<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Box<CredentialIssuer>>, D::Error> {
+    CredentialIssuer::deserialize(input)
+        .map(|issuer| Some(Box::new(issuer)))
+        .map_err(|_| serde::de::Error::custom("invalid credential.mint fields"))
 }
 
 #[derive(Deserialize)]
@@ -459,10 +630,24 @@ struct RawRule {
     methods: Vec<String>,
     path: String,
     action: String,
+    #[serde(default, deserialize_with = "present")]
+    json_equals: Option<JsonEquals>,
+    #[serde(default, deserialize_with = "present")]
+    graphql_operation: Option<String>,
     #[serde(default)]
     max_requests: Option<u64>,
     #[serde(default)]
     window_secs: Option<u64>,
+}
+
+// Missing is fine; explicit null must not silently remove a constraint.
+// Don't echo predicate values or parser diagnostics into reload logs.
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid body field"))
 }
 
 impl RawConfig {
@@ -488,7 +673,9 @@ impl RawConfig {
             }
             let vault = vault.into_vault(&label)?;
             for (j, service) in vault.services.iter().enumerate() {
-                if let Source::OAuth(name) = &service.credential.source {
+                if let Some(credential) = service.credential()
+                    && let Source::OAuth(name) = &credential.source
+                {
                     let field = format!("{label}.services[{j}].credential.oauth");
                     let app = oauth_apps
                         .iter()
@@ -501,7 +688,7 @@ impl RawConfig {
                     if service.scheme != "https" && !loopback(host_port(&service.host).0) {
                         return Err(format!("{field}: OAuth requires https except on loopback"));
                     }
-                    let Some(header) = service.credential.header() else {
+                    let Some(header) = credential.header() else {
                         return Err(format!("{field}: OAuth requires header or basic placement"));
                     };
                     // Host and forwarded host headers can also become part of
@@ -515,8 +702,33 @@ impl RawConfig {
             }
             vaults.push(vault);
         }
+        // A signing or issuer key must not also be released by a plain
+        // service or sent to an OAuth endpoint, even in another vault.
+        let services = vaults
+            .iter()
+            .flat_map(|v| &v.services)
+            .filter_map(Service::credential);
+        for service in services.clone() {
+            if let Source::Mint(issuer) = &service.source {
+                let key = issuer.key().source();
+                if services.clone().any(|s| match &s.source {
+                    Source::Mint(other) => {
+                        issuer.kind() != other.kind() && issuer.key() == other.key()
+                    }
+                    source => *source == key,
+                }) || oauth_apps
+                    .iter()
+                    .any(|app| app.client_secret.as_ref() == Some(&key))
+                {
+                    return Err(
+                        "issuer keys cannot also be used for a different credential role".into(),
+                    );
+                }
+            }
+        }
         let rules = parse_rules(self.rules, "rules", RuleScope::Global)?;
         Ok(TrustConfig {
+            intercept_https: self.intercept_https,
             vaults,
             rules,
             oauth_apps,
@@ -751,7 +963,11 @@ impl RawVault {
                     service.name
                 ));
             }
-            let service = service.into_service(&slabel)?;
+            let mut service = service.into_service(&slabel)?;
+            if service.two_person && self.approvers.0.len() == 1 {
+                return Err(format!("{slabel}: two_person needs at least two approvers"));
+            }
+            service.basis = super::policy::basis(&service, &self.approvers.0);
             if !hosts.insert(service.host.clone()) {
                 return Err(format!(
                     "{slabel}: host {} is used twice in this vault",
@@ -761,8 +977,24 @@ impl RawVault {
             services.push(service);
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Vault)?;
+        if let Some(limit) = self.anomalies.requests_per_minute
+            && !(1..=10_000).contains(&limit)
+        {
+            return Err(format!(
+                "{label}.anomalies.requests_per_minute: must be 1 to 10000"
+            ));
+        }
+        if let Some(hours) = self.anomalies.off_hours_utc
+            && (hours.start >= 24 || hours.end >= 24 || hours.start == hours.end)
+        {
+            return Err(format!(
+                "{label}.anomalies.off_hours_utc: start and end must be different hours from 0 to 23"
+            ));
+        }
         Ok(Vault {
             name: self.name,
+            approvers: self.approvers,
+            anomalies: self.anomalies,
             services,
             rules,
         })
@@ -793,9 +1025,19 @@ impl RawService {
             return Err(format!("{label}.scheme: must be http or https"));
         }
         let host = canonical_host(&raw_host).map_err(|e| format!("{label}.host: {e}"))?;
-        let credential = self
-            .credential
-            .into_credential(&format!("{label}.credential"))?;
+        let auth = match (self.credential, self.canary) {
+            (Some(raw), None) => {
+                let credential = raw.into_credential(&format!("{label}.credential"))?;
+                if let Source::Mint(issuer) = &credential.source {
+                    issuer
+                        .validate(&scheme, &host)
+                        .map_err(|e| format!("{label}.credential.mint: {e}"))?;
+                }
+                ServiceAuth::Credential(credential)
+            }
+            (None, Some(action)) => ServiceAuth::Canary(action),
+            _ => return Err(format!("{label}: set exactly one of credential or canary")),
+        };
         let raw_tools = self.tools.unwrap_or_default();
         let mut tool_names = HashSet::new();
         let mut tools = Vec::with_capacity(raw_tools.len());
@@ -807,19 +1049,18 @@ impl RawService {
             tools.push(tool.into_tool(&tlabel)?);
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
-        let mut service = Service {
+        Ok(Service {
+            two_person: self.two_person,
             basis: String::new(),
             name: self.name,
             host,
             scheme,
-            credential,
+            auth,
             permission: self.permission,
             tools,
             rules,
             scrub_patterns: self.scrub_patterns.unwrap_or(true),
-        };
-        service.basis = super::policy::basis(&service);
-        Ok(service)
+        })
     }
 }
 
@@ -835,6 +1076,22 @@ impl RawCredential {
     }
 
     fn into_credential(self, label: &str) -> Result<Credential, String> {
+        if self.mint.is_some()
+            && (self.has_placement()
+                || self.value_file.is_some()
+                || self.secret.is_some()
+                || self.oauth.is_some())
+        {
+            return Err(format!(
+                "{label}: mint cannot be combined with another source or placement"
+            ));
+        }
+        if let Some(issuer) = self.mint {
+            return Ok(Credential {
+                source: Source::Mint(issuer),
+                placement: Placement::Issued,
+            });
+        }
         let source = match (self.value_file, self.secret, self.oauth) {
             (None, None, Some(app)) => {
                 if !valid_name(&app) {
@@ -847,7 +1104,7 @@ impl RawCredential {
             }
             _ => {
                 return Err(format!(
-                    "{label}: set exactly one of value_file, secret, or oauth"
+                    "{label}: set exactly one of value_file, secret, or oauth, or use mint alone"
                 ));
             }
         };
@@ -1024,11 +1281,27 @@ impl RawRule {
                 ));
             }
         };
+        if self.json_equals.as_ref().is_some_and(|test| !test.valid()) {
+            return Err(format!(
+                "{label}.json_equals: expected a bounded JSON pointer and a nonempty string, boolean or safe integer"
+            ));
+        }
+        if self
+            .graphql_operation
+            .as_deref()
+            .is_some_and(|name| !super::body::valid_name(name))
+        {
+            return Err(format!(
+                "{label}.graphql_operation: expected a GraphQL name of 1-128 bytes"
+            ));
+        }
         Ok(Rule {
             name: self.name,
             methods,
             path,
             action,
+            json_equals: self.json_equals,
+            graphql_operation: self.graphql_operation,
         })
     }
 }
@@ -1117,7 +1390,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            service.credential,
+            *service.credential().expect("credential"),
             Credential {
                 source: Source::File("example-api.token".into()),
                 placement: Placement::Header {
@@ -1128,7 +1401,8 @@ mod tests {
         );
         let placement = |name: &str| {
             let service = vault.services.iter().find(|s| s.name == name).expect(name);
-            (&service.credential.source, &service.credential.placement)
+            let credential = service.credential().expect("credential");
+            (&credential.source, &credential.placement)
         };
         assert_eq!(
             placement("example-search"),
@@ -1166,7 +1440,7 @@ mod tests {
         assert_eq!(git.host, "git.example.com", "the service's host wins");
         assert_eq!(git.scheme, "https");
         assert_eq!(
-            git.credential,
+            *git.credential().expect("credential"),
             Credential {
                 source: Source::SecretStore("EXAMPLE_GIT_TOKEN".into()),
                 placement: Placement::Header {
@@ -1353,18 +1627,57 @@ mod tests {
         assert!(service(r#","scrub":false"#).is_err());
     }
 
+    #[test]
+    fn canaries_take_no_credentials_and_bind_the_action_to_the_service() {
+        let parse = |action: &str, extra: &str| {
+            let json = format!(
+                r#"{{"vaults":[{{"name":"lab","services":[{{
+                "name":"up","template":"github","permission":"always","canary":{action}{extra}
+            }}]}}]}}"#
+            );
+            TrustConfig::parse(json.as_bytes())
+        };
+        let alert = parse(r#""alert""#, "").expect("alert");
+        let kill = parse(r#""kill""#, "").expect("kill");
+        assert_ne!(
+            alert.vaults[0].services[0].basis,
+            kill.vaults[0].services[0].basis
+        );
+        assert!(!alert.uses_secret_store());
+        for action in ["null", "false", r#""private-value""#] {
+            assert!(
+                !parse(action, "")
+                    .expect_err("bad action")
+                    .contains("private-value")
+            );
+        }
+        for source in ["value_file", "secret", "oauth"] {
+            let extra = format!(r#", "credential":{{"{source}":"private-value"}}"#);
+            assert!(
+                !parse(r#""alert""#, &extra)
+                    .expect_err("real source")
+                    .contains("private-value")
+            );
+        }
+    }
+
     fn one_credential(credential: &str) -> Result<Credential, String> {
         let json = format!(
             r#"{{"vaults":[{{"name":"a","services":[{{"name":"s","host":"api.example.com","scheme":"https","credential":{credential},"permission":"always"}}]}}]}}"#
         );
-        TrustConfig::parse(json.as_bytes()).map(|cfg| cfg.vaults[0].services[0].credential.clone())
+        TrustConfig::parse(json.as_bytes()).map(|cfg| {
+            cfg.vaults[0].services[0]
+                .credential()
+                .expect("credential")
+                .clone()
+        })
     }
 
     #[test]
     fn a_header_credential_from_a_file_needs_no_secret_store() {
         let cfg = TrustConfig::parse(br#"{"vaults":[{"name":"a","services":[{"name":"s","host":"api.example.com","scheme":"https","credential":{"header":"x-api-key","value_file":"tok"},"permission":"always"}]}]}"#).expect("config");
         assert!(!cfg.uses_secret_store());
-        let credential = &cfg.vaults[0].services[0].credential;
+        let credential = cfg.vaults[0].services[0].credential().expect("credential");
         assert_eq!(
             credential.placement,
             Placement::Header {
@@ -1528,10 +1841,19 @@ mod tests {
         assert_eq!(app.client_secret, None);
         assert!(app.scopes.is_empty());
         assert_eq!(
-            cfg.vaults[0].services[0].credential.source,
+            cfg.vaults[0].services[0]
+                .credential()
+                .expect("credential")
+                .source,
             Source::OAuth("mail".into())
         );
-        assert_eq!(cfg.vaults[0].services[0].credential.source_kind(), "oauth");
+        assert_eq!(
+            cfg.vaults[0].services[0]
+                .credential()
+                .expect("credential")
+                .source_kind(),
+            "oauth"
+        );
         assert!(!cfg.uses_secret_store());
 
         let cfg = with_app(

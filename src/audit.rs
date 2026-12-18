@@ -4,6 +4,7 @@
 //! each up to `MAX_BYTES`: 176 MiB in all. Refusals go through [`Throttle`].
 
 mod chain;
+mod history;
 mod sink;
 pub use chain::verify_command;
 use chain::{Head, Repair, digest};
@@ -34,6 +35,9 @@ pub struct AuditFile {
     _lock: File,
     initial: Head,
     changed: watch::Sender<u64>,
+    readers: std::sync::Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    append_during_snapshot: std::sync::atomic::AtomicBool,
 }
 
 struct Inner {
@@ -47,6 +51,8 @@ struct Inner {
     pending: Option<Repair>,
     #[cfg(test)]
     fail_after: Option<usize>,
+    #[cfg(test)]
+    fail_sync: bool,
 }
 
 fn log_name(n: u32) -> String {
@@ -100,10 +106,15 @@ impl AuditFile {
                 pending: None,
                 #[cfg(test)]
                 fail_after: None,
+                #[cfg(test)]
+                fail_sync: false,
             }),
             _lock: lock,
             initial,
             changed: watch::channel(0).0,
+            readers: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(test)]
+            append_during_snapshot: false.into(),
         };
         if let Some(repair) = start {
             let (event, fields) = repair.fields(0);
@@ -125,18 +136,69 @@ impl AuditFile {
         self.inner.lock().expect("lock").fail_after = Some(after);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync(&self) {
+        self.inner.lock().expect("lock").fail_sync = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_writes(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let _guard = self.inner.lock().expect("audit lock");
+        let _ = entered.send(());
+        let _ = resume.blocking_recv();
+    }
+
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_with_optional(event, fields, None).map(|_| ())
+    }
+
+    /// One ordinary append. The result says whether the optional field fit;
+    /// it must never displace a field, fail the record or force rotation.
+    pub(crate) fn write_with_optional(
+        &self,
+        event: &str,
+        fields: Value,
+        optional: Option<(&str, Value)>,
+    ) -> Result<bool, String> {
+        self.write_inner(event, fields, optional, false)
+    }
+
+    /// For authorizations that must reach local storage before disclosure.
+    /// Hold the writer lock across append and sync, including any rotation.
+    pub(crate) fn write_durable(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_inner(event, fields, None, true).map(|_| ())
+    }
+
+    fn write_inner(
+        &self,
+        event: &str,
+        fields: Value,
+        optional: Option<(&str, Value)>,
+        durable: bool,
+    ) -> Result<bool, String> {
         let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
         let was_writable = inner.failed == 0;
         let previous = inner.head.seq;
-        let result = inner.recover().and_then(|()| inner.append(event, fields));
+        let result = inner.recover().and_then(|()| {
+            let included = inner.append(event, fields, optional)?;
+            if durable {
+                // A complete line may survive a failed sync. Keep its chain
+                // head and report the failure through normal audit recovery.
+                inner.sync()?;
+            }
+            Ok(included)
+        });
         if result.is_err() {
             inner.file = None;
             inner.failed = inner.failed.saturating_add(1);
         }
         if was_writable != result.is_ok() {
             match &result {
-                Ok(()) => eprintln!("audit writable: yes"),
+                Ok(_) => eprintln!("audit writable: yes"),
                 Err(e) => eprintln!("audit writable: no ({e})"),
             }
         }
@@ -210,14 +272,19 @@ impl Inner {
         }
         if let Some(repair) = &self.pending {
             let (event, fields) = repair.fields(self.failed);
-            self.append(event, fields)?;
+            self.append(event, fields, None)?;
             self.pending = None;
             self.failed = 0;
         }
         Ok(())
     }
 
-    fn append(&mut self, event: &str, fields: Value) -> Result<(), String> {
+    fn append(
+        &mut self,
+        event: &str,
+        fields: Value,
+        optional: Option<(&str, Value)>,
+    ) -> Result<bool, String> {
         let now = unix_now();
         let mut obj = match fields {
             Value::Object(extra) => extra,
@@ -237,9 +304,26 @@ impl Inner {
         if line.len() > MAX_LINE {
             return Err("audit: line too large".into());
         }
+        // Decide rotation on the ordinary record alone, including its newline.
+        let rotate = self.size > 0 && self.size + line.len() as u64 + 1 > self.max_bytes;
+        let start = if rotate { 0 } else { self.size };
+        let mut included = false;
+        if let Some((key, value)) = optional
+            && !obj.contains_key(key)
+        {
+            obj.insert(key.into(), value);
+            if let Ok(candidate) = serde_json::to_vec(&obj)
+                && candidate.len() <= MAX_LINE
+                && candidate.len() <= line.len() + 4096
+                && start + (candidate.len() as u64) < self.max_bytes
+            {
+                line = candidate;
+                included = true;
+            }
+        }
         let hash = digest(&line);
         line.push(b'\n');
-        if self.size + line.len() as u64 > self.max_bytes && self.size > 0 {
+        if rotate {
             self.rotate()?;
         }
         let file = self.file.as_mut().ok_or("audit: log not open")?;
@@ -252,10 +336,47 @@ impl Inner {
             .map_err(|e| format!("audit: write failed ({})", e.kind()))?;
         self.size += line.len() as u64;
         self.head = Head { seq, hash };
+        Ok(included)
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        let file = self.file.as_ref().ok_or("audit: log not open")?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_sync) {
+            return Err("audit: simulated sync error".into());
+        }
+        file.sync_all().map_err(|_| "audit: log sync failed")?;
+        // The log may have just been created or rotated. Persist its name
+        // too, and refuse a stale descriptor if the path was replaced.
+        let dir = self.path.parent().ok_or("audit: missing directory")?;
+        File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "audit: directory sync failed")?;
+        let open = file.metadata().map_err(|_| "audit: cannot stat log")?;
+        let named = self
+            .path
+            .symlink_metadata()
+            .map_err(|_| "audit: missing log")?;
+        if open.nlink() != 1
+            || open.dev() != named.dev()
+            || open.ino() != named.ino()
+            || open.len() != self.size
+        {
+            return Err("audit: log changed during sync".into());
+        }
         Ok(())
     }
 
+    fn sync_file(&self) -> Result<(), String> {
+        self.file
+            .as_ref()
+            .ok_or("audit: log not open")?
+            .sync_all()
+            .map_err(|_| "audit: cannot sync log".into())
+    }
+
     fn rotate(&mut self) -> Result<(), String> {
+        self.sync_file()?;
         self.file = None;
         let name = |n| self.path.with_file_name(log_name(n));
         let _ = std::fs::remove_file(name(KEEP));
@@ -468,6 +589,43 @@ mod tests {
         assert_eq!(lines[1]["event"], "request");
         assert_eq!(lines[1]["requester"], "mac");
         assert!(lines[2]["ts"].as_str().is_some_and(|s| s.ends_with('Z')));
+    }
+
+    #[test]
+    fn synced_transition_survives_rotation_and_chain_reopen() {
+        let dir = temp_dir("audit-switch");
+        let audit = AuditFile::open_with_limit(&dir, 1).expect("opens");
+        audit
+            .write_durable("kill_switch", json!({"action":"on", "revision":1}))
+            .expect("sync");
+        assert!(dir.join("audit.log.1").exists());
+        let seq = audit.inner.lock().expect("lock").head.seq;
+        drop(audit);
+        let reopened = AuditFile::open(&dir).expect("reopen");
+        assert_eq!(reopened.initial.seq, seq);
+        let text = std::fs::read_to_string(dir.join(AUDIT_FILE)).expect("log");
+        let transition: Value = serde_json::from_str(&text).expect("single line");
+        assert_eq!(transition["event"], "kill_switch");
+        assert_eq!(transition["revision"], 1);
+    }
+
+    #[test]
+    fn optional_evidence_cannot_force_rotation_or_exceed_its_budget() {
+        for (limit, bytes) in [(1024, 900), (MAX_BYTES, 4096)] {
+            let dir = temp_dir("audit-optional");
+            let audit = AuditFile::open_with_limit(&dir, limit).expect("open");
+            let extra = Some(("optional", json!("x".repeat(bytes))));
+            assert!(
+                !audit
+                    .write_with_optional("request", json!({"required": true}), extra)
+                    .expect("append")
+            );
+            assert!(!dir.join(log_name(1)).exists());
+            let text = std::fs::read_to_string(dir.join(AUDIT_FILE)).expect("log");
+            assert_eq!(text.lines().count(), 2);
+            assert!(text.contains("required"));
+            assert!(!text.contains("optional"));
+        }
     }
 
     #[test]

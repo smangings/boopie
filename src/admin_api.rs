@@ -25,6 +25,9 @@ pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    KillSwitch {
+        action: SwitchAction,
+    },
     SessionsList,
     SessionGet {
         id: String,
@@ -81,6 +84,31 @@ pub enum Request {
         target: String,
     },
     Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchAction {
+    Status,
+    On,
+    Off,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SwitchStatus {
+    pub paused: bool,
+    pub revision: u64,
+    pub shared: bool,
+}
+
+impl SwitchStatus {
+    pub fn scope(&self) -> &'static str {
+        if self.shared {
+            "console and brokers using the same control directory"
+        } else {
+            "console only"
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,7 +201,7 @@ pub struct Created {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalInfo {
     pub id: String,
-    /// `waiting`, `approved`, `denied`, or `timed_out`.
+    /// `waiting`, `approved`, `denied`, `cancelled`, or `timed_out`.
     pub state: String,
     /// How it was approved: `once`, `window`, or `remember`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

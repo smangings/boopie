@@ -189,6 +189,22 @@ fn retry_after_failed_write_preserves_partial_bytes_and_counts_failures() {
 }
 
 #[test]
+fn a_failed_sync_denies_authorization_without_reusing_the_appended_sequence() {
+    let dir = temp_dir("sync-failure");
+    let log = AuditFile::open_with_limit(&dir, 200).expect("open");
+    log.fail_next_sync();
+    assert!(log.write_durable("authorize", json!({})).is_err());
+    assert!(log.health().contains("no"));
+    log.write_durable("retry", json!({})).expect("recovered");
+    assert!(log.health().contains("yes"));
+    assert!(
+        verify(&dir)
+            .expect("chain across rotation")
+            .contains("failed 1")
+    );
+}
+
+#[test]
 fn foreign_bytes_are_vouched_but_shrinkage_breaks_the_chain() {
     let dir = temp_dir("foreign");
     let path = dir.join(AUDIT_FILE);

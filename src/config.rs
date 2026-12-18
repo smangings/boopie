@@ -9,7 +9,7 @@ pub const DEFAULT_RELAY_URL: &str = "wss://ap.lesspassword.dev";
 
 /// The page's public origin, e.g. `https://aac.example.com`. Required.
 pub const ORIGIN_VAR: &str = "AAC_BROKER_ORIGIN";
-/// The notifiers pushes go to: a comma-separated list of `ntfy` and `slack`.
+/// The notifiers pushes go to: a comma-separated list of implementations.
 /// Optional; default `ntfy`.
 pub const NOTIFIERS_VAR: &str = "AAC_BROKER_NOTIFIERS";
 /// The ntfy server, e.g. `https://ntfy.example.com`. Required when ntfy is a
@@ -112,6 +112,7 @@ fn check_authority(host: &str) -> Result<(), String> {
 
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub control_directory: Option<std::path::PathBuf>,
     pub origin: String,
     /// Hard expiry after receipt. Below `aac run`'s 120 s default timeout.
     pub expiry: Duration,
@@ -136,6 +137,7 @@ impl Settings {
     pub fn new(origin: impl Into<String>) -> Self {
         Self {
             origin: origin.into(),
+            control_directory: None,
             expiry: Duration::from_secs(100),
             reminder: Duration::from_secs(45),
             max_waiting: 16,

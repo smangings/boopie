@@ -1,4 +1,4 @@
-//! Identity records for `boopie run --secret`.
+//! Identity records for `boopie run --secret`, `secrets` and `secret read`.
 //!
 //! `BOOPIE_IDENTITIES_FILE` stores names, SHA-256 hashes, and grants. It does
 //! not store the pairing secret. That secret lives in `identity_psks.json` in
@@ -17,6 +17,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::canary::Canary;
 use crate::permission::Permission;
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{
@@ -35,7 +36,13 @@ const VERSION: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityGrant {
     pub secret: String,
+    pub two_person: bool,
+    /// Broker-local store alias. Only an omitted scope uses the default.
+    pub scope: Option<String>,
     pub permission: Permission,
+    /// Opt in to requesting a one-time stdout disclosure, never automatic.
+    pub readable: bool,
+    pub canary: Option<Canary>,
 }
 
 /// Secrets released together. Every member is a secret this identity has a
@@ -56,12 +63,55 @@ pub struct Identity {
     pub bundles: Vec<Bundle>,
 }
 
+impl IdentityGrant {
+    pub(crate) fn effective(&self) -> Permission {
+        if self.two_person {
+            self.permission.stricter(Permission::Approval)
+        } else {
+            self.permission
+        }
+    }
+}
+
 impl Identity {
-    pub fn permission(&self, secret: &str) -> Option<Permission> {
+    pub fn requires_two(&self, secrets: &[Mapping]) -> bool {
         self.grants
             .iter()
-            .find(|grant| grant.secret == secret)
-            .map(|grant| grant.permission)
+            .any(|g| g.two_person && secrets.iter().any(|m| m.secret == g.secret))
+    }
+
+    pub fn grant(&self, secret: &str) -> Option<&IdentityGrant> {
+        self.grants.iter().find(|grant| grant.secret == secret)
+    }
+
+    pub fn permission(&self, secret: &str) -> Option<Permission> {
+        self.grant(secret).map(IdentityGrant::effective)
+    }
+
+    pub fn may_request_read(&self, secret: &str) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.secret == secret && grant.readable && grant.permission != Permission::Never
+        })
+    }
+
+    /// Match configured secret names, never the requested environment aliases.
+    /// A single request triggers once, with kill taking precedence over alert.
+    pub(crate) fn canary<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Option<(Canary, &str)> {
+        let mut hit = None;
+        for name in names {
+            if let Some(grant) = self.grants.iter().find(|g| g.secret == name)
+                && let Some(action) = grant.canary
+            {
+                hit = Some((action, grant.secret.as_str()));
+                if action == Canary::Kill {
+                    break;
+                }
+            }
+        }
+        hit
     }
 
     pub fn bundle(&self, name: &str) -> Option<&Bundle> {
@@ -88,7 +138,7 @@ impl Identity {
             .filter(|grant| grant.permission != Permission::Never)
             .map(|grant| ListedSecret {
                 name: grant.secret.clone(),
-                permission: grant.permission,
+                permission: grant.effective(),
             })
             .collect();
         let bundles = self
@@ -149,6 +199,8 @@ fn read_required(path: &Path) -> Result<Vec<u8>, String> {
 #[serde(deny_unknown_fields)]
 struct RawFile {
     version: u32,
+    #[serde(default)]
+    two_person: Vec<String>,
     identities: Vec<RawIdentity>,
 }
 
@@ -184,9 +236,28 @@ enum RawMember {
 #[serde(deny_unknown_fields)]
 struct RawGrant {
     secret: String,
+    // Reject explicit null rather than silently choosing the default store.
+    #[serde(default, deserialize_with = "parse_scope")]
+    scope: Option<String>,
+    #[serde(default, deserialize_with = "crate::canary::parse")]
+    canary: Option<Canary>,
     /// Omitted grants are `approval`, not `always`.
     #[serde(default)]
     permission: Option<Permission>,
+    #[serde(default)]
+    readable: bool,
+}
+
+pub(crate) fn valid_scope(alias: &str) -> bool {
+    alias.len() <= 32 && secrets::valid_name(alias)
+}
+
+fn parse_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let alias = String::deserialize(de)?;
+    if !valid_scope(&alias) {
+        return Err(serde::de::Error::custom("invalid secret scope"));
+    }
+    Ok(Some(alias))
 }
 
 fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
@@ -205,6 +276,14 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
     }
     if raw.identities.len() > MAX_IDENTITIES {
         return Err(format!("{FILE_VAR}: too many identities"));
+    }
+    let mut protected = std::collections::HashSet::new();
+    for name in raw.two_person {
+        if !valid_env_name(&name) || !protected.insert(name) {
+            return Err(format!(
+                "{FILE_VAR}: invalid or duplicate two_person secret"
+            ));
+        }
     }
     let mut out = Vec::new();
     for raw in raw.identities {
@@ -244,8 +323,12 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
                 return Err(format!("{FILE_VAR}: secret {:?} given twice", grant.secret));
             }
             grants.push(IdentityGrant {
+                two_person: protected.contains(&grant.secret),
                 secret: grant.secret,
+                scope: grant.scope,
+                canary: grant.canary,
                 permission: grant.permission.unwrap_or(Permission::Approval),
+                readable: grant.readable,
             });
         }
         let bundles = parse_bundles(raw.bundles, &grants)?;
@@ -255,6 +338,12 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
             grants,
             bundles,
         });
+    }
+    if protected
+        .iter()
+        .any(|name| !out.iter().any(|id| id.permission(name).is_some()))
+    {
+        return Err(format!("{FILE_VAR}: two_person secret has no grant"));
     }
     Ok(out)
 }
@@ -435,6 +524,32 @@ mod tests {
     }
 
     #[test]
+    fn two_person_names_apply_to_every_identity_without_granting_access() {
+        use serde_json::json;
+        let mut file = json!({"version":1, "two_person":["KEY"], "identities":[
+            {"name":"one","credential_hash":"a".repeat(64),"grants":[{"secret":"KEY","permission":"always"}]},
+            {"name":"two","credential_hash":"b".repeat(64),"grants":[{"secret":"KEY","permission":"never"}]}
+        ]});
+        let ids = parse_identities(file.to_string().as_bytes()).expect("identities");
+        assert!(
+            ids.iter()
+                .all(|id| id.requires_two(&[Mapping::same("KEY")]))
+        );
+        assert_eq!(ids[0].listing().secrets[0].permission, Permission::Approval);
+        assert!(ids[1].listing().secrets.is_empty());
+        assert_eq!(ids[1].permission("KEY"), Some(Permission::Never));
+        for invalid in [
+            json!(["KEY", "KEY"]),
+            json!(["missing"]),
+            json!(["bad name"]),
+            json!(null),
+        ] {
+            file["two_person"] = invalid;
+            assert!(parse_identities(file.to_string().as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn omitted_permission_is_approval_and_the_hash_must_match() {
         let root = temp_dir("ids");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -497,9 +612,87 @@ mod tests {
         parse_identities(text.as_bytes()).map(|mut ids| ids.remove(0))
     }
 
+    #[test]
+    fn canaries_are_strict_and_not_disclosed_in_listings() {
+        let id = parse_one(
+            r#"[{"secret":"KEY","canary":"alert"},{"secret":"TOKEN","canary":"kill"}]"#,
+            "[]",
+        )
+        .expect("decoys");
+        assert_eq!(
+            id.canary(["KEY", "TOKEN"].into_iter()),
+            Some((Canary::Kill, "TOKEN"))
+        );
+        assert_eq!(
+            id.listing(),
+            parse_one(r#"[{"secret":"KEY"},{"secret":"TOKEN"}]"#, "[]")
+                .expect("ordinary")
+                .listing()
+        );
+        for bad in ["null", "true", r#""misplaced-value""#] {
+            let err = parse_one(&format!(r#"[{{"secret":"KEY","canary":{bad}}}]"#), "[]")
+                .expect_err("bad action");
+            assert!(!err.contains("misplaced-value"));
+        }
+    }
+
     const GRANTS: &str = r#"[{"secret":"NPM_TOKEN","permission":"always"},
         {"secret":"DEPLOY_KEY","permission":"approval"},
         {"secret":"OLD_KEY","permission":"never"}]"#;
+
+    #[test]
+    fn stdout_requires_a_boolean_opt_in_and_never_still_wins() {
+        let id = parse_one(
+            r#"[
+            {"secret":"DEFAULT","permission":"always"},
+            {"secret":"OFF","readable":false},
+            {"secret":"BLOCKED","permission":"never","readable":true},
+            {"secret":"ON","readable":true},
+            {"secret":"AUTO","permission":"always","readable":true}
+        ]"#,
+            "[]",
+        )
+        .expect("grants");
+        for name in ["DEFAULT", "OFF", "BLOCKED", "ABSENT"] {
+            assert!(!id.may_request_read(name));
+        }
+        assert!(id.may_request_read("ON") && id.may_request_read("AUTO"));
+        assert_eq!(id.permission("AUTO"), Some(Permission::Always));
+        for bad in ["1", "null", r#""token-canary""#, "true,\"readable\":false"] {
+            let grant = format!(r#"[{{"secret":"KEY","readable":{bad}}}]"#);
+            assert!(parse_one(&grant, "[]").is_err_and(|e| !e.contains("token-canary")));
+        }
+    }
+
+    #[test]
+    fn scopes_are_grant_only_and_cannot_make_a_name_ambiguous() {
+        let grants = r#"[{"secret":"KEY","scope":"build"},{"secret":"OTHER"}]"#;
+        let id = parse_one(grants, "[]").expect("mixed grants");
+        assert_eq!(id.grants[0].scope.as_deref(), Some("build"));
+        assert_eq!(id.grants[1].scope, None);
+        assert!(
+            !serde_json::to_string(&id.listing())
+                .expect("listing")
+                .contains("build")
+        );
+        for bad in [
+            r#"[{"secret":"KEY","scope":"build"},{"secret":"KEY","scope":"publish"}]"#,
+            r#"[{"secret":"KEY","scope":null}]"#,
+            r#"[{"secret":"KEY","scope":""}]"#,
+            r#"[{"secret":"KEY","scope":"canary invalid"}]"#,
+            r#"[{"secret":"KEY","scope":"01234567-89ab-cdef-0123-456789abcdef"}]"#,
+        ] {
+            let err = parse_one(bad, "[]").expect_err("bad scope");
+            assert!(!err.contains("canary") && !err.contains("01234567"));
+        }
+        assert!(
+            parse_one(
+                grants,
+                r#"[{"name":"test","secrets":[{"env":"A","secret":"KEY","scope":"publish"}]}]"#
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn a_bundle_is_as_strict_as_its_strictest_member() {

@@ -61,7 +61,7 @@ pub struct ServiceSummary {
     pub credential: CredentialName,
 }
 
-/// `source` is `file` or `secret_store`; `name` is the file or secret name.
+/// A credential source and name, or `canary` and its action for a decoy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CredentialName {
     pub source: &'static str,
@@ -80,29 +80,48 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                 .services
                 .iter()
                 .map(|service| {
-                    let credential = &service.credential;
-                    let name = match &credential.source {
-                        Source::File(name) => {
-                            files.push(name.clone());
-                            name.clone()
+                    let (source, name) = match &service.auth {
+                        super::config::ServiceAuth::Canary(action) => (
+                            "canary",
+                            match action {
+                                crate::canary::Canary::Alert => "alert".into(),
+                                crate::canary::Canary::Kill => "kill".into(),
+                            },
+                        ),
+                        super::config::ServiceAuth::Credential(credential) => {
+                            let name = match &credential.source {
+                                Source::File(name) => {
+                                    files.push(name.clone());
+                                    name.clone()
+                                }
+                                Source::SecretStore(name) => {
+                                    secrets.push(name.clone());
+                                    name.clone()
+                                }
+                                Source::OAuth(app) => app.clone(),
+                                Source::Mint(issuer) => {
+                                    match issuer.key() {
+                                        super::issuer::Key::Secret(name) => {
+                                            secrets.push(name.clone())
+                                        }
+                                        super::issuer::Key::ValueFile(name) => {
+                                            files.push(name.clone())
+                                        }
+                                    }
+                                    issuer.kind().into()
+                                }
+                            };
+                            (credential.source_kind(), name)
                         }
-                        Source::SecretStore(name) => {
-                            secrets.push(name.clone());
-                            name.clone()
-                        }
-                        Source::OAuth(app) => app.clone(),
                     };
                     ServiceSummary {
                         name: service.name.clone(),
                         host: service.host.clone(),
                         scheme: service.scheme.clone(),
-                        permission: service.permission,
+                        permission: service.effective_permission(service.permission),
                         tools: service.tools.len(),
                         rules: service.rules.len(),
-                        credential: CredentialName {
-                            source: credential.source_kind(),
-                            name,
-                        },
+                        credential: CredentialName { source, name },
                     }
                 })
                 .collect(),
@@ -113,7 +132,7 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
         match &app.client_secret {
             Some(Source::File(name)) => files.push(name.clone()),
             Some(Source::SecretStore(name)) => secrets.push(name.clone()),
-            Some(Source::OAuth(_)) | None => {}
+            Some(Source::OAuth(_) | Source::Mint(_)) | None => {}
         }
     }
     files.sort();
@@ -249,6 +268,8 @@ struct RawCase {
     session: Option<RawSession>,
     method: String,
     url: String,
+    #[serde(default, deserialize_with = "super::config::present")]
+    body: Option<String>,
     #[serde(default)]
     sent_before: u64,
     #[serde(default)]
@@ -375,6 +396,7 @@ fn build_session(
     let session = Session {
         id: "0".repeat(32),
         token_hash: "0".repeat(64),
+        machine_id: None,
         label: "policy test".into(),
         started_by: "policy test".into(),
         vault: vault.name.clone(),
@@ -414,20 +436,30 @@ fn decide_case(
         reason: raw.reason.clone(),
         rule: raw.rule.clone(),
     };
-    let rates = policy::seed_rates(config, session, method, &host, &path, NOW, raw.sent_before);
-    let (verdict, why) = policy::decide(
-        config,
-        session,
-        Query {
-            method,
-            host: &host,
-            path: &path,
-            now: NOW,
-            approved: raw.approved,
-            standing: false,
-        },
-        Some(&rates),
-    );
+    let mut query = Query {
+        method,
+        host: &host,
+        path: &path,
+        now: NOW,
+        approved: raw.approved,
+        standing: false,
+        evidence: None,
+    };
+    let evidence = raw.body.as_ref().map(|body| {
+        policy::inspect(
+            config,
+            session,
+            query,
+            super::body::Input {
+                bytes: body.as_bytes(),
+                json: true,
+                has_query: raw.url.split_once('?').is_some_and(|(_, q)| !q.is_empty()),
+            },
+        )
+    });
+    query.evidence = evidence.as_ref();
+    let rates = policy::seed_rates(config, session, query, raw.sent_before);
+    let (verdict, why) = policy::decide(config, session, query, Some(&rates));
     let got = agent_routes::check_report(verdict, why, method, &host, &path);
     let mut failures = Vec::new();
     if got.outcome != want.outcome {

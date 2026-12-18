@@ -21,8 +21,9 @@ attaches credentials, and OAuth apps whose refresh token boopie holds), and
 secrets fetched from the secret store after approval: named ones, or a
 bundle under one approval. Bitwarden Secrets Manager (`bws`) is the current
 implementation of that role. The console is under *Management console*.
-`boopie run` and `boopie secrets` (what an identity may ask for) are under
-*Run a command*. `boopie status`, `services`, `check`, and `exec`, which
+`boopie run`, `boopie secrets` (what an identity may ask for), and
+`boopie secret read` (an approved value on stdout) are under *Run a command*.
+`boopie status`, `services`, `check`, and `exec`, which
 let an agent see its own access before it calls, are under *Agent commands*.
 `boopie admin`, the operator's commands for the console from a terminal, is
 under *Admin CLI*, and reloading the trust config without a restart under
@@ -35,9 +36,8 @@ models, are under *Client SDKs*.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
 copy of **one** vault item and releases it to a paired `aac run` only after
 someone approves the request on a web page behind your login gate. Each request
-is pushed through a notifier: ntfy, a Slack incoming
-webhook, or both, with a link to that page. The broker has no vault, no `bw`
-and no Bitwarden login.
+is pushed through one or more [notifiers](#pushes), with a link to that page.
+The broker has no vault, no `bw` and no Bitwarden login.
 
 It does not replace `aac listen`. It adds a remote route alongside it.
 
@@ -94,7 +94,7 @@ What the broker is built to prevent:
   which is below `aac run`'s 120 s timeout. The expiry takes the same lock as a
   tap, so an approval after the requester gave up is a no-op.
 - **No secret at rest outside its credential files.** The item, the notifier
-  credentials (the ntfy token, the Slack webhook URL), the identity key and the
+  credentials (including destinations and tokens), the identity key and the
   PSKs are files in the credentials directory (a container mount, or systemd
   `LoadCredential`). Each can be sealed, so the copy on disk is ciphertext
   (see *Sealed credential files*). None of them is baked into the image or
@@ -310,8 +310,9 @@ email and password hash come from `caddy.env` (copy `.env.example` and
 [docs/self-hosting.md](docs/self-hosting.md)). Create `./secrets` (mode
 0700, and not committed) with the files from *Credential files*:
 `items.json`, `identity`, `psks.json`, and the credential of each notifier
-(`ntfy_token`, `slack_webhook_url`). The directory is mounted read-only at
-`/credentials`. Also put `postgres_password` in that directory: one line, the
+(`ntfy_token`, `slack_webhook_url` or `<name>.json`, see [Pushes](#pushes)).
+The directory is mounted read-only at `/credentials`. Also put
+`postgres_password` in that directory: one line, the
 database password, mode 0400. The entrypoint copies broker credentials
 (including `metrics_token` when enabled), not that password.
 
@@ -588,9 +589,10 @@ not contain `..`, and must not be symlinks.
 | `$CREDENTIALS_DIRECTORY` | One directory with the files below: `items.json`, `identity`, `psks.json`, and the credential of each notifier in use. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
 | `AAC_BROKER_AUDIT_SYSLOG`, `AAC_BROKER_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
 | `AAC_BROKER_AUDIT_OTLP_URL` | Optional HTTPS logs endpoint. See *Audit verification and shipping*. |
-| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
+| `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory shared with the console for the [kill switch](#emergency-kill-switch). Contains `kill-switch.json`, `kill-switch.commit`, `kill-switch.writer` and optionally `kill-switch.staged`. Never share the state directories. |
+| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). Holds `kill-switch.binding` when using shared control. The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
-| `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, or `ntfy,slack`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
+| `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, `gotify`, `pushover`, `matrix`, `signal`, `email`, `webhook`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
 | `AAC_BROKER_NTFY_URL` | Required when ntfy is a notifier. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
 | `AAC_BROKER_NTFY_TOPIC` | Required when ntfy is a notifier. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
 | `AAC_BROKER_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes. Unset or empty, nobody is mentioned. |
@@ -634,6 +636,31 @@ Anyone holding the URL can post to that channel, so it is a credential: it is
 never an environment variable, and it is not logged, pushed or shown. Errors
 about it say what is wrong without quoting it.
 
+#### JSON notifier credentials (both binaries)
+
+Use one file per selected destination in `CREDENTIALS_DIRECTORY`. Each example
+is a complete one-line JSON object. Replace the example URLs with the provider's
+actual HTTPS endpoints and replace all placeholders. Never put these settings
+in the notifier list, the trust file or the environment.
+
+| File | Example content |
+|---|---|
+| `gotify.json` | `{"url":"https://example.com/message","token":"<application-token>"}` |
+| `pushover.json` | `{"url":"https://example.com/1/messages.json","token":"<application-token>","user":"<user-key>"}` |
+| `matrix.json` | `{"url":"https://example.com","room":"!approvals:example.com","token":"<access-token>"}` |
+| `signal.json` | `{"url":"https://example.com/v2/send","number":"<sender>","recipients":["<recipient>"],"token":"<bridge-token>"}` |
+| `email.json` | `{"host":"mail.example.com","port":465,"username":"<login>","password":"<password>","from":"sender@example.com","to":"approver@example.com"}` |
+| `webhook.json` | `{"url":"https://example.com/hooks/<secret>"}` |
+
+Use a private regular file owned by the service user (mode `600`, no links),
+1–4096 bytes of visible ASCII including an optional final LF or CRLF. You can
+supply `webhook.json.sealed` instead of `webhook.json`, for example. Never
+keep both. Invalid selected files, unknown fields, unknown notifiers,
+duplicate names and empty list entries stop startup. Only the selected files
+are read. Rotate by replacing the file, restarting every service that uses it
+and revoking the old credential. See [Pushes](#pushes) for the transport,
+routing and privacy requirements.
+
 #### `audit_otlp_headers` (optional, both binaries)
 
 Collector authorization for OTLP only, read at startup. One to eight distinct
@@ -675,10 +702,29 @@ two more files are required. Neither is a copy of a secret value.
 JSON, version 1. Each identity has a `name`, a `credential_hash` (SHA-256 of
 the 64-character pairing secret, lowercase hex), and `grants`. A grant names
 a secret and a permission: `always`, `approval`, or `never`. An omitted
-permission is `approval`. `always` is standing access: anyone who holds that
-identity credential can take the named secret from any machine, with no phone
-prompt. The file stores hashes and grants only. A field carrying the pairing
-secret is rejected.
+permission is `approval`. For `run`, `always` is standing access: anyone
+who holds that identity credential can take the named secret from any
+machine, with no phone prompt. The file stores hashes and grants only. A field carrying the pairing
+secret is rejected. For a decoy grant that always denies and alerts, see
+[Canary grants and services](#canary-grants-and-services).
+
+To require **two different people** for selected secrets, add a top-level
+`"two_person": ["DEPLOY_KEY"]` beside `version` and `identities`. Use unique,
+case-sensitive secret names that appear in at least one grant. The default is
+an empty list. Restart the broker after editing the file. This applies across
+all identities, including `always` grants, renamed variables and bundles:
+one protected member requires two approvals for the whole request. `never`
+and missing grants still deny. `boopie secrets` lists protected access as
+`approval`. The broker uses the login gate's audience, not console vaults.
+Protect console services separately if they use the same credential.
+
+Only a grant with `"readable": true` lets the identity request that value
+on stdout with `boopie secret read NAME`. The default is `false`. Both
+`always` and `approval` require fresh approval for each read; `never` still
+denies it. This flag does not change `run`, bundles or the permissions
+shown by `boopie secrets`. **Before downgrading**, remove `readable` from
+all grants, even where it is `false`. Older brokers reject the field and
+will not start.
 
 An identity may also have `bundles`: named sets of its granted secrets that
 `boopie run --bundle NAME` asks for under one approval. A member is a secret
@@ -691,7 +737,7 @@ name, set as a variable of the same name, or `{"env": "VAR", "secret":
   "credential_hash": "<sha-256 of the pairing secret>",
   "grants": [
     {"secret": "NPM_TOKEN", "permission": "always"},
-    {"secret": "DEPLOY_KEY", "permission": "approval"}
+    {"secret": "DEPLOY_KEY", "permission": "approval", "readable": true}
   ],
   "bundles": [
     {"name": "deploy", "secrets": [{"env": "NPM_CONFIG_TOKEN", "secret": "NPM_TOKEN"}, "DEPLOY_KEY"]}
@@ -727,21 +773,51 @@ In `CREDENTIALS_DIRECTORY`, one line, required only when identities are
 configured. It is the access token for the current secret store,
 Bitwarden Secrets Manager. The broker puts it in the environment of a
 `bws` child and nowhere else: not in a grant file,
-a push, a page, or the value returned to the client. `BOOPIE_BWS_PROJECT`
-(a project id) is required when identities are configured. The broker
-refuses to start without it, and a fetch lists only that project, so it
-does not decrypt every secret the token can read. `BWS_SERVER_URL` (`http`
+a push, a page, or the value returned to the client. `BWS_SERVER_URL` (`http`
 or `https`, no user info, no trailing slash) selects the server.
-`BOOPIE_BWS_BIN` overrides the `bws` binary. A secret is fetched only after
-a decision, and it is not cached. The `boopie` console reads the same file
-and variables when a service in its trust file names a `secret`.
+`BOOPIE_BWS_BIN` overrides the `bws` binary.
+
+#### Secret-store scopes
+
+Existing grants need no change: `BOOPIE_BWS_PROJECT` is the default project
+UUID for grants without a `scope`. To add projects, set `BOOPIE_BWS_PROJECTS`
+on the broker to a comma-separated list of `alias=UUID` pairs without spaces:
+
+```sh
+BOOPIE_BWS_PROJECTS=build=11111111-1111-4111-8111-111111111111,publish=22222222-2222-4222-8222-222222222222
+```
+
+Use the aliases in `BOOPIE_IDENTITIES_FILE`. For example, replace the two
+`grants` entries above with:
+
+```json
+[
+  {"secret": "NPM_TOKEN", "scope": "build", "permission": "always"},
+  {"secret": "DEPLOY_KEY", "scope": "publish", "permission": "approval"}
+]
+```
+
+- The broker accepts up to 64 distinct, case-sensitive aliases (1–32 of
+  `A-Z a-z 0-9 . _ -`, starting with a letter or digit). Invalid UUIDs,
+  duplicate aliases, unknown scopes and unscoped grants without a default
+  stop startup. Restart the broker after changes. If every grant names a
+  scope, the broker needs no default. Console services still use only
+  `BOOPIE_BWS_PROJECT` when configured with a `secret`.
+- Each identity can grant a secret name only once. Different identities can
+  bind that name to different scopes. Clients still request names, not scopes;
+  the broker uses the authenticated identity's grant, including for bundles.
+  The `deploy` bundle above still requires one approval for both members.
+- Give `bws_token` read access only to the required projects. After authorization,
+  each fetch lists just its selected project. There is no fallback to another
+  project and no cache across requests. A missing or ambiguous key or a store
+  error fails the whole release.
 
 ### Sealed credential files
 
 Any credential file in `CREDENTIALS_DIRECTORY` can be kept sealed: encrypted
 on disk, and opened in memory each time it is read. Put `<name>.sealed` in
 place of `<name>`. That covers all broker files, and the console's
-`value_file` names, `ntfy_token`, `slack_webhook_url`, and `bws_token`. Nothing else changes: the
+`value_file` names, notifier credentials and `bws_token`. Nothing else changes: the
 trust file still names `value_file: "example-api.token"`, and the directory
 holds `example-api.token.sealed`.
 
@@ -944,8 +1020,8 @@ There is no pairing step on the broker: a requester holding a PSK from
 paired once a request from it decrypts (only then has the requester proved it
 holds the PSK; the handshake alone doesn't prove it). Every new pairing of a
 requester PSK is pushed (high) and audited with name and fingerprint. An
-identity credential is different: `boopie run --secret` derives a stable
-client key from that credential, so one credential is one fingerprint and
+identity credential is different: `run --secret`, `secrets` and `secret read`
+derive a stable client key from it, so one credential is one fingerprint and
 one pairing row. The row is recorded, and it does not send a pairing push,
 because that name is already configured. A later fingerprint under the same
 identity name is recorded the same way, still without a push. The list keeps
@@ -1010,6 +1086,29 @@ default for approvals, releases under a window, expiries and page actions.
 |---|---|
 | `ntfy` | Plain text to `$AAC_BROKER_NTFY_URL/$AAC_BROKER_NTFY_TOPIC`, with `X-Click` and a `view` action to the request's page, and the priority as `X-Priority`. |
 | `slack` | A Block Kit message to the webhook in `slack_webhook_url`: a header and body, with an **Open** button when there is a page link. High priority starts with 🚨. Only `AAC_BROKER_SLACK_MENTION=here` adds `@here` to high-priority broker pushes. |
+| `gotify` | POST JSON to the message endpoint. Application token in `X-Gotify-Key`, priority 5 or 8, page link in the notification click action. |
+| `pushover` | POST form to the messages endpoint. Application token and user key in separate fields, priority 0 or 1 (never emergency), page link in `url` when at most 512 bytes. |
+| `matrix` | Homeserver base URL, room ID (not alias), and bearer token for a joined account. Sends plain `m.text` with empty `m.mentions` via the v3 room API. **Unencrypted rooms only**; see below. |
+| `signal` | POST to an operator-managed `signal-cli-rest-api` HTTPS bridge at `/v2/send`. Require bearer authentication at the bridge or its reverse proxy. Register the sender there first. Use `+` and 2–15 digits for the sender and each fixed recipient. The bridge sees plaintext. |
+| `email` | Authenticated SMTP with implicit, certificate-verified TLS (usually port 465). No STARTTLS or plaintext fallback. One bare sender and recipient address, fixed subject `Boopie notification`, plain-text body. The SMTP relay and subsequent mail systems can read it. |
+| `webhook` | POST `application/json` to the exact secret URL. Fields: `title`, `body`, `priority` (`default` or `high`), and `click` only when a page link exists. A 2xx status means success. Response content is ignored. |
+
+For example, set `AAC_BROKER_NOTIFIERS=ntfy,webhook` or
+`BOOPIE_NOTIFIERS=email,signal` and provide each [credential file](#json-notifier-credentials-both-binaries).
+The six JSON-configured destinations use plain text, limit titles to 240 and
+bodies to 1024 UTF-8 bytes, and replace controls, direction overrides and
+link/mention punctuation. Check full details on the page. Only the separate
+HTTPS page link is intended to be actionable. Matrix, Signal and email append
+this link and mark high priority with `[High]`. Webhook receivers must treat
+the strings as untrusted plain text, not HTML, markup or commands. HTTP
+transports require HTTPS and refuse redirects. URLs cannot include user info
+or fragments.
+
+Use a dedicated private **unencrypted** Matrix room. Before every send the
+account must be able to read room state (up to 1 MiB). An encryption event,
+missing creation event or failed check stops delivery. This check and the send
+are not atomic: stop the notifier before changing the room's encryption. There
+is no key management, decryption or fallback from an encrypted send.
 
 Approval stays on the page behind the login gate. A Slack message has no
 approve or deny button, because Slack would need a public endpoint to call
@@ -1018,9 +1117,10 @@ Anyone with the webhook URL can post as the app. Sign in only at your own
 origin. If the URL leaks, revoke it, generate a new one, replace the file and
 restart each service that uses it.
 
-Slack receives the same details as ntfy, including reasons, names, labels,
-page links and **console query strings**. Workspace retention rules apply.
-Keep sensitive data out of reasons and queries. Both notifiers honor
+Every destination receives metadata including reasons, names, labels,
+page links and **console query strings**. Limit recipients to approvers;
+consider provider retention, forwarding, previews and backups before enabling
+one. Keep sensitive data out of reasons and queries. HTTP notifiers honor
 `HTTPS_PROXY`; a CONNECT proxy sees the destination host and port, not the
 path or message, unless it intercepts TLS.
 
@@ -1035,7 +1135,7 @@ of 32 pushes and one sender. Pending approvals and reminders go first, then
 other high-priority pushes, then default pushes, oldest first within each
 group. A full queue drops the oldest lower-priority push, or the new push if
 none ranks lower. Immediate denials, including unmatched request IDs, use the
-audit throttle for both notifiers: at most one push per fingerprint and
+audit throttle for all notifiers: at most one push per fingerprint and
 refusal reason per minute. Every request still gets its own decision.
 
 Each send times out after 10 s. A 429
@@ -1054,6 +1154,7 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | `audit.log` | JSON lines, below |
 | `audit.lock` | Exclusive writer lock for this directory (also used by the console) |
 | `audit-ship-syslog.json`, `audit-ship-otlp.json` | Per-sink cursor (`seq` and `hash`), only for configured sinks |
+| `kill-switch.binding` | Local installation and revision pin for a participating broker. The console owns the switch and commit files in `BOOPIE_CONTROL_DIRECTORY`. |
 | `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `secret-nonces.json` | Recent nonces and identity hashes for secret requests |
@@ -1074,6 +1175,19 @@ identity key, token or environment is ever logged, pushed or shown.
 
 An approved reply is logged as `secret_list` only when both the query and
 the sent credential ID identify a listing; all other approvals log a `release`.
+For stdout reads, `secret_read` records the pending grant and its outcome
+(approved, denied, expired or binding failed), with the identity, secret name
+and decision maker. If the broker cannot audit the request or approval, it
+does not fetch the value. After fetching, the broker rechecks revocation
+and writes `secret_read_release_authorized` with the same `request_id`,
+`grant_id` and `destination: stdout`. It must sync this record to local
+storage before handing the value to the SDK. A write or sync failure denies
+the read and consumes the approval.
+
+Neither approval nor authorization proves delivery: a line can remain even
+if the sync or send failed. Match `request_id` to the separate SDK `release`
+or `deny_sent` event with `operation: secret_read` and `destination: stdout`.
+A `release` confirms an SDK send, not a successful write to client stdout.
 
 Listings (`secret_list`) and refusals (`deny` lines the broker writes without
 anyone deciding, and `deny_sent`) are rate-limited per fingerprint and reason:
@@ -1236,6 +1350,68 @@ an attempt, not completion. Each file
 is replaced atomically, not the whole directory. If a write fails, check the
 reported files, fix the error and repeat the import before restarting.
 
+## Client profiles
+
+`status`, `services`, `check`, `secrets`, `run` and `exec` can read
+`$HOME/.config/boopie/config.toml`. This optional file is separate from the
+console's trust config (`BOOPIE_CONFIG`). Boopie never searches the working
+folder. Boopie resolves symlinks in `HOME` but refuses links below it in the
+config path. An unset, relative or inaccessible `HOME` means no config file.
+With no profile selected, boopie uses the environment alone. An explicitly
+selected profile must exist, even if the environment provides every setting.
+
+```toml
+default_profile = "local"
+
+[profiles.local]
+proxy_url = "http://127.0.0.1:10255"
+session_file = "/run/boopie/local.session"
+
+[profiles.tools]
+proxy_url = "http://127.0.0.1:10256"
+session_file = "/run/boopie/tools.session"
+relay_url = "wss://example.com/"
+identity_file = "/run/boopie/tools.identity"
+```
+
+```sh
+boopie status
+boopie --profile tools services
+BOOPIE_PROFILE=tools boopie secrets --identity-file /run/boopie/alternate.identity
+boopie run --profile tools -- my-tool --once
+```
+
+Keep **only URLs and file paths** in each profile, never a token. Use
+`http://host:port` for the proxy and `wss://host[:port]` for the relay
+(optional trailing slash). No user information, path, query or fragment.
+Use absolute file paths without `..` or symlinks; `~` and variables are not
+expanded in TOML. The config (at most 64 KiB), session and identity files
+must be ordinary files owned by the reader, mode 0600 or 0400, with no other
+links. When `config.toml` is present, its `boopie` directory must also be
+owned by the reader and private (`chmod 700 ~/.config/boopie`). Malformed or
+unsafe config, unknown keys and unknown selected profiles are errors.
+
+- Put client options before or after the command name, before `--`.
+  `--profile NAME` overrides `BOOPIE_PROFILE`, then `default_profile`.
+  There is no implicit first profile. Names are 1–64 ASCII letters, digits,
+  `.`, `_` or `-`, starting with a letter or digit.
+- `BOOPIE_PROXY_URL` overrides `proxy_url`. The session comes from
+  `BOOPIE_SESSION_FILE`, then `BOOPIE_SESSION`, then `session_file`. Changing
+  the proxy URL requires an explicit session source in the environment:
+  boopie won't forward the profile's token to another proxy. Conversely,
+  if you set `BOOPIE_SESSION_FILE` or `BOOPIE_SESSION`, set `BOOPIE_PROXY_URL`
+  too. Neither source can borrow a proxy URL from a profile. To switch to a
+  profile's session, unset all three proxy and session variables first.
+- `BOOPIE_RELAY_URL` overrides `relay_url`. `--identity-file PATH` overrides
+  `BOOPIE_IDENTITY_FILE`, then `identity_file`. Only `secrets` and
+  `run --secret` or `--bundle` open the identity file. These can use a
+  relay-only profile without a proxy or session. For a relay mounted at a
+  subpath, use `BOOPIE_RELAY_URL` rather than putting a path in the config.
+- `run` and `exec` pass the effective `BOOPIE_PROXY_URL` with the session
+  and, unless `--no-inherit-env` is given, the selected `BOOPIE_PROFILE`.
+  They don't pass credential file paths. This is not a sandbox: a command
+  running as you can still open files you can read.
+
 ## Run a command
 
 `boopie run` starts a command. With no `--secret` or `--bundle`, the command receives a
@@ -1251,7 +1427,8 @@ BOOPIE_SESSION_FILE=/run/boopie/session \
 
 `BOOPIE_PROXY_URL` is `http://host:port` with no user, path, or query.
 `BOOPIE_SESSION_FILE` is 64 lowercase hex characters, mode 0600, owned by the
-reader. The session is placed in `BOOPIE_SESSION`.
+reader. The session is placed in `BOOPIE_SESSION`. For HTTPS tools, see
+[Opt-in HTTPS interception](#opt-in-https-interception).
 
 Instead of `BOOPIE_SESSION_FILE`, the token may be in `BOOPIE_SESSION`, the
 variable `boopie run` sets on its command, so a nested `boopie run` or
@@ -1294,16 +1471,40 @@ then fetches those names from the secret store. Several names are one
 request: the strictest of their permissions decides it, so one `approval`
 name puts the whole request behind one approval. Bitwarden Secrets Manager
 is the current implementation of that role. `always` releases.
-`approval` pushes the page URL (`/g/{id}`) and waits. `never`, or a name
+`approval` sends a push linking to `/g/{id}` and waits. `never`, or a name
 with no grant, refuses the whole request and fetches nothing. The approval
 page shows each variable and the secret it holds. The approval is bound to
 that identity, those exact secrets and the variables they are set as, and
 that command digest. It expires after 100 seconds and is single use. The
 client writes the values only into the command's environment.
 
-The approval page shows a **client-reported** preview, not a verified command.
-It warns when only the first 200 characters are shown. For the command, the
-digest alone binds the full argument list. Anyone who can read the identity
+The grant page shows a **client-reported**, masked command, not a verified
+command. Ordinary pushes include the summary; two-person pushes carry only
+the link. For both `--secret` and `--bundle`, the client sends only
+a summary alongside the digest. The broker masks it again before saving
+the grant, including for older clients. Recognized programs, subcommands and
+switches can appear, for example `cargo publish --dry-run`. Unknown programs
+and the first ambiguous argument and everything after it are hidden. Shell
+scripts appear as, for example, `sh -c [redacted]`. The preview is capped at
+200 characters and marks truncation. Known absolute executable paths stay
+distinct from bare names. Raw arguments may contain credentials, so even the
+gated page does not receive them. Verify the expected command independently;
+if the summary is insufficient, deny the request. The digest binds the
+reported request but does not prove what the client will execute.
+
+A pending grant needs its original, in-memory requester. When the secret
+service starts, it removes old grant entries (`secret-grants/<id>.json`)
+and interrupted writes (`secret-grants/.<id>.json.tmp`), including any
+pre-upgrade command previews. If it cannot list or remove these files, it
+refuses to start. Restarting does not reset replay protection.
+
+A changed pending grant is discarded and its requester denied, even if the
+edited command would look identical after masking. If cleanup fails while
+running, the broker logs a rate-limited warning without file or request
+details and retries on the next expiry sweep. Denied grants stay unusable
+even while their files await removal.
+
+The digest alone binds the full argument list. Anyone who can read the identity
 credential can write a different client, report a misleading command and use
 the returned values elsewhere. Keep the credential out of untrusted hands.
 
@@ -1315,12 +1516,17 @@ A stolen identity credential works from another machine, and only within
 that identity's grants. `approval` still needs a phone approval.
 `always` does not.
 
-`HTTP_PROXY`, `http_proxy`, `BOOPIE_SESSION` and `PATH` are reserved. Neither
-`--secret` nor a bundle can set them. If a secret has one of these names,
+`HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`, `NO_PROXY`,
+`no_proxy`, `BOOPIE_PROXY_CA_FILE`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+`NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, `BOOPIE_SESSION`, `BOOPIE_PROXY_URL`,
+`BOOPIE_SESSION_FILE`, `BOOPIE_PROFILE`, `BOOPIE_RELAY_URL`,
+`BOOPIE_IDENTITY_FILE` and `PATH` are reserved. The client refuses to set
+these through `--secret` or a bundle. If a secret has one of these names,
 map it to a different variable.
 
 The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
-`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_SESSION_FILE` or
+`BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_MACHINE_KEY_FILE`,
+`BOOPIE_SESSION_FILE` or
 `AAC_TOKEN` from the parent. Explicit grants can still deliver secrets as
 `BWS_ACCESS_TOKEN` or `AAC_TOKEN`.
 
@@ -1348,9 +1554,9 @@ bundle gives the credential holder standing access to every member.
 ### A clean environment, and a shell
 
 - `--no-inherit-env` starts the command with only `PATH` and the variables
-  boopie sets: `HTTP_PROXY`, `http_proxy` and `BOOPIE_SESSION` when there is
-  a session, and the released secrets. Nothing else in boopie's environment
-  reaches the command.
+  boopie sets: `HTTP_PROXY`, `http_proxy` `BOOPIE_PROXY_URL` and `BOOPIE_SESSION` when there is
+  a session, the HTTPS proxy and bundle variables when enabled, and the
+  released secrets. Nothing else in boopie's environment reaches the command.
 - `--shell SH` runs the one string after `--` as `SH -c STRING`, for pipes and
   redirections: `boopie run --shell /bin/sh --secret API_TOKEN -- 'my-tool
   --once | tee out.log'`. Without it, boopie runs the command's arguments
@@ -1359,6 +1565,30 @@ bundle gives the credential holder standing access to every member.
   same words run without that shell or through another one.
 - Both work with `exec` too. Bare program and shell names are looked up on
   `PATH`, even with `--no-inherit-env`. Use absolute paths if that matters.
+
+### Read one secret on stdout
+
+```sh
+boopie secret read DEPLOY_KEY
+```
+
+Set `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE` as for `run --secret`.
+Use one secret name, not a mapping or bundle. Upgrade the broker first:
+this is a separate relay request, with no fallback to a command release.
+Without a readable grant, the broker refuses without a prompt or fetch.
+Otherwise the push and the gated `/g/{id}` page warn that the value goes
+to stdout. The page names the identity and secret. Approval is single use,
+expires after 100 seconds and cannot open an approval window.
+
+On success (exit 0), stdout contains only the exact value, with no added
+newline or formatting. Exit 2 means bad usage or missing configuration,
+5 a broker refusal (including denial or expiry), and 1 another error
+(pairing, relay, reply or output). Errors go to stderr.
+
+**Protect stdout.** Terminals, pipelines and job logs can capture the value.
+`readable` gates this command, not what an authorized child can print or
+what a custom client can do with a `run` release. Use the proxy instead
+when the requester must not hold the secret.
 
 ### List what you may ask for
 
@@ -1397,10 +1627,10 @@ commands: a table at a terminal, JSON when piped.
 
 `boopie` is the second binary in this crate. An agent calls a service through
 it. The proxy checks that the session may use that service, attaches the
-credential (from a file, fetched from the secret store, or an access token
-minted from an OAuth refresh token), and forwards the request. The agent
-does not receive the credential, and a copy the service echoes back is
-replaced before the agent reads the response.
+credential (from a file, the secret store, OAuth, or a per-request issuer),
+and forwards the request. The agent does not receive the injected credential,
+and a copy the service echoes back is replaced before the agent reads the
+response. A certificate service instead returns a public SSH user certificate.
 
 The shape of the trust model follows [onecli](https://github.com/onecli/onecli)
 (Apache-2.0): a vault of services, a session that picks services from one
@@ -1416,11 +1646,58 @@ taken from that project. Three differences matter:
   A block rule still denies. An approval rule still holds the request even
   when the grant says always. A grant of never still denies. An allow rule can skip the service's own approval, but
   not a grant of approval or never, and not a block or a spent rate limit.
-- **No TLS interception and no tunnel.** The agent sends
-  `http://<service-host>/<path>` to the proxy, or calls
-  `http://<proxy>/r/<service-host>/<path>` when its tool ignores proxy
-  settings. `CONNECT` and `https://` targets are refused. boopie dials the
-  scheme configured for that service, which may be `https`.
+- **No blind tunnel.** By default the agent sends `http://<service-host>/<path>`
+  to the proxy, or calls `http://<proxy>/r/<service-host>/<path>` when its
+  tool ignores proxy settings. boopie dials the configured service scheme,
+  which may be `https`. Optional HTTPS interception terminates TLS at the
+  proxy so it can still check every request.
+
+### Canary grants and services
+
+A canary is a decoy, not a credential. Choose a name that no legitimate
+command uses. Add `canary` to a grant in `BOOPIE_IDENTITIES_FILE`:
+
+```json
+{"secret":"ARCHIVE_KEY", "permission":"approval", "canary":"alert"}
+```
+
+Or use `canary` **instead of** `credential` on a service in `BOOPIE_CONFIG`:
+
+```json
+{"name":"archive", "host":"<unused host>", "scheme":"https", "permission":"approval", "canary":"alert"}
+```
+
+- Omit `canary` for normal access. Agent listings show the configured names
+  and permissions, not the canary flag. Listing, `boopie check` and policy
+  tests do not trigger alerts. Agent checks evaluate the advertised policy,
+  including rules and grants, without revealing a decoy through a forced
+  denial. Operator config tests still show the actual denial.
+- A fresh authenticated request for a decoy grant denies the **whole set**
+  before approval or fetch. This includes stdout reads, bundles and `--secret VAR=NAME`:
+  the secret name counts, not the variable. No store entry is needed for
+  the decoy. Restart the broker after changing grants.
+- On either proxy route, a call from an open session that includes the
+  decoy service is denied before rules, grants or windows. It never goes
+  upstream. Reloading the trust file rechecks the notifier and closes
+  windows whose service definition changed.
+- `alert` queues one high-priority push per attempt and records a `canary`
+  audit event with the identity or session ID, the matched name, action and
+  switch outcome. Keep names non-sensitive. Delivery is best effort; a
+  notifier outage or audit failure never permits access. The console refuses
+  canaries without a configured notifier.
+- `kill` also requests a pause through the kill switch. It takes precedence
+  over `alert` in a mixed request. Startup or reload rejects `kill` without
+  a connected switch. Console canaries use the local switch by default.
+  Broker canaries using `kill` require the shared control directory. For both
+  processes to pause, configure the same private directory as described under
+  [Emergency kill switch](#emergency-kill-switch). The trigger withdraws the
+  running receipt immediately. The console completes cleanup and drains active
+  sends on its next housekeeping pass (normally within 15 seconds). If the
+  console was offline or cleanup failed, use `kill-switch on` to complete
+  recovery before resuming. If activation fails, the triggering process
+  blocks releases in memory. Broken storage may leave peers running and a
+  restart can lose this local protection. Isolate the services, repair the
+  storage and complete a durable pause before resuming.
 
 ### Trust model
 
@@ -1430,7 +1707,7 @@ check` checks a trust file without starting boopie, and `boopie config test`
 runs calls through its policy (see *Policy tests*).
 
 A vault is a box of services. A service is one host, a scheme (`http` or
-`https`), one credential (see *Credentials*), and a permission. A service can
+`https`), one credential (or a canary), and a permission. A service can
 take its host, scheme, credential placement, and tools from a built-in
 template (see *Service templates*). An optional `scrub_patterns` (default
 `true`) says whether well-known token formats are replaced in the service's
@@ -1443,12 +1720,14 @@ an unmatched path that an allow rule opens.
 
 Rules apply to forward-proxy calls, reverse-proxy calls (`/r/`), and the
 policy preview in `boopie check`. They do **not** govern secret releases
-through `boopie run --secret`. Identity grants control those releases.
+through `boopie run --secret` or `boopie secret read`. Identity grants
+control those releases.
 
 Rules can be written in three places. Each `rules` list can have at most
 256 entries; a longer list stops startup. Each takes the same rule fields:
 `name`, `methods` (omitted or `["*"]` for any), `path`, `action`, and, for a
-rate limit, `max_requests` and `window_secs`.
+rate limit, `max_requests` and `window_secs`. Optional `json_equals` and
+`graphql_operation` conditions narrow a rule to matching request bodies.
 
 | Where | The rule covers |
 |---|---|
@@ -1486,14 +1765,73 @@ explicitly or omit `methods` to cover every method.
 }
 ```
 
+**Body conditions.** For example, with permission `approval` and no grants
+or tools, these service rules let the specified create action through without
+asking and block removal. The GraphQL rule still asks about a named
+operation with a public flag even if a grant later changes to `always`:
+
+```json
+[
+  {"name":"create", "methods":["POST"], "path":"/rpc", "action":"allow",
+   "json_equals":{"pointer":"/action", "value":"issues.create"}},
+  {"name":"no-removal", "methods":["POST"], "path":"/rpc", "action":"block",
+   "json_equals":{"pointer":"/action", "value":"repo.delete"}},
+  {"name":"review", "methods":["POST"], "path":"/graphql", "action":"approval",
+   "graphql_operation":"CreateIssue",
+   "json_equals":{"pointer":"/variables/public", "value":true}}
+]
+```
+
+Method, normalized path and all supplied conditions must match. A non-match
+leaves other rules and permissions in force: an `allow` condition alone is
+**not** a restriction on an `always` grant. Only use these checks with an
+upstream that interprets the fields the same way. Keep predicate values
+non-sensitive; callers can observe the result of the comparison.
+
+- `json_equals` uses a nonempty JSON Pointer starting with `/` (up to 256
+  bytes and 32 segments; `~0` means `~`, `~1` means `/`, arrays start at 0).
+  Compare a string of 1–1024 bytes, a boolean or an integer from −(2⁵³−1)
+  to 2⁵³−1 exactly, without case folding or coercion. A missing field,
+  different type, null, fraction or unsafe integer cannot satisfy `allow` and
+  denies the request for a block, approval or rate rule. A different value of
+  the same supported type is a non-match.
+- `graphql_operation` compares a case-sensitive GraphQL name (1–128 ASCII
+  letters, digits or underscores, not starting with a digit). Send a JSON
+  object with `query` containing one named operation and optional fragments.
+  Optional `operationName` must agree; `variables` may be an object or null.
+  No other fields, batches, persisted requests or URL query strings. The
+  document limit is 32 KiB, 4096 parser tokens and recursion limit 32.
+  **The caller chooses the name.** A destructive mutation can be renamed.
+  This checks syntax and the operation name, not the selected fields,
+  schema or effects. Enforce those permissions upstream.
+
+When any body rule covers the method and path, both proxy routes require
+one `Content-Type: application/json` (optionally `charset=utf-8`) and no
+`Content-Encoding` except a single `identity`. `Content-Transfer-Encoding`
+is not accepted. The UTF-8 JSON limit is
+256 KiB, 32 levels below the root and 8192 values including containers.
+Duplicate keys include names differing only in ASCII case, at any depth.
+Malformed, missing, duplicate-key, ambiguous or unsupported input denies
+before approval, charging or credential lookup, even with a broader allow
+or open window. `boopie check` has no request body and reports `deny` with
+`body_unavailable` in this case. Calls without a candidate body rule keep
+the normal proxy limits and need not be JSON.
+
+The proxy forwards the original bytes. Inspection adds no body contents to
+logs, prompts or history. Rechecks use only the answers for the original
+rules; after a reload a new or changed body condition without an answer
+fails closed. Retry the request against the new policy.
+
 A call is checked in this order. The first step that decides wins:
 
 1. The session is open, the vault has the host, and the session lists the service.
-2. A block rule denies. A grant cannot override it.
+   A canary service always denies here.
+2. Unavailable required body evidence or a block rule denies. A grant cannot override it.
 3. A session grant of never denies.
 4. A matching rate limit that is already spent denies, before anyone is asked.
    A window is 60, 3600, or 86400 seconds.
-5. A session grant of approval holds the request.
+5. A `two_person` service holds every otherwise permitted call for two
+   approvals. A session grant of approval also holds the request.
 6. An approval rule holds it, even when a grant says always.
 7. A service's allow rule forwards, even when the service permission is approval.
 8. Otherwise the effective permission decides: never denies, approval holds,
@@ -1518,16 +1856,75 @@ to the vault and check that it should cover all services there.
 The admin page lists the global rules, and each vault's rules above its
 services.
 
-Approval waits up to 3 minutes, then the request is not sent. A person
-approving does not ask again for that same call. Block, never, and the rate
-limit are checked again when it is released.
+#### Vault approvers and two-person approval
+
+In the trust config, set `approvers` on a vault to restrict who can see and
+decide its approvals and change session grants, services or expiry. This
+is not general admin isolation: the login gate still controls access to
+session creation, session metadata and other console operations. Omit the
+list to keep the existing audience. Set `two_person` on a service (default
+`false`) to require a fresh pair of votes for **every** otherwise allowed
+call, even with `always`, an allow rule, or a window. For example:
+
+```json
+{"vaults": [{
+  "name": "restricted",
+  "approvers": ["first@example.com", "second@example.com"],
+  "services": [{
+    "name": "publish", "host": "example.com", "scheme": "https",
+    "credential": {"header": "authorization", "value_file": "publish.token"},
+    "permission": "approval", "two_person": true
+  }]
+}]}
+```
+
+For both the console and the broker, configure the login gate to strip any
+client-supplied `X-Approver-Email` and supply **one stable identity per
+person**. Aliases or multiple accounts for one person defeat this rule. For
+protected approvals use 1–254 visible ASCII characters, no spaces or commas;
+`uid:` is reserved. Membership and distinctness ignore ASCII case. A vault
+list must be nonempty, without duplicates, with at least two entries if any
+service requires two. Without a list, any two distinct gate identities qualify.
+
+Each person opens the same link. Only **Approve once** and **Deny** apply
+to two-person requests. The first vote leaves the page at **1 of 2**; it
+fetches nothing and does not extend the original deadline (3 minutes on the
+console, 100 seconds for broker secrets). One eligible denial ends the request.
+Only the second distinct approval can release it. Block, never and rate limits
+are checked again at release. Partial votes do not survive a restart, a
+change to a session grant on that service, or removal of the service.
+
+Each vote must reach the local audit log before it counts: `approval_vote`
+on the console or `secret_vote` on the broker, with `id`, `by`, `count` and
+`required`. Broker denials use `secret_deny`.
+
+The console syncs `approval_vote` with the requested `mode` for each voter.
+At quorum it prepares any standing access, checks the deadline and session,
+then writes and syncs `approve`. That event records the **decision**, not
+its application. A failed vote or decision write cannot authorize a call,
+open a window or grant access. The console rechecks liveness after the
+write and after installing a provisional session file. The waiter must
+still accept the result. Only then does the decision take effect. A
+`window_open` or `grant` event with the approval ID reports standing access.
+
+Expiry before the decision ends in `approval_timeout`. A failed Remember
+preparation ends in `approval_cancelled` with reason `remember_save_failed`.
+If a decision cannot be applied (for example, the final rename fails or the
+request expires), `approval_cancelled` links the failure to the same ID.
+Cancellation does not depend on a working log. Grant, service or policy
+changes can also cancel pending approvals. Cancellation history shows only
+status; after a membership change only people eligible under both lists can
+see it. A mismatched, expired or superseded proof at release produces
+`proxy_deny` with the approval ID and reason, not a second decision.
 
 The last access check is just before the proxy hands the request to the
 HTTP client, after it fetches and places the credential. If access was
 withdrawn or the required credential or destination changed during that
 work, the proxy returns 403 and audits `proxy_deny` with reason
-`changed_before_send`. The earlier `proxy_forward` records authorization,
-not delivery. The call already consumed its rate slot; this check does not
+`changed_before_send`. For a human-approved call this denial is unthrottled,
+includes the approval ID and changes its history entry to cancelled. The
+earlier `proxy_forward` records authorization, not delivery. The call
+already consumed its rate slot; this check does not
 count it again. Calls past this point are not cancelled.
 
 An approval can also cover later calls. Both kinds below are offered only
@@ -1541,7 +1938,7 @@ approved once.
   service, and tool. While it is open, a call from that session to that
   target that would wait for approval is sent without asking. Block, never,
   and rate limits still apply. Each call sent under a window is audited as
-  `proxy_forward` with `window_until`; none is pushed. Windows are listed on
+  `proxy_forward` with `window_until`; no approval prompt is sent. Windows are listed on
   the overview and on the session page, and can be revoked there. They are
   held in memory and are not kept across a restart, as with the broker's.
   A window closes when it runs out, when the session ends or loses that
@@ -1552,17 +1949,222 @@ approved once.
   on the session page would. It is audited as a `grant` line that names the
   approval, and it is kept with the session.
 
+**Remember and recovery.** In `STATE_DIRECTORY`, the console stages a private
+`sessions.tmp` and syncs it before the decision. It keeps the previous
+`sessions.json` as `sessions.rollback` while installing and checking the new
+file. After commit, other session writers wait until the console has removed
+the rollback file, synced the directory and released the directory lock.
+An abandoned temporary file is never loaded. State export and import refuse
+provisional state; retry after the update.
+
+If cleanup fails, **the grant already took effect**. The overview and
+approval page warn that session writes are paused. The audit event
+`remember_cleanup_failed` links the approval ID to `rollback_unlink_failed`
+or `rollback_sync_failed`. Do not repeat the approval or delete the rollback
+file. Check storage, restart the console, verify the grants and retry any
+failed revocations. Until recovery, existing access continues but session
+changes, including revocations, cannot be saved.
+
+Startup restores `sessions.rollback` if present. If the unlink succeeded
+but the directory sync failed, the file may be absent; in that case the
+console keeps `sessions.json`. It must sync the directory before resuming
+writes or it refuses to start. An interrupted cleanup may therefore lose a
+just-approved grant, but never loads a provisional grant in place of a
+remaining recovery file.
+
 One session belongs to one vault and lists services from that vault. Creating
 one requires at least one service. The token is 32 random bytes, shown once
-as 64 hex characters, and only its SHA-256 is stored. It is kept in memory
-for the person who created it, for 5 minutes, and the create form redirects
+as 64 hex characters, and only its SHA-256 is stored. For a session created
+on the admin page, it is kept in memory for the creator for 5 minutes, and the create form redirects
 to the page that shows it so a refresh does not create another session.
 Ending a session is final. Moving the end time (1 to 2160 hours) reopens a
-session that only expired. At most 200 sessions are stored. Closed sessions
-are removed after 7 days. A damaged or inconsistent `sessions.json` stops
+session that only expired, except for machine sessions. At most 200 sessions
+are stored. Closed sessions are removed after 7 days, or earlier for machine
+sessions as described below. A damaged or inconsistent `sessions.json` stops
 startup. Changes to the trust config are handled separately: startup and
 reload both remove obsolete services and revalidate grants before serving
 (see *Reload the trust config*).
+
+### Machine sessions and agent connect
+
+There are two ways to get a session without an existing token. A machine
+key is for unattended jobs with a fixed limit. `boopie connect` is for a
+person starting an agent without a machine key. Neither command prints the
+session token or gives the agent a standing grant or approval window.
+
+**Enable the issuer on the console.** This is a separate HTTPS listener,
+off unless `BOOPIE_ISSUER_BIND` is set to a specific `IP:port`. Bind it on a
+private network and restrict access to intended agents. Anyone who can reach
+it can ask for a connect prompt. Set `BOOPIE_ISSUER_CERT_FILE` (PEM server
+certificate and chain, leaf first) and `BOOPIE_ISSUER_KEY_FILE` (matching
+unencrypted PEM private key). Use absolute paths to private, single-link
+regular files owned by the console user (0600, no symlinks, at most 128 KiB
+each), **outside the service credentials directory**. Restart to rotate.
+Use a separate server identity, not the proxy interception CA. The issuer
+serves no admin pages and does not accept plaintext HTTP. This protects
+issuance, not the later proxy hop: keep that hop protected too (see *Proxy*).
+
+**On the agent**, set `BOOPIE_ISSUER_URL` to the HTTPS origin matching the
+certificate, with no path or trailing slash. By default the client uses system
+trust. For a private issuer set `BOOPIE_ISSUER_CA_FILE` to its trusted PEM CA
+certificate instead. The client checks the certificate and host, ignores
+proxy settings and follows no redirects. Set `BOOPIE_SESSION_FILE` to an
+absolute path in an existing private directory (0700, owned by this user,
+no symlinks). For example:
+
+```sh
+export BOOPIE_ISSUER_URL=https://example.com:8443
+export BOOPIE_SESSION_FILE=/run/boopie/session
+# Choose one:
+BOOPIE_MACHINE_KEY_FILE=/run/boopie/machine boopie sessions create --service example-api --hours 2
+boopie connect
+```
+
+Both commands replace `BOOPIE_SESSION_FILE` atomically (private 0600 file,
+via a random `.boopie-*.tmp` in the same directory) only on receipt of a
+valid token. A denial or error leaves the previous file in place. Check the
+exit code before using it: 0 success, 1 transport/file error or rate limit,
+2 usage, 5 refused or expired. A lost reply or local write failure can leave
+an issued session on the console; end it on the admin page. `boopie run`,
+`exec` and `status` still need `BOOPIE_PROXY_URL` to use the saved session.
+
+**Machines.** On the admin page, open **Machines** (`GET /machines`). Give
+the machine a unique name (1–64 letters, digits, `.`, `_`, `-`, starting
+with a letter or digit), pick services in one vault, set a maximum session
+length (1–2160 hours) and key lifetime (1–365 days, default 90). `POST
+/machines` shows a random 256-bit key **once**. Transfer it securely to the
+agent as `BOOPIE_MACHINE_KEY_FILE` (absolute path, private regular file,
+0600, single link, owned by the reader, no symlinks). Keep it separate from
+the session file and inaccessible to untrusted children. Removing the file
+variable from the child environment does not isolate files from the same UID.
+
+- `boopie sessions create --service NAME [--service NAME ...] [--hours N]`
+  requests an explicit subset, default one hour. No vault override. An
+  unknown service, an excessive lifetime or an end past key expiry refuses
+  the whole request. Normal call policy still applies, including approvals.
+  Machine sessions can be shortened or narrowed, not extended or expanded.
+  Each machine can have at most 16 open sessions. At its limit or when 180
+  total rows are stored, it can only reuse its own closed or expired rows.
+  Machines cannot consume the final 20 slots reserved for interactive use.
+- `POST /machines/{id}/pause` stops issuance but leaves existing sessions
+  alone. `POST /machines/{id}/resume` only works before expiry. `POST
+  /machines/{id}/revoke` ends all sessions from that machine and permanently
+  removes the key and all its session rows. Reusing the name creates a different
+  identity. Revocation blocks future authorization but cannot recall an in-flight request that
+  already passed the proxy's final authorization check.
+- `STATE_DIRECTORY/machines.json` (version 1, 0600, at most 200 machines and
+  1 MiB) stores only key SHA-256 hashes and metadata. Expired rows are pruned
+  on creation. `sessions.json` links children by immutable `machine_id`.
+  State export does not include machine keys or their hashes. Provision new
+  machines after restoring to a fresh console.
+
+**Upgrade and downgrade:** Older console binaries reject `sessions.json`
+while any row has `machine_id`. Revoking a machine removes its rows.
+Alternatively, before downgrading, stop machine issuance, end those sessions
+and let the current console purge the ended rows after seven days. Verify that
+no `machine_id` rows remain before starting the older binary.
+
+**Connect.** Configure a console notifier (see *Admin page*). `boopie connect`
+prints an eight-character comparison code on stderr. The push links to
+`GET /connect/{id}` behind the login gate. **Deny unexpected requests or a
+code mismatch.** If the code matches the requesting terminal, select services
+from one vault and an end time (1–2160 hours from approval). The forms post
+to `/connect/{id}/approve` or `/connect/{id}/deny`. All machine and connect
+admin actions require the same origin checks and single-use, action-bound
+CSRF tokens as session forms.
+
+The issuer accepts JSON POSTs to `/sessions/create`, `/connect/start` and
+`/connect/poll`. Requests are limited to 16 KiB, 32 concurrent connections
+and 10 seconds each. Limits per rolling minute are 60 creations, 4 starts and
+600 polls across all agents, and 30 creations, 2 starts and 150 polls per peer.
+At most 16 connect requests (4 per peer) wait in memory for five minutes.
+The issuer uses the TCP peer IP, not forwarded headers. Agents sharing a NAT
+or reverse proxy share its limits. Multiple addresses can still exhaust global
+capacity, so restrict network access even with these limits.
+
+The CLI polls every two seconds. After HTTP 429 or a transient connection
+failure it retries only the same poll, waiting 2, 4, then at most 8 seconds
+between attempts. A pending reply resets the delay. Retries never extend the
+five-minute deadline or repeat a start or machine creation. Denial, certificate
+validation failure and malformed responses stop the command.
+
+The ID and code cannot redeem a request. A separate random polling
+secret (only its hash held by the console) claims the approved session once.
+The token is issued at redemption, not on the page. Denial, timeout, trust
+reload or restart invalidates the request. The audit log records machine
+changes, session creation, connection requests, decisions, expiry, redemption
+and refusals without keys, polling secrets or session tokens.
+
+### Unusual activity alerts
+
+Add `anomalies` to a vault in the trust config to get advisory pushes. Each
+check is optional and off by default. The settings apply to every session in
+that vault, but each session has its own history across all its services.
+
+```json
+{
+  "anomalies": {
+    "new_host": true,
+    "requests_per_minute": 120,
+    "off_hours_utc": {"start": 22, "end": 6}
+  }
+}
+```
+
+- `new_host`: alert on the first call to each configured host (including
+  its non-default port), including the session's first destination.
+- `requests_per_minute` (1–10000): alert when the rolling 60-second count
+  **exceeds** the limit. Here call 121 triggers the alert. Further calls
+  don't trigger another until the count falls back to 120 or below and
+  at least 60 seconds have passed since that session's last spike alert.
+- `off_hours_utc`: alert on the first call in each daily interval. Use two
+  different whole UTC hours from 0 to 23. Start is inclusive and end is
+  exclusive. This example covers 22:00 through just before 06:00, with no
+  second alert at midnight.
+
+Both proxy routes count a call once at the last access check, including
+approved calls, window calls and sends that later fail upstream. Policy
+checks, pending approvals, denials and credential failures don't count.
+Alerts neither change access nor consume rate limits. History is in memory:
+ending or expiring a session or restarting the console clears it. A successful
+reload resets changed checks and forgets destinations removed from the vault.
+
+Pushes go straight to a separate queue at default priority, behind approval
+prompts. The proxy never waits for delivery. One worker handles up to 32
+queued batches per console. Multiple detections on the same call share one
+push, with separate audit entries in the summary. A full or closed
+queue drops the incoming push batch, not the detection. Neither pushes nor
+detection summaries include the session label, host, URL, request contents
+or credentials.
+
+Even without a notifier, the **next ordinary console audit record** can
+carry a `proxy_anomalies` summary. It describes earlier activity, **not the
+event or session on the enclosing line**. Each detection has its own Unix
+time (seconds), public session ID, vault, service and reason (`new_host`,
+`volume_spike` or `off_hours`). Only a volume spike includes the threshold.
+For example, the extra field on a line could be:
+
+```json
+{
+  "proxy_anomalies": {
+    "detections": [{"unix": 1700000000, "session": "<public session id>",
+      "vault": "agents", "service": "api", "reason": "volume_spike",
+      "requests_per_minute": 120}],
+    "omitted_detections": 0,
+    "dropped_push_batches": 0
+  }
+}
+```
+
+The summary holds up to 12 detections and adds at most 4 KiB. Excess
+detections count toward `omitted_detections`. If the summary would exceed
+the line limit or force rotation, the ordinary record goes first without
+it. Omitted details are counted, and both counts carry forward after a
+skipped summary or failed write. `dropped_push_batches` counts local queue
+or worker losses, not delivery failures. No standalone alert write occurs:
+evidence can wait indefinitely on a quiet console. Shutdown discards queued
+pushes and any pending evidence. Normal authorization audits still depend
+on storage and can delay requests.
 
 ### Credentials
 
@@ -1574,8 +2176,9 @@ the upstream request. Set exactly one source:
 | `value_file` | A file in `CREDENTIALS_DIRECTORY`, read again on each request |
 | `secret` | A secret name in the secret store, fetched again on each request. Bitwarden Secrets Manager is the current implementation of that role |
 | `oauth` | The name of an app in `oauth_apps`. An access token minted from the refresh token boopie holds (see *OAuth apps*) |
+| `mint` | A scoped credential issued for one authorized request. The issuer fixes its placement; omit all placement fields (see *Per-request issuers*) |
 
-`placement` says where the value goes. It defaults to `header`, so a trust
+For the first three sources, `placement` says where the value goes. It defaults to `header`, so a trust
 file written before placements existed still loads. For `oauth`, only
 `header` and `basic` are allowed. Redirects, pagination links and error
 bodies often repeat request URLs, which could expose a token placed in the
@@ -1618,11 +2221,128 @@ shows up on its first request: the proxy answers 502 `credential unavailable`,
 makes no upstream call, and writes a `credential_unavailable` audit line that
 names the session, the service, and the source, not the value.
 
+### Per-request issuers
+
+Set `credential` to `{"mint": {...}}` on an HTTPS service. In the examples
+below each object is the **whole credential**. The service `host` is the
+only target. Use an operator-controlled API, not a public echo or arbitrary
+forwarding route. Scope, lifetime and key references come from the trust
+file, never the agent. A service template can still supply tools and host;
+`mint` replaces its placement. Explicit placement or another source is an
+error. `boopie config check` validates the binding without fetching anything.
+
+`key` is exactly one `value_file` (including sealed storage) or `secret`
+reference. Keep each bootstrap credential dedicated to its role; never grant
+it through `run` or another service. Store values as one line of visible
+ASCII, at most 4096 bytes. Files are checked on startup and reload and read
+again per call. Store secrets are fetched only after authorization. Changing
+the binding invalidates standing permissions as for other credential changes;
+a pending approval or in-flight result cannot cross an issuer change.
+
+**App installation** (for example, a GitHub App):
+
+```json
+{"mint":{"kind":"installation","key":{"value_file":"app-signing"},"app_id":1,"installation_id":2,"repository_ids":[3],"permissions":{"contents":"read"},"ttl_secs":3600}}
+```
+
+Use the API host as the service host. The key is standard base64 of a
+PKCS#1 DER RSA private key (2048–4096 bits). Boopie signs a short RS256
+assertion locally and posts it to `/app/installations/{installation_id}/access_tokens`
+on that origin. Only the resulting bearer token goes on the service call.
+Choose 1–20 distinct positive repository IDs and at least one `read` or
+`write` permission (`contents`, `issues`, `pull_requests`, `checks`,
+`statuses`, `actions`). The reply must report `selected`, the exact set of
+repositories, matching permissions except for extra read-only `metadata`, and a
+live expiry within an hour (subject to the timestamp check below). GitHub
+fixes this lifetime; a shorter configured TTL is rejected, not simulated by
+forgetting the token.
+
+**Cloud session** (for example, AWS STS):
+
+```json
+{"mint":{"kind":"cloud","key":{"secret":"EXAMPLE_ROLE_KEY"},"issuer":"https://issuer.example.com","region":"example-1","service":"s3","role":"arn:aws:iam::000000000000:role/reader","actions":["s3:GetObject"],"resources":["arn:aws:s3:::example/item"],"ttl_secs":900}}
+```
+
+Use a bootstrap `access_key_id:secret_access_key` authorized only to assume
+that role. `issuer` is the trusted regional HTTPS origin (no path, trailing
+slash, credentials, query or fragment). Boopie signs `AssumeRole` with a
+random session name, 900–3600 seconds and an inline allow policy of at most
+2048 bytes. Use explicit actions and resource ARNs in the `aws` partition
+with the same service prefix as the SigV4 signing name. No wildcards.
+The issuer must enforce that policy; the reply identifies the assumed role
+and session, not the effective permissions. Boopie checks both identities
+and expiry, then signs the final method, URL, headers and payload with the
+temporary keys. It does not send the secret key.
+
+Send **unsigned** requests. Boopie replaces client `Authorization`. It returns
+400 `bad_request` before key fetch or STS for `Date`, signing query parameters
+(including escaped names), and every `X-Amz-*` header except `X-Amz-Target`.
+This excludes copy, ACL, encryption and metadata headers, presigned URLs,
+streaming signatures and clients that cannot disable their own signing.
+
+**Provider clocks.** Only app installation and STS replies allow up to five
+seconds of clock skew above the requested lifetime. An expiry at or before
+Boopie's current time is always refused. Boopie never requests extra time:
+the local dispatch deadline is the earlier of the reported expiry and the
+configured TTL from receipt, with no grace period at dispatch.
+
+**Database lease** (for example, a Vault-compatible dynamic role):
+
+```json
+{"mint":{"kind":"database","key":{"secret":"EXAMPLE_LEASE_TOKEN"},"issuer":"https://issuer.example.com","role":"reader","ttl_secs":120}}
+```
+
+Configure server-side user expiry and minimal privileges on the role first.
+`ttl_secs` (1–3600) is an upper bound, **not** a request to shorten the
+issuer's configured duration. No clock tolerance applies to leases. Give the
+bootstrap token `read` on `database/creds/{role}` for `GET /v1/database/creds/{role}`
+and `update` on `sys/leases/revoke` for best-effort cleanup at the trusted
+HTTPS issuer origin. The reply must include a matching lease ID, a positive
+duration within the cap,
+and a fresh username and password (each 8–4096 non-space visible ASCII
+characters, no colon in the username). Boopie uses the pair for Basic auth
+to the HTTPS database API, not for raw SQL or a database tunnel. It attempts
+`PUT /v1/sys/leases/revoke` after dispatch or a failed final authorization
+check, with a two-second timeout. Expiry must work even if cleanup fails.
+
+**SSH user certificate** (a dedicated local Boopie CA):
+
+```json
+{"mint":{"kind":"certificate","key":{"value_file":"ssh-ca"},"public_key":"ssh-ed25519 <base64-public-key>","principals":["reader"],"ttl_secs":300}}
+```
+
+Use a distinct Ed25519 CA. Its file holds the base64 body of an unencrypted
+OpenSSH private key, without armor or line breaks. `public_key` is a different
+Ed25519 public key without a comment. Configure 1–16 explicit principals
+using service-name syntax, with validity of 1–3600 seconds. Synchronize the
+clocks on Boopie and the SSH servers: validity begins at issuance, without
+backdating, and ends at issuance plus the configured TTL. Trust that CA
+only where those principals are appropriate. The service host is a routing
+name: only `POST /certificate` with no query or body is accepted through
+either proxy mode (`POST /r/<service-host>/certificate` on the reverse
+route). Apply normal service rules, for example `permission: "approval"`.
+No upstream call is made. The response is a public OpenSSH user certificate
+with a random serial, no extensions and `Cache-Control: no-store`. The
+holder needs the matching subject private key. Ending a session stops new
+issuance, **not** use of an already delivered certificate before expiry.
+
+**Limits and failures.** Denials, unanswered prompts and `check` mint
+nothing. Concurrent calls issue independently; there is no token cache,
+persistence, retry or fallback. All services and issuers share eight slots
+per process. If all eight are occupied, even by one slow service, another
+issuance immediately returns 503 `busy` (`credential issuers busy`) instead
+of queuing. Each issuance has a 10-second deadline and a 128 KiB issuer
+response limit. The HTTP client uses neither redirects nor ambient proxies.
+Issuance failure returns 502
+`credential_unavailable` without sending the service request. Even with
+`scrub_patterns: false`, the response scrubber checks the issued components,
+Basic encoding and SigV4 signature. Its normal echo limitations still apply.
+
 ### Service templates
 
 A service can name a built-in `template` for a common API instead of writing
 out its host, scheme, credential placement, and tools. The trust file still
-names the credential source (`value_file`, `secret`, or `oauth`) and the
+names the credential source (`value_file`, `secret`, `oauth`, or `mint`) and the
 `permission`. A template never supplies either.
 
 ```json
@@ -1834,8 +2554,8 @@ or one of boopie's own: `no_answer`, `server_error`, `refused`, `not_json`,
 ### Proxy
 
 `BOOPIE_PROXY_BIND` must be a specific `ip:port`. `0.0.0.0` and `::` are
-refused, and there is no default address. The proxy is plain TCP: the
-connection to the agent is not TLS. Bind it to loopback, or to a WireGuard
+refused, and there is no default address. The listener is plain TCP, even
+for the initial `CONNECT`. Bind it to loopback, or to a WireGuard
 or Tailscale address. Do not put it on a bare LAN. Anyone who can open a
 TCP connection can present a session token.
 
@@ -1874,7 +2594,7 @@ when it contains `%2f` or `%5c`. The request is not sent unless the path the
 URL parser will request is the path the policy saw (with a `path_template`,
 the template and the value in front of it). Query strings are forwarded.
 
-**Keep secrets out of URLs.** Both proxy forms and `boopie check` refuse a
+**Keep secrets out of URLs.** All proxy forms and `boopie check` refuse a
 URL containing the presented session token before policy evaluation. The
 comparison ignores case and also checks the URL after one pass of decoding
 percent-encoded unreserved characters. A refusal echoes no URL, sends no
@@ -1898,8 +2618,9 @@ an agent deliberately disguising its token or sending it in the body.
 A block writes `proxy_deny` and a spent rate limit writes
 `proxy_rate_limited` to `audit.log`. Both include `rule` and `rule_scope`
 (`global`, `vault`, or `service`) along with the session ID, method, host,
-path and message. Repeated refusals on arrival for the same session and rule
-write at most one line in 60 seconds, across both proxy forms. A refusal on
+path and message. Refusals record `service` whenever policy matched a service,
+regardless of rule scope. Repeated refusals on arrival for the same session and rule
+write at most one line in 60 seconds, across all proxy forms. A refusal on
 rechecking policy after human approval always gets a separate line with
 `approved: true`. Denials without a matching rule omit the rule fields. A
 policy preview spends no budget and writes no refusal for the simulated call.
@@ -1912,7 +2633,7 @@ have no decision header.
 
 | Response | `X-Boopie-Decision` | When |
 |---|---|---|
-| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, `CONNECT`, an `https://` target, or a malformed header |
+| 400 | `bad_request` | The presented session token in a URL (including `check`), a bad path, a `/r/` path that would leave its prefix, disabled or malformed `CONNECT`, an absolute `https://` target, a malformed header, unsupported cloud signing inputs, or a query or body on a certificate request |
 | 404 | `not_found` | An unknown path under `/.boopie/` |
 | 405 | `bad_request` | A known `/.boopie/` path with the wrong method |
 | 407 | `unauthenticated` | No token, or a token that does not match a session |
@@ -1922,9 +2643,79 @@ have no decision header.
 | 403 | `approval_timeout` | Nobody answered the approval in time |
 | 408 | `timeout` | The headers did not finish within 10 seconds, or the body within 30 |
 | 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
-| 502 | `credential_unavailable` | The credential cannot be read, fetched from the secret store, minted from an OAuth refresh token, or placed. Nothing is sent |
+| 502 | `credential_unavailable` | The credential cannot be read, fetched, issued or placed. The service request is not sent |
 | 502 | `upstream_error` | The upstream failed, its body passed 1 MiB, or it sent a compressed body that boopie cannot check. The body does not include the upstream URL or the value |
-| 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, or more than 64 requests are in flight |
+| 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, more than 64 requests are in flight, or all eight issuer slots are occupied |
+
+### Opt-in HTTPS interception
+
+Off by default. For tools that use an HTTPS URL and support an HTTP proxy:
+
+1. Set `"intercept_https": true` at the top level of the console trust JSON,
+   alongside `vaults`, and restart the console. Changing this switch on reload
+   is refused. The first enabled start creates `proxy-ca.key` (private PKCS#8
+   DER) and `proxy-ca.pem` (public certificate) in the console's private
+   `STATE_DIRECTORY`, both mode 0600. Missing half a pair, mismatched keys
+   and unsafe files stop startup. `boopie state export` includes neither.
+2. Copy **only `proxy-ca.pem`** to the client over an authenticated channel.
+   Protect the copy against replacement. Do not give the agent access to the
+   console state directory, install this CA system-wide, or add it to the
+   console's upstream trust store.
+3. Set `BOOPIE_PROXY_CA_FILE` to the absolute path of that public PEM bundle
+   (at most 2 MiB). For example:
+
+   ```sh
+   BOOPIE_PROXY_URL=http://127.0.0.1:10255 \
+   BOOPIE_SESSION_FILE=/run/boopie/session \
+   BOOPIE_PROXY_CA_FILE=/run/boopie/proxy-ca.pem \
+     boopie exec -- curl https://api.example.com/v1/items
+   ```
+
+`run` and `exec` set `HTTPS_PROXY` and `https_proxy` to an authenticated
+loopback adapter that exits with the command. Ordinary clients send Basic
+proxy auth from the URL. The password is random per command, **not** the
+session token. Keep the URL private. Only the loopback adapter accepts
+HTTP/1.0 `CONNECT` without `Host` (as sent by older Python clients). If
+present, `Host` must match; HTTP/1.1 always requires it. Malformed requests
+get 400 and missing or invalid credentials get 407. The adapter connects
+only to `BOOPIE_PROXY_URL`, sending a fresh HTTP/1.1 `CONNECT` with a matching
+`Host` and `Proxy-Authorization: Bearer <session>`. The command still has
+`BOOPIE_SESSION` for the existing HTTP flow. **Protect the console hop**:
+the bearer travels before TLS starts.
+
+A secrets-only `run` with neither proxy nor session ignores
+`BOOPIE_PROXY_CA_FILE` and leaves environment inheritance unchanged. With a
+proxy and session, a configured but unreadable or invalid bundle prevents
+the command from starting; there is no direct fallback.
+
+With interception enabled, both commands remove `NO_PROXY` and `no_proxy`
+and set `SSL_CERT_FILE`,
+`REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE` to the
+bundle, even with `--no-inherit-env`. Some tools replace their default roots;
+others add to them. Clients that ignore these variables or pin certificates
+may not work. These settings are not network isolation.
+
+The console accepts only a bodyless HTTP/1.1 `CONNECT <dns-name>:443` with
+matching `Host` and one Bearer proxy header. The live session must include an
+unambiguous HTTPS service in its vault (host with or without `:443`). No IP
+literals, other ports or passthrough. The TLS handshake has 10 seconds; SNI
+and the single inner `Host` must match. boopie reads one HTTP/1.1 request
+with an origin-form path. It rejects session overrides, nested CONNECT and
+proxy routes. Normal path checks, rules, limits, approvals, credential
+injection and response scrubbing apply. A trust reload before evaluation or
+while awaiting approval requires a new connection. boopie makes a separate,
+certificate-verified TLS connection to the configured upstream.
+
+**CA compromise.** The proxy caches up to 64 single-host, one-day leaf
+certificates and their keys in memory only. The installation CA is not
+name-constrained: the service list changes on reload, embedding it would
+expose other vaults' hosts, and clients differ in how they enforce constraints
+on trust anchors. Exact host checks protect the running proxy, not a stolen
+key. With the CA key and a position on the network, an attacker could
+impersonate **any site** to a client trusting that CA. To rotate, remove
+trust in the old CA from clients, stop the console, remove both CA files,
+restart and distribute the new public certificate. After a compromise,
+revoke exposed sessions and rotate affected credentials too.
 
 ### Reverse route
 
@@ -2073,7 +2864,7 @@ the session token in the same header as a call through the proxy
 connects to a service, reads a credential file, fetches from the secret
 store, counts against a rate limit, or creates an approval. Neither returns
 the token, the approver, or anything about a service's credential: its
-source (file, secret name, or OAuth app) or its placement (header, prefix, query
+source (file, secret name, OAuth app or issuer) or its placement (header, prefix, query
 parameter, path template, or basic-auth user). They write no audit line,
 except a refused token, which is a `proxy_deny` line like any other refused
 token.
@@ -2095,10 +2886,10 @@ with tools, a path no tool matches is `never` unless an allow rule matches.
 | `step` | `reason` |
 |---|---|
 | 1 | `session_ended`, `no_service`, `service_not_in_session` |
-| 2 | `block_rule` |
+| 2 | `block_rule`, `body_unavailable` |
 | 3 | `grant_never` |
 | 4 | `rate_limit` |
-| 5 | `grant_approval`, `approval_window` |
+| 5 | `two_person`, `grant_approval`, `approval_window` |
 | 6 | `approval_rule` |
 | 7 | `allow_rule` |
 | 8 | `grant`, `tool_permission`, `service_permission`, `no_matching_tool`, `approval_window` |
@@ -2111,11 +2902,10 @@ call it reports as `allow` or `approval` can still get `busy`.
 
 ### Agent commands
 
-These ask the agent routes. They read `BOOPIE_PROXY_URL`, and the token from
-`BOOPIE_SESSION_FILE` or, when that is not set, `BOOPIE_SESSION`, as
-`boopie run` does. None of them prints the token. As a last guard, any copy
-of the token in text from the proxy is replaced with `[token]` before it is
-printed. Control characters in a table or TSV cell become spaces.
+These ask the agent routes. They use the same proxy and session settings
+as `boopie run` (see [Client profiles](#client-profiles)). None of them
+prints the token. As a last guard, any copy of the token in text from the
+proxy is replaced with `[token]` before it is printed. Control characters in a table or TSV cell become spaces.
 
 ```sh
 boopie status
@@ -2158,7 +2948,7 @@ to stderr in every format.
 | 1 | An error: the proxy does not answer, or its reply cannot be read |
 | 2 | A usage error, or no usable session: not set up, refused, expired, or ended |
 | 3 | Not found: `services NAME` names a service that is not in the session |
-| 5 | Denied: `check` reports `deny` or `rate_limited`. For `secrets`, `run --secret`, and `run --bundle`, central boopie refused |
+| 5 | Denied: `check` reports `deny` or `rate_limited`. For `secrets`, `secret read`, `run --secret`, and `run --bundle`, central boopie refused |
 
 `run` and `exec` exit with the command's own code (see *Run a command*).
 
@@ -2182,7 +2972,8 @@ laptop and in CI.
 - `boopie config check` validates the trust file (up to 256 KiB) with the
   console's parser. It lists each service with
   its host, scheme, permission, number of tools and rules, and where its
-  credential comes from: a file name or a secret name, never a value. It ends
+  credential comes from: a file, secret or OAuth app name, never a value.
+  For a decoy it lists `canary` and its action instead. It ends
   with the credential files startup will read, and the secrets it will need
   the secret store for. A service made from a template is listed as the
   template fills it in.
@@ -2194,7 +2985,8 @@ laptop and in CI.
 **A valid trust file does not guarantee startup.** Neither command checks
 that each `value_file` exists, has the right permissions, can be unsealed
 if sealed, and contains 1–4096 bytes of visible ASCII after trimming a
-trailing newline. Neither checks that the secret store is configured or
+trailing newline. Neither checks that canaries have a notifier and any
+required switch, that the secret store is configured or
 that `sessions.json` still matches. Removing a vault, service or tool that a
 stored session references can stop the console from starting.
 
@@ -2229,10 +3021,11 @@ them:
 |---|---|
 | `name` | Optional. Defaults to `cases[N]`. No Unicode controls, line or paragraph separators, format characters or default-ignorable code points |
 | `method` | `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`. Uppercase only, as on the proxy request line |
-| `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is accepted and, as in the proxy, not matched |
+| `url` | `http://<service-host>/<path>`, as an agent sends it to the proxy, so `http://` even for an `https` service. A query is not matched; GraphQL operation checks refuse a nonempty query |
 | `expect` | `allow`, `approval`, `deny`, or `rate_limited`, the outcomes of `boopie check` |
 | `reason` | Optional. The `reason` that must decide it, from the table under *Agent routes*. 1–64 lowercase ASCII letters or underscores |
 | `rule` | Optional. The rule that must decide it. As in the trust file, use 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit |
+| `body` | Optional string of raw JSON bytes as UTF-8, for example `"{\"action\":\"issues.create\"}"`. Simulates `application/json` without encoding, including for `sent_before`. Omit for the bodyless preview. The report omits this field; use synthetic data only |
 | `sent_before` | Optional, 0 to 1000000. How many calls that match the same rate rules were already forwarded in the current window. The default is 0, and no counter is spent |
 | `approved` | Optional boolean, default `false`. Set `true` to simulate the proxy's recheck after approval. Block rules, grants of `never` and spent rate limits still apply |
 | `session` | Optional. The session to decide the call in. It replaces the file's `session`; the two are not merged |
@@ -2264,7 +3057,8 @@ another outcome, reason, or rule fails with exit code 4.
   and grant lists in the same order to reuse a definition.
 - 50,000,000 estimated work units. Before expanding sessions or deciding
   calls, `test` accounts for session validation, vault and service lookups,
-  session membership, method and path matching, grant scans and reporting.
+  session membership, method and path matching, sample bodies and body
+  conditions, grant scans and reporting.
   The estimate includes all patterns on the target service even if a rule
   would stop the call early. The error identifies the largest cost.
 - 250,000 matched tool names across all results, counting each occurrence.
@@ -2326,7 +3120,7 @@ take that URL.
 
 Every response goes through `src/gate.rs`, the same checks as the phone page:
 `X-Approver-Email`, an exact `Origin`, `Sec-Fetch-Site: same-origin`, a
-single-use CSRF token on each form, and on every response the security headers
+single-use CSRF token on each POST form, and on every response the security headers
 and CSP. Request bodies are limited to 16 KiB and must arrive within 30
 seconds. The listener is a unix socket, `http1_only`: the one systemd passes
 in (`LISTEN_FDS=1`), or else one it binds at `BOOPIE_SOCKET`. It has no TCP
@@ -2350,15 +3144,74 @@ session, service, and tool.
 | `POST /approvals/{id}/deny` | `csrf` |
 | `POST /sessions/{id}/windows/revoke` | `csrf`, `service`, and `tool` (empty for a whole-service window) |
 
-Optional pushes, through the same notifiers as the broker (see *Pushes*):
-ntfy, Slack, or both. With `BOOPIE_NOTIFIERS` unset, ntfy is on when
+Optional pushes use the same [notifiers](#pushes) as the broker.
+With `BOOPIE_NOTIFIERS` unset, ntfy is on when
 `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC` are both set, with a credential file
 named `ntfy_token`, and the console is quiet when neither is, as before. For
 Slack, set `BOOPIE_NOTIFIERS=slack` (or `ntfy,slack`) and provide a credential
 file named `slack_webhook_url`. A new approval is pushed at high priority with
-a link to its page. The text names the session, method, host, path, query,
-service, body length, and the SHA-256 of the body. It does not include the
-credential.
+a link to its page. For vaults with an approver list and for two-person calls,
+the push leaves request details on the gated page. Otherwise the text names
+the session, method, host, path, query, service, body length, and the SHA-256
+of the body. It does not include the credential.
+
+For held requests on any proxy route, the waiting page and unrestricted pushes
+show a masked preview of complete, uncompressed JSON objects or arrays
+(`application/json` or `application/*+json`, UTF-8). The limits are 16 KiB,
+8 levels of nesting and 128 JSON values. Malformed, unsupported or over-limit
+bodies get only the byte count and digest. The proxy checks keys after JSON
+unescaping. It omits the whole preview if any key is non-ASCII or if two keys
+in the same object match ignoring ASCII case, at any depth. This avoids
+guessing how the upstream matches keys. Unicode values still follow the usual
+masking rules. The proxy does not know which command used a session.
+
+The preview shows selected fields, such as `action`, `dryRun` and `limit`,
+with only known actions, booleans and small counts. It hides free text,
+unknown keys and sensitive subtrees before shortening the result to 800 bytes
+on the page and 200 in the push.
+
+For GraphQL, the preview shows only the parsed operation type and explicit
+`operationName`, for example `GraphQL mutation ListItems (untrusted)`. A
+name must be 1–31 ASCII letters, pass the sensitive-name filter and select a
+unique operation in the document. Query source, variables and extra fields
+such as `dryRun` are never shown. Bodies with `query`, `operationName`,
+`variables` or `extensions` at the top level are treated as possible GraphQL,
+even with different capitalization. Batches and envelopes without a clear
+selection get just the byte count and digest. Names are client-chosen and
+visible to notifiers: never put secrets in them. The preview is not a
+policy check. It changes neither the bytes forwarded nor what a window covers,
+and isn't copied to approval history, the admin CLI, metrics or audit logs.
+
+#### Activity
+
+Open **Activity** from the overview, or **Session activity** from a session.
+`GET /activity` is read-only and requires the same login gate. It lists the
+newest 100 matching decisions in the console's `audit.log` and retained
+rotations, in reverse append order. Only decisions for vaults you can approve
+under the current trust configuration appear. When a record lacks a vault,
+the console checks its retained session. Records with unknown or conflicting
+vaults are hidden, even when filtered by session ID or service name.
+Combine any of these filters (empty means all):
+
+| Parameter | Match |
+|---|---|
+| `session` | Exact session ID (32 lowercase hex characters), **not** a token |
+| `service` | Exact, case-sensitive service name |
+| `outcome` | `allowed`, `blocked` (including approval timeouts), `held`, or `rate_limited` |
+| `since`, `until` | UTC `YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, inclusive start and exclusive end |
+
+A hold and its later decision are separate records. **Allowed** means the
+proxy decided to forward, not that a human approved or that the upstream
+succeeded. Repeated refusals are throttled. Older refusals and those without
+a service match still appear without a service filter. They never match a
+service filter, even if the host matches a service today. Missing or unsafe
+identifiers show as **not recorded**. The page omits request URLs, queries,
+values and identities.
+Use only non-secret identifiers as filters: the browser puts them in the URL.
+
+The page flags additional matches and incomplete reads. It cannot show
+records that were never written or have rotated out. It does not verify the
+hash chain; use `boopie audit-verify` for that.
 
 ### Admin CLI
 
@@ -2375,6 +3228,12 @@ read `STATE_DIRECTORY` and the credential files, so the socket gives no one
 anything they do not hold. It does not get around the login gate: the gate's
 user (the reverse proxy's group, which can open the admin page's socket) is
 neither of them, and the operator socket is not served by the reverse proxy.
+
+A socket UID is not a login-gate identity. `boopie admin approvals` omits
+and cannot decide approvals with a vault list or a two-person requirement.
+Use the gated console for those decisions and for changing grants or the
+service list or expiry on sessions in vaults with an approver list.
+
 On top of the peer check, the socket is mode 0600, in a directory that must
 belong to the console's user and be mode 0700, or the console does not start.
 With systemd, `RuntimeDirectory=boopie-admin` and `RuntimeDirectoryMode=0700`
@@ -2400,6 +3259,7 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or and remember |
 | `approvals deny ID` | Deny |
 | `windows list`, `windows revoke SESSION SERVICE[/TOOL]` | Open approval windows, and closing one |
+| `kill-switch on`, `kill-switch off`, `kill-switch status` | End all sessions and pause releases, resume, or check the scope and revision |
 | `reload` | Read the trust config again (see below) |
 
 Every change is made by the same console code as the admin page, with the
@@ -2417,6 +3277,114 @@ see `src/admin_api.rs`.
 | 2 | A usage error, or a request the console refused (a bad hours value, say) |
 | 3 | Not found: no session, approval, or window has that id |
 | 5 | The socket refused this user |
+
+### Emergency kill switch
+
+Use **End all sessions, close windows and pause releases** on the console
+overview (`GET /`), or use the operator socket:
+
+```sh
+boopie admin kill-switch on
+boopie admin kill-switch status
+boopie admin kill-switch off
+```
+
+`on` is immediate and destructive. It ends even expired sessions that could
+otherwise be extended, removes unclaimed tokens, closes approval windows,
+denies waiting requests and blocks new sessions and credential releases.
+This includes machine sessions, agent connect (pending tickets are discarded),
+intercepted HTTPS and reverse proxy requests. Machine keys remain registered
+and can issue fresh sessions after resume. Cached OAuth access tokens and
+outstanding consents are discarded, not the stored OAuth connections.
+While paused, an operator can still disconnect an app. This removes the local
+grant and, if configured, attempts revocation at the provider without following
+redirects. A provider failure does not restore the grant. Consent, minting and
+forwarding stay blocked.
+`off` allows **new** sessions and requests only. Neither command toggles:
+repeating the same action does nothing. The overview can **pause only**:
+it posts `action=on`, `revision` and a single-use `csrf` to `POST /kill-switch`
+behind the usual login, Origin and Fetch Metadata checks. No agent route
+controls it. **Resume requires the local operator socket** and the command
+`boopie admin kill-switch off`. Set up `BOOPIE_ADMIN_SOCKET` in advance. If it is not
+configured, enable it and restart the console before attempting to resume.
+
+**Check scope first.** Without `BOOPIE_CONTROL_DIRECTORY`, the switch covers
+only this console and its proxy. A separate `aac-broker` is **not** stopped.
+To include the broker item, approval windows and `boopie run` secret grants:
+
+1. Give both services the same absolute `BOOPIE_CONTROL_DIRECTORY` on a
+   local filesystem supporting directory `flock`, atomic rename and sync.
+   Use an empty, persistent, mode 0700 directory owned by their common
+   service UID, without symlinks. Keep their `STATE_DIRECTORY` paths separate
+   and private. Never mount the control directory into agents or the login gate.
+2. Start one console first to initialize the switch, then start each broker
+   with that setting. For broker-only use, run a control console with an empty
+   vault list (`{"vaults":[]}`). `status` reports `paused`, `revision` and
+   `shared`; shared means brokers **using that directory**, not proof that a
+   particular broker is connected. Verify configuration on both sides.
+3. A broker checks the revision under a shared lock at release, not just on
+   its 250 ms cleanup timer. A change tears down the old relay client and
+   requires fresh handshakes, even for a rapid pause and resume. Long-running
+   fetches from the old revision cannot release their results. The console
+   stops admission and waits up to five seconds for registered proxy sends
+   and token exchanges to receive response headers or fail. It does not wait
+   for response bodies. Already dispatched calls and credentials already
+   handed out cannot be recalled. Stop affected workloads and rotate exposed
+   credentials separately.
+
+The sample systemd units use different users and `ProtectSystem=strict`.
+Shared control is **not** wired in the stock units, Compose or Helm examples.
+For systemd, pre-create the control directory with mode 0700 and add matching
+settings to **both** services, for example:
+
+```ini
+[Service]
+User=boopie
+Group=boopie
+Environment=BOOPIE_CONTROL_DIRECTORY=/var/lib/boopie-control
+ReadWritePaths=/var/lib/boopie-control
+```
+
+Keep separate `StateDirectory=` values, each with `StateDirectoryMode=0700`.
+Adjust directory and socket ownership for the common service UID. This trades
+away Unix-user isolation: unless further sandboxed, either process can access
+the other's private files and the operator socket. Only use this arrangement
+when the services share a trust boundary.
+
+The console records `kill_switch` in its audit log and queues a high-priority
+push through configured console notifiers. Delivery is best effort. A failed
+append cannot undo a pause; resume requires successful cleanup and audit.
+Reload, restart and `state import` do not turn the switch off. The switch is
+not part of `state export`; importing history onto a fresh installation does
+not transfer an emergency pause.
+
+`kill-switch.json` (version, installation ID, scope, revision and paused bit),
+`kill-switch.writer` (exclusive console lock), `kill-switch.commit` (exact
+revision receipt) and temporary `kill-switch.staged` live in the control
+directory, or the console state directory for standalone use. Each participant
+pins its switch in `kill-switch.binding` in its own state directory. Files are
+private (0600). Do not delete, edit or roll back these files.
+
+Pause removes the running receipt and syncs the directory **first**. Only after
+cleanup, drain and a synced audit record can the console issue a paused receipt.
+Resume requires that receipt. After syncing the resume authorization in the
+audit log, the console writes and syncs the new state and stages the matching
+receipt. The final directory sync occurs **before** the atomic rename from
+`kill-switch.staged` to `kill-switch.commit`, the sole resume commit point.
+A crash that loses that last rename leaves releases blocked. Neither service
+promotes a staged file on restart. Missing, torn or mismatched receipts never
+permit releases, even if the state file says running.
+
+If pause or resume reports an error, isolate the broker immediately. A storage
+failure may prevent even the pause intent from being recorded. Repair storage
+and permissions, let in-flight calls finish and choose **Retry pause** on the
+overview or run `boopie admin kill-switch on`. Check `status` before explicitly
+resuming. Startup retries session cleanup, but cannot substitute for a missing
+pause audit or receipt. A failed or interrupted transition may skip a revision.
+If the control state is lost or you must change scope, stop all participants,
+keep traffic isolated, provision fresh state and control directories, pause the
+new console, restore history with `state import`, and verify the pause before
+reconnecting brokers. Preserve any separate credential and audit backups.
 
 ### Reload the trust config
 
@@ -2438,8 +3406,10 @@ and written its audit entry.
    if that write fails, nothing changes.
 3. Windows close if their service disappears or its definition changes
    (`window_revoke`, `why: reload`). A pending approval from the old
-   definition cannot open a window or set a grant. **Approve once** still
-   checks the call against the current policy.
+   definition cannot open a window or set a grant. Any change to the resolved
+   trust config cancels pending protected approvals and invalidates approved
+   calls not yet dispatched. Ordinary pending calls that still match the same
+   service and host can be approved once under the current policy.
 4. A `config_reload` line names who asked (`SIGHUP`, or `uid:<n>`), the
    vaults, the number of services, and the number of windows closed. For
    each affected session it lists `removed_services`, `removed_grants` and
@@ -2452,9 +3422,10 @@ and written its audit entry.
    can be connected at once.
 
 Grants and windows bind to a SHA-256 fingerprint of the resolved service:
-name, host, scheme, credential source and placement, permissions, tools and
-rules. Credential **values** are not included. Reformatting the JSON or
-rotating a value in place does not change the fingerprint.
+name, host, scheme, credential source and placement, permissions, tools,
+rules, `two_person` and the normalized vault approver list. Credential
+**values** are not included. Reformatting the JSON or rotating a value in
+place does not change the fingerprint.
 
 **Upgrade and policy changes.** Startup and reload treat a grant as stale
 if its stored `basis` differs from the current fingerprint or is missing
@@ -2486,8 +3457,8 @@ systemd fills `CREDENTIALS_DIRECTORY` when the service starts.
 ### Files and environment
 
 Credential files are the `value_file` names in the trust file (a service's
-credential, or an OAuth app's `client_secret`), plus `ntfy_token` when ntfy
-is on, `slack_webhook_url` when Slack is on, and `bws_token` when a service
+credential, a `mint.key`, or an OAuth app's `client_secret`), plus the selected notifier
+files (see [Pushes](#pushes)), and `bws_token` when a service
 or a client secret names a `secret`. They are separate from the broker's
 item, identity, and PSK files.
 Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
@@ -2500,7 +3471,7 @@ read at startup; restart after rotation. Each `value_file` is read again on
 request, then dropped. Every `value_file` is read once at startup, and a
 missing one stops it.
 
-When any service, or any OAuth app's `client_secret`, names a `secret`, the
+When any service, `mint.key` or OAuth app's `client_secret` names a `secret`, the
 console needs the secret store, set up the same way as for the broker (see `bws_token` under *Credential files*):
 `bws_token` in `CREDENTIALS_DIRECTORY` and `BOOPIE_BWS_PROJECT`. Without
 them it does not start. A trust file with no `secret` does not read either.
@@ -2510,10 +3481,14 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_ORIGIN` | Exact origin of the admin page, for example `https://boopie.example.com` |
 | `BOOPIE_PROXY_BIND` | Specific `ip:port` for the proxy |
 | `BOOPIE_METRICS_BIND` | Optional separate `ip:port` for [metrics](#metrics). Requires `metrics_token`. |
+| `BOOPIE_ISSUER_BIND` | Optional specific `ip:port` for the separate [HTTPS session issuer](#machine-sessions-and-agent-connect). Off when unset. |
+| `BOOPIE_ISSUER_CERT_FILE` | Required when the issuer is enabled. Absolute path to the private PEM certificate chain file, leaf first. |
+| `BOOPIE_ISSUER_KEY_FILE` | Required when the issuer is enabled. Absolute path to the matching unencrypted PEM private key file. |
 | `BOOPIE_CONFIG` | Path to the trust JSON. `boopie config` reads it when `--config` is not given |
-| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
+| `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory for the [kill switch](#emergency-kill-switch). Holds `kill-switch.json`, `kill-switch.writer`, `kill-switch.commit` and temporary `kill-switch.staged`; defaults to the console state directory for console-only control. |
+| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `kill-switch.binding`, the switch files when standalone, `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, temporary `sessions.tmp` and `sessions.rollback` (see *Remember and recovery*), `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
-| `BOOPIE_NOTIFIERS` | Optional. `ntfy`, `slack`, or `ntfy,slack`, as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
+| `BOOPIE_NOTIFIERS` | Optional. Same comma-separated choices as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither. Both are required when `BOOPIE_NOTIFIERS` lists `ntfy` |
 | `BOOPIE_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes |
 | `BOOPIE_AUDIT_SYSLOG`, `BOOPIE_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
@@ -2533,8 +3508,9 @@ read, fetched, minted, or placed, so nothing was sent), response scrubbed,
 response refused (see *Response scrubbing*), `window_open`,
 `window_revoke` (with `why`), `window_end`, `config_reload`,
 `config_reload_failed`, `admin_refused`, and the OAuth consent, refresh, and
-disconnect events under *OAuth apps*. Proxy denials and refused
-operator-socket users are at most one line per key per minute. A token or a
+disconnect events under *OAuth apps*. Initial proxy denials and refused
+operator-socket users are at most one line per key per minute. Refusals at
+release after a human approval are not throttled. A token or a
 credential value is not written.
 
 ```ini
@@ -2797,7 +3773,7 @@ name or credential becomes a label. Use non-sensitive vault and service names.
 | `boopie_proxy_requests_total` | Counter by final `outcome`: `forwarded` or an `X-Boopie-Decision` (including `rate_limited`). Only matched calls have `vault` and `service`. Includes proxy refusals, not successful agent reports. |
 | `boopie_upstream_responses_total` | Counter by `vault`, `service` and response `class` (`2xx` through `5xx`, `other`) |
 | `boopie_upstream_duration_seconds` | Histogram by `vault`, `service`, from send through body read or failure |
-| `boopie_credential_fetch_duration_seconds` | Histogram by `source` (`file`, `secret_store`, `oauth`; an OAuth access token is timed whether it comes from memory or is minted) |
+| `boopie_credential_fetch_duration_seconds` | Histogram by `source` (`file`, `secret_store`, `oauth`, `mint`; an OAuth access token is timed whether it comes from memory or is minted) |
 | `boopie_approvals_total` | Counter by `outcome` (`requested`, `approved`, `denied`, `timed_out`) |
 | `boopie_approval_wait_seconds` | Histogram from hold to decision or timeout |
 | `boopie_approvals_pending`, `boopie_approvals_pending_limit` | Gauges of waiting approvals and capacity |

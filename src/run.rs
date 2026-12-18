@@ -7,14 +7,16 @@
 //! file. The identity credential and the secret-store token are not given to
 //! the command.
 
+mod https;
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use ap_client::{
-    CredentialQuery, DefaultProxyClient, IdentityFingerprint, MemoryConnectionStore,
-    MemoryIdentityProvider, ProxyClient, Psk, PskToken, RemoteClient, RemoteClientRequest,
+    CredentialQuery, IdentityFingerprint, MemoryConnectionStore, MemoryIdentityProvider,
+    ProxyClient, Psk, PskToken, RemoteClient, RemoteClientRequest,
 };
 use ap_proxy_protocol::IdentityKeyPair;
 use sha2::{Digest, Sha256};
@@ -23,7 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::identities::credential_hash;
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{self, ListQuery, Listing, Mapping, Release, SecretQuery};
-use crate::util::{clean_text, random_hex, scrub_hex_runs};
+use crate::util::{clean_text, random_hex};
 
 const SESSION_FILE: &str = "BOOPIE_SESSION_FILE";
 const PROXY_URL: &str = "BOOPIE_PROXY_URL";
@@ -31,6 +33,7 @@ const IDENTITY_FILE: &str = "BOOPIE_IDENTITY_FILE";
 const RELAY_URL: &str = "BOOPIE_RELAY_URL";
 
 pub struct ChildEnv {
+    pub profile: Option<String>,
     pub proxy: Option<String>,
     pub session: Option<Zeroizing<String>>,
     pub secrets: Vec<(String, Zeroizing<String>)>,
@@ -147,6 +150,9 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
         None if secrets.is_empty() => None,
         None => {
             secret_protocol::check_mapping(&secrets).map_err(|err| format!("--secret: {err}"))?;
+            for mapping in &secrets {
+                check_client_target(&mapping.env)?;
+            }
             Some(Release::Secrets(secrets))
         }
     };
@@ -155,6 +161,18 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
         inherit_env,
         argv,
     })
+}
+
+// A secret must not reconfigure a nested client or become a displayed URL
+// or file path. Check locally, including bundle replies from older brokers.
+fn check_client_target(name: &str) -> Result<(), &'static str> {
+    if matches!(
+        name,
+        PROXY_URL | SESSION_FILE | IDENTITY_FILE | RELAY_URL | "BOOPIE_PROFILE"
+    ) {
+        return Err("client configuration variables are reserved targets");
+    }
+    Ok(())
 }
 
 /// `NAME`, or `VAR=NAME` to set secret `NAME` as variable `VAR`.
@@ -178,7 +196,7 @@ pub fn check_proxy_url(url: &str) -> Result<(), String> {
     let Some(rest) = url.strip_prefix("http://") else {
         return Err(format!("{PROXY_URL} must be http://host:port"));
     };
-    if rest.contains('@') || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    if !valid_authority(rest) {
         return Err(format!(
             "{PROXY_URL} must be http://host:port with no user, path, or query"
         ));
@@ -241,12 +259,32 @@ fn read_secret_file(path: &Path, label: &str) -> Result<Zeroizing<String>, Strin
     Ok(out)
 }
 
-pub fn check_relay_url(url: &str) -> Result<(), String> {
-    if url.starts_with("wss://") && url.len() > "wss://".len() && !url.contains(' ') {
-        Ok(())
-    } else {
-        Err(format!("{RELAY_URL} must start with wss://"))
+// Check the raw authority too: URL parsers can silently remove whitespace,
+// userinfo or backslashes that another client would interpret differently.
+fn valid_authority(text: &str) -> bool {
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+    {
+        return false;
     }
+    let Ok(url) = reqwest::Url::parse(&format!("http://{text}")) else {
+        return false;
+    };
+    url.host_str().is_some() && !text.ends_with(':') && url.port() != Some(0)
+}
+
+pub fn check_relay_url(url: &str) -> Result<(), String> {
+    if let Some(rest) = url.strip_prefix("wss://")
+        && valid_authority(rest.split('/').next().unwrap_or_default())
+        && !url.contains(['?', '#', '\\'])
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{RELAY_URL} must be a wss:// URL without user information, query or fragment"
+    ))
 }
 
 /// Why a request to central boopie did not return what was asked.
@@ -300,8 +338,41 @@ pub async fn fetch_secrets(
         Release::Secrets(list) => Some(list.iter().map(|m| m.env.clone()).collect()),
         Release::Bundle(_) => None,
     };
-    secret_protocol::values_from_credential(&data, expected.as_deref())
-        .map_err(|_| RelayError::Failed("the reply was not the requested secrets".into()))
+    let values = secret_protocol::values_from_credential(&data, expected.as_deref())
+        .map_err(|_| RelayError::Failed("the reply was not the requested secrets".into()))?;
+    for (name, _) in &values {
+        check_client_target(name).map_err(|err| RelayError::Failed(err.into()))?;
+    }
+    Ok(values)
+}
+
+/// One explicit stdout disclosure. Never expose relay diagnostics (which may
+/// include untrusted reply data), and write nothing until the full reply matches.
+pub async fn read_secret(
+    proxy: Box<dyn ProxyClient>,
+    pairing: &Pairing,
+    name: &str,
+    output: &mut impl std::io::Write,
+) -> Result<(), RelayError> {
+    let query = secret_protocol::ReadQuery {
+        name: name.to_owned(),
+        nonce: random_hex(16),
+        id_hash: pairing.hash.clone(),
+    };
+    let encoded = secret_protocol::encode_read(&query)
+        .map_err(|_| "cannot build the read request".to_string())?;
+    let data = ask(proxy, pairing, encoded, Duration::from_secs(110))
+        .await
+        .map_err(|err| match err {
+            RelayError::Denied => RelayError::Denied,
+            RelayError::Failed(_) => RelayError::Failed("the read request failed".into()),
+        })?;
+    let value = secret_protocol::read_from_credential(&data, &query)
+        .map_err(|_| "invalid secret read reply".to_string())?;
+    output
+        .write_all(value.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(|_| RelayError::Failed("cannot write to stdout".into()))
 }
 
 /// Ask central boopie which secrets and bundles this identity may request.
@@ -409,17 +480,20 @@ fn cose_ed25519(seed: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-pub fn proxy_from_env() -> Result<DefaultProxyClient, String> {
-    let url = std::env::var(RELAY_URL).map_err(|_| format!("{RELAY_URL} is not set"))?;
-    check_relay_url(&url)?;
-    Ok(DefaultProxyClient::from_url(url))
-}
-
+// Transport diagnostics may contain the URL or untrusted peer data.
 fn relay_err(err: &ap_client::ClientError) -> String {
-    format!(
-        "the relay request failed ({})",
-        clean_text(&scrub_hex_runs(&err.to_string()), 160)
-    )
+    use ap_client::ClientError;
+    match err {
+        ClientError::ConnectionFailed(_) | ClientError::WebSocket(_) => {
+            "cannot connect to the relay"
+        }
+        ClientError::Timeout(_) => "the relay request timed out",
+        ClientError::HandshakeFailed(_) | ClientError::ProxyAuthFailed(_) => {
+            "relay authentication failed"
+        }
+        _ => "the relay request failed",
+    }
+    .into()
 }
 
 pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
@@ -429,6 +503,8 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
         if let Some(path) = path {
             cmd.env("PATH", path);
         }
+    } else if let Some(name) = &env.profile {
+        cmd.env("BOOPIE_PROFILE", name);
     }
     for key in [
         "BWS_ACCESS_TOKEN",
@@ -436,11 +512,16 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
         "BOOPIE_IDENTITY_FILE",
         "BOOPIE_IDENTITIES_FILE",
         "BOOPIE_SESSION_FILE",
+        "BOOPIE_MACHINE_KEY_FILE",
+        "BOOPIE_SESSION",
         "AAC_TOKEN",
     ] {
         cmd.env_remove(key);
     }
     if let Some(proxy) = &env.proxy {
+        // Keep a nested client on this session's proxy, even in a clean
+        // environment or when the parent's profile is not the default.
+        cmd.env(PROXY_URL, proxy);
         cmd.env("HTTP_PROXY", proxy);
         cmd.env("http_proxy", proxy);
     }
@@ -460,6 +541,13 @@ pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]);
     prepare(&mut cmd, env);
+    let _https = match https::prepare(&mut cmd, env) {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            eprintln!("boopie: {message}");
+            return ExitCode::from(2);
+        }
+    };
     match cmd.status() {
         Ok(status) => ExitCode::from(child_exit_code(status)),
         Err(err) => {
@@ -564,6 +652,7 @@ mod tests {
         let token = "bws-token-canary";
         let session = "ab".repeat(32);
         let env = ChildEnv {
+            profile: None,
             proxy: Some("http://127.0.0.1:10255".into()),
             session: Some(Zeroizing::new(session.clone())),
             secrets: vec![("FOO".into(), Zeroizing::new(secret.into()))],
@@ -616,12 +705,16 @@ mod tests {
         assert!(check_proxy_url("http://user:pass@127.0.0.1:10255").is_err());
         assert!(check_relay_url("wss://relay.example.com").is_ok());
         assert!(check_relay_url("ws://relay.example.com").is_err());
+        assert!(check_relay_url("wss://127.0.0.1/relay").is_ok());
+        let err = ap_client::ClientError::ConnectionFailed(format!("wss://127.0.0.1/{token}"));
+        assert!(!relay_err(&err).contains(&psk.to_hex()));
     }
 
     #[test]
     fn the_command_exit_code_and_signal_pass_through() {
         let dir = temp_dir("run-exit");
         let env = ChildEnv {
+            profile: None,
             proxy: None,
             session: None,
             secrets: Vec::new(),
@@ -720,7 +813,17 @@ mod tests {
     #[test]
     fn reserved_variables_cannot_be_secret_targets() {
         let parse = |spec: &str| parse_run_args(&os(&["--secret", spec, "--", "tool"]), true);
-        for key in ["HTTP_PROXY", "http_proxy", "BOOPIE_SESSION", "PATH"] {
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "BOOPIE_SESSION",
+            "BOOPIE_PROXY_URL",
+            "BOOPIE_PROFILE",
+            "BOOPIE_SESSION_FILE",
+            "BOOPIE_IDENTITY_FILE",
+            "BOOPIE_RELAY_URL",
+            "PATH",
+        ] {
             assert!(parse(key).is_err_and(|e| e.contains("reserved")));
             assert!(parse(&format!("{key}=TOKEN")).is_err_and(|e| e.contains("reserved")));
             assert!(parse(&format!("VALUE={key}")).is_ok());
@@ -779,6 +882,7 @@ mod tests {
 
         let dir = temp_dir("run-shell");
         let env = ChildEnv {
+            profile: None,
             proxy: None,
             session: None,
             secrets: vec![("FOO".into(), Zeroizing::new("from-store".into()))],
@@ -803,6 +907,7 @@ mod tests {
         let dir = temp_dir("run-clean-env");
         let session = "ab".repeat(32);
         let env = ChildEnv {
+            profile: Some("chosen".into()),
             proxy: Some("http://127.0.0.1:10255".into()),
             session: Some(Zeroizing::new(session.clone())),
             secrets: vec![("MAPPED".into(), Zeroizing::new("value".into()))],
@@ -822,7 +927,13 @@ mod tests {
             .filter_map(|line| line.split_once('=').map(|(k, _)| k))
             .collect();
         keys.sort_unstable();
-        let mut want = vec!["BOOPIE_SESSION", "HTTP_PROXY", "MAPPED", "http_proxy"];
+        let mut want = vec![
+            "BOOPIE_PROXY_URL",
+            "BOOPIE_SESSION",
+            "HTTP_PROXY",
+            "MAPPED",
+            "http_proxy",
+        ];
         if std::env::var_os("PATH").is_some() {
             want.push("PATH");
         }
@@ -844,6 +955,7 @@ mod tests {
         prepare(&mut probe, &inherit);
         let out = probe.output().expect("run env");
         assert!(String::from_utf8_lossy(&out.stdout).contains("PARENT_CANARY="));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("BOOPIE_PROFILE=chosen"));
     }
 
     fn tree_contains(dir: &Path, needle: &str) -> bool {

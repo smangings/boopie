@@ -90,6 +90,7 @@ impl From<&CredentialQuery> for QueryKey {
 
 /// What the hook saw for one request.
 struct Seen {
+    revision: u64,
     request_id: String,
     fp: IdentityFingerprint,
     query: QueryKey,
@@ -216,6 +217,8 @@ struct ThrottleKey {
 }
 
 struct Inner {
+    revision: u64,
+    retired: bool,
     queue: VecDeque<Seen>,
     session_names: HashMap<IdentityFingerprint, String>,
     replay: ReplaySet,
@@ -257,6 +260,7 @@ impl Inner {
 }
 
 pub struct Broker {
+    control: Option<crate::kill_switch::Control>,
     metrics: metrics::Metrics,
     settings: Settings,
     item: Item,
@@ -343,7 +347,11 @@ impl Broker {
         // Before any state is read, so two processes cannot load and write it
         // at the same time. The lock lives in the returned broker.
         let state_lock = crate::safe_file::lock_state(state_dir, LOCK_FILE)?;
+        let control =
+            crate::kill_switch::Control::broker(state_dir, settings.control_directory.as_deref())?;
         let inner = Inner {
+            revision: 0,
+            retired: false,
             queue: VecDeque::new(),
             session_names: HashMap::new(),
             replay: ReplaySet::load(state_dir, settings.replay_window_secs)?,
@@ -355,6 +363,7 @@ impl Broker {
             throttle: Throttle::new(THROTTLE_PERIOD, THROTTLE_KEYS),
         };
         Ok(Arc::new(Self {
+            control,
             metrics: metrics::Metrics::new(),
             audit: Arc::new(AuditFile::open(state_dir)?),
             settings,
@@ -372,7 +381,20 @@ impl Broker {
         }))
     }
 
-    pub fn set_secret_service(&self, svc: Arc<crate::secret_grant::SecretService>) {
+    /// Reuse the broker's writer (and its audit chain) for grant alerts.
+    pub fn canary_response(
+        &self,
+        activate: Option<crate::canary::Activate>,
+    ) -> crate::canary::Response {
+        let activate = match &self.control {
+            Some(control) => Some(control.canary_pause(activate)),
+            None => activate,
+        };
+        crate::canary::Response::new(self.audit.clone(), self.push.clone(), activate)
+    }
+
+    pub fn set_secret_service(self: &Arc<Self>, svc: Arc<crate::secret_grant::SecretService>) {
+        svc.set_release_gate(self.release_gate());
         *lock(&self.secrets) = Some(svc);
     }
 
@@ -394,8 +416,15 @@ impl Broker {
     /// (nothing runs and this returns false) or fully after it. Secret grants
     /// call this when they send, which can be long after the request.
     pub fn release_unless_psk_denied(&self, name: &str, release: &mut dyn FnMut()) -> bool {
+        self.release_at(None, name, release)
+    }
+
+    fn release_at(&self, expected: Option<u64>, name: &str, release: &mut dyn FnMut()) -> bool {
         let inner = lock(&self.inner);
-        if inner.deny.contains_psk(name) {
+        let Ok(_permit) = self.permit(&inner) else {
+            return false;
+        };
+        if expected.is_some_and(|rev| rev != inner.revision) || inner.deny.contains_psk(name) {
             return false;
         }
         release();
@@ -407,9 +436,9 @@ impl Broker {
     /// the broker is gone, nothing is released.
     pub fn release_gate(self: &Arc<Self>) -> crate::secret_grant::ReleaseGate {
         let weak = Arc::downgrade(self);
-        Arc::new(move |name: &str, release: &mut dyn FnMut()| {
+        Arc::new(move |revision, name: &str, release: &mut dyn FnMut()| {
             weak.upgrade()
-                .is_some_and(|b| b.release_unless_psk_denied(name, release))
+                .is_some_and(|b| b.release_at(Some(revision), name, release))
         })
     }
 
@@ -437,6 +466,11 @@ impl Broker {
         sinks.start(&self.audit)
     }
 
+    /// Share the single local writer (including its chain and sinks) with secret grants.
+    pub fn audit_log(&self) -> Arc<AuditFile> {
+        Arc::clone(&self.audit)
+    }
+
     pub fn audit(&self, event: &str, fields: serde_json::Value) -> Result<(), String> {
         self.audit.write(event, fields)
     }
@@ -448,6 +482,11 @@ impl Broker {
     #[cfg(test)]
     pub(crate) fn fail_next_audit(&self) {
         self.audit.fail_next_append(5);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_audit_sync(&self) {
+        self.audit.fail_next_sync();
     }
 
     pub fn relay_up(&self) -> bool {
@@ -466,11 +505,83 @@ impl Broker {
         }
     }
 
-    /// A new SDK client is starting: forget the old one's queue and sessions.
-    pub fn new_session(&self) {
+    /// Keep the shared directory lock through each final reply, not through
+    /// a fetch, a human decision, or a network wait. Missing state denies.
+    fn permit(&self, inner: &Inner) -> Result<Option<std::os::fd::OwnedFd>, ()> {
+        if inner.retired {
+            return Err(());
+        }
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        let (guard, state) = control.read().map_err(|_| ())?;
+        if state.paused || state.revision != inner.revision {
+            return Err(());
+        }
+        Ok(Some(guard))
+    }
+
+    /// A changed revision retires the whole SDK connection even when both
+    /// pause and resume happened between ticks. Release checks do not poll.
+    pub(crate) fn relay_current(&self) -> bool {
         let mut inner = lock(&self.inner);
+        if self.permit(&inner).is_ok() {
+            return true;
+        }
+        if inner.retired {
+            return false;
+        }
+        inner.retired = true;
         inner.queue.clear();
         inner.session_names.clear();
+        inner.windows.clear();
+        inner.csrf.clear();
+        for req in inner.requests.values() {
+            let mut state = lock(&req.state);
+            if matches!(*state, State::Waiting(_)) {
+                let denied = State::Denied {
+                    by: "broker".into(),
+                    why: "releases paused".into(),
+                };
+                if let State::Waiting(reply) = std::mem::replace(&mut *state, denied) {
+                    let _ = reply.send(deny_reply());
+                    self.metrics.denied.inc();
+                    self.metrics.wait.observe(req.received_at.elapsed());
+                }
+            }
+        }
+        // SecretService::settle takes the secret lock before the broker lock.
+        drop(inner);
+        if let Some(svc) = self.secret_service() {
+            svc.cancel_pending();
+        }
+        false
+    }
+
+    /// Only a fresh SDK client can enter the new revision.
+    pub fn new_session(&self) -> bool {
+        self.relay_current();
+        let mut inner = lock(&self.inner);
+        if let Some(control) = &self.control {
+            let Ok((_guard, state)) = control.read() else {
+                return false;
+            };
+            if state.paused || state.revision < inner.revision {
+                return false;
+            }
+            // Do not cross a transition between the two reads without cleanup.
+            if !inner.retired && state.revision != inner.revision {
+                return false;
+            }
+            if inner.revision != state.revision && control.applied(&state).is_err() {
+                return false;
+            }
+            inner.revision = state.revision;
+            inner.retired = false;
+        }
+        inner.queue.clear();
+        inner.session_names.clear();
+        true
     }
 
     // ---- events from the SDK ----
@@ -479,9 +590,17 @@ impl Broker {
     /// NNpsk2 the initiator only proves it holds the PSK with its first
     /// encrypted message, so the pairing is confirmed in `on_request`.
     pub fn on_handshake(&self, fp: &IdentityFingerprint, name: Option<&str>) {
+        self.handshake_at(None, fp, name);
+    }
+
+    fn handshake_at(&self, revision: Option<u64>, fp: &IdentityFingerprint, name: Option<&str>) {
+        let mut inner = lock(&self.inner);
+        if inner.retired || revision.is_some_and(|r| r != inner.revision) {
+            return;
+        }
         let name = name.unwrap_or("(unnamed)").to_owned();
         eprintln!("handshake from {} with PSK {name}", fp_short(fp));
-        lock(&self.inner).session_names.insert(*fp, name);
+        inner.session_names.insert(*fp, name);
     }
 
     /// The hook's half of correlation: remember the request ID, in order.
@@ -491,11 +610,26 @@ impl Broker {
         query: &CredentialQuery,
         request_id: &str,
     ) {
+        self.requested_at(None, fp, query, request_id);
+    }
+
+    fn requested_at(
+        &self,
+        revision: Option<u64>,
+        fp: &IdentityFingerprint,
+        query: &CredentialQuery,
+        request_id: &str,
+    ) {
         let unix = unix_now();
         let mut inner = lock(&self.inner);
+        if inner.retired || revision.is_some_and(|r| r != inner.revision) {
+            return;
+        }
         let replay = inner.replay.check_and_insert(request_id, unix);
         let name = inner.session_names.get(fp).cloned();
+        let revision = inner.revision;
         inner.queue.push_back(Seen {
+            revision,
             request_id: clean_text(request_id, 128),
             fp: *fp,
             query: QueryKey::from(query),
@@ -517,10 +651,17 @@ impl Broker {
         credential_id: Option<&str>,
     ) {
         let request_id = clean_text(request_id, 128);
-        let fields = json!({"request_id": request_id, "fingerprint": fp_grouped(fp)});
+        let mut fields = json!({"request_id": request_id, "fingerprint": fp_grouped(fp)});
+        let read = secret_protocol::is_read_query(query)
+            && (!approved || credential_id == Some(secret_protocol::READ_CREDENTIAL_ID));
+        if read {
+            fields["operation"] = json!("secret_read");
+            fields["destination"] = json!("stdout");
+        }
         if !approved {
             self.metrics.deny_sent.inc();
-            self.audit_limited(Some(fp), "deny_sent", "deny_sent", fields);
+            let reason = if read { "secret_read" } else { "deny_sent" };
+            self.audit_limited(Some(fp), reason, "deny_sent", fields);
         } else if secret_protocol::is_list_query(query)
             && credential_id == Some(secret_protocol::LIST_CREDENTIAL_ID)
         {
@@ -589,6 +730,10 @@ impl Broker {
         let seen = {
             let mut inner = lock(&self.inner);
             let seen = inner.queue.pop_front();
+            if self.permit(&inner).is_err() {
+                let _ = reply.send(deny_reply());
+                return;
+            }
             match seen {
                 Some(s) if s.fp == fp && s.query == QueryKey::from(&query) => Some(s),
                 _ => {
@@ -644,6 +789,10 @@ impl Broker {
         let mut closed = Vec::new();
         let next = {
             let mut inner = lock(&self.inner);
+            if seen.revision != inner.revision || self.permit(&inner).is_err() {
+                let _ = reply.send(deny_reply());
+                return;
+            }
             if renamed {
                 // Which PSK this fingerprint holds is in doubt: close its windows.
                 closed = inner.close_windows(|k| k.0 == fp);
@@ -673,7 +822,9 @@ impl Broker {
                         .map(|w| w.until_unix);
                     let waiting = inner.requests.values().filter(|r| r.is_waiting()).count();
                     if let Some(until_unix) = window {
-                        if self.send_under_window(&seen, &requester, &reason, until_unix, reply) {
+                        if self.send_under_window(
+                            &inner, &seen, &requester, &reason, until_unix, reply,
+                        ) {
                             Next::Released(reason, until_unix)
                         } else {
                             Next::Settled
@@ -867,6 +1018,7 @@ impl Broker {
     /// sends. False if the line could not be written; a deny went out.
     fn send_under_window(
         &self,
+        inner: &Inner,
         seen: &Seen,
         requester: &str,
         reason: &str,
@@ -887,6 +1039,10 @@ impl Broker {
             return false;
         }
         self.race_point("window:before-send");
+        let Ok(_permit) = self.permit(inner) else {
+            let _ = reply.send(deny_reply());
+            return false;
+        };
         self.metrics.auto.inc();
         let _ = reply.send(CredentialRequestReply {
             approved: true,
@@ -1024,7 +1180,7 @@ impl Broker {
         // is then either fully before this tap, which it refuses, or fully
         // after the credential went out. Lock order: `inner`, then `state`.
         let mut inner = lock(&self.inner);
-        if inner.denied(&req.fp, req.psk.as_deref()).is_some() {
+        if self.permit(&inner).is_err() || inner.denied(&req.fp, req.psk.as_deref()).is_some() {
             return Decision::AlreadyDecided;
         }
         let mut st = lock(&req.state);
@@ -1055,6 +1211,9 @@ impl Broker {
             return Decision::Failed;
         }
         self.race_point("approve:before-send");
+        let Ok(permit) = self.permit(&inner) else {
+            return Decision::Failed;
+        };
         self.metrics.approved.inc();
         self.metrics.wait.observe(req.received_at.elapsed());
         let previous = std::mem::replace(
@@ -1087,6 +1246,7 @@ impl Broker {
             );
             (m, until_unix)
         });
+        drop(permit);
         drop(inner);
         eprintln!("request {} approved", req.id);
 
@@ -1541,7 +1701,12 @@ impl Broker {
             let _ = reply.send(deny_reply());
             return;
         };
-        svc.handle(&name, &query, reply);
+        let audit =
+            secret_protocol::is_read_query(&query).then(|| crate::secret_grant::ReadAudit {
+                log: Arc::clone(&self.audit),
+                request_id: seen.request_id.clone(),
+            });
+        svc.handle_at(seen.revision, &name, &query, reply, audit);
     }
 
     /// Requests still waiting, for the shutdown log line.
@@ -1567,7 +1732,15 @@ fn expire_locked(st: &mut State) -> bool {
 }
 
 /// The `AuditLog` the SDK calls from its event loop.
-pub struct Hook(pub Arc<Broker>);
+pub struct Hook(Arc<Broker>, u64);
+
+impl Hook {
+    /// The SDK event loop can outlive its handle. Never correlate a late
+    /// handshake or request from before a pause with the new connection.
+    pub fn new(broker: &Arc<Broker>) -> Self {
+        Self(broker.clone(), lock(&broker.inner).revision)
+    }
+}
 
 #[async_trait]
 impl AuditLog for Hook {
@@ -1578,14 +1751,16 @@ impl AuditLog for Hook {
                 remote_name,
                 ..
             } => {
-                self.0.on_handshake(remote_identity, remote_name);
+                self.0
+                    .handshake_at(Some(self.1), remote_identity, remote_name);
             }
             AuditEvent::CredentialRequested {
                 query,
                 remote_identity,
                 request_id,
             } => {
-                self.0.on_requested(remote_identity, query, request_id);
+                self.0
+                    .requested_at(Some(self.1), remote_identity, query, request_id);
             }
             AuditEvent::CredentialApproved {
                 remote_identity,

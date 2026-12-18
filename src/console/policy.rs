@@ -2,10 +2,12 @@
 //!
 //! Order, first match wins:
 //! 1. The session is open, its vault has the host, and the session lists that service.
-//! 2. A block rule denies. A grant cannot override it.
+//!    A canary always denies here, before rules, grants, or approval windows.
+//! 2. An unevaluable body predicate or a block rule denies. A grant cannot override it.
 //! 3. A session grant of never denies.
 //! 4. A matching rate limit that is already spent denies, before anyone is asked.
-//! 5. A session grant of approval holds the request.
+//! 5. Two-person services hold every otherwise allowed call. A session
+//!    grant of approval also holds the request.
 //! 6. An approval rule holds it, even when a grant says always.
 //! 7. An allow rule forwards, even when the service permission is approval.
 //! 8. Otherwise the effective permission decides: never denies, approval holds,
@@ -21,6 +23,7 @@
 
 use std::collections::HashMap;
 
+use super::body::{Evidence, Input};
 use super::config::{
     Action, Credential, Permission, Rule, RuleScope, Service, Tool, TrustConfig, Vault, method_ok,
     path_matches,
@@ -29,9 +32,15 @@ use super::sessions::{Grant, Session};
 
 /// Hash the resolved definition, not the input JSON or the credential value.
 /// Struct fields have fixed order; tool, method and rule lists retain their order.
-pub(super) fn basis(service: &Service) -> String {
+pub(super) fn basis(service: &Service, approvers: &std::collections::BTreeSet<String>) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(service).expect("service has only JSON-compatible fields");
+    // A change of eligible voters also retires windows and permissive grants.
+    let bytes = if approvers.is_empty() {
+        serde_json::to_vec(service)
+    } else {
+        serde_json::to_vec(&(service, approvers))
+    }
+    .expect("service has only JSON-compatible fields");
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -54,9 +63,9 @@ pub struct RateDeny {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Forward(Injection),
-    Hold(Injection),
+pub enum Verdict<T = Injection> {
+    Forward(T),
+    Hold(T),
     Deny { status: u16, message: String },
     RateLimited(RateDeny),
 }
@@ -163,6 +172,7 @@ pub(crate) struct Query<'a> {
     pub method: &'a str,
     pub host: &'a str,
     pub path: &'a str,
+    pub evidence: Option<&'a Evidence>,
     pub now: u64,
     /// Set once a person has allowed a held request, so the same permission
     /// does not hold it again. Block, never, and the rate limit still apply.
@@ -221,6 +231,8 @@ pub(crate) fn evaluate(
 /// `reason` is one word per way a step can decide; see the README.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Why {
+    /// Internal only. The live proxy reports a hit; checks and rechecks never do.
+    pub canary: Option<crate::canary::Canary>,
     pub step: u8,
     pub reason: &'static str,
     pub service: Option<String>,
@@ -277,15 +289,54 @@ fn decide_inner<'a>(
     rates: Option<&Rates>,
     rate_rules: &mut Vec<MatchedRate<'a>>,
 ) -> (Verdict, Why) {
+    evaluate_with(config, session, query, rates, rate_rules, |service| {
+        let credential = match &service.auth {
+            super::config::ServiceAuth::Credential(credential) => credential,
+            super::config::ServiceAuth::Canary(action) => return Err(*action),
+        };
+        Ok(Injection {
+            service: service.name.clone(),
+            scheme: service.scheme.clone(),
+            host: service.host.clone(),
+            credential: credential.clone(),
+            scrub_patterns: service.scrub_patterns,
+        })
+    })
+}
+
+/// Only the agent's dry run sees the policy a decoy advertises. The unit
+/// payload cannot be used for a real dispatch or an approval. Decoys never
+/// acquire approval windows or spend rates on live requests.
+pub(super) fn preview_canary(
+    config: &TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: &Rates,
+) -> (Verdict<()>, Why) {
+    evaluate_with(config, session, query, Some(rates), &mut Vec::new(), |_| {
+        Ok(())
+    })
+}
+
+fn evaluate_with<'a, T>(
+    config: &'a TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: Option<&Rates>,
+    rate_rules: &mut Vec<MatchedRate<'a>>,
+    prepare: impl FnOnce(&Service) -> Result<T, crate::canary::Canary>,
+) -> (Verdict<T>, Why) {
     let Query {
         method,
         host,
         path,
+        evidence,
         now,
         approved,
         standing,
     } = query;
     let why = Why {
+        canary: None,
         step: 1,
         reason: "session_ended",
         service: None,
@@ -321,7 +372,32 @@ fn decide_inner<'a>(
         );
     }
 
-    let matched = matched_rules(config, vault, service, method, path);
+    let injection = match prepare(service) {
+        Ok(injection) => injection,
+        Err(action) => {
+            why.canary = Some(action);
+            return (
+                deny(403, "permission is never"),
+                why.at(8, "service_permission")
+                    .permission(Permission::Never),
+            );
+        }
+    };
+
+    if let Some(super::Source::Mint(issuer)) = service.credential().map(|c| &c.source)
+        && !issuer.allows(method, path)
+    {
+        return (
+            deny(403, "unsupported issuer operation"),
+            why.at(1, "unsupported_operation"),
+        );
+    }
+    let Some(matched) = matched_rules(config, vault, service, method, path, evidence) else {
+        return (
+            deny(403, "request body cannot be evaluated"),
+            why.at(2, "body_unavailable"),
+        );
+    };
     if let Some(hit) = matched
         .iter()
         .find(|hit| matches!(hit.rule.action, Action::Block))
@@ -366,11 +442,19 @@ fn decide_inner<'a>(
     let allow = matched
         .iter()
         .find(|hit| hit.scope == RuleScope::Service && matches!(hit.rule.action, Action::Allow));
-    let injection = injection_for(service);
+    // Only hold calls that could be sent. Never turn a denial into access,
+    // and never let a standing approval or allow rule substitute for quorum.
+    let releasable = perm != Permission::Never || allow.is_some();
+    if service.two_person && !approved && releasable {
+        return (
+            Verdict::Hold(injection),
+            why.at(5, "two_person").permission(Permission::Approval),
+        );
+    }
     if !approved
         && !standing
         && (granted == Some(Permission::Approval) || floor == Some(Permission::Approval))
-        && (perm != Permission::Never || allow.is_some())
+        && releasable
     {
         return (
             Verdict::Hold(injection),
@@ -378,6 +462,7 @@ fn decide_inner<'a>(
         );
     }
     if !approved
+        && !service.two_person
         && let Some(hit) = matched
             .iter()
             .find(|hit| matches!(hit.rule.action, Action::Approval))
@@ -417,25 +502,14 @@ fn decide_inner<'a>(
 pub(super) fn seed_rates(
     config: &TrustConfig,
     session: &Session,
-    method: &str,
-    host: &str,
-    path: &str,
-    now: u64,
+    query: Query<'_>,
     count: u64,
 ) -> Rates {
     let mut rates = Rates::default();
     if count > 0 {
-        let query = Query {
-            method,
-            host,
-            path,
-            now,
-            approved: false,
-            standing: false,
-        };
         let mut rules = Vec::new();
         decide_inner(config, session, query, None, &mut rules);
-        let _ = rates.commit(&rules, now, count);
+        let _ = rates.commit(&rules, query.now, count);
     }
     rates
 }
@@ -505,15 +579,17 @@ struct Matched<'a> {
     rule: &'a Rule,
 }
 
-/// Every rule that matches the call, global first, then the vault's, then
-/// the service's, each in file order. The steps take the first of a kind.
-fn matched_rules<'a>(
+impl Matched<'_> {
+    fn candidate(&self, method: &str, path: &str) -> bool {
+        method_ok(&self.rule.methods, method) && path_matches(&self.rule.path, path)
+    }
+}
+
+fn scoped_rules<'a>(
     config: &'a TrustConfig,
     vault: &'a Vault,
     service: &'a Service,
-    method: &str,
-    path: &str,
-) -> Vec<Matched<'a>> {
+) -> impl Iterator<Item = Matched<'a>> {
     let scopes = [
         (RuleScope::Global, &config.rules),
         (RuleScope::Vault, &vault.rules),
@@ -522,8 +598,50 @@ fn matched_rules<'a>(
     scopes
         .into_iter()
         .flat_map(|(scope, rules)| rules.iter().map(move |rule| Matched { scope, rule }))
-        .filter(|hit| method_ok(&hit.rule.methods, method) && path_matches(&hit.rule.path, path))
-        .collect()
+}
+
+/// Prepare answers outside the console lock. This snapshot can only select
+/// what to inspect; the actual decision repeats membership and rule checks.
+pub(super) fn inspect(
+    config: &TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    input: Input<'_>,
+) -> Evidence {
+    if session.is_open(query.now)
+        && let Some(vault) = config.vault(&session.vault)
+        && let Ok(host) = super::config::canonical_host(query.host)
+        && let Some(service) = vault.services.iter().find(|s| s.host == host)
+        && session.services.contains(&service.name)
+    {
+        let candidates = scoped_rules(config, vault, service)
+            .filter(|hit| hit.rule.needs_body() && hit.candidate(query.method, query.path))
+            .map(|hit| (hit.scope, hit.rule));
+        Evidence::inspect(candidates, input)
+    } else {
+        Evidence::default()
+    }
+}
+
+/// Every rule that matches the call, global first, then the vault's, then
+/// the service's, each in file order. Unknown is never a negative match.
+fn matched_rules<'a>(
+    config: &'a TrustConfig,
+    vault: &'a Vault,
+    service: &'a Service,
+    method: &str,
+    path: &str,
+    evidence: Option<&Evidence>,
+) -> Option<Vec<Matched<'a>>> {
+    let mut matched = Vec::new();
+    for hit in scoped_rules(config, vault, service).filter(|hit| hit.candidate(method, path)) {
+        if !hit.rule.needs_body()
+            || evidence?.matches(hit.scope, hit.rule, &service.credential()?.placement)?
+        {
+            matched.push(hit);
+        }
+    }
+    Some(matched)
 }
 
 fn matched_rates<'a>(vault: &str, service: &str, matched: &[Matched<'a>]) -> Vec<MatchedRate<'a>> {
@@ -625,6 +743,7 @@ pub(crate) fn listed_permission(
             || tool.map_or(service.permission, |t| t.permission),
             |g| g.permission,
         );
+    let permission = service.effective_permission(permission);
     stale_floor(session, service).map_or(permission, |floor| floor.stricter(permission))
 }
 
@@ -639,17 +758,7 @@ fn bound_grant<'a>(
         .find(|g| g.tool.as_deref() == tool && g.bound_to(service))
 }
 
-fn injection_for(service: &Service) -> Injection {
-    Injection {
-        service: service.name.clone(),
-        scheme: service.scheme.clone(),
-        host: service.host.clone(),
-        credential: service.credential.clone(),
-        scrub_patterns: service.scrub_patterns,
-    }
-}
-
-fn deny(status: u16, message: impl Into<String>) -> Verdict {
+fn deny<T>(status: u16, message: impl Into<String>) -> Verdict<T> {
     Verdict::Deny {
         status,
         message: message.into(),
@@ -677,6 +786,7 @@ mod tests {
         Session {
             id: "a".repeat(32),
             token_hash: "b".repeat(64),
+            machine_id: None,
             label: "agent".into(),
             started_by: "a@example.com".into(),
             vault: "agents".into(),
@@ -694,6 +804,7 @@ mod tests {
             method,
             host: "api.example.com",
             path,
+            evidence: None,
             now,
             approved: false,
             standing: false,
@@ -720,6 +831,7 @@ mod tests {
                 method,
                 host: "api.example.com",
                 path,
+                evidence: None,
                 now: 1_500_000,
                 approved,
                 standing: false,
@@ -807,6 +919,7 @@ mod tests {
                 now: 1_500_000,
                 approved: false,
                 standing: false,
+                evidence: None,
             },
             &rates,
         );
@@ -861,6 +974,8 @@ mod tests {
                 methods: vec!["GET".into()],
                 path: "/health".into(),
                 action: Action::Allow,
+                json_equals: None,
+                graphql_operation: None,
             });
         let session = open_session(&["example-api"], vec![]);
         let rates = Rates::default();
@@ -902,6 +1017,8 @@ mod tests {
                 methods: vec!["GET".into()],
                 path: "/health".into(),
                 action: Action::Allow,
+                json_equals: None,
+                graphql_operation: None,
             });
         cfg.vaults[0].services[0]
             .rules
@@ -910,6 +1027,8 @@ mod tests {
                 methods: vec!["GET".into()],
                 path: "/v1/export".into(),
                 action: Action::Approval,
+                json_equals: None,
+                graphql_operation: None,
             });
         let rates = Rates::default();
         let session = open_session(&["example-api"], vec![]);
@@ -995,6 +1114,7 @@ mod tests {
                 now: 1_500_000,
                 approved: false,
                 standing: false,
+                evidence: None,
             },
             Some(&rates),
         );
@@ -1062,6 +1182,7 @@ mod tests {
             method,
             host,
             path,
+            evidence: None,
             now: 1_500_000,
             approved: false,
             standing: false,
@@ -1306,12 +1427,16 @@ mod tests {
             methods: Vec::new(),
             path: "*".into(),
             action: Action::Allow,
+            json_equals: None,
+            graphql_operation: None,
         });
         cfg.vaults[0].rules.push(super::super::config::Rule {
             name: "open".into(),
             methods: Vec::new(),
             path: "*".into(),
             action: Action::Allow,
+            json_equals: None,
+            graphql_operation: None,
         });
         let session = open_session(&["example-api"], vec![]);
         let rates = Rates::default();
@@ -1331,6 +1456,7 @@ mod tests {
         let search = |method| Query {
             method,
             host: "search.example.com",
+            evidence: None,
             path: "/v1/items",
             now: 1_500_000,
             approved: false,

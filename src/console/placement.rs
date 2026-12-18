@@ -109,21 +109,22 @@ pub(crate) fn place(
                 header: None,
             })
         }
-        Placement::Basic { user } => {
-            let pair = Zeroizing::new(format!("{user}:{value}"));
-            let encoded =
-                Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
-            let combined = Zeroizing::new(format!("Basic {}", encoded.as_str()));
-            Ok(Placed {
-                path: Zeroizing::new(path.to_string()),
-                query: Zeroizing::new(query.to_string()),
-                header: Some(("authorization".to_string(), sensitive(&combined)?)),
-            })
-        }
+        Placement::Basic { user } => Ok(Placed {
+            path: Zeroizing::new(path.to_string()),
+            query: Zeroizing::new(query.to_string()),
+            header: Some(("authorization".to_string(), basic(user, value)?)),
+        }),
+        Placement::Issued => Err("issued credentials require their own placement"),
     }
 }
 
-fn sensitive(text: &str) -> Result<HeaderValue, &'static str> {
+pub(super) fn basic(user: &str, password: &str) -> Result<HeaderValue, &'static str> {
+    let pair = Zeroizing::new(format!("{user}:{password}"));
+    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
+    sensitive(&Zeroizing::new(format!("Basic {}", encoded.as_str())))
+}
+
+pub(super) fn sensitive(text: &str) -> Result<HeaderValue, &'static str> {
     let mut value =
         HeaderValue::from_str(text).map_err(|_| "the secret is not a valid header value")?;
     value.set_sensitive(true);

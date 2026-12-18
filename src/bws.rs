@@ -6,17 +6,20 @@
 //! an argument, a log line, a grant file, or the value returned to the
 //! client. Other secrets the CLI prints are dropped before this returns.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::identities::valid_env_name;
+use crate::identities::{valid_env_name, valid_scope};
 use crate::safe_file::{self, ReadFile};
 
+const MAX_SCOPES: usize = 64;
 const MAX_TOKEN: u64 = 4096;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,9 +34,33 @@ pub trait SecretSource: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>>;
 }
 
+/// Each source is bound to one store scope. An unknown alias is never a
+/// request for the default, even if that source has the same key.
+#[derive(Default)]
+pub struct SecretSources {
+    pub default: Option<Arc<dyn SecretSource>>,
+    pub named: HashMap<String, Arc<dyn SecretSource>>,
+}
+
+impl SecretSources {
+    pub(crate) fn resolve(&self, scope: Option<&str>) -> Result<&dyn SecretSource, String> {
+        match scope {
+            Some(alias) => self
+                .named
+                .get(alias)
+                .map(Arc::as_ref)
+                .ok_or_else(|| "unknown secret scope".into()),
+            None => self
+                .default
+                .as_deref()
+                .ok_or_else(|| "unscoped grant requires a default secret store".into()),
+        }
+    }
+}
+
 pub struct BwsSource {
     bin: PathBuf,
-    token: Zeroizing<String>,
+    token: Arc<Zeroizing<String>>,
     project: String,
     server_url: Option<String>,
 }
@@ -43,7 +70,7 @@ impl std::fmt::Debug for BwsSource {
         f.debug_struct("BwsSource")
             .field("bin", &self.bin)
             .field("token", &"[redacted]")
-            .field("project", &self.project)
+            .field("project", &"[redacted]")
             .finish()
     }
 }
@@ -52,6 +79,15 @@ impl BwsSource {
     pub fn new(
         bin: PathBuf,
         token: Zeroizing<String>,
+        project: String,
+        server_url: Option<String>,
+    ) -> Result<Self, String> {
+        Self::bind(bin, Arc::new(token), project, server_url)
+    }
+
+    fn bind(
+        bin: PathBuf,
+        token: Arc<Zeroizing<String>>,
         project: String,
         server_url: Option<String>,
     ) -> Result<Self, String> {
@@ -68,21 +104,36 @@ impl BwsSource {
         })
     }
 
+    /// Console services only use the default project.
     pub fn from_env(token: Zeroizing<String>) -> Result<Self, String> {
-        let bin = std::env::var("BOOPIE_BWS_BIN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "bws".into());
-        let project = required_project(
-            std::env::var("BOOPIE_BWS_PROJECT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .as_deref(),
-        )?;
-        let server_url = std::env::var("BWS_SERVER_URL")
-            .ok()
-            .filter(|s| !s.is_empty());
-        Self::new(PathBuf::from(bin), token, project, server_url)
+        let project = required_project(setting("BOOPIE_BWS_PROJECT")?.as_deref())?;
+        Self::new(binary()?, token, project, setting("BWS_SERVER_URL")?)
+    }
+
+    /// Broker grants select a source by alias, not by provider project ID.
+    pub fn scoped_from_env(token: Zeroizing<String>) -> Result<SecretSources, String> {
+        let bin = binary()?;
+        let token = Arc::new(token);
+        let url = setting("BWS_SERVER_URL")?;
+        let bind = |project| -> Result<Arc<dyn SecretSource>, String> {
+            Ok(Arc::new(Self::bind(
+                bin.clone(),
+                token.clone(),
+                project,
+                url.clone(),
+            )?))
+        };
+        let default = setting("BOOPIE_BWS_PROJECT")?.map(bind).transpose()?;
+        let mut named = HashMap::new();
+        if let Some(list) = setting("BOOPIE_BWS_PROJECTS")? {
+            for (alias, project) in parse_projects(&list)? {
+                named.insert(alias.to_owned(), bind(project.to_owned())?);
+            }
+        }
+        if default.is_none() && named.is_empty() {
+            return Err("configure BOOPIE_BWS_PROJECT or BOOPIE_BWS_PROJECTS".into());
+        }
+        Ok(SecretSources { default, named })
     }
 
     /// `bws_token` at `path`, or `bws_token.sealed` beside it.
@@ -112,6 +163,41 @@ impl BwsSource {
         check_token(&text)?;
         Ok(text)
     }
+}
+
+fn setting(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok((!value.is_empty()).then_some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(format!("{name} must be UTF-8")),
+    }
+}
+
+fn binary() -> Result<PathBuf, String> {
+    Ok(setting("BOOPIE_BWS_BIN")?
+        .unwrap_or_else(|| "bws".into())
+        .into())
+}
+
+fn parse_projects(list: &str) -> Result<HashMap<&str, &str>, String> {
+    const INVALID: &str =
+        "BOOPIE_BWS_PROJECTS must be a comma-separated list of unique alias=UUID pairs";
+    let mut projects = HashMap::new();
+    for pair in list.split(',') {
+        if projects.len() >= MAX_SCOPES {
+            return Err(format!(
+                "BOOPIE_BWS_PROJECTS allows at most {MAX_SCOPES} scopes"
+            ));
+        }
+        let (alias, project) = pair.split_once('=').ok_or(INVALID)?;
+        if !valid_scope(alias)
+            || !valid_project(project)
+            || projects.insert(alias, project).is_some()
+        {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(projects)
 }
 
 fn check_token(token: &str) -> Result<(), String> {
@@ -147,6 +233,9 @@ fn required_project(value: Option<&str>) -> Result<String, String> {
 }
 
 fn valid_project(id: &str) -> bool {
+    if id.len() != 36 {
+        return false;
+    }
     let parts: Vec<&str> = id.split('-').collect();
     let lens = [8, 4, 4, 4, 12];
     parts.len() == lens.len()
@@ -372,6 +461,29 @@ printf '%s' '[{{"key":"FOO","value":"s3cret","id":"1"}}]'
                 .as_str(),
             token
         );
+    }
+
+    #[test]
+    fn scope_configuration_is_bounded_unambiguous_and_redacted() {
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        let valid = (0..MAX_SCOPES)
+            .map(|n| format!("scope{n}={id}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_projects(&valid).expect("scopes").len(), MAX_SCOPES);
+        for bad in [
+            format!("{valid},extra={id}"),
+            format!("canary={id},canary={id}"),
+            format!("={id}"),
+            format!("canary={id},"),
+            format!("bad alias={id}"),
+            format!("{}={id}", "a".repeat(33)),
+            "canary=bad-id".to_owned(),
+            "canary".to_owned(),
+        ] {
+            let err = parse_projects(&bad).expect_err("bad scope list");
+            assert!(!err.contains(id) && !err.contains("canary") && !err.contains("bad-id"));
+        }
     }
 
     #[test]
