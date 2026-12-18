@@ -8,6 +8,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
+#[cfg(target_os = "linux")]
+#[path = "process.rs"]
+mod process;
+
 const ORIGIN: &str = "https://example.com";
 struct Capture(mpsc::UnboundedSender<Push>);
 impl Notifier for Capture {
@@ -398,7 +402,6 @@ async fn check_run_signals(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
     use rustix::process::{Pid, Signal, kill_process};
-    use sha2::{Digest, Sha256};
     let lab = lab("run-issuer");
     let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","run_services":["up"],"services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"approval"}]}]}"#).expect("config");
     let Setup {
@@ -533,7 +536,13 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
     assert_eq!(console.sessions().1.len(), 10);
     assert_eq!(console.sessions().0.len(), 1);
     surfaces.push_str(&std::fs::read_to_string(state.join("audit.log")).expect("audit"));
-    assert!(!surfaces.contains(&key) && !surfaces.contains(CREDENTIAL));
+    check_surfaces(&surfaces, &key, &state);
+    proxy_task.abort();
+}
+
+fn check_surfaces(surfaces: &str, key: &str, state: &Path) {
+    use sha2::{Digest, Sha256};
+    assert!(!surfaces.contains(key) && !surfaces.contains(CREDENTIAL));
     // Compare every possible printed bearer to the persisted hashes without
     // adding a token-reveal path for tests.
     let rows: serde_json::Value =
@@ -553,5 +562,4 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
                 .all(|s| s["token_hash"] != hash)
         );
     }
-    proxy_task.abort();
 }

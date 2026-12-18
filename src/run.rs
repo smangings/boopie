@@ -12,6 +12,8 @@ mod git;
 mod https;
 mod temporary;
 
+#[cfg(target_os = "linux")]
+pub use temporary::run_bound;
 pub use temporary::{preflight_temporary, run_temporary};
 
 pub use git::git_remote_https;
@@ -54,6 +56,7 @@ pub struct ChildEnv {
 /// What `boopie run` or `boopie exec` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunArgs {
+    pub bind_process: bool,
     pub services: Option<Vec<String>>,
     pub attachment: Option<attach::Target>,
     pub release: Option<Release>,
@@ -76,6 +79,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let mut secrets: Vec<Mapping> = Vec::new();
     let mut bundle: Option<String> = None;
     let mut services = None;
+    let mut bind_process = false;
     let mut attachment = None;
     let mut inherit_env = true;
     let mut git_host = None;
@@ -91,6 +95,12 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
             "--" => {
                 saw_dd = true;
                 break;
+            }
+            "--bind-process" => {
+                if !allow_secrets || bind_process || !cfg!(target_os = "linux") {
+                    return Err("give --bind-process once, with run on Linux only".into());
+                }
+                bind_process = true;
             }
             "--services" if allow_secrets => {
                 let value = args
@@ -192,6 +202,11 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     if bundle.is_some() && !secrets.is_empty() {
         return Err("use --bundle or --secret, not both".into());
     }
+    if bind_process
+        && (shell.is_some() || git_host.is_some() || bundle.is_some() || !secrets.is_empty())
+    {
+        return Err("--bind-process requires a direct command without --shell, --git-host, --secret or --bundle".into());
+    }
     let rest = &args[i..];
     let argv = match shell {
         None => rest.to_vec(),
@@ -217,6 +232,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
         }
     };
     Ok(RunArgs {
+        bind_process,
         services,
         attachment,
         release,
@@ -231,7 +247,14 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
 fn check_client_target(name: &str) -> Result<(), &'static str> {
     if matches!(
         name,
-        PROXY_URL | SESSION_FILE | IDENTITY_FILE | RELAY_URL | "BOOPIE_PROFILE"
+        PROXY_URL
+            | SESSION_FILE
+            | IDENTITY_FILE
+            | RELAY_URL
+            | "BOOPIE_PROFILE"
+            | "BOOPIE_RUN_SOCKET"
+            | "BOOPIE_RUN_UID"
+            | "BOOPIE_PROXY_SOCKET"
     ) {
         return Err("client configuration variables are reserved targets");
     }
@@ -959,6 +982,9 @@ mod tests {
             "BOOPIE_SESSION",
             "BOOPIE_PROXY_URL",
             "BOOPIE_PROFILE",
+            "BOOPIE_RUN_SOCKET",
+            "BOOPIE_RUN_UID",
+            "BOOPIE_PROXY_SOCKET",
             "BOOPIE_SESSION_FILE",
             "BOOPIE_IDENTITY_FILE",
             "BOOPIE_RELAY_URL",

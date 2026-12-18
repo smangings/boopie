@@ -191,7 +191,10 @@ impl Machines {
 
 enum Request<'a> {
     File(&'a [String], u64),
-    Run(RunScope),
+    Run {
+        scope: RunScope,
+        process_bound: bool,
+    },
 }
 
 impl Console {
@@ -353,6 +356,7 @@ impl Console {
         hours: u64,
     ) -> Result<Zeroizing<String>, OpError> {
         self.issue_machine(key, Request::File(services, hours))
+            .map(|(_, token)| token)
     }
 
     pub(super) fn run_session(
@@ -360,10 +364,36 @@ impl Console {
         key: &str,
         scope: RunScope,
     ) -> Result<Zeroizing<String>, OpError> {
-        self.issue_machine(key, Request::Run(scope))
+        self.issue_machine(
+            key,
+            Request::Run {
+                scope,
+                process_bound: false,
+            },
+        )
+        .map(|(_, token)| token)
     }
 
-    fn issue_machine(&self, key: &str, request: Request<'_>) -> Result<Zeroizing<String>, OpError> {
+    #[cfg(target_os = "linux")]
+    pub(super) fn bound_session(
+        &self,
+        key: &str,
+        scope: RunScope,
+    ) -> Result<(String, Zeroizing<String>), OpError> {
+        self.issue_machine(
+            key,
+            Request::Run {
+                scope,
+                process_bound: true,
+            },
+        )
+    }
+
+    fn issue_machine(
+        &self,
+        key: &str,
+        request: Request<'_>,
+    ) -> Result<(String, Zeroizing<String>), OpError> {
         let mut inner = lock(&self.inner);
         let found = inner.machines.find_key(key);
         let denied = || OpError::invalid("machine session refused");
@@ -374,7 +404,10 @@ impl Console {
         let now = unix_now();
         let (services, hours, source) = match &request {
             Request::File(names, hours) => (*names, *hours, "machine"),
-            Request::Run(scope) => {
+            Request::Run {
+                scope,
+                process_bound,
+            } => {
                 let names = match scope {
                     RunScope::Services(names) => names.as_slice(),
                     RunScope::VaultDefault => inner
@@ -382,7 +415,7 @@ impl Console {
                         .vault(&m.vault)
                         .map_or(&[][..], |v| v.run_services.as_slice()),
                 };
-                (names, 1, "run")
+                (names, 1, if *process_bound { "process" } else { "run" })
             }
         };
         let reason = if now < m.created {
@@ -422,8 +455,14 @@ impl Console {
         )
         .map_err(|_| denied())?;
         session.machine_id = Some(m.id.clone());
+        session.process_bound = matches!(
+            request,
+            Request::Run {
+                process_bound: true,
+                ..
+            }
+        );
         session.ends_unix = session.ends_unix.min(m.expires);
         self.insert_session(&mut inner, session, token)
-            .map(|(_, token)| token)
     }
 }
