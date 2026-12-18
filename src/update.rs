@@ -5,7 +5,7 @@
 //! `SHA256SUMS.sig`, a raw Ed25519 signature over `SHA256SUMS`. Nothing in `SHA256SUMS` is used until the signature checks
 //! out against the release key. Each binary must then match its line, and
 //! must report the release version when run with `--version`, before it is
-//! renamed over the file it replaces. See *Install a release* in the README.
+//! renamed over the file it replaces. See docs/reference/downloads.md.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};

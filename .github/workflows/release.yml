@@ -177,6 +177,11 @@ jobs:
           mkdir "$ARCHIVE"
           cp "target/$TARGET/release/aac-broker" "target/$TARGET/release/boopie" \
             scripts/aac-broker-run README.md LICENSE "$ARCHIVE/"
+          # Preserve relative handbook links. Package tracked inputs only, never
+          # generated caches, local credentials or an SDK's node_modules.
+          git archive HEAD docs examples model clients deploy/helm/boopie \
+            AGENTS.md release/public-key.pem scripts/aac-broker-run scripts/check-docs.py \
+            | tar -xf - -C "$ARCHIVE"
           tar -czf "$ARCHIVE.tar.gz" "$ARCHIVE"
           tar -tzvf "$ARCHIVE.tar.gz"
           # Each binary on its own too, for install.sh, boopie update, and

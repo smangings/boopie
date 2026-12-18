@@ -1,6 +1,6 @@
 # Automate the approval and admin pages
 
-[Handbook](README.md) · [SDK reference and tests](../README.md#client-sdks)
+[Handbook](README.md) · [SDK reference](reference/sdk.md) · [SDK tests](reference/building.md#test-the-page-clients)
 
 These clients are for **trusted operator scripts**, not requesters. They
 call the HTTPS pages through the login gate, not the agent proxy, relay or
@@ -17,7 +17,9 @@ unverified package with the same name from a registry.
 | Console | `boopie_client.console` | `boopie-client/console` | `ConsoleServiceClient`: health, overview, sessions, token page, grants, services, expiry, approvals, windows, OAuth, Activity, machines, connect decisions, secret changes and emergency pause. [Console model](../model/console.smithy) |
 
 There is one method per modeled operation. Broker secret-grant pages (`/g/`)
-aren't in the generated SDK. Use the protected page for those.
+and passkey enrollment aren't in the generated SDK. Use the protected page
+for those and for votes requiring [passkey verification](reference/passkeys.md).
+A form helper does not perform WebAuthn.
 
 - `get_activity(outcome='blocked')` / `getActivity({outcome: 'blocked'})`
   returns [filtered HTML](operations.md#review-activity), not a global event

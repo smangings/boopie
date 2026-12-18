@@ -60,7 +60,7 @@ boopie admin kill-switch status
   Don't edit, delete or roll back `kill-switch.*` files. For lost state or
   a scope change, stop and isolate everyone, prepare fresh state and control
   directories, pause the new console, restore history while stopped, then
-  verify the pause before reconnecting brokers. See [control recovery](../README.md#emergency-kill-switch).
+  verify the pause before reconnecting brokers. See [control recovery](reference/pause.md).
 
 **Only after containment**, an operator can run `boopie admin kill-switch off`.
 This requires completed cleanup, a durable pause receipt and working audit.
@@ -181,7 +181,7 @@ random `metrics_token` (at least 32 non-space visible ASCII characters,
 private file or sealed) and restart. Give only its matching plaintext token
 to the scraper via a private credentials file.
 
-Use the [Prometheus example and metric list](../README.md#metrics). Send
+Use the [Prometheus example and metric list](reference/metrics.md). Send
 `GET /metrics` with bearer authorization, no query or body. Verify text
 metrics with the token and 401 without it. A 503 can indicate four concurrent
 scrapes. Results cache for one second; counters reset on restart. Watch
@@ -231,7 +231,7 @@ Delivery is asynchronous; syslog write doesn't prove storage. Check
 Compare independent copies ending at the same sequence. For `audit-verify -`
 feed the original ordered JSON lines, not reserialized records or transport
 envelopes. Separate installations and binaries; deduplicate only identical
-retries. [Audit verification and shipping](../README.md#audit-verification-and-shipping)
+retries. [Audit verification and shipping](reference/audit.md#audit-verification-and-shipping)
 explains recovery and cursor behavior.
 
 Before changing a destination, account for unsent records: cursors follow
@@ -250,11 +250,13 @@ can seal replacements.
 For practice in a new empty private directory on temporary memory storage:
 
 ```sh
-umask 077
-set -C
-boopie seal-key > seal_key 2> seal.pub
-boopie seal-pub < seal_key
-printf '%s\n' demo-only | boopie seal --to "$(cat seal.pub)" demo.token > demo.token.sealed
+(
+  set -eC
+  umask 077
+  boopie seal-key > seal_key 2> seal.pub
+  boopie seal-pub < seal_key
+  printf '%s\n' demo-only | boopie seal --to "$(cat seal.pub)" demo.token > demo.token.sealed
+)
 ```
 
 `seal-pub` should show the public key from `seal.pub`. Keep private stdout
@@ -263,7 +265,7 @@ from stdin; the original file's format must still validate. The name is
 authenticated. Keep `value_file` as `demo.token`; install only its sealed
 form, not the plaintext too. Use private service-owned regular files without
 links. Verify startup and a harmless read. For production see the [TPM and
-systemd recipe](../README.md#sealed-credential-files) or [Compose private
+systemd recipe](reference/sealing.md) or [Compose private
 key mount](self-hosting.md#sealed-files-optional). The latter uses
 `AAC_BROKER_SEAL_KEY_FILE` and requires the private tmpfs.
 
@@ -286,6 +288,12 @@ key mount](self-hosting.md#sealed-files-optional). The latter uses
   alone can be derived with `seal-pub`.
 
 ## Back up and restore
+
+Before restoring, inventory [machine keys](reference/sessions.md), [passkey trust](reference/passkeys.md),
+[terminal replay state](reference/emergency.md) and [shared spending](reference/spend.md).
+A state export is not a backup of these controls. Keep issuance and traffic
+isolated until you've checked them. Don't reuse a terminal seed with rolled-back
+state or reset a budget to clear an unknown charge.
 
 Use the owning service account, its private state directory, a **new** backup
 path outside it and the matching binary. Example for the console:
@@ -329,7 +337,7 @@ pause **before** admitting traffic.
 4. Repeat without `--dry-run` only when satisfied. Check exit status and
    summary. `state_import` records an **attempt** before writes. A failure
    may leave some files changed; fix it and repeat while stopped. See
-   [merge details](../README.md#back-up-and-restore).
+   [merge details](reference/backup.md).
 5. Restart, verify health, audit continuity and denials, reissue needed
    sessions, and reconnect OAuth on a new host. Reconcile any revocations
    since the backup before accepting traffic. Never substitute an older raw

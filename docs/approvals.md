@@ -14,7 +14,7 @@ the caller's credential.
 | Broker `/g/{id}` | Identity, destination, bundle if any, every variable and secret name, masked command and digest for a run. **Stdout** sends a value to the requester directly. | 100 seconds, single use |
 | Console `/approvals/{id}` | Session, service, method, host, full normalized path and query, body length and SHA-256. A digest alone doesn't tell you what a body does. | Up to 3 minutes |
 
-These are default waits. [Approval scheduling](../README.md#approval-scheduling)
+These are default waits. [Approval scheduling](reference/scheduling.md)
 can shorten them. Queued requests are not actionable during quiet hours;
 the deadline still runs. A backup notification does not grant voting rights.
 
@@ -72,11 +72,11 @@ Comparison ignores ASCII case.
 - **Broker:** [protect secret names across identities](broker.md#grant-named-secrets).
   Console lists don't apply.
 
-[Passkey step-up](../README.md#passkey-step-up) requires a fresh verified
+[Passkey step-up](reference/passkeys.md) requires a fresh verified
 assertion for each approval. If paired voting also applies, both people
 verify, even when separate members of a bundle trigger the two requirements.
 An operator code is never a substitute for a passkey or a second voter.
-With [break-glass](../README.md#terminal-break-glass-approval) enabled, the
+With [break-glass](reference/emergency.md) enabled, the
 operator socket refuses code-free approvals and new `always` grants. Existing
 grants and windows do not change.
 
@@ -105,7 +105,7 @@ the restricted approval. To change membership, review the new list and
 - For a **secret grant**, there's no window or remember option. One decision
   covers **all** listed mappings. Ask for a smaller request if necessary.
   [Standing grants](broker.md#grant-named-secrets) can skip the page for an
-  ordinary run, never for [stdout](broker.md#read-one-value) or paired votes.
+  ordinary run, never for [stdout](broker.md#read-one-value), passkeys or paired votes.
 
 ## Proxy calls
 
@@ -137,7 +137,7 @@ while even revocations fail to save. Isolate traffic, check storage and
 `remember_cleanup_failed`, restart the console and verify actual grants before
 retrying revocations. Don't repeat the approval or delete `sessions.rollback`.
 Startup restores it if present; otherwise the committed grant may remain.
-Export/import refuse provisional state. [Recovery details](../README.md#vault-approvers-and-two-person-approval).
+Export/import refuse provisional state. [Recovery details](reference/votes.md#remember-and-recovery).
 
 ## Stop standing access
 

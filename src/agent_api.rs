@@ -175,7 +175,7 @@ impl Outcome {
 }
 
 /// What the policy would do with one call, and the step that decided it.
-/// `step` is the number in the README's trust-model order.
+/// `step` is the number in the order in docs/reference/policy.md.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
     pub outcome: Outcome,

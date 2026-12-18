@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use super::{RawCredential, RawService, RawTool};
 
-/// Every built-in template, by name, in the order the README lists them.
+/// Every built-in template, by name, in handbook order.
 const TEMPLATES: &[(&str, &str)] = &[
     ("anthropic", include_str!("templates/anthropic.json")),
     ("github", include_str!("templates/github.json")),
@@ -259,7 +259,7 @@ mod tests {
             ),
         ];
         assert_eq!(expected.len(), TEMPLATES.len());
-        let readme = include_str!("../../../README.md");
+        let reference = include_str!("../../../docs/reference/templates.md");
         for (name, expected_host, placement, tools) in expected {
             // Pin the credential destination independently of both the JSON and the docs.
             assert_eq!(
@@ -270,15 +270,15 @@ mod tests {
             let (host, extra) = match expected_host {
                 Some(host) => {
                     assert!(
-                        readme.contains(&format!("| `{name}` | `{host}` |")),
-                        "{name} README host"
+                        reference.contains(&format!("| `{name}` | `{host}` |")),
+                        "{name} documented host"
                     );
                     (host, "")
                 }
                 None => {
                     assert!(
-                        readme.contains(&format!("| `{name}` | None: set `host` |")),
-                        "{name} README host"
+                        reference.contains(&format!("| `{name}` | None: set `host` |")),
+                        "{name} documented host"
                     );
                     let err = service(name, "").expect_err(name);
                     assert!(err.contains(".host: required"), "{name}: {err}");
