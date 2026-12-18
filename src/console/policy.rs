@@ -393,6 +393,46 @@ fn evaluate_with<'a, T>(
         }
     };
 
+    // MCP has one real HTTP endpoint. Only the gateway can supply a
+    // validated operation, carried unchanged through approval and dispatch.
+    use super::proxy::mcp::Operation;
+    let tools = match (&service.mcp_path, evidence.and_then(|e| e.mcp.as_ref())) {
+        (None, None) => matching_tools(service, method, path),
+        (Some(_), Some(Operation::Connect)) if method == "MCP" => {
+            // Local handshake only. No standing approval or tool grant can
+            // replace consent, and this never permits an upstream request.
+            if !service
+                .tools
+                .iter()
+                .any(|t| listed_permission(session, service, Some(t)) != Permission::Never)
+            {
+                return (deny(403, "no available tools"), why.at(3, "grant_never"));
+            }
+            let verdict = if approved {
+                Verdict::Forward(injection)
+            } else {
+                Verdict::Hold(injection)
+            };
+            return (
+                verdict,
+                why.at(5, "mcp_connect").permission(Permission::Approval),
+            );
+        }
+        (Some(endpoint), Some(Operation::Call { tool, .. }))
+            if method == "POST" && endpoint == path =>
+        {
+            let Some(tool) = service.tools.iter().find(|t| t.name == *tool) else {
+                return (deny(403, "unknown tool"), why.at(1, "no_matching_tool"));
+            };
+            vec![tool]
+        }
+        _ => {
+            return (
+                deny(403, "MCP gateway required"),
+                why.at(1, "unsupported_operation"),
+            );
+        }
+    };
     if let Some(super::Source::Mint(issuer)) = service.credential().map(|c| &c.source)
         && !issuer.allows(method, path)
     {
@@ -420,7 +460,6 @@ fn evaluate_with<'a, T>(
         );
     }
 
-    let tools = matching_tools(service, method, path);
     why.tools = tools.iter().map(|tool| tool.name.clone()).collect();
     let configured = configured_permission(service, &tools);
     let granted = grant_permission(session, service, &tools);
@@ -446,6 +485,12 @@ fn evaluate_with<'a, T>(
     let unmatched = tools.is_empty() && !service.tools.is_empty();
     let replacement = granted.filter(|_| !unmatched);
     let perm = replacement.unwrap_or(configured);
+    if service.mcp_path.is_some() && perm == Permission::Never {
+        return (
+            deny(403, "permission is never"),
+            why.at(8, "tool_permission").permission(perm),
+        );
+    }
     // The parser keeps allow out of global and vault rules; the scope check
     // here means a hand-built config cannot loosen every service either.
     let allow = matched

@@ -236,6 +236,7 @@ struct Inner {
     /// Changed under the request lock whenever access can be withdrawn.
     generation: u64,
     sessions: SessionStore,
+    mcp: proxy::mcp::Sessions,
     machines: machines::Machines,
     connections: connections::Connections,
     windows: Windows,
@@ -527,6 +528,7 @@ impl Console {
                 generation: 0,
                 trust_revision: 0,
                 sessions,
+                mcp: Default::default(),
                 machines,
                 connections: Default::default(),
                 config: Arc::new(config),
@@ -1003,6 +1005,7 @@ impl Console {
                 })
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            inner.mcp.retain_services(id, &listed);
             self.cancel_partial(inner, id, "service_removed", |name| {
                 !listed.iter().any(|s| s == name)
             });
@@ -1031,8 +1034,9 @@ impl Console {
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
             if expired {
+                inner.mcp.retain_services(id, &[]);
                 self.cancel_pending(&mut inner, "session_ended", |p| {
-                    p.session_id == id && p.step_up.is_some()
+                    p.session_id == id && (p.step_up.is_some() || p.evidence.mcp.is_some())
                 });
                 inner.anomalies.remove(id);
             }
@@ -1083,6 +1087,7 @@ impl Console {
 
     fn close_session_access(&self, inner: &mut Inner, id: &str) -> Vec<Closed> {
         inner.generation += 1;
+        inner.mcp.retain_services(id, &[]);
         inner.anomalies.remove(id);
         inner.windows.close(|session, _, _| session == id)
     }
@@ -1448,6 +1453,7 @@ impl Console {
             client_query,
             body,
             None,
+            None,
             &mut matched,
         )
     }
@@ -1467,6 +1473,7 @@ impl Console {
                 headers: &call.headers,
             },
             call.binding.as_ref(),
+            call.mcp.as_ref(),
             &mut matched,
         );
         let series = match &matched {
@@ -1486,6 +1493,7 @@ impl Console {
         client_query: &str,
         body: preview::Body<'_>,
         binding: Option<&Arc<TrustConfig>>,
+        mcp: Option<&proxy::mcp::Exchange>,
         matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
         let input = body::Input {
@@ -1518,11 +1526,11 @@ impl Console {
                     .any(|s| s.host == host && s.spend.is_some())
             }) && spend::supported(method, client_query, &body)
         });
-        let evidence = Arc::new(
-            snapshot.map_or_else(body::Evidence::default, |(config, session)| {
-                policy::inspect(&config, &session, call, input)
-            }),
-        );
+        let mut evidence = snapshot.map_or_else(body::Evidence::default, |(config, session)| {
+            policy::inspect(&config, &session, call, input)
+        });
+        evidence.mcp = mcp.map(|rpc| rpc.operation.clone());
+        let evidence = Arc::new(evidence);
         // Reauthenticate and use current policy after unlocked inspection.
         let mut inner = lock(&self.inner);
         if self.require_running(&inner).is_err() {
@@ -1614,6 +1622,9 @@ impl Console {
                 if let Some(until) = window_until {
                     fields["window_until"] = json!(until);
                 }
+                if let Some(proxy::mcp::Operation::Call { tool, .. }) = &evidence.mcp {
+                    fields["tool"] = json!(tool);
+                }
                 self.audit("proxy_forward", fields);
                 Start::Forward(ForwardNow {
                     vault: session.vault,
@@ -1667,7 +1678,10 @@ impl Console {
                 let id = random_hex(16);
                 let body_len = body.bytes.len();
                 let body_sha256 = body_sha256(body.bytes);
-                let preview = body.preview();
+                let preview = match mcp {
+                    Some(rpc) => Some(rpc.preview.clone()),
+                    None => body.preview(),
+                };
                 let summary = preview
                     .as_deref()
                     .map(|s| format!("\n{}", preview::shorten(s, 200)))
@@ -1892,18 +1906,19 @@ impl Console {
             }
             Verdict::Forward(injection) => {
                 let service = injection.service.clone();
-                self.audit(
-                    "proxy_forward",
-                    json!({
-                        "session": session_id, "vault": session.vault,
-                        "service": service,
-                        "method": method,
-                        "host": host,
-                        "path": path,
-                        "approved": true,
-                        "id": id,
-                    }),
-                );
+                let mut fields = json!({
+                    "session": session_id, "vault": session.vault,
+                    "service": service,
+                    "method": method,
+                    "host": host,
+                    "path": path,
+                    "approved": true,
+                    "id": id,
+                });
+                if let Some(proxy::mcp::Operation::Call { tool, .. }) = &evidence.mcp {
+                    fields["tool"] = json!(tool);
+                }
+                self.audit("proxy_forward", fields);
                 Ok(ForwardNow {
                     vault: session.vault,
                     injection,
@@ -1991,6 +2006,13 @@ impl Console {
                         approval.revision != inner.trust_revision
                             || Instant::now() >= approval.deadline
                     })
+                {
+                    return false;
+                }
+                if let Some(proxy::mcp::Operation::Call { connection, .. }) = &forward.evidence.mcp
+                    && !inner
+                        .mcp
+                        .active(connection, &session.id, &forward.injection.service)
                 {
                     return false;
                 }
@@ -2177,6 +2199,7 @@ impl Console {
             inner
                 .deny_log
                 .retain(|_, last| now.saturating_sub(*last) < 60);
+            inner.mcp.prune();
             let _ = inner.sessions.purge(now);
             inner.anomalies.prune(&inner.sessions, now);
             let at = Instant::now();
@@ -2256,6 +2279,11 @@ impl Console {
             "path": query.path,
             "message": stop.message,
         });
+        if let Some(proxy::mcp::Operation::Call { tool, .. }) =
+            query.evidence.and_then(|e| e.mcp.as_ref())
+        {
+            fields["tool"] = json!(tool);
+        }
         if let Some(service) = why.and_then(|why| why.service.as_deref()) {
             fields["service"] = json!(service);
         }
@@ -2401,6 +2429,10 @@ fn decide_with_windows(
     };
     let target = policy::hold_target(config, session, &why);
     let basis = target.as_ref().and_then(|target| {
+        // Consent for a connection or an exact RPC is always one-shot.
+        if query.evidence.is_some_and(|e| e.mcp.is_some()) {
+            return None;
+        }
         let standing = policy::Query {
             standing: true,
             ..query

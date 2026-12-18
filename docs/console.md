@@ -36,6 +36,8 @@ shared ceiling. Test it before issuing sessions.
   `never`. Use a `block` rule to prohibit a call. With no
   tools the permission applies to the entire service. With tools, the
   **tool permissions** apply, not a fallback to the service permission.
+- For an [MCP-only service](mcp.md), set `mcp_path` and map exact tool names.
+  This mode has separate connection consent and disallows `allow` rules.
 - A built-in `template` can supply host, HTTPS scheme, placement and tools.
   Available: `anthropic`, `github`, `gitlab`, `home-assistant`, `openai`,
   `proxmox`, `telegram`. Set a host for `home-assistant` and `proxmox`.
