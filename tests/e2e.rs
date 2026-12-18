@@ -567,6 +567,7 @@ mod secret_release {
     struct Store {
         values: HashMap<&'static str, &'static str>,
         calls: Mutex<Vec<String>>,
+        audit_path: std::path::PathBuf,
     }
 
     impl SecretSource for Store {
@@ -577,11 +578,17 @@ mod secret_release {
             Box<dyn std::future::Future<Output = Result<Zeroizing<String>, String>> + Send + 'a>,
         > {
             self.calls.lock().expect("calls").push(name.to_owned());
+            if name == "AUDIT_FAILURE" {
+                // After approval but before returning a valid value: the real
+                // audit writer must refuse a file with multiple links.
+                std::fs::hard_link(&self.audit_path, self.audit_path.with_extension("blocked"))
+                    .expect("block audit appends");
+            }
             let got = self
                 .values
                 .get(name)
                 .map(|v| Zeroizing::new((*v).to_owned()))
-                .ok_or_else(|| "missing".to_string());
+                .ok_or_else(|| format!("store-error-canary: {NPM_VALUE}"));
             Box::pin(async move { got })
         }
     }
@@ -628,17 +635,41 @@ mod secret_release {
         &rest[v..v + rest[v..].find('"').expect("quote")]
     }
 
+    // Run the real broker/client exchange with captured logs. The approved
+    // output is deliberately directed to a private buffer, not the test log.
     #[tokio::test]
-    async fn listing_a_mapping_and_an_approved_bundle_over_the_relay() {
-        bundle_flow(false).await;
+    async fn secret_relay_logs_are_value_and_token_free() {
+        if let Ok(token) = std::env::var("TEST_PAIRING_CANARY") {
+            for two_person in [false, true] {
+                secret_relay_exchange(Psk::from_hex(&token).expect("psk"), two_person).await;
+            }
+            return;
+        }
+        let token = Psk::generate().to_hex();
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "secret_release::secret_relay_logs_are_value_and_token_free",
+                "--nocapture",
+            ])
+            .env("TEST_PAIRING_CANARY", &token)
+            .output()
+            .expect("run exchange");
+        for stream in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
+                assert!(!text.contains(marker), "secret in relay logs");
+            }
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
 
-    #[tokio::test]
-    async fn two_gate_identities_release_one_bundle_over_the_relay() {
-        bundle_flow(true).await;
-    }
-
-    async fn bundle_flow(two_person: bool) {
+    async fn secret_relay_exchange(ci: Psk, two_person: bool) {
         let dir = temp_dir("e2e-secrets");
         let item = secrets::parse_items(
             format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
@@ -646,7 +677,6 @@ mod secret_release {
         )
         .expect("items");
         let mac = Psk::generate();
-        let ci = Psk::generate();
         let psks = secrets::parse_psks(
             format!(r#"{{"mac": "{}", "ci": "{}"}}"#, mac.to_hex(), ci.to_hex()).as_bytes(),
         )
@@ -668,6 +698,7 @@ mod secret_release {
             two_person: two_person && secret == "DEPLOY_KEY",
             secret: secret.into(),
             permission,
+            readable: secret != "DEPLOY_KEY",
         };
         let identity = Identity {
             name: "ci".into(),
@@ -676,6 +707,8 @@ mod secret_release {
                 grant("NPM_TOKEN", Permission::Always),
                 grant("DEPLOY_KEY", Permission::Approval),
                 grant("OLD_KEY", Permission::Never),
+                grant("UNAVAILABLE", Permission::Approval),
+                grant("AUDIT_FAILURE", Permission::Approval),
             ],
             bundles: vec![Bundle {
                 name: "deploy".into(),
@@ -694,8 +727,10 @@ mod secret_release {
                 ("NPM_TOKEN", NPM_VALUE),
                 ("DEPLOY_KEY", DEPLOY_VALUE),
                 ("OLD_KEY", "e2e-never-released"),
+                ("AUDIT_FAILURE", DEPLOY_VALUE),
             ]),
             calls: Mutex::new(Vec::new()),
+            audit_path: dir.join("audit.log"),
         });
         let svc = SecretService::open(
             &dir,
@@ -706,6 +741,7 @@ mod secret_release {
             broker.audit_log(),
         )
         .expect("secret service");
+        svc.set_release_gate(broker.release_gate());
         broker.set_secret_service(Arc::clone(&svc));
         let hub = Hub::default();
         let factory: relay::ProxyFactory = {
@@ -743,7 +779,9 @@ mod secret_release {
             names,
             [
                 ("NPM_TOKEN", Permission::Always),
-                ("DEPLOY_KEY", Permission::Approval)
+                ("DEPLOY_KEY", Permission::Approval),
+                ("UNAVAILABLE", Permission::Approval),
+                ("AUDIT_FAILURE", Permission::Approval)
             ]
         );
         assert_eq!(listing.bundles.len(), 1);
@@ -773,6 +811,100 @@ mod secret_release {
         assert_eq!(refused.err(), Some(RelayError::Denied));
         assert_eq!(store.calls.lock().expect("calls").len(), calls);
 
+        // An ordinary run grant, a never grant and an absent grant are not
+        // stdout permissions. No output, push, or fetch on these paths.
+        push.take();
+        for name in ["DEPLOY_KEY", "OLD_KEY", "UNKNOWN"] {
+            let mut output = Vec::new();
+            let result =
+                run::read_secret(Box::new(hub.client()), &pairing, name, &mut output).await;
+            assert_eq!(result, Err(RelayError::Denied));
+            assert!(output.is_empty());
+        }
+        assert!(push.take().is_empty());
+        assert_eq!(store.calls.lock().expect("calls").len(), calls);
+
+        // Even the always grant needs a new approval each time.
+        let mut seen = Vec::new();
+        let token = ci.to_hex();
+        let clean = |text: &str| {
+            for marker in [NPM_VALUE, DEPLOY_VALUE, &token, "store-error-canary"] {
+                assert!(!text.contains(marker), "secret outside stdout");
+            }
+        };
+        let reads = [
+            ("NPM_TOKEN", "approve", true),
+            ("NPM_TOKEN", "deny", false),
+            ("NPM_TOKEN", "approve", true),
+            ("UNAVAILABLE", "approve", false),
+            ("AUDIT_FAILURE", "approve", false),
+        ];
+        for (name, action, released) in reads {
+            let before = store.calls.lock().expect("calls").len();
+            let mut output = Vec::new();
+            let read = run::read_secret(Box::new(hub.client()), &pairing, name, &mut output);
+            let (result, ()) = tokio::join!(read, async {
+                wait_for("pending read", || !svc.list_pending().is_empty()).await;
+                let id = svc.list_pending().remove(0).id;
+                assert!(!seen.contains(&id));
+                seen.push(id.clone());
+                let pushes = push.take();
+                assert_eq!(pushes.len(), 1);
+                clean(&format!("{pushes:?}"));
+                assert!(pushes[0].title.contains("Value goes to stdout"));
+                assert_eq!(pushes[0].body, format!("{ORIGIN}/g/{id}"));
+                assert_eq!(pushes[0].click.as_ref(), Some(&pushes[0].body));
+                clean(
+                    &std::fs::read_to_string(dir.join(format!("secret-grants/{id}.json")))
+                        .expect("grant"),
+                );
+                let (_, index) = page(&broker, EMAIL, "/", None).await;
+                clean(&index);
+                assert!(index.contains(&format!("Read {name} to stdout")));
+                let (status, html) = page(&broker, EMAIL, &format!("/g/{id}"), None).await;
+                assert_eq!(status, StatusCode::OK);
+                clean(&html);
+                assert!(
+                    html.contains("Value goes to stdout")
+                        && html.contains(name)
+                        && html.contains("<td>ci</td>")
+                );
+                assert!(!html.contains("Command") && !html.contains("Variables"));
+                let uri = format!("/g/{id}/{action}");
+                let (_, form) = html.split_once(&format!("action=\"{uri}\"")).expect("form");
+                let csrf = form
+                    .split_once("name=\"csrf\" value=\"")
+                    .expect("csrf")
+                    .1
+                    .split('"')
+                    .next()
+                    .expect("value");
+                assert_eq!(store.calls.lock().expect("calls").len(), before);
+                let (status, body) = page(&broker, EMAIL, &uri, Some(format!("csrf={csrf}"))).await;
+                clean(&body);
+                assert_eq!(status, StatusCode::SEE_OTHER);
+            });
+            assert_eq!(
+                store.calls.lock().expect("calls").len(),
+                before + usize::from(action == "approve")
+            );
+            if name == "AUDIT_FAILURE" {
+                std::fs::remove_file(store.audit_path.with_extension("blocked"))
+                    .expect("restore audit");
+            }
+            if released {
+                result.expect("approved read");
+                assert_eq!(output, NPM_VALUE.as_bytes());
+            } else {
+                let err = result.expect_err("denied read");
+                clean(&err.message());
+                assert_eq!(err, RelayError::Denied);
+                assert!(output.is_empty());
+            }
+        }
+        clean(&std::fs::read_to_string(dir.join("secret-nonces.json")).expect("nonces"));
+
+        let calls = store.calls.lock().expect("calls").len();
         // --bundle deploy: one member needs approval, so the whole bundle
         // waits for the required votes on the page, which shows the mapping.
         let script = format!("deploy.sh --prod #{}", "x".repeat(1006));
@@ -852,17 +984,59 @@ mod secret_release {
             ]
         );
         assert_eq!(store.calls.lock().expect("calls").len(), calls + 2);
-        let pushes = format!("{:?}", push.take());
-        let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
-        for value in [NPM_VALUE, DEPLOY_VALUE, &ci.to_hex()] {
-            assert!(!audit.contains(value) && !pushes.contains(value) && !html.contains(value));
+        clean(&html);
+        assert!(
+            push.take()
+                .iter()
+                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
+        );
+
+        let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
+        clean(&audit);
+        let rows: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|s| serde_json::from_str(s).expect("audit"))
+            .collect();
+        let decisions: Vec<_> = rows
+            .iter()
+            .filter(|r| r["event"] == "secret_read" && r["outcome"] != "pending")
+            .collect();
+        assert_eq!(decisions.len(), reads.len());
+        for (row, (name, action, released)) in decisions.iter().zip(reads) {
+            assert_eq!(
+                row["outcome"],
+                if action == "approve" {
+                    "approved"
+                } else {
+                    "denied"
+                }
+            );
+            assert_eq!(row["by"], EMAIL);
+            assert_eq!(row["identity"], "ci");
+            assert_eq!(row["secret"], name);
+            let events: Vec<_> = rows
+                .iter()
+                .filter(|r| r["request_id"] == row["request_id"] && r["event"] != "deny_sent")
+                .collect();
+            assert_eq!(events.len(), if released { 4 } else { 2 });
+            assert_eq!(events[0]["outcome"], "pending");
+            assert_eq!(events[1], *row);
+            if released {
+                assert_eq!(events[2]["event"], "secret_read_release_authorized");
+                assert_eq!(events[2]["grant_id"], row["grant_id"]);
+                assert_eq!(events[2]["destination"], "stdout");
+                assert_eq!(events[3]["event"], "release");
+                assert_eq!(events[3]["operation"], "secret_read");
+                assert_eq!(events[3]["destination"], "stdout");
+            }
         }
-        // The listing is not audited as a release; the two releases are.
+        // Two stdout reads and two environment releases; the listing is neither.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
-        assert_eq!(count("secret_vote"), if two_person { 2 } else { 1 });
+        assert_eq!(count("secret_vote"), if two_person { 6 } else { 5 });
         assert_eq!(count("secret_list"), 1, "{events:?}");
-        assert_eq!(count("release"), 2, "{events:?}");
+        assert_eq!(count("secret_read_release_authorized"), 2, "{events:?}");
+        assert_eq!(count("release"), 4, "{events:?}");
     }
 }
 
@@ -929,6 +1103,26 @@ mod agent_commands {
                 String::from_utf8_lossy(&out.stderr)
             )
         })
+    }
+
+    #[tokio::test]
+    async fn secret_read_usage_and_pairing_errors_print_no_input() {
+        let marker = "token-canary";
+        let path = temp_dir("invalid-pairing").join("pairing");
+        write_private(&path, marker);
+        let env = [("BOOPIE_IDENTITY_FILE", path.to_str().expect("path"))];
+        for (args, code) in [
+            (&["secret", "read"][..], 2),
+            (&["secret", "read", "A=B"], 2),
+            (&["secret", "read", "A", marker], 2),
+            (&["secret", "read", "A", "-o", "json"], 2),
+            (&["secret", "read", "A"], 1),
+        ] {
+            let output = boopie(args, &env).await;
+            assert_eq!(output.status.code(), Some(code));
+            assert!(output.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(marker));
+        }
     }
 
     #[tokio::test]

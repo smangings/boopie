@@ -31,6 +31,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie secrets [-o FORMAT]
+       boopie secret read NAME
        boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
                   [--shell SH] -- <command> [args]
@@ -56,7 +57,8 @@ terminal, JSON when piped.
 secrets asks central boopie which secrets and bundles this identity may
 request, with each one's permission (always or approval). It never shows a
 value. It needs BOOPIE_RELAY_URL and BOOPIE_IDENTITY_FILE, as run --secret
-does.
+does. secret read uses the same pairing. It needs a readable grant and fresh
+approval, and writes the exact value to stdout with no added newline.
 
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. Set BOOPIE_PROXY_CA_FILE to the public PEM bundle to
@@ -84,7 +86,7 @@ seal-pub prints the public key of the private key on stdin.
 seal --to PUBLIC NAME seals the value on stdin as NAME.sealed, on stdout.
 reseal --to PUBLIC NAME opens NAME.sealed on stdin with seal_key in
 CREDENTIALS_DIRECTORY and seals it again for PUBLIC. A value comes only
-from stdin, and no command prints one.
+from stdin, and none of these sealing commands prints one.
 
 update replaces this binary, and the aac-broker beside it, with the latest
 signed release, or VERSION. SHA256SUMS must carry a valid signature from the
@@ -178,6 +180,7 @@ fn main() -> ExitCode {
         }
         Some("exec") => run_cmd(args, Mode::Exec),
         Some("secrets") => secrets_cmd(args),
+        Some("secret") => secret_cmd(args),
         Some(name @ ("status" | "services" | "check")) => agent_cmd(name, args),
         Some("config") => config_cmd(args),
         _ => {
@@ -363,6 +366,48 @@ fn healthcheck() -> ExitCode {
         Err(err) => {
             eprintln!("boopie: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn secret_cmd(mut args: impl Iterator<Item = OsString>) -> ExitCode {
+    let verb = args.next();
+    let name = args.next();
+    let verb = verb.as_deref().and_then(|s| s.to_str());
+    let name = name.as_deref().and_then(|s| s.to_str());
+    if matches!(verb, Some("--help" | "-h"))
+        || (verb == Some("read") && matches!(name, Some("--help" | "-h")))
+    {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(name) = name.filter(|s| {
+        verb == Some("read") && aac_broker::identities::valid_env_name(s) && args.next().is_none()
+    }) else {
+        eprintln!("usage: boopie secret read NAME");
+        return ExitCode::from(agent_cli::exit::USAGE);
+    };
+    let Relay {
+        pairing,
+        proxy,
+        runtime,
+    } = match Relay::from_env() {
+        Ok(relay) => relay,
+        Err((code, err)) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(code);
+        }
+    };
+    match runtime.block_on(run::read_secret(
+        proxy,
+        &pairing,
+        name,
+        &mut std::io::stdout().lock(),
+    )) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("boopie: {}", err.message());
+            ExitCode::from(relay_exit(&err))
         }
     }
 }

@@ -907,6 +907,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
             two_person: false,
             secret: "TOKEN".into(),
             permission: Permission::Always,
+            readable: false,
         }],
         bundles: vec![],
     };

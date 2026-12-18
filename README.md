@@ -21,8 +21,9 @@ attaches credentials, and OAuth apps whose refresh token boopie holds), and
 secrets fetched from the secret store after approval: named ones, or a
 bundle under one approval. Bitwarden Secrets Manager (`bws`) is the current
 implementation of that role. The console is under *Management console*.
-`boopie run` and `boopie secrets` (what an identity may ask for) are under
-*Run a command*. `boopie status`, `services`, `check`, and `exec`, which
+`boopie run`, `boopie secrets` (what an identity may ask for), and
+`boopie secret read` (an approved value on stdout) are under *Run a command*.
+`boopie status`, `services`, `check`, and `exec`, which
 let an agent see its own access before it calls, are under *Agent commands*.
 `boopie admin`, the operator's commands for the console from a terminal, is
 under *Admin CLI*, and reloading the trust config without a restart under
@@ -675,9 +676,9 @@ two more files are required. Neither is a copy of a secret value.
 JSON, version 1. Each identity has a `name`, a `credential_hash` (SHA-256 of
 the 64-character pairing secret, lowercase hex), and `grants`. A grant names
 a secret and a permission: `always`, `approval`, or `never`. An omitted
-permission is `approval`. `always` is standing access: anyone who holds that
-identity credential can take the named secret from any machine, with no phone
-prompt. The file stores hashes and grants only. A field carrying the pairing
+permission is `approval`. For `run`, `always` is standing access: anyone
+who holds that identity credential can take the named secret from any
+machine, with no phone prompt. The file stores hashes and grants only. A field carrying the pairing
 secret is rejected.
 
 To require **two different people** for selected secrets, add a top-level
@@ -690,6 +691,14 @@ and missing grants still deny. `boopie secrets` lists protected access as
 `approval`. The broker uses the login gate's audience, not console vaults.
 Protect console services separately if they use the same credential.
 
+Only a grant with `"readable": true` lets the identity request that value
+on stdout with `boopie secret read NAME`. The default is `false`. Both
+`always` and `approval` require fresh approval for each read; `never` still
+denies it. This flag does not change `run`, bundles or the permissions
+shown by `boopie secrets`. **Before downgrading**, remove `readable` from
+all grants, even where it is `false`. Older brokers reject the field and
+will not start.
+
 An identity may also have `bundles`: named sets of its granted secrets that
 `boopie run --bundle NAME` asks for under one approval. A member is a secret
 name, set as a variable of the same name, or `{"env": "VAR", "secret":
@@ -701,7 +710,7 @@ name, set as a variable of the same name, or `{"env": "VAR", "secret":
   "credential_hash": "<sha-256 of the pairing secret>",
   "grants": [
     {"secret": "NPM_TOKEN", "permission": "always"},
-    {"secret": "DEPLOY_KEY", "permission": "approval"}
+    {"secret": "DEPLOY_KEY", "permission": "approval", "readable": true}
   ],
   "bundles": [
     {"name": "deploy", "secrets": [{"env": "NPM_CONFIG_TOKEN", "secret": "NPM_TOKEN"}, "DEPLOY_KEY"]}
@@ -954,8 +963,8 @@ There is no pairing step on the broker: a requester holding a PSK from
 paired once a request from it decrypts (only then has the requester proved it
 holds the PSK; the handshake alone doesn't prove it). Every new pairing of a
 requester PSK is pushed (high) and audited with name and fingerprint. An
-identity credential is different: `boopie run --secret` derives a stable
-client key from that credential, so one credential is one fingerprint and
+identity credential is different: `run --secret`, `secrets` and `secret read`
+derive a stable client key from it, so one credential is one fingerprint and
 one pairing row. The row is recorded, and it does not send a pairing push,
 because that name is already configured. A later fingerprint under the same
 identity name is recorded the same way, still without a push. The list keeps
@@ -1084,6 +1093,19 @@ identity key, token or environment is ever logged, pushed or shown.
 
 An approved reply is logged as `secret_list` only when both the query and
 the sent credential ID identify a listing; all other approvals log a `release`.
+For stdout reads, `secret_read` records the pending grant and its outcome
+(approved, denied, expired or binding failed), with the identity, secret name
+and decision maker. If the broker cannot audit the request or approval, it
+does not fetch the value. After fetching, the broker rechecks revocation
+and writes `secret_read_release_authorized` with the same `request_id`,
+`grant_id` and `destination: stdout`. It must sync this record to local
+storage before handing the value to the SDK. A write or sync failure denies
+the read and consumes the approval.
+
+Neither approval nor authorization proves delivery: a line can remain even
+if the sync or send failed. Match `request_id` to the separate SDK `release`
+or `deny_sent` event with `operation: secret_read` and `destination: stdout`.
+A `release` confirms an SDK send, not a successful write to client stdout.
 
 Listings (`secret_list`) and refusals (`deny` lines the broker writes without
 anyone deciding, and `deny_sent`) are rate-limited per fingerprint and reason:
@@ -1374,6 +1396,30 @@ bundle gives the credential holder standing access to every member.
 - Both work with `exec` too. Bare program and shell names are looked up on
   `PATH`, even with `--no-inherit-env`. Use absolute paths if that matters.
 
+### Read one secret on stdout
+
+```sh
+boopie secret read DEPLOY_KEY
+```
+
+Set `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE` as for `run --secret`.
+Use one secret name, not a mapping or bundle. Upgrade the broker first:
+this is a separate relay request, with no fallback to a command release.
+Without a readable grant, the broker refuses without a prompt or fetch.
+Otherwise the push and the gated `/g/{id}` page warn that the value goes
+to stdout. The page names the identity and secret. Approval is single use,
+expires after 100 seconds and cannot open an approval window.
+
+On success (exit 0), stdout contains only the exact value, with no added
+newline or formatting. Exit 2 means bad usage or missing configuration,
+5 a broker refusal (including denial or expiry), and 1 another error
+(pairing, relay, reply or output). Errors go to stderr.
+
+**Protect stdout.** Terminals, pipelines and job logs can capture the value.
+`readable` gates this command, not what an authorized child can print or
+what a custom client can do with a `run` release. Use the proxy instead
+when the requester must not hold the secret.
+
 ### List what you may ask for
 
 ```sh
@@ -1457,7 +1503,8 @@ an unmatched path that an allow rule opens.
 
 Rules apply to forward-proxy calls, reverse-proxy calls (`/r/`), and the
 policy preview in `boopie check`. They do **not** govern secret releases
-through `boopie run --secret`. Identity grants control those releases.
+through `boopie run --secret` or `boopie secret read`. Identity grants
+control those releases.
 
 Rules can be written in three places. Each `rules` list can have at most
 256 entries; a longer list stops startup. Each takes the same rule fields:
@@ -2433,7 +2480,7 @@ to stderr in every format.
 | 1 | An error: the proxy does not answer, or its reply cannot be read |
 | 2 | A usage error, or no usable session: not set up, refused, expired, or ended |
 | 3 | Not found: `services NAME` names a service that is not in the session |
-| 5 | Denied: `check` reports `deny` or `rate_limited`. For `secrets`, `run --secret`, and `run --bundle`, central boopie refused |
+| 5 | Denied: `check` reports `deny` or `rate_limited`. For `secrets`, `secret read`, `run --secret`, and `run --bundle`, central boopie refused |
 
 `run` and `exec` exit with the command's own code (see *Run a command*).
 

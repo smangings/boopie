@@ -306,6 +306,35 @@ pub async fn fetch_secrets(
         .map_err(|_| RelayError::Failed("the reply was not the requested secrets".into()))
 }
 
+/// One explicit stdout disclosure. Never expose relay diagnostics (which may
+/// include untrusted reply data), and write nothing until the full reply matches.
+pub async fn read_secret(
+    proxy: Box<dyn ProxyClient>,
+    pairing: &Pairing,
+    name: &str,
+    output: &mut impl std::io::Write,
+) -> Result<(), RelayError> {
+    let query = secret_protocol::ReadQuery {
+        name: name.to_owned(),
+        nonce: random_hex(16),
+        id_hash: pairing.hash.clone(),
+    };
+    let encoded = secret_protocol::encode_read(&query)
+        .map_err(|_| "cannot build the read request".to_string())?;
+    let data = ask(proxy, pairing, encoded, Duration::from_secs(110))
+        .await
+        .map_err(|err| match err {
+            RelayError::Denied => RelayError::Denied,
+            RelayError::Failed(_) => RelayError::Failed("the read request failed".into()),
+        })?;
+    let value = secret_protocol::read_from_credential(&data, &query)
+        .map_err(|_| "invalid secret read reply".to_string())?;
+    output
+        .write_all(value.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(|_| RelayError::Failed("cannot write to stdout".into()))
+}
+
 /// Ask central boopie which secrets and bundles this identity may request.
 /// No value is asked for or returned.
 pub async fn list_secrets(

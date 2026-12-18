@@ -1747,7 +1747,7 @@ impl Console {
             }
         }
         if matches!(event, "approve" | "approval_vote") {
-            self.audit.write_synced(event, fields)
+            self.audit.write_durable(event, fields)
         } else {
             self.audit.write(event, fields)
         }

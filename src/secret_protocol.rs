@@ -1,7 +1,7 @@
 //! The body of a secret request carried inside an Agent Access credential query.
 //!
 //! The identity credential itself is the PSK: it authenticates the relay
-//! session and is not copied into this payload. Two requests share the
+//! session and is not copied into this payload. Three requests share the
 //! channel:
 //!
 //! - A release (`boopie run --secret` or `--bundle`) carries the SHA-256 of
@@ -10,6 +10,8 @@
 //!   keyed by variable.
 //! - A listing (`boopie secrets`) carries only the credential hash. The reply
 //!   is the names and permissions this identity may ask for, and no value.
+//! - A read (`boopie secret read`) asks for one value for stdout. Its own
+//!   prefix and reply ID keep it separate even on older peers.
 
 use std::ffi::OsStr;
 
@@ -25,6 +27,8 @@ use crate::permission::Permission;
 pub const PREFIX: &str = "boopie-secret:v1:";
 /// A listing request. It names no secret and no command.
 pub const LIST_PREFIX: &str = "boopie-secret-list:v1:";
+const READ_PREFIX: &str = "boopie-secret-read:v1:";
+pub const READ_CREDENTIAL_ID: &str = "boopie-secret-read";
 pub const MAX_NAMES: usize = 16;
 /// Bundles one identity may have.
 pub const MAX_BUNDLES: usize = 16;
@@ -83,9 +87,32 @@ pub struct ListQuery {
     pub id_hash: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadQuery {
+    pub name: String,
+    pub nonce: String,
+    pub id_hash: String,
+}
+
+impl ReadQuery {
+    fn valid(&self) -> bool {
+        valid_env_name(&self.name) && is_hex(&self.nonce, 32) && is_hex(&self.id_hash, 64)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadReply {
+    name: String,
+    nonce: String,
+    value: Zeroizing<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Release(SecretQuery),
+    Read(ReadQuery),
     List(ListQuery),
 }
 
@@ -188,7 +215,13 @@ pub fn command_line(args: &[impl AsRef<OsStr>]) -> (String, usize) {
 }
 
 pub fn is_secret_query(query: &CredentialQuery) -> bool {
-    matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX) || id.starts_with(LIST_PREFIX))
+    matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX))
+        || is_list_query(query)
+        || is_read_query(query)
+}
+
+pub fn is_read_query(query: &CredentialQuery) -> bool {
+    matches!(query, CredentialQuery::Id(id) if id.starts_with(READ_PREFIX))
 }
 
 /// A `boopie secrets` listing, which releases nothing.
@@ -234,6 +267,14 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
         return Err("encode");
     }
     Ok(format!("{PREFIX}{}", hex::encode(bytes)))
+}
+
+pub fn encode_read(query: &ReadQuery) -> Result<String, &'static str> {
+    if !query.valid() {
+        return Err("malformed secret read");
+    }
+    let bytes = serde_json::to_vec(query).map_err(|_| "encode")?;
+    Ok(format!("{READ_PREFIX}{}", hex::encode(bytes)))
 }
 
 pub fn encode_list(query: &ListQuery) -> Result<String, &'static str> {
@@ -312,6 +353,15 @@ fn decode_list(raw: &str) -> Result<ListQuery, &'static str> {
 
 pub fn decode_request(query: &CredentialQuery) -> Result<Request, &'static str> {
     match query {
+        CredentialQuery::Id(id) if id.starts_with(READ_PREFIX) => {
+            let bytes = body(id, READ_PREFIX)?;
+            let read: ReadQuery =
+                serde_json::from_slice(&bytes).map_err(|_| "malformed secret read")?;
+            if !bytes.starts_with(b"{") || !read.valid() {
+                return Err("malformed secret read");
+            }
+            Ok(Request::Read(read))
+        }
         CredentialQuery::Id(id) if id.starts_with(LIST_PREFIX) => {
             decode_list(id).map(Request::List)
         }
@@ -485,6 +535,36 @@ pub fn values_from_credential(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn credential_from_read(
+    name: String,
+    nonce: String,
+    value: Zeroizing<String>,
+) -> Result<CredentialData, &'static str> {
+    if !acceptable(&value) {
+        return Err("bad secret value");
+    }
+    let json =
+        serde_json::to_string(&ReadReply { name, nonce, value }).map_err(|_| "bad secret value")?;
+    Ok(only_password(json, READ_CREDENTIAL_ID))
+}
+
+/// Validate the entire envelope before exposing any part of the value.
+pub fn read_from_credential(
+    data: &CredentialData,
+    query: &ReadQuery,
+) -> Result<Zeroizing<String>, &'static str> {
+    let json = only_password_of(data, READ_CREDENTIAL_ID)?;
+    let reply: ReadReply = serde_json::from_str(json).map_err(|_| "bad read reply")?;
+    if !json.starts_with('{')
+        || reply.name != query.name
+        || reply.nonce != query.nonce
+        || !acceptable(&reply.value)
+    {
+        return Err("bad read reply");
+    }
+    Ok(reply.value)
 }
 
 pub fn credential_from_listing(listing: &Listing) -> Result<CredentialData, &'static str> {
@@ -704,6 +784,70 @@ mod tests {
         let got = values_from_credential(&data, None).expect("bundle values");
         assert_eq!(got.len(), 2);
         assert!(values_from_credential(&data, Some(&["A".to_string()])).is_err());
+    }
+
+    #[test]
+    fn reads_never_mix_with_commands_listings_or_other_reads() {
+        let read = ReadQuery {
+            name: "KEY".into(),
+            nonce: "ab".repeat(16),
+            id_hash: "cd".repeat(32),
+        };
+        let encoded = encode_read(&read).expect("read");
+        assert!(decode(&encoded).is_err());
+        let request = CredentialQuery::Id(encoded.clone());
+        assert!(is_secret_query(&request) && !is_list_query(&request));
+        assert_eq!(decode_request(&request), Ok(Request::Read(read.clone())));
+        assert!(decode_request(&CredentialQuery::Id(encoded.replace(":v1:", ":v2:"))).is_err());
+        for (key, bad) in [
+            ("name", "A=B"),
+            ("nonce", "1"),
+            ("id_hash", "bad"),
+            ("bundle", "X"),
+            ("cmd", "x"),
+            ("names", "X"),
+            ("env", "X"),
+        ] {
+            let mut wire = serde_json::to_value(&read).expect("json");
+            wire[key] = bad.into();
+            let raw = format!("{READ_PREFIX}{}", hex::encode(wire.to_string()));
+            assert!(decode_request(&CredentialQuery::Id(raw)).is_err());
+        }
+        let marker = "value-canary\n\"";
+        let mut data = credential_from_read(
+            read.name.clone(),
+            read.nonce.clone(),
+            Zeroizing::new(marker.into()),
+        )
+        .expect("reply");
+        assert_eq!(
+            read_from_credential(&data, &read).expect("value").as_str(),
+            marker
+        );
+        assert!(listing_from_credential(&data).is_err());
+        assert!(values_from_credential(&data, None).is_err());
+        for id in [LIST_CREDENTIAL_ID, RELEASE_ID] {
+            data.credential_id = Some(id.into());
+            assert!(read_from_credential(&data, &read).is_err());
+        }
+        data.credential_id = Some(READ_CREDENTIAL_ID.into());
+        data.notes = Some("token-canary".into());
+        assert!(read_from_credential(&data, &read).is_err());
+        data.notes = None;
+        let json = data.password.expect("password");
+        for bad in [
+            json.replace("KEY", "OTHER"),
+            json.replace(&read.nonce, "wrong"),
+            json.replace('{', r#"{"extra":"token-canary","#),
+            json.replace('{', r#"{"value":"token-canary","#),
+            json.replace("value-canary", r#"\u0000"#),
+        ] {
+            let bad = only_password(bad, READ_CREDENTIAL_ID);
+            assert!(matches!(
+                read_from_credential(&bad, &read),
+                Err("bad read reply")
+            ));
+        }
     }
 
     #[test]

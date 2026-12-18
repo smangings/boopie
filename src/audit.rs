@@ -51,6 +51,8 @@ struct Inner {
     pending: Option<Repair>,
     #[cfg(test)]
     fail_after: Option<usize>,
+    #[cfg(test)]
+    fail_sync: bool,
 }
 
 fn log_name(n: u32) -> String {
@@ -104,6 +106,8 @@ impl AuditFile {
                 pending: None,
                 #[cfg(test)]
                 fail_after: None,
+                #[cfg(test)]
+                fail_sync: false,
             }),
             _lock: lock,
             initial,
@@ -132,28 +136,31 @@ impl AuditFile {
         self.inner.lock().expect("lock").fail_after = Some(after);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync(&self) {
+        self.inner.lock().expect("lock").fail_sync = true;
+    }
+
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
-        self.write_local(event, fields, false)
+        self.write_inner(event, fields, false)
     }
 
-    /// A decision that can grant persistent access must survive a restart
-    /// before that access does. Hold the writer lock across rotation and sync.
-    pub(crate) fn write_synced(&self, event: &str, fields: Value) -> Result<(), String> {
-        self.write_local(event, fields, true)
+    /// For authorizations that must reach local storage before disclosure.
+    /// Hold the writer lock across append and sync, including any rotation.
+    pub(crate) fn write_durable(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_inner(event, fields, true)
     }
 
-    fn write_local(&self, event: &str, fields: Value, sync: bool) -> Result<(), String> {
+    fn write_inner(&self, event: &str, fields: Value, durable: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
         let was_writable = inner.failed == 0;
         let previous = inner.head.seq;
         let result = inner.recover().and_then(|()| {
             inner.append(event, fields)?;
-            if sync {
-                let file = inner.file.as_ref().ok_or("audit: log not open")?;
-                let dir = inner.path.parent().ok_or("audit: missing directory")?;
-                file.sync_all()
-                    .and_then(|()| File::open(dir)?.sync_all())
-                    .map_err(|_| "audit: cannot sync decision")?;
+            if durable {
+                // A complete line may survive a failed sync. Keep its chain
+                // head and report the failure through normal audit recovery.
+                inner.sync()?;
             }
             Ok(())
         });
@@ -279,6 +286,34 @@ impl Inner {
             .map_err(|e| format!("audit: write failed ({})", e.kind()))?;
         self.size += line.len() as u64;
         self.head = Head { seq, hash };
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        let file = self.file.as_ref().ok_or("audit: log not open")?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_sync) {
+            return Err("audit: simulated sync error".into());
+        }
+        file.sync_all().map_err(|_| "audit: log sync failed")?;
+        // The log may have just been created or rotated. Persist its name
+        // too, and refuse a stale descriptor if the path was replaced.
+        let dir = self.path.parent().ok_or("audit: missing directory")?;
+        File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "audit: directory sync failed")?;
+        let open = file.metadata().map_err(|_| "audit: cannot stat log")?;
+        let named = self
+            .path
+            .symlink_metadata()
+            .map_err(|_| "audit: missing log")?;
+        if open.nlink() != 1
+            || open.dev() != named.dev()
+            || open.ino() != named.ino()
+            || open.len() != self.size
+        {
+            return Err("audit: log changed during sync".into());
+        }
         Ok(())
     }
 
