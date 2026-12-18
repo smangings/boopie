@@ -1878,7 +1878,7 @@ approved once.
   service, and tool. While it is open, a call from that session to that
   target that would wait for approval is sent without asking. Block, never,
   and rate limits still apply. Each call sent under a window is audited as
-  `proxy_forward` with `window_until`; none is pushed. Windows are listed on
+  `proxy_forward` with `window_until`; no approval prompt is sent. Windows are listed on
   the overview and on the session page, and can be revoked there. They are
   held in memory and are not kept across a restart, as with the broker's.
   A window closes when it runs out, when the session ends or loses that
@@ -2030,6 +2030,75 @@ The token is issued at redemption, not on the page. Denial, timeout, trust
 reload or restart invalidates the request. The audit log records machine
 changes, session creation, connection requests, decisions, expiry, redemption
 and refusals without keys, polling secrets or session tokens.
+
+### Unusual activity alerts
+
+Add `anomalies` to a vault in the trust config to get advisory pushes. Each
+check is optional and off by default. The settings apply to every session in
+that vault, but each session has its own history across all its services.
+
+```json
+{
+  "anomalies": {
+    "new_host": true,
+    "requests_per_minute": 120,
+    "off_hours_utc": {"start": 22, "end": 6}
+  }
+}
+```
+
+- `new_host`: alert on the first call to each configured host (including
+  its non-default port), including the session's first destination.
+- `requests_per_minute` (1–10000): alert when the rolling 60-second count
+  **exceeds** the limit. Here call 121 triggers the alert. Further calls
+  don't trigger another until the count falls back to 120 or below.
+- `off_hours_utc`: alert on the first call in each daily interval. Use two
+  different whole UTC hours from 0 to 23. Start is inclusive and end is
+  exclusive. This example covers 22:00 through just before 06:00, with no
+  second alert at midnight.
+
+Both proxy routes count a call once at the last access check, including
+approved calls, window calls and sends that later fail upstream. Policy
+checks, pending approvals, denials and credential failures don't count.
+Alerts neither change access nor consume rate limits. History is in memory:
+ending or expiring a session or restarting the console clears it. A successful
+reload resets changed checks and forgets destinations removed from the vault.
+
+Pushes go straight to a separate queue at default priority, behind approval
+prompts. The proxy never waits for delivery. One worker handles up to 32
+queued batches per console, one batch per alerting call. A full or closed
+queue drops the incoming push batch, not the detection. Neither pushes nor
+detection summaries include the session label, host, URL, request contents
+or credentials.
+
+Even without a notifier, the **next ordinary console audit record** can
+carry a `proxy_anomalies` summary. It describes earlier activity, **not the
+event or session on the enclosing line**. Each detection has its own Unix
+time (seconds), public session ID, vault, service and reason (`new_host`,
+`volume_spike` or `off_hours`). Only a volume spike includes the threshold.
+For example, the extra field on a line could be:
+
+```json
+{
+  "proxy_anomalies": {
+    "detections": [{"unix": 1700000000, "session": "<public session id>",
+      "vault": "agents", "service": "api", "reason": "volume_spike",
+      "requests_per_minute": 120}],
+    "omitted_detections": 0,
+    "dropped_push_batches": 0
+  }
+}
+```
+
+The summary holds up to 12 detections and adds at most 4 KiB. Excess
+detections count toward `omitted_detections`. If the summary would exceed
+the line limit or force rotation, the ordinary record goes first without
+it. Omitted details are counted, and both counts carry forward after a
+skipped summary or failed write. `dropped_push_batches` counts local queue
+or worker losses, not delivery failures. No standalone alert write occurs:
+evidence can wait indefinitely on a quiet console. Shutdown discards queued
+pushes and any pending evidence. Normal authorization audits still depend
+on storage and can delay requests.
 
 ### Credentials
 

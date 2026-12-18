@@ -10,13 +10,14 @@
 mod admin;
 mod admin_socket;
 mod agent_routes;
+mod anomalies;
 mod body;
 mod config;
 mod connections;
 mod issuance;
-mod machines;
-mod kill_switch;
 mod issuer;
+mod kill_switch;
+mod machines;
 mod metrics;
 mod oauth;
 mod placement;
@@ -204,6 +205,7 @@ struct Inner {
     commit_hook: Option<quorum::CommitHook>,
     history: Vec<Decided>,
     rates: policy::Rates,
+    anomalies: anomalies::Tracker,
     deny_log: HashMap<String, u64>,
 }
 
@@ -237,6 +239,7 @@ pub struct Console {
     _state_lock: std::os::fd::OwnedFd,
     proxy_up: AtomicBool,
     proxy_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    reporter: std::sync::OnceLock<anomalies::Reporter>,
     /// Set when the console serves metrics, so no service may send its token.
     metrics_on: bool,
     metrics: metrics::Metrics,
@@ -453,6 +456,7 @@ impl Console {
                 commit_hook: None,
                 history: Vec::new(),
                 rates: policy::Rates::default(),
+                anomalies: anomalies::Tracker::default(),
                 deny_log: HashMap::new(),
             }),
             reload_lock: Mutex::new(()),
@@ -462,6 +466,7 @@ impl Console {
             metrics,
             metrics_on: opts.metrics_bind.is_some(),
             proxy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(metrics::PROXY_LIMIT)),
+            reporter: std::sync::OnceLock::new(),
             creds: creds.to_path_buf(),
             origin: opts.origin,
             approval_wait: opts.approval_wait,
@@ -889,10 +894,14 @@ impl Console {
         {
             let mut inner = lock(&self.inner);
             self.require_running(&inner)?;
+            let expired = inner.sessions.get(id).is_some_and(|s| !s.is_open(now));
             inner
                 .sessions
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
+            if expired {
+                inner.anomalies.remove(id);
+            }
             inner.generation += 1;
         }
         self.audit(
@@ -911,6 +920,7 @@ impl Console {
                 .update(id, |session| sessions::stop(session, now))
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            inner.anomalies.remove(id);
             inner.windows.close(|session, _, _| session == id)
         };
         self.audit("session_end", json!({"id": id, "by": by}));
@@ -1273,7 +1283,10 @@ impl Console {
             &call.host,
             &call.path,
             &call.query,
-            preview::Body { bytes: &call.body, headers: &call.headers },
+            preview::Body {
+                bytes: &call.body,
+                headers: &call.headers,
+            },
             call.binding.as_ref(),
             &mut matched,
         );
@@ -1703,40 +1716,68 @@ impl Console {
         method: &str,
         path: &str,
     ) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.register_dispatch(forward, method, path, None)
+            .map(|(guard, _)| guard)
+    }
+
+    // Observe only a final send, never the pre-fetch or issuance probes.
+    fn register_dispatch(
+        &self,
+        forward: &ForwardNow,
+        method: &str,
+        path: &str,
+        expires: Option<u64>,
+    ) -> Option<(tokio::sync::watch::Receiver<()>, Vec<anomalies::Alert>)> {
         let permit = {
-            let mut inner = lock(&self.inner);
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
             let now = unix_now();
-            let allowed = inner
-                .sessions
-                .get(&forward.session_id)
-                .is_some_and(|session| {
-                    if !session.is_open(now) || self.require_running(&inner).is_err()
-                        || forward
-                            .approval
-                            .as_ref()
-                            .is_some_and(|approval| approval.revision != inner.trust_revision)
-                    {
-                        return false;
-                    }
-                    if !forward.via_window && inner.generation == forward.generation {
-                        return true;
-                    }
-                    let query = policy::Query {
-                        method,
-                        host: &forward.injection.host,
-                        path,
+            let allowed = inner.sessions.get(&forward.session_id).filter(|session| {
+                if expires.is_some_and(|end| end <= now)
+                    || !session.is_open(now)
+                    || self.require_running(inner).is_err()
+                    || forward
+                        .approval
+                        .as_ref()
+                        .is_some_and(|approval| approval.revision != inner.trust_revision)
+                {
+                    return false;
+                }
+                if !forward.via_window && inner.generation == forward.generation {
+                    return true;
+                }
+                let query = policy::Query {
+                    method,
+                    host: &forward.injection.host,
+                    path,
+                    now,
+                    approved: forward.approval.is_some(),
+                    evidence: Some(&forward.evidence),
+                    standing: false,
+                };
+                let (verdict, _, _) = decide_with_windows(inner, session, query, None);
+                matches!(verdict, Verdict::Forward(current) if current == forward.injection)
+            });
+            if let Some(session) = allowed {
+                let alerts = if expires.is_some() {
+                    inner.anomalies.observe(
+                        &inner.config,
+                        &session.id,
+                        &session.vault,
+                        &forward.injection.service,
+                        &forward.injection.host,
                         now,
-                        approved: forward.approval.is_some(),
-                        evidence: Some(&forward.evidence),
-                        standing: false,
-                    };
-                    let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
-                    matches!(verdict, Verdict::Forward(current) if current == forward.injection)
-                });
-            if !allowed && let Some(approval) = &forward.approval {
-                inner.cancel_history(&approval.id);
+                    )
+                } else {
+                    Vec::new()
+                };
+                Some((inner.dispatches.subscribe(), alerts))
+            } else {
+                if let Some(approval) = &forward.approval {
+                    inner.cancel_history(&approval.id);
+                }
+                None
             }
-            allowed.then(|| inner.dispatches.subscribe())
         };
         if permit.is_none() {
             let mut fields = json!({
@@ -1860,6 +1901,7 @@ impl Console {
                 .deny_log
                 .retain(|_, last| now.saturating_sub(*last) < 60);
             let _ = inner.sessions.purge(now);
+            inner.anomalies.prune(&inner.sessions, now);
             let at = Instant::now();
             let sessions = &inner.sessions;
             let closed = inner.windows.close(|id, _, window| {
@@ -1900,6 +1942,15 @@ impl Console {
         }
         if matches!(event, "approve" | "approval_vote") {
             self.audit.write_durable(event, fields)
+        } else if let Some(reporter) = self.reporter.get()
+            && let Some(summary) = reporter.take_summary()
+        {
+            let optional = Some(("proxy_anomalies", summary.fields()));
+            let result = self.audit.write_with_optional(event, fields, optional);
+            if !matches!(result, Ok(true)) {
+                reporter.count_omitted(summary);
+            }
+            result.map(|_| ())
         } else {
             self.audit.write(event, fields)
         }

@@ -141,28 +141,56 @@ impl AuditFile {
         self.inner.lock().expect("lock").fail_sync = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn stall_writes(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let _guard = self.inner.lock().expect("audit lock");
+        let _ = entered.send(());
+        let _ = resume.blocking_recv();
+    }
+
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
-        self.write_inner(event, fields, false)
+        self.write_with_optional(event, fields, None).map(|_| ())
+    }
+
+    /// One ordinary append. The result says whether the optional field fit;
+    /// it must never displace a field, fail the record or force rotation.
+    pub(crate) fn write_with_optional(
+        &self,
+        event: &str,
+        fields: Value,
+        optional: Option<(&str, Value)>,
+    ) -> Result<bool, String> {
+        self.write_inner(event, fields, optional, false)
     }
 
     /// For authorizations that must reach local storage before disclosure.
     /// Hold the writer lock across append and sync, including any rotation.
     pub(crate) fn write_durable(&self, event: &str, fields: Value) -> Result<(), String> {
-        self.write_inner(event, fields, true)
+        self.write_inner(event, fields, None, true).map(|_| ())
     }
 
-    fn write_inner(&self, event: &str, fields: Value, durable: bool) -> Result<(), String> {
+    fn write_inner(
+        &self,
+        event: &str,
+        fields: Value,
+        optional: Option<(&str, Value)>,
+        durable: bool,
+    ) -> Result<bool, String> {
         let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
         let was_writable = inner.failed == 0;
         let previous = inner.head.seq;
         let result = inner.recover().and_then(|()| {
-            inner.append(event, fields)?;
+            let included = inner.append(event, fields, optional)?;
             if durable {
                 // A complete line may survive a failed sync. Keep its chain
                 // head and report the failure through normal audit recovery.
                 inner.sync()?;
             }
-            Ok(())
+            Ok(included)
         });
         if result.is_err() {
             inner.file = None;
@@ -170,7 +198,7 @@ impl AuditFile {
         }
         if was_writable != result.is_ok() {
             match &result {
-                Ok(()) => eprintln!("audit writable: yes"),
+                Ok(_) => eprintln!("audit writable: yes"),
                 Err(e) => eprintln!("audit writable: no ({e})"),
             }
         }
@@ -244,14 +272,19 @@ impl Inner {
         }
         if let Some(repair) = &self.pending {
             let (event, fields) = repair.fields(self.failed);
-            self.append(event, fields)?;
+            self.append(event, fields, None)?;
             self.pending = None;
             self.failed = 0;
         }
         Ok(())
     }
 
-    fn append(&mut self, event: &str, fields: Value) -> Result<(), String> {
+    fn append(
+        &mut self,
+        event: &str,
+        fields: Value,
+        optional: Option<(&str, Value)>,
+    ) -> Result<bool, String> {
         let now = unix_now();
         let mut obj = match fields {
             Value::Object(extra) => extra,
@@ -271,9 +304,26 @@ impl Inner {
         if line.len() > MAX_LINE {
             return Err("audit: line too large".into());
         }
+        // Decide rotation on the ordinary record alone, including its newline.
+        let rotate = self.size > 0 && self.size + line.len() as u64 + 1 > self.max_bytes;
+        let start = if rotate { 0 } else { self.size };
+        let mut included = false;
+        if let Some((key, value)) = optional
+            && !obj.contains_key(key)
+        {
+            obj.insert(key.into(), value);
+            if let Ok(candidate) = serde_json::to_vec(&obj)
+                && candidate.len() <= MAX_LINE
+                && candidate.len() <= line.len() + 4096
+                && start + (candidate.len() as u64) < self.max_bytes
+            {
+                line = candidate;
+                included = true;
+            }
+        }
         let hash = digest(&line);
         line.push(b'\n');
-        if self.size + line.len() as u64 > self.max_bytes && self.size > 0 {
+        if rotate {
             self.rotate()?;
         }
         let file = self.file.as_mut().ok_or("audit: log not open")?;
@@ -286,7 +336,7 @@ impl Inner {
             .map_err(|e| format!("audit: write failed ({})", e.kind()))?;
         self.size += line.len() as u64;
         self.head = Head { seq, hash };
-        Ok(())
+        Ok(included)
     }
 
     fn sync(&mut self) -> Result<(), String> {
@@ -557,6 +607,25 @@ mod tests {
         let transition: Value = serde_json::from_str(&text).expect("single line");
         assert_eq!(transition["event"], "kill_switch");
         assert_eq!(transition["revision"], 1);
+    }
+
+    #[test]
+    fn optional_evidence_cannot_force_rotation_or_exceed_its_budget() {
+        for (limit, bytes) in [(1024, 900), (MAX_BYTES, 4096)] {
+            let dir = temp_dir("audit-optional");
+            let audit = AuditFile::open_with_limit(&dir, limit).expect("open");
+            let extra = Some(("optional", json!("x".repeat(bytes))));
+            assert!(
+                !audit
+                    .write_with_optional("request", json!({"required": true}), extra)
+                    .expect("append")
+            );
+            assert!(!dir.join(log_name(1)).exists());
+            let text = std::fs::read_to_string(dir.join(AUDIT_FILE)).expect("log");
+            assert_eq!(text.lines().count(), 2);
+            assert!(text.contains("required"));
+            assert!(!text.contains("optional"));
+        }
     }
 
     #[test]

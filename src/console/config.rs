@@ -215,9 +215,58 @@ pub struct Vault {
     pub name: String,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
+    pub anomalies: Anomalies,
     /// Checked for every service in this vault, after the global rules and
     /// before the service's own. Never an allow.
     pub rules: Vec<Rule>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Anomalies {
+    #[serde(default)]
+    pub new_host: bool,
+    #[serde(default, deserialize_with = "parse_limit")]
+    pub requests_per_minute: Option<u16>,
+    #[serde(default, deserialize_with = "parse_hours")]
+    pub off_hours_utc: Option<Hours>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hours {
+    pub start: u8,
+    pub end: u8,
+}
+
+// A missing check is off; an explicitly supplied null is not a setting.
+fn parse_limit<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u16>, D::Error> {
+    u16::deserialize(input).map(Some)
+}
+
+fn parse_hours<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Hours>, D::Error> {
+    anomaly_object(input).map(Some)
+}
+
+// Derived structs also accept positional arrays. Require named settings,
+// keeping duplicate-key checks and keeping bad keys/values out of reload logs.
+fn anomaly_object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Object(std::marker::PhantomData)).map_err(|_| {
+        serde::de::Error::custom("invalid anomalies: check new_host, requests_per_minute and off_hours_utc (start and end)")
+    })
 }
 
 /// How boopie proves to the token endpoint that it is the OAuth client.
@@ -494,6 +543,8 @@ impl Approvers {
 #[serde(deny_unknown_fields)]
 struct RawVault {
     name: String,
+    #[serde(default, deserialize_with = "anomaly_object")]
+    anomalies: Anomalies,
     #[serde(default)]
     approvers: Approvers,
     #[serde(default)]
@@ -926,9 +977,24 @@ impl RawVault {
             services.push(service);
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Vault)?;
+        if let Some(limit) = self.anomalies.requests_per_minute
+            && !(1..=10_000).contains(&limit)
+        {
+            return Err(format!(
+                "{label}.anomalies.requests_per_minute: must be 1 to 10000"
+            ));
+        }
+        if let Some(hours) = self.anomalies.off_hours_utc
+            && (hours.start >= 24 || hours.end >= 24 || hours.start == hours.end)
+        {
+            return Err(format!(
+                "{label}.anomalies.off_hours_utc: start and end must be different hours from 0 to 23"
+            ));
+        }
         Ok(Vault {
             name: self.name,
             approvers: self.approvers,
+            anomalies: self.anomalies,
             services,
             rules,
         })
