@@ -341,6 +341,40 @@ mod tests {
         assert_no_url(&shown, port);
     }
 
+    #[tokio::test]
+    async fn failing_webhook_does_not_leak_to_logs_or_another_destination() {
+        use crate::push::{NotifierSettings, Vars};
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let settings = NotifierSettings::from_lookup(&Vars::BROKER, true, |key| {
+            (key == Vars::BROKER.list).then(|| "webhook".into())
+        })
+        .expect("settings");
+        let mut built = settings
+            .build(|_| {
+                Ok(zeroize::Zeroizing::new(format!(
+                    r#"{{"url":"https://127.0.0.1:{port}/SECRET"}}"#
+                )))
+            })
+            .expect("webhook");
+        let server = Server::start(200).await;
+        built.push(Arc::new(Ntfy::for_tests(
+            &server.url("/approvals"),
+            "other-token",
+        )));
+        let lines = Arc::new(Lines::default());
+        let fan = FanOut::with_log(built, lines.log());
+        fan.send(push(1));
+        let requests = server.wait_for(1).await;
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].head.contains("SECRET") && !requests[0].body.contains("SECRET"));
+        let shown = lines.wait_for("push failed: webhook").await;
+        assert_eq!(shown.len(), 1);
+        assert_no_url(&shown, port);
+        assert!(!shown[0].contains("other-token"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stuck_notifier_times_out_without_holding_up_another() {
         let stuck = Arc::new(Fake {

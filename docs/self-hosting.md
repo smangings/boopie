@@ -24,8 +24,8 @@ You need:
 - Docker with Compose v2
 - A hostname that resolves to this host on every device that will open an
   approval link, including your phone
-- A notifier for approval pushes: an ntfy server you run, reached over HTTPS,
-  with a token for one topic; a Slack incoming webhook; or both
+- One or more [notifiers](#notifiers) for approval pushes, for example an
+  ntfy server you run or a private webhook
 - The `aac` CLI on each machine that requests approval
 
 Credential shapes, pairing rules, and the page's routes are in the
@@ -62,8 +62,8 @@ on the terminal with part of the hash. Caddy then gets a short hash and
 every login is rejected. `caddy.env` is loaded with `format: raw`, which
 leaves those `$` signs alone. Caddy has no approver until that file exists.
 
-`AAC_BROKER_NOTIFIERS` names where pushes go: `ntfy`, `slack`, or
-`ntfy,slack`. It defaults to `ntfy`. See *Notifiers* below.
+`AAC_BROKER_NOTIFIERS` lists where pushes go, for example `ntfy,webhook`.
+It defaults to `ntfy`. See [Notifiers](#notifiers) below.
 `AAC_BROKER_NTFY_URL` is your ntfy server (`https://`, no trailing slash).
 `AAC_BROKER_NTFY_TOPIC` is the topic. Both are needed only when ntfy is
 listed. `AAC_BROKER_RELAY_URL` must start with
@@ -118,6 +118,9 @@ ntfy is a notifier.
 `secrets/slack_webhook_url`, one line, the Slack incoming webhook URL, when
 Slack is a notifier. Mode `600`.
 
+For each other selected notifier, write `secrets/<name>.json`, mode `600`.
+See [Notifiers](#notifiers) for the file names and formats.
+
 ```sh
 ./deploy/init-secrets.sh
 ```
@@ -162,7 +165,8 @@ Seal each file, including the credentials of the notifiers you use:
 
 ```sh
 pub=$(cat secrets/seal.pub)
-for f in items.json identity psks.json ntfy_token slack_webhook_url; do
+for f in items.json identity psks.json ntfy_token slack_webhook_url \
+    gotify.json pushover.json matrix.json signal.json email.json webhook.json; do
   [ -f "secrets/$f" ] || continue
   target/release/aac-broker seal --to "$pub" "$f" < "secrets/$f" > "secrets/$f.sealed"
   chmod 600 "secrets/$f.sealed"
@@ -215,7 +219,7 @@ docker compose up -d --build
 
 | Service | Published port | Reaches |
 |---|---|---|
-| `aac-broker` | none | Its unix socket, its notifiers (ntfy, Slack), and the relay. Not Postgres. |
+| `aac-broker` | none | Its unix socket, its selected notifiers, and the relay. Not Postgres. |
 | `caddy` | `AAC_BROKER_PORT` (443 by default) | `aac-broker-sock` (`/run/aac-broker/web.sock`) |
 | `postgres` | none | Other containers in this file, at `postgres:5432` |
 
@@ -469,10 +473,21 @@ request: each has its own small queue and timeout.
 |---|---|
 | unset, or `ntfy` | `AAC_BROKER_NTFY_URL`, `AAC_BROKER_NTFY_TOPIC`, `secrets/ntfy_token` |
 | `slack` | `secrets/slack_webhook_url` |
-| `ntfy,slack` | All of the above |
+| `gotify`, `pushover`, `matrix`, `signal`, `email`, `webhook` | One private file per selection: `secrets/gotify.json`, `secrets/pushover.json`, `secrets/matrix.json`, `secrets/signal.json`, `secrets/email.json`, `secrets/webhook.json` respectively |
 
-The settings and files of a notifier that is not listed are ignored. Restart
-the broker after changing any of them.
+Combine names with commas. For example, set `AAC_BROKER_NOTIFIERS=email,webhook`
+in `.env`, then write `secrets/email.json` and `secrets/webhook.json` using the
+[one-line examples](../README.md#json-notifier-credentials-both-binaries).
+The console uses `BOOPIE_NOTIFIERS` and the same files in its own credentials
+directory. Only selected files are read. Use `.sealed` instead of plain files
+if desired. Restart after changes and revoke replaced credentials.
+
+Choose only destinations you trust with requester names, reasons, page URLs
+and console paths and queries. Check membership, retention and previews.
+Use HTTPS endpoints without redirects, an unencrypted private Matrix room,
+a protected Signal bridge with a registered sender, or authenticated implicit
+TLS for SMTP. See [delivery details and limits](../README.md#pushes). A
+message only links to the page: never give a receiver approval privileges.
 
 ### ntfy
 

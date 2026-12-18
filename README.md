@@ -36,9 +36,8 @@ models, are under *Client SDKs*.
 boopie's **aac-broker** is a second listener that runs on a server. It holds a
 copy of **one** vault item and releases it to a paired `aac run` only after
 someone approves the request on a web page behind your login gate. Each request
-is pushed through a notifier: ntfy, a Slack incoming
-webhook, or both, with a link to that page. The broker has no vault, no `bw`
-and no Bitwarden login.
+is pushed through one or more [notifiers](#pushes), with a link to that page.
+The broker has no vault, no `bw` and no Bitwarden login.
 
 It does not replace `aac listen`. It adds a remote route alongside it.
 
@@ -95,7 +94,7 @@ What the broker is built to prevent:
   which is below `aac run`'s 120 s timeout. The expiry takes the same lock as a
   tap, so an approval after the requester gave up is a no-op.
 - **No secret at rest outside its credential files.** The item, the notifier
-  credentials (the ntfy token, the Slack webhook URL), the identity key and the
+  credentials (including destinations and tokens), the identity key and the
   PSKs are files in the credentials directory (a container mount, or systemd
   `LoadCredential`). Each can be sealed, so the copy on disk is ciphertext
   (see *Sealed credential files*). None of them is baked into the image or
@@ -311,8 +310,9 @@ email and password hash come from `caddy.env` (copy `.env.example` and
 [docs/self-hosting.md](docs/self-hosting.md)). Create `./secrets` (mode
 0700, and not committed) with the files from *Credential files*:
 `items.json`, `identity`, `psks.json`, and the credential of each notifier
-(`ntfy_token`, `slack_webhook_url`). The directory is mounted read-only at
-`/credentials`. Also put `postgres_password` in that directory: one line, the
+(`ntfy_token`, `slack_webhook_url` or `<name>.json`, see [Pushes](#pushes)).
+The directory is mounted read-only at `/credentials`. Also put
+`postgres_password` in that directory: one line, the
 database password, mode 0400. The entrypoint copies broker credentials
 (including `metrics_token` when enabled), not that password.
 
@@ -592,7 +592,7 @@ not contain `..`, and must not be symlinks.
 | `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory shared with the console for the [kill switch](#emergency-kill-switch). Contains `kill-switch.json`, `kill-switch.commit`, `kill-switch.writer` and optionally `kill-switch.staged`. Never share the state directories. |
 | `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). Holds `kill-switch.binding` when using shared control. The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
-| `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, or `ntfy,slack`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
+| `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, `gotify`, `pushover`, `matrix`, `signal`, `email`, `webhook`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
 | `AAC_BROKER_NTFY_URL` | Required when ntfy is a notifier. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
 | `AAC_BROKER_NTFY_TOPIC` | Required when ntfy is a notifier. The topic approval pushes go to: 1-64 of `A-Z a-z 0-9 _ -`. |
 | `AAC_BROKER_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes. Unset or empty, nobody is mentioned. |
@@ -635,6 +635,31 @@ and a `/services/` path, for example `https://hooks.example.com/services/...`.
 Anyone holding the URL can post to that channel, so it is a credential: it is
 never an environment variable, and it is not logged, pushed or shown. Errors
 about it say what is wrong without quoting it.
+
+#### JSON notifier credentials (both binaries)
+
+Use one file per selected destination in `CREDENTIALS_DIRECTORY`. Each example
+is a complete one-line JSON object. Replace the example URLs with the provider's
+actual HTTPS endpoints and replace all placeholders. Never put these settings
+in the notifier list, the trust file or the environment.
+
+| File | Example content |
+|---|---|
+| `gotify.json` | `{"url":"https://example.com/message","token":"<application-token>"}` |
+| `pushover.json` | `{"url":"https://example.com/1/messages.json","token":"<application-token>","user":"<user-key>"}` |
+| `matrix.json` | `{"url":"https://example.com","room":"!approvals:example.com","token":"<access-token>"}` |
+| `signal.json` | `{"url":"https://example.com/v2/send","number":"<sender>","recipients":["<recipient>"],"token":"<bridge-token>"}` |
+| `email.json` | `{"host":"mail.example.com","port":465,"username":"<login>","password":"<password>","from":"sender@example.com","to":"approver@example.com"}` |
+| `webhook.json` | `{"url":"https://example.com/hooks/<secret>"}` |
+
+Use a private regular file owned by the service user (mode `600`, no links),
+1–4096 bytes of visible ASCII including an optional final LF or CRLF. You can
+supply `webhook.json.sealed` instead of `webhook.json`, for example. Never
+keep both. Invalid selected files, unknown fields, unknown notifiers,
+duplicate names and empty list entries stop startup. Only the selected files
+are read. Rotate by replacing the file, restarting every service that uses it
+and revoking the old credential. See [Pushes](#pushes) for the transport,
+routing and privacy requirements.
 
 #### `audit_otlp_headers` (optional, both binaries)
 
@@ -792,7 +817,7 @@ Use the aliases in `BOOPIE_IDENTITIES_FILE`. For example, replace the two
 Any credential file in `CREDENTIALS_DIRECTORY` can be kept sealed: encrypted
 on disk, and opened in memory each time it is read. Put `<name>.sealed` in
 place of `<name>`. That covers all broker files, and the console's
-`value_file` names, `ntfy_token`, `slack_webhook_url`, and `bws_token`. Nothing else changes: the
+`value_file` names, notifier credentials and `bws_token`. Nothing else changes: the
 trust file still names `value_file: "example-api.token"`, and the directory
 holds `example-api.token.sealed`.
 
@@ -1061,6 +1086,29 @@ default for approvals, releases under a window, expiries and page actions.
 |---|---|
 | `ntfy` | Plain text to `$AAC_BROKER_NTFY_URL/$AAC_BROKER_NTFY_TOPIC`, with `X-Click` and a `view` action to the request's page, and the priority as `X-Priority`. |
 | `slack` | A Block Kit message to the webhook in `slack_webhook_url`: a header and body, with an **Open** button when there is a page link. High priority starts with 🚨. Only `AAC_BROKER_SLACK_MENTION=here` adds `@here` to high-priority broker pushes. |
+| `gotify` | POST JSON to the message endpoint. Application token in `X-Gotify-Key`, priority 5 or 8, page link in the notification click action. |
+| `pushover` | POST form to the messages endpoint. Application token and user key in separate fields, priority 0 or 1 (never emergency), page link in `url` when at most 512 bytes. |
+| `matrix` | Homeserver base URL, room ID (not alias), and bearer token for a joined account. Sends plain `m.text` with empty `m.mentions` via the v3 room API. **Unencrypted rooms only**; see below. |
+| `signal` | POST to an operator-managed `signal-cli-rest-api` HTTPS bridge at `/v2/send`. Require bearer authentication at the bridge or its reverse proxy. Register the sender there first. Use `+` and 2–15 digits for the sender and each fixed recipient. The bridge sees plaintext. |
+| `email` | Authenticated SMTP with implicit, certificate-verified TLS (usually port 465). No STARTTLS or plaintext fallback. One bare sender and recipient address, fixed subject `Boopie notification`, plain-text body. The SMTP relay and subsequent mail systems can read it. |
+| `webhook` | POST `application/json` to the exact secret URL. Fields: `title`, `body`, `priority` (`default` or `high`), and `click` only when a page link exists. A 2xx status means success. Response content is ignored. |
+
+For example, set `AAC_BROKER_NOTIFIERS=ntfy,webhook` or
+`BOOPIE_NOTIFIERS=email,signal` and provide each [credential file](#json-notifier-credentials-both-binaries).
+The six JSON-configured destinations use plain text, limit titles to 240 and
+bodies to 1024 UTF-8 bytes, and replace controls, direction overrides and
+link/mention punctuation. Check full details on the page. Only the separate
+HTTPS page link is intended to be actionable. Matrix, Signal and email append
+this link and mark high priority with `[High]`. Webhook receivers must treat
+the strings as untrusted plain text, not HTML, markup or commands. HTTP
+transports require HTTPS and refuse redirects. URLs cannot include user info
+or fragments.
+
+Use a dedicated private **unencrypted** Matrix room. Before every send the
+account must be able to read room state (up to 1 MiB). An encryption event,
+missing creation event or failed check stops delivery. This check and the send
+are not atomic: stop the notifier before changing the room's encryption. There
+is no key management, decryption or fallback from an encrypted send.
 
 Approval stays on the page behind the login gate. A Slack message has no
 approve or deny button, because Slack would need a public endpoint to call
@@ -1069,9 +1117,10 @@ Anyone with the webhook URL can post as the app. Sign in only at your own
 origin. If the URL leaks, revoke it, generate a new one, replace the file and
 restart each service that uses it.
 
-Slack receives the same details as ntfy, including reasons, names, labels,
-page links and **console query strings**. Workspace retention rules apply.
-Keep sensitive data out of reasons and queries. Both notifiers honor
+Every destination receives metadata including reasons, names, labels,
+page links and **console query strings**. Limit recipients to approvers;
+consider provider retention, forwarding, previews and backups before enabling
+one. Keep sensitive data out of reasons and queries. HTTP notifiers honor
 `HTTPS_PROXY`; a CONNECT proxy sees the destination host and port, not the
 path or message, unless it intercepts TLS.
 
@@ -1086,7 +1135,7 @@ of 32 pushes and one sender. Pending approvals and reminders go first, then
 other high-priority pushes, then default pushes, oldest first within each
 group. A full queue drops the oldest lower-priority push, or the new push if
 none ranks lower. Immediate denials, including unmatched request IDs, use the
-audit throttle for both notifiers: at most one push per fingerprint and
+audit throttle for all notifiers: at most one push per fingerprint and
 refusal reason per minute. Every request still gets its own decision.
 
 Each send times out after 10 s. A 429
@@ -3078,8 +3127,8 @@ session, service, and tool.
 | `POST /approvals/{id}/deny` | `csrf` |
 | `POST /sessions/{id}/windows/revoke` | `csrf`, `service`, and `tool` (empty for a whole-service window) |
 
-Optional pushes, through the same notifiers as the broker (see *Pushes*):
-ntfy, Slack, or both. With `BOOPIE_NOTIFIERS` unset, ntfy is on when
+Optional pushes use the same [notifiers](#pushes) as the broker.
+With `BOOPIE_NOTIFIERS` unset, ntfy is on when
 `BOOPIE_NTFY_URL` and `BOOPIE_NTFY_TOPIC` are both set, with a credential file
 named `ntfy_token`, and the console is quiet when neither is, as before. For
 Slack, set `BOOPIE_NOTIFIERS=slack` (or `ntfy,slack`) and provide a credential
@@ -3385,8 +3434,8 @@ systemd fills `CREDENTIALS_DIRECTORY` when the service starts.
 ### Files and environment
 
 Credential files are the `value_file` names in the trust file (a service's
-credential, a `mint.key`, or an OAuth app's `client_secret`), plus `ntfy_token` when ntfy
-is on, `slack_webhook_url` when Slack is on, and `bws_token` when a service
+credential, a `mint.key`, or an OAuth app's `client_secret`), plus the selected notifier
+files (see [Pushes](#pushes)), and `bws_token` when a service
 or a client secret names a `secret`. They are separate from the broker's
 item, identity, and PSK files.
 Each can be sealed as `<name>.sealed` and opened with `seal_key` (see
@@ -3416,7 +3465,7 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory for the [kill switch](#emergency-kill-switch). Holds `kill-switch.json`, `kill-switch.writer`, `kill-switch.commit` and temporary `kill-switch.staged`; defaults to the console state directory for console-only control. |
 | `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `kill-switch.binding`, the switch files when standalone, `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, temporary `sessions.tmp` and `sessions.rollback` (see *Remember and recovery*), `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
-| `BOOPIE_NOTIFIERS` | Optional. `ntfy`, `slack`, or `ntfy,slack`, as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
+| `BOOPIE_NOTIFIERS` | Optional. Same comma-separated choices as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither. Both are required when `BOOPIE_NOTIFIERS` lists `ntfy` |
 | `BOOPIE_SLACK_MENTION` | Optional, Slack only. `here` adds `@here` to high-priority pushes |
 | `BOOPIE_AUDIT_SYSLOG`, `BOOPIE_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |

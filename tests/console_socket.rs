@@ -315,6 +315,83 @@ fn kill_switch_cli_controls_a_separate_broker_and_survives_restart_and_import() 
 }
 
 #[test]
+fn notifier_credentials_stay_out_of_startup_logs_pages_and_audit() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let mut lab = lab("console-notifiers");
+    let names = "gotify,pushover,matrix,signal,email,webhook";
+    lab.env.push(("BOOPIE_NOTIFIERS".into(), names.into()));
+    for (name, data) in [
+        (
+            "gotify",
+            r#"{"url":"https://example.com/message","token":"private-gotify"}"#,
+        ),
+        (
+            "pushover",
+            r#"{"url":"https://example.com/1/messages.json","token":"private-app","user":"private-user"}"#,
+        ),
+        (
+            "matrix",
+            r#"{"url":"https://example.com","token":"private-matrix","room":"!private-room"}"#,
+        ),
+        (
+            "signal",
+            r#"{"url":"https://example.com/v2/send","token":"private-signal","number":"+123","recipients":["+456"]}"#,
+        ),
+        (
+            "email",
+            r#"{"host":"example.com","port":465,"username":"private-login","password":"private-password","from":"private-from@example.com","to":"private-to@example.com"}"#,
+        ),
+        ("webhook", r#"{"url":"https://example.com/private-hook"}"#),
+    ] {
+        write_private(&lab.dir.join(format!("creds/{name}.json")), data);
+    }
+    let mut child = boopie(&[], &lab.env).spawn().expect("start");
+    wait_for_socket(&lab.socket, &mut child);
+    let mut socket = UnixStream::connect(&lab.socket).expect("admin");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    socket.write_all(b"GET / HTTP/1.1\r\nHost: boopie.example.com\r\nX-Approver-Email: approver@example.com\r\nConnection: close\r\n\r\n").expect("request");
+    let mut page = String::new();
+    let read = socket.read_to_string(&mut page);
+    let output = stop(child);
+    read.expect("page");
+    assert!(page.starts_with("HTTP/1.1 200 "));
+    let audit = std::fs::read_to_string(lab.dir.join("state").join(aac_broker::audit::AUDIT_FILE))
+        .expect("audit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&names.replace(',', ", ")));
+    for surface in [
+        &*stderr,
+        &String::from_utf8_lossy(&output.stdout),
+        &audit,
+        &page,
+    ] {
+        for marker in [
+            CREDENTIAL,
+            "private-gotify",
+            "private-app",
+            "private-user",
+            "private-matrix",
+            "private-room",
+            "private-signal",
+            "+123",
+            "+456",
+            "private-login",
+            "private-password",
+            "private-from",
+            "private-to",
+            "private-hook",
+        ] {
+            assert!(!surface.contains(marker));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&lab.dir);
+}
+
+#[test]
 fn without_a_socket_or_with_a_loose_mode_it_refuses_to_start() {
     let lab = lab("console-no-socket");
     let without: Vec<(String, String)> = lab

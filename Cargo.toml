@@ -33,6 +33,7 @@ http-body-util = "0.1"
 httparse = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 listenfd = "1"
 memchr = "2"
 pkcs1 = "0.7.5"

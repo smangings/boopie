@@ -149,7 +149,12 @@ fn broker_metrics_bind_is_audited_but_bearers_never_reach_logs() {
     let token = util::random_hex(32);
     let wrong = util::random_hex(32);
     let secret = util::random_hex(32);
+    let hook = util::random_hex(32);
     for (name, value) in [
+        (
+            "webhook.json",
+            format!(r#"{{"url":"https://example.com/{hook}"}}"#),
+        ),
         ("metrics_token", token.clone()),
         ("ntfy_token", util::random_hex(32)),
         (
@@ -181,6 +186,7 @@ fn broker_metrics_bind_is_audited_but_bearers_never_reach_logs() {
         .env("AAC_BROKER_SOCKET", state.join("web.sock"))
         .env("AAC_BROKER_ORIGIN", ORIGIN)
         .env("AAC_BROKER_RELAY_URL", "wss://127.0.0.1:0")
+        .env("AAC_BROKER_NOTIFIERS", "ntfy,webhook")
         .env("AAC_BROKER_NTFY_URL", ORIGIN)
         .env("AAC_BROKER_NTFY_TOPIC", "approvals")
         .env("AAC_BROKER_METRICS_BIND", "127.0.0.1:0")
@@ -223,8 +229,9 @@ fn broker_metrics_bind_is_audited_but_bearers_never_reach_logs() {
     assert!(denied.starts_with("HTTP/1.1 401 "));
     assert!(ok.starts_with("HTTP/1.1 200 ") && ok.contains("aac_broker_relay_up 0\n"));
     assert!(stderr.contains(&address.expect("address").to_string()));
+    assert!(stderr.contains("notifiers ntfy, webhook"));
     for surface in [&*stderr, &audit, &denied, &ok] {
-        for value in [&token, &wrong, &secret] {
+        for value in [&token, &wrong, &secret, &hook] {
             assert!(!surface.contains(value));
         }
     }
