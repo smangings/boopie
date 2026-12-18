@@ -2219,7 +2219,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     async fn masked_json_only_reaches_the_waiting_page_and_push_on_both_routes() {
         let run = running(Duration::from_secs(5)).await;
         let ordinary = format!(
-            r#"{{ "action":"update", "items":[{{"p\u0061ssword":"<b>canary-body"}},"{}"], "{}":"file-token" }}"#,
+            r#"{{ "action":"update", "title":"ſtatus-\u017f-canary-value", "items":[{{"p\u0061ssword":"<b>canary-body"}},"{}"], "{}":"file-token" }}"#,
             run.token, run.token
         );
         let mutation = r#"{"query":"mutation ListItems { deleteAll(value: \"canary-literal\") }","operationName":"ListItems","variables":{"name":"canary-variable"},"action":"read","dryRun":true}"#;
@@ -2233,6 +2233,29 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 true,
             ),
             (r#"{"action":"read","ACTION":"delete"}"#, None, true),
+            (r#"{"status":"open","ſtatus":"closed"}"#, None, true),
+            (r#"{"status":"open","\u017ftatus":"closed"}"#, None, true),
+            (
+                r#"{"extenſionſ":{},"action":"read","dryRun":true}"#,
+                None,
+                true,
+            ),
+            (
+                r#"{"exten\u017fion\u017f":{},"action":"read","dryRun":true}"#,
+                None,
+                true,
+            ),
+            (
+                r#"{"action":"read","hidden":[{"ſtatus":true}]}"#,
+                None,
+                true,
+            ),
+            (r#"{"items":[{"\u017ftatus":"closed"}]}"#, None, true),
+            (
+                r#"[{"action":"read"},{"query":"mutation X{a}","operationName":"X"}]"#,
+                None,
+                true,
+            ),
             (
                 r#"{"items":[{"action":"read","\u0041ction":"delete"}]}"#,
                 None,
@@ -2307,7 +2330,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                     &audit,
                     &metrics,
                 ] {
-                    for secret in ["canary-", "file-token", &run.token] {
+                    for secret in ["canary-", "file-token", "ſtatus", "extenſionſ", &run.token] {
                         assert!(!output.contains(secret));
                     }
                 }

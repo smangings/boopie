@@ -141,6 +141,61 @@ struct State {
     waiters: HashMap<String, Waiter>,
     nonces: HashMap<String, NonceRec>,
     now: Option<u64>,
+    cleanup: Cleanup,
+}
+
+#[derive(Default)]
+struct Cleanup {
+    failed: bool,
+    warned_at: Option<u64>,
+    #[cfg(test)]
+    fail_unlink: bool,
+    #[cfg(test)]
+    fail_listing: bool,
+    #[cfg(test)]
+    warnings: Vec<&'static str>,
+}
+
+impl Cleanup {
+    fn unlink(&self, dir: &OwnedFd, id: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_unlink {
+            return Err("canary-unlink-error".into());
+        }
+        safe_file::unlink_in_dir(dir, &file_name(id))
+    }
+
+    fn grant_ids(&self, dir: &OwnedFd) -> Result<HashSet<String>, String> {
+        #[cfg(test)]
+        if self.fail_listing {
+            return Err("canary-listing-error".into());
+        }
+        Ok(safe_file::list_names(dir)?
+            .into_iter()
+            .filter_map(|name| {
+                let id = name.strip_suffix(".json")?;
+                valid_id(id).then(|| id.to_owned())
+            })
+            .collect())
+    }
+}
+
+impl State {
+    fn cleanup_failed(&mut self) {
+        const WARNING: &str = "secret grant cleanup failed; will retry on the next expiry sweep";
+        self.cleanup.failed = true;
+        let now = now_of(self);
+        if self
+            .cleanup
+            .warned_at
+            .is_none_or(|last| now.saturating_sub(last) >= 60)
+        {
+            self.cleanup.warned_at = Some(now);
+            eprintln!("{WARNING}");
+            #[cfg(test)]
+            self.cleanup.warnings.push(WARNING);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,8 +240,14 @@ impl SecretService {
         // and pre-upgrade files may contain an unmasked command. Unlink the
         // grant entries themselves without opening them or following links.
         let cleanup_error = |_| "cannot retire old secret grants".to_string();
-        for id in grant_ids(&grants).map_err(cleanup_error)? {
-            safe_file::unlink_in_dir(&grants, &file_name(&id)).map_err(cleanup_error)?;
+        for name in safe_file::list_names(&grants).map_err(cleanup_error)? {
+            // The final file and safe_file's interrupted write can coexist.
+            let temporary = name
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".json.tmp"));
+            if name.strip_suffix(".json").is_some_and(valid_id) || temporary.is_some_and(valid_id) {
+                safe_file::unlink_in_dir(&grants, &name).map_err(cleanup_error)?;
+            }
         }
         let nonce_path = state_dir.join(NONCE_FILE);
         let mut nonces = load_nonces(&nonce_path)?;
@@ -206,6 +267,7 @@ impl SecretService {
                 waiters: HashMap::new(),
                 nonces,
                 now: None,
+                cleanup: Cleanup::default(),
             }),
             slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
             runtime,
@@ -311,13 +373,11 @@ impl SecretService {
         let mut st = lock(&self.state);
         let now = now_of(&st);
         let mut out = Vec::new();
-        for id in self.ids(&st) {
-            if let Ok(grant) = self.checked_grant(&mut st, &id)
-                && grant.status == "pending"
-            {
-                out.push(to_view(&grant, now));
+        self.sweep_locked(&mut st, |grant| {
+            if grant.status == "pending" {
+                out.push(to_view(grant, now));
             }
-        }
+        });
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
@@ -544,17 +604,17 @@ impl SecretService {
     fn checked_grant(&self, st: &mut State, id: &str) -> Result<Stored, Decision> {
         let Some(waiter) = st.waiters.get(id) else {
             // Already decided or orphaned. Never rewrite an unbound file.
-            let _ = self.remove_grant(id);
+            self.retire(st, id);
             return Err(Decision::NotFound);
         };
         let mut grant = match self.read_grant(id) {
             Some(grant) if grant == waiter.original => grant,
             other => {
-                let _ = self.remove_grant(id);
                 if let Some(waiter) = st.waiters.remove(id) {
                     self.metrics.denied.inc();
                     let _ = waiter.reply.send(denied());
                 }
+                self.retire(st, id);
                 return Err(if other.is_some_and(|g| g.status != "pending") {
                     Decision::AlreadyDecided
                 } else {
@@ -568,15 +628,42 @@ impl SecretService {
                 self.metrics.expired.inc();
                 let _ = waiter.reply.send(denied());
             }
-            let _ = self.remove_grant(id);
+            self.retire(st, id);
         }
         Ok(grant)
     }
 
-    fn expire_locked(&self, st: &mut State) {
-        for id in self.ids(st) {
-            let _ = self.checked_grant(st, &id);
+    // The waiter is already gone. A leftover file is the retry record, not
+    // authority to display or release anything.
+    fn retire(&self, st: &mut State, id: &str) {
+        if st.cleanup.unlink(&self.grants, id).is_err() {
+            st.cleanup_failed();
         }
+    }
+
+    fn sweep_locked(&self, st: &mut State, mut visit: impl FnMut(&Stored)) {
+        st.cleanup.failed = false;
+        let mut ids = match st.cleanup.grant_ids(&self.grants) {
+            Ok(ids) => ids,
+            Err(_) => {
+                st.cleanup_failed();
+                HashSet::new()
+            }
+        };
+        // Even if listing fails, check every in-memory waiter for edits and expiry.
+        ids.extend(st.waiters.keys().cloned());
+        for id in ids {
+            if let Ok(grant) = self.checked_grant(st, &id) {
+                visit(&grant);
+            }
+        }
+        if !st.cleanup.failed {
+            st.cleanup.warned_at = None;
+        }
+    }
+
+    fn expire_locked(&self, st: &mut State) {
+        self.sweep_locked(st, |_| {});
         let now = now_of(st);
         prune_nonces(&mut st.nonces, now);
     }
@@ -609,13 +696,6 @@ impl SecretService {
         format!("{}/g/{id}", self.origin)
     }
 
-    fn ids(&self, st: &State) -> HashSet<String> {
-        // Check even missing files and keep expiring waiters if listing fails.
-        let mut ids = grant_ids(&self.grants).unwrap_or_default();
-        ids.extend(st.waiters.keys().cloned());
-        ids
-    }
-
     fn read_grant(&self, id: &str) -> Option<Stored> {
         if !valid_id(id) {
             return None;
@@ -635,10 +715,6 @@ impl SecretService {
     fn write_grant(&self, grant: &Stored) -> Result<(), String> {
         let bytes = serde_json::to_vec(grant).map_err(|_| "cannot encode a grant".to_string())?;
         safe_file::write_in_dir(&self.grants, &file_name(&grant.id), &bytes)
-    }
-
-    fn remove_grant(&self, id: &str) -> Result<(), String> {
-        safe_file::unlink_in_dir(&self.grants, &file_name(id))
     }
 
     #[cfg(test)]
@@ -719,16 +795,6 @@ fn to_view(grant: &Stored, now: u64) -> GrantView {
         secs_left,
         by: grant.by.clone(),
     }
-}
-
-fn grant_ids(dir: &OwnedFd) -> Result<HashSet<String>, String> {
-    Ok(safe_file::list_names(dir)?
-        .into_iter()
-        .filter_map(|name| {
-            let id = name.strip_suffix(".json")?;
-            valid_id(id).then(|| id.to_owned())
-        })
-        .collect())
 }
 
 fn file_name(id: &str) -> String {
@@ -1810,18 +1876,39 @@ mod tests {
         let (id, rx) = seed_unmasked(&w, &nonce);
         let dir = w.dir.join("secret-grants");
         let path = dir.join(file_name(&id));
-        let unrelated = dir.join("other.json");
+        let paired = dir.join(format!(".{id}.json.tmp"));
+        let temporary = dir.join(format!(".{}.json.tmp", "d".repeat(32)));
+        for temp in [&paired, &temporary] {
+            std::fs::copy(&path, temp).expect("interrupted write");
+        }
+        let unrelated = [
+            dir.join("other.json"),
+            dir.join(format!("{id}.json.tmp")),
+            dir.join(format!(".{id}.json.tmp.bak")),
+            dir.join(format!(".{}.json.tmp", "A".repeat(32))),
+            dir.join(format!(".{}.json.tmp", "b".repeat(31))),
+        ];
+        for entry in &unrelated {
+            std::fs::write(entry, "keep").expect("unrelated");
+        }
         let target = w.dir.join("target");
-        let link = dir.join(file_name(&"e".repeat(32)));
-        std::fs::write(&unrelated, "keep").expect("unrelated");
         std::fs::write(&target, "untouched").expect("target");
+        let link = dir.join(file_name(&"e".repeat(32)));
+        let temp_link = dir.join(format!(".{}.json.tmp", "e".repeat(32)));
         symlink(&target, &link).expect("link");
+        symlink(&target, &temp_link).expect("temp link");
         let w = restart(w).expect("restart");
         assert!(rx.blocking_recv().is_err());
-        assert!(!path.try_exists().expect("retired"));
-        assert!(std::fs::symlink_metadata(link).is_err());
+        for entry in [path, paired, temporary, link, temp_link] {
+            assert_eq!(
+                std::fs::symlink_metadata(entry).expect_err("retired").kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
         assert_eq!(std::fs::read_to_string(target).expect("target"), "untouched");
-        assert_eq!(std::fs::read_to_string(unrelated).expect("other"), "keep");
+        for entry in unrelated {
+            assert_eq!(std::fs::read_to_string(entry).expect("other"), "keep");
+        }
         assert!(w.svc.view(&id).is_none());
         assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
         assert_eq!(w.svc.nonce_count(), 1);
@@ -1833,14 +1920,78 @@ mod tests {
 
     #[test]
     fn startup_fails_closed_if_an_orphan_cannot_be_retired() {
+        let name = file_name(&"b".repeat(32));
+        for entry in [format!(".{name}.tmp"), name] {
+            let w = world();
+            let obstacle = w.dir.join("secret-grants").join(entry);
+            std::fs::create_dir(&obstacle).expect("non-file");
+            assert_eq!(
+                restart(w).err().as_deref(),
+                Some("cannot retire old secret grants")
+            );
+            assert!(obstacle.is_dir());
+        }
+    }
+
+    #[test]
+    fn failed_retirement_warns_without_details_and_retries_without_a_waiter() {
         let w = world();
-        let obstacle = w.dir.join("secret-grants").join(file_name(&"b".repeat(32)));
-        std::fs::create_dir(&obstacle).expect("non-file");
-        assert_eq!(
-            restart(w).err().as_deref(),
-            Some("cannot retire old secret grants")
-        );
-        assert!(obstacle.is_dir());
+        let (id, mut rx) = seed_unmasked(&w, &"5b".repeat(16));
+        let path = w.dir.join("secret-grants").join(file_name(&id));
+        let raw = std::fs::read(&path).expect("tampered file");
+        lock(&w.svc.state).cleanup.fail_unlink = true;
+        assert!(w.svc.view(&id).is_none());
+        assert!(!rx.try_recv().expect("immediate denial").approved);
+        assert_eq!(w.svc.waiting_count(), 0);
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+        assert!(w.svc.list_pending().is_empty());
+        w.svc.expire();
+        assert_eq!(std::fs::read(&path).expect("not rewritten"), raw);
+        {
+            let mut st = lock(&w.svc.state);
+            assert_eq!(
+                st.cleanup.warnings,
+                ["secret grant cleanup failed; will retry on the next expiry sweep"]
+            );
+            assert!(st.cleanup.warned_at.is_some());
+            st.cleanup.fail_unlink = false;
+        }
+        w.svc.expire();
+        assert!(!path.try_exists().expect("removed on retry"));
+        assert!(lock(&w.svc.state).cleanup.warned_at.is_none());
+        assert!(w.svc.view(&id).is_none());
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        assert_eq!(w.svc.metrics.denied.get(), 1);
+    }
+
+    #[test]
+    fn listing_failure_still_expires_waiters_and_only_a_clean_sweep_resets_warnings() {
+        let w = world();
+        let (submit, mut rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"5c".repeat(16));
+        let Submit::Pending(id) = submit else {
+            panic!("pending")
+        };
+        lock(&w.svc.state).cleanup.fail_listing = true;
+        assert_eq!(w.svc.list_pending().len(), 1);
+        assert!(w.svc.view(&id).is_some());
+        w.svc.expire();
+        assert_eq!(lock(&w.svc.state).cleanup.warnings.len(), 1);
+        w.svc.set_now(1_700_000_000 + EXPIRY_SECS);
+        w.svc.expire();
+        assert!(!rx.try_recv().expect("expired").approved);
+        assert_eq!(w.svc.waiting_count(), 0);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        {
+            let mut st = lock(&w.svc.state);
+            assert!(st.cleanup.warned_at.is_some());
+            assert_eq!(st.cleanup.warnings.len(), 2);
+            for warning in &st.cleanup.warnings {
+                assert!(!warning.contains("canary") && !warning.contains(&id));
+            }
+            st.cleanup.fail_listing = false;
+        }
+        w.svc.expire();
+        assert!(lock(&w.svc.state).cleanup.warned_at.is_none());
     }
 
     #[test]

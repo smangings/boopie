@@ -243,10 +243,14 @@ impl<'de> Visitor<'de> for Limited<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = Map::new();
-        // Some upstream decoders match keys case-insensitively. Compare the
-        // decoded keys within this object without changing their spellings.
+        // Some decoders fold non-ASCII letters onto ASCII (e.g. long s).
+        // Do not guess their rules. Check keys after JSON unescaping, even
+        // inside subtrees that would be hidden from the preview.
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
+            if !key.is_ascii() {
+                return Err(Error::custom("unsupported key"));
+            }
             if !seen.insert(key.to_ascii_lowercase()) {
                 return Err(Error::custom("duplicate key"));
             }
@@ -392,6 +396,10 @@ mod tests {
             r#"{"action":"read","ACTION":"delete"}"#,
             r#"{"items":[{"name":1,"\u004eame":2}]}"#,
             r#"{"hidden":{"x":1,"\u0078":2}}"#,
+            r#"{"status":"open","ſtatus":"closed"}"#,
+            r#"{"action":"read","exten\u017fion\u017f":{}}"#,
+            r#"{"hidden":[{"\u212aey":"canary"}]}"#,
+            r#"{"query":"query A{a}","operationName":"A","variables":{"é":1}}"#,
             r#"{"operationName":"A","OperationName":"B","query":"query A{a} mutation B{b}"}"#,
             &format!("{}{}", "[".repeat(10), "]".repeat(10)),
             &json!(vec![1; MAX_ITEMS]).to_string(),

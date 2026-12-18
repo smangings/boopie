@@ -1311,11 +1311,16 @@ scripts appear as, for example, `sh -c [redacted]`. The preview is capped at
 200 characters and marks truncation. Don't put secrets in command arguments.
 
 A pending grant needs its original, in-memory requester. When the secret
-service starts, it removes old grant entries (`secret-grants/<id>.json`),
-including any pre-upgrade command previews. If it cannot remove them, it
-refuses to start. Restarting does not reset replay protection. A changed
-pending grant is discarded and its requester denied, even if the edited
-command would look identical after masking.
+service starts, it removes old grant entries (`secret-grants/<id>.json`)
+and interrupted writes (`secret-grants/.<id>.json.tmp`), including any
+pre-upgrade command previews. If it cannot list or remove these files, it
+refuses to start. Restarting does not reset replay protection.
+
+A changed pending grant is discarded and its requester denied, even if the
+edited command would look identical after masking. If cleanup fails while
+running, the broker logs a rate-limited warning without file or request
+details and retries on the next expiry sweep. Denied grants stay unusable
+even while their files await removal.
 
 The digest alone binds the full argument list. Anyone who can read the identity
 credential can write a different client, report a misleading command and use
@@ -2378,9 +2383,11 @@ For held requests on either proxy route, the waiting page and push also
 show a masked preview of complete, uncompressed JSON objects or arrays
 (`application/json` or `application/*+json`, UTF-8). The limits are 16 KiB,
 8 levels of nesting and 128 JSON values. Malformed, unsupported or over-limit
-bodies get only the byte count and digest. So does any body with keys in the
-same object that match after JSON unescaping and ignoring ASCII case. The
-proxy does not know which command used a session.
+bodies get only the byte count and digest. The proxy checks keys after JSON
+unescaping. It omits the whole preview if any key is non-ASCII or if two keys
+in the same object match ignoring ASCII case, at any depth. This avoids
+guessing how the upstream matches keys. Unicode values still follow the usual
+masking rules. The proxy does not know which command used a session.
 
 The preview shows selected fields, such as `action`, `dryRun` and `limit`,
 with only known actions, booleans and small counts. It hides free text,
