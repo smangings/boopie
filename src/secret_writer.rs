@@ -16,6 +16,8 @@ use crate::bws::{self, BwsSource};
 
 #[async_trait]
 pub(crate) trait SecretWriter: Send + Sync {
+    /// Stable across token changes, distinct across store targets. Never use a value or token.
+    fn age_key(&self, name: &str) -> String;
     async fn prepare(&self, action: SecretAction, name: &str) -> Result<Box<dyn Prepared>, ()>;
 }
 
@@ -132,6 +134,18 @@ const HELPER: &str = include_str!("secret_writer.py");
 
 #[async_trait]
 impl SecretWriter for Scoped {
+    fn age_key(&self, name: &str) -> String {
+        use sha2::{Digest, Sha256};
+        // Origins cannot contain NUL; organization and project are UUIDs.
+        let target = format!(
+            "sdk\0{}\0{}\0{}\0{name}",
+            self.sdk.server.as_deref().unwrap_or_default(),
+            self.sdk.organization.to_ascii_lowercase(),
+            self.project.to_ascii_lowercase(),
+        );
+        hex::encode(Sha256::digest(target))
+    }
+
     async fn prepare(&self, action: SecretAction, name: &str) -> Result<Box<dyn Prepared>, ()> {
         let sdk = &self.sdk;
         let child = Command::new(&sdk.python)

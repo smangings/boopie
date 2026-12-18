@@ -363,6 +363,88 @@ If refused, check the caller and parent ownership, don't broaden modes.
 Keep this socket available for [emergency resume](operations.md#pause-and-recover).
 Unsetting it and restarting disables CLI access, including resume.
 
+## Track secret rotation
+
+With the [secret writer](commands.md#console-operator) enabled, open the
+console overview (`GET /`) as a gate operator. **Manage secrets** lists the
+allowed names in your writable scopes, their age in whole days and any
+rotation limits. Being a reviewer or having socket access alone doesn't
+make the table visible. The table doesn't fetch values or check existence.
+
+- A confirmed **Set** or **Rotate** on the page (`POST /secret-changes`) or
+  via `boopie admin secret set` or `rotate` starts the clock, even if the
+  same value was supplied. A confirmed **Delete** clears it. Denied,
+  cancelled or uncertain changes don't reset it. Verify uncertain outcomes
+  in the store **before** retrying.
+- **Unknown** means there's no usable date, not that the secret is new.
+  Existing secrets start unknown. External changes are invisible, so ages
+  can be stale. There is no version history, automatic rotation, access
+  cutoff or revocation at the issuer. Check the issuer and consumers too.
+
+### Enable reminders
+
+Edit an existing scope in `BOOPIE_SECRET_WRITER_DIR/writer.json`. Keep the
+file private (console owner, `0600`, no links, at most 64 KiB). For example,
+this is **one entry** in `scopes`, not the whole file:
+
+```json
+{
+  "scope": "build",
+  "names": ["BUILD_KEY", "TEST_KEY"],
+  "operators": ["operator@example.com"],
+  "approvers": ["review@example.com"],
+  "max_age_days": {"BUILD_KEY": 90}
+}
+```
+
+Add only `max_age_days`; preserve your actual names, operators, UIDs and
+approval requirements. Adding names grants write access. Each key must be
+an exact name in that scope's `names`, once, with an integer from 1 to 3650.
+Invalid settings stop startup. Omitted names (here `TEST_KEY`) still track
+age but have no limit. Configure a private [console notifier](install.md#send-notifications)
+and restart the console; trust reload isn't enough.
+
+At **90 × 24 hours** in this example, the row becomes **Overdue**. Every
+15 seconds the console checks for newly overdue entries and sends one
+combined reminder to the configured primary destinations, independent of
+approval quiet hours. It links to `/` without names, scopes or values.
+Unknown ages don't trigger reminders. With no notifier, overdue rows stay
+eligible. With one, the console records one attempt per confirmed change,
+even across restarts. Changing a limit doesn't clear a previous attempt.
+Delivery is best effort; a full queue or delivery failure can lose a push.
+Check the page even if no push arrived.
+
+**Verify safely:** in an isolated test scope, set a one-day limit on a
+new disposable name. Use the masked form to set a synthetic value, complete
+any approval, then refresh. Expect age `0` and **Not due**. Check that a
+non-operator can't see the table. After 24 hours check the overdue row and
+notification, then rotate and verify the reset. Don't advance a live host's
+clock. Delete the test secret, verify **Unknown**, remove the test entry
+and restart. To disable reminders or roll back to an older binary, remove
+`max_age_days` and restart; that doesn't delete a secret or its age record.
+
+### Recover missing ages
+
+The console stores only hashed target/name identifiers, Unix timestamps
+and reminder flags in `STATE_DIRECTORY/secret-ages.json` (`0600`, private
+regular file, 2 MiB maximum). The store endpoint, organization and project
+identify the target, not the alias or token. Remapping to another target
+won't reuse the old date. Removed names can lose their history on the
+next save. [State export and import](operations.md#back-up-and-restore)
+don't transfer this file.
+
+If ages look wrong, check the clock, target mapping and console stderr.
+Missing, unreadable or malformed state starts unknown; zero or future
+dates are ignored. A failed save leaves updates in memory and retries
+**metadata only** on housekeeping. Check disk space, ownership and modes;
+look for `secret-ages.json saved` after repair. **Don't repeat a store
+write to fix a save error.** A crash or stale backup can lose changes or
+repeat or suppress reminders. Before further writes, stop the console and
+preserve suspect files privately. Restore only a verified current copy
+for the same targets, or move the file aside and restart with unknown ages.
+Reconcile against the store and audit outcomes, then establish dates with
+planned rotations through the console.
+
 ## Change a running policy
 
 Save the prior file, test the candidate and replace `BOOPIE_CONFIG`'s
