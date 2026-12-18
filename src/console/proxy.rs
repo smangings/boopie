@@ -38,6 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroize;
 
 use super::config::canonical_host;
+use super::issuer::{CredentialError, Issued};
 use super::metrics::ServiceMetrics;
 use super::{Console, ForwardNow, HoldNow, ResponseNote, Start, Stop};
 use super::{placement, scrub};
@@ -379,7 +380,7 @@ async fn dispatch<'a>(
         Start::Stop(stop) => return write_stop(sock, &stop, via).await,
         Start::Forward(permit) => permit,
         Start::Hold(hold) => {
-            let HoldNow { approval_id, rx } = hold;
+            let HoldNow { approval_id, rx, original } = hold;
             let decision = tokio::time::timeout(console.approval_wait(), rx).await;
             let proof = match decision {
                 Ok(Ok(Some(proof))) => proof,
@@ -398,7 +399,7 @@ async fn dispatch<'a>(
                     .await;
                 }
             };
-            match console.release_bound(&approval_id, proof, binding.as_ref()) {
+            match console.release_bound(&approval_id, proof, binding.as_ref(), Some(&original)) {
                 Ok(permit) => permit,
                 Err(stop) => return write_stop(sock, &stop, via).await,
             }
@@ -428,6 +429,56 @@ struct Upstream<'a> {
     query: &'a str,
     headers: &'a [(String, String)],
     body: &'a [u8],
+}
+
+/// The issuer sees the final filtered request (including the exact body to
+/// sign). Only OAuth needs to keep a cache identity for a possible 401.
+async fn authenticate(
+    console: &Console,
+    permit: &ForwardNow,
+    request: &mut reqwest::Request,
+    path: &str,
+    query: &str,
+) -> Result<(Issued, Option<Arc<zeroize::Zeroizing<String>>>), CredentialError> {
+    let injection = &permit.injection;
+    let credential = &injection.credential;
+    if let super::Source::Mint(issuer) = &credential.source {
+        return issuer
+            .issue(console, permit, request)
+            .await
+            .map(|issued| (issued, None));
+    }
+    let value = console
+        .scalar_value(credential, &permit.session_id)
+        .await
+        .map_err(CredentialError::Unavailable)?;
+    let placed = placement::place(&credential.placement, &value, path, query)
+        .map_err(|reason| CredentialError::Unavailable(reason.into()))?;
+    let url = zeroize::Zeroizing::new(upstream_url(
+        &injection.scheme,
+        &injection.host,
+        &placed.path,
+        &placed.query,
+    ));
+    *request.url_mut() = reqwest::Url::parse(&url)
+        .ok()
+        .filter(|u| u.path() == placed.path.as_str())
+        .ok_or_else(|| CredentialError::Unavailable("the secret does not fit the path".into()))?;
+    if let Some((name, value)) = placed.header {
+        let name = http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| CredentialError::Unavailable("invalid credential header".into()))?;
+        request.headers_mut().insert(name, value);
+    }
+    let scrubber = scrub::Scrubber::new(&credential.placement, &value, injection.scrub_patterns);
+    let oauth = matches!(credential.source, super::Source::OAuth(_)).then_some(value);
+    Ok((
+        Issued::Forward {
+            scrubber,
+            expires: u64::MAX,
+            revoke: None,
+        },
+        oauth,
+    ))
 }
 
 async fn forward(
@@ -470,24 +521,47 @@ async fn forward(
         .await;
     }
     let credential = &injection.credential;
-    let placed = console
-        .credential_value(credential, session_id)
-        .await
-        .and_then(|value| {
-            let placed = placement::place(&credential.placement, &value, path, query)
-                .map_err(str::to_string)?;
-            let scrubber =
-                scrub::Scrubber::new(&credential.placement, &value, injection.scrub_patterns);
-            // Only keep an OAuth mint identity for handling a possible 401.
-            let mint = match &credential.source {
-                super::Source::OAuth(app) => Some((app, value)),
-                _ => None,
-            };
-            Ok((placed, scrubber, mint))
-        });
-    let (placed, scrubber, mint) = match placed {
-        Ok(placed) => placed,
-        Err(err) => {
+    let mut builder = console.http().request(verb, url.as_str());
+    for (name, value) in headers {
+        if forward_request_header(name, credential.header()) {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+    }
+    // A compressed answer could not be checked for the value.
+    builder = builder.header("accept-encoding", "identity");
+    if !body.is_empty() {
+        builder = builder.body(body.to_vec());
+    }
+    let Ok(mut request) = builder.build() else {
+        return write_text_ref(
+            sock,
+            400,
+            "invalid upstream request",
+            None,
+            Decision::BadRequest,
+        )
+        .await;
+    };
+    let (issued, oauth) = match authenticate(console, permit, &mut request, path, query).await {
+        Ok(result) => result,
+        Err(CredentialError::Denied) => {
+            return write_text_ref(
+                sock,
+                403,
+                "access changed before issuance",
+                None,
+                Decision::Denied,
+            )
+            .await;
+        }
+        Err(CredentialError::BadRequest(reason)) => {
+            return write_text_ref(sock, 400, reason, None, Decision::BadRequest).await;
+        }
+        Err(CredentialError::Busy) => {
+            return write_text_ref(sock, 503, "credential issuers busy", None, Decision::Busy)
+                .await;
+        }
+        Err(CredentialError::Unavailable(err)) => {
             console.note_credential_error(session_id, injection, &err);
             return write_text_ref(
                 sock,
@@ -499,41 +573,45 @@ async fn forward(
             .await;
         }
     };
-    let url = zeroize::Zeroizing::new(upstream_url(
-        &injection.scheme,
-        &injection.host,
-        &placed.path,
-        &placed.query,
-    ));
-    if !parsed_url_has_path(&url, &placed.path) {
-        console.note_credential_error(session_id, injection, "the secret does not fit the path");
-        return write_text_ref(
-            sock,
-            502,
-            "credential unavailable",
-            None,
-            Decision::CredentialUnavailable,
-        )
-        .await;
-    }
-    let mut builder = console.http().request(verb, url.as_str());
-    for (name, value) in headers {
-        if forward_request_header(name, credential.header()) {
-            builder = builder.header(name.as_str(), value.as_str());
+    let (scrubber, expires, revoke) = match issued {
+        Issued::Certificate { public, expires } => {
+            let Some(_dispatch) = console.dispatch_permit(permit, method, path)
+                .filter(|_| expires > super::unix_now()) else {
+                return write_text_ref(
+                    sock,
+                    403,
+                    "access changed before delivery",
+                    None,
+                    Decision::Denied,
+                )
+                .await;
+            };
+            sock.series.forwarded.inc();
+            return write_response(
+                &mut sock.stream,
+                200,
+                "OK",
+                &[
+                    ("cache-control".into(), "no-store".into()),
+                    ("content-type".into(), "text/plain".into()),
+                ],
+                public.as_bytes(),
+            )
+            .await;
         }
-    }
-    if let Some((name, value)) = placed.header {
-        builder = builder.header(name, value);
-    }
-    // A compressed answer could not be checked for the value.
-    builder = builder.header("accept-encoding", "identity");
-    if !body.is_empty() {
-        builder = builder.body(body.to_vec());
-    }
+        Issued::Forward {
+            scrubber,
+            expires,
+            revoke,
+        } => (scrubber, expires, revoke),
+    };
     #[cfg(test)]
     console.before_dispatch().await;
-    let Some(dispatch) = console.dispatch_permit(permit, method, path) else {
-        drop(builder);
+    let Some(dispatch) = console.dispatch_permit(permit, method, path)
+        .filter(|_| expires > super::unix_now()) else {
+        if let Some(revoke) = revoke {
+            revoke.send(console.http()).await;
+        }
         return write_text_ref(
             sock,
             403,
@@ -545,9 +623,12 @@ async fn forward(
     };
     // Time the upstream from the send until its body is read.
     let timer = sock.series.duration.timer();
-    let response = builder.send().await;
+    let result = console.http().execute(request).await;
     drop(dispatch);
-    let mut response = match response {
+    if let Some(revoke) = revoke {
+        revoke.send(console.http()).await;
+    }
+    let mut response = match result {
         Ok(response) => response,
         Err(_) => {
             return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
@@ -556,7 +637,7 @@ async fn forward(
     };
     sock.series.response(response.status().as_u16());
     if response.status() == reqwest::StatusCode::UNAUTHORIZED
-        && let Some((app, value)) = mint
+        && let (super::Source::OAuth(app), Some(value)) = (&credential.source, oauth)
     {
         console.reject_oauth_access(app, &value);
     }
@@ -1381,6 +1462,8 @@ mod https_tests;
 
 #[cfg(test)]
 mod tests {
+    mod issuer;
+
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

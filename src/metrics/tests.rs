@@ -258,7 +258,7 @@ pub(crate) fn series(text: &str, allowed_services: &[&str]) -> Vec<String> {
                                         | "held"
                                 ),
                         "class" => matches!(value, "2xx" | "3xx" | "4xx" | "5xx" | "other"),
-                        "source" => matches!(value, "file" | "secret_store" | "oauth"),
+                        "source" => matches!(value, "file" | "secret_store" | "oauth" | "mint"),
                         "reason" => matches!(
                             value,
                             "search"

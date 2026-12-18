@@ -328,6 +328,14 @@ fn decide_inner<'a>(
         );
     }
 
+    if let super::Source::Mint(issuer) = &service.credential.source
+        && !issuer.allows(method, path)
+    {
+        return (
+            deny(403, "unsupported issuer operation"),
+            why.at(1, "unsupported_operation"),
+        );
+    }
     let matched = matched_rules(config, vault, service, method, path);
     if let Some(hit) = matched
         .iter()

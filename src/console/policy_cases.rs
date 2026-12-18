@@ -61,7 +61,7 @@ pub struct ServiceSummary {
     pub credential: CredentialName,
 }
 
-/// `source` is `file` or `secret_store`; `name` is the file or secret name.
+/// The file, store name, OAuth app or issuer kind, never a value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CredentialName {
     pub source: &'static str,
@@ -91,6 +91,13 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                             name.clone()
                         }
                         Source::OAuth(app) => app.clone(),
+                        Source::Mint(issuer) => {
+                            match issuer.key() {
+                                super::issuer::Key::Secret(name) => secrets.push(name.clone()),
+                                super::issuer::Key::ValueFile(name) => files.push(name.clone()),
+                            }
+                            issuer.kind().into()
+                        }
                     };
                     ServiceSummary {
                         name: service.name.clone(),
@@ -113,7 +120,7 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
         match &app.client_secret {
             Some(Source::File(name)) => files.push(name.clone()),
             Some(Source::SecretStore(name)) => secrets.push(name.clone()),
-            Some(Source::OAuth(_)) | None => {}
+            Some(Source::OAuth(_) | Source::Mint(_)) | None => {}
         }
     }
     files.sort();
