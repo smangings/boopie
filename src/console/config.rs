@@ -30,7 +30,7 @@ use crate::secrets::valid_name;
 pub use crate::permission::Permission;
 
 /// What a matching rule does. Several rules may match; see `policy`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Action {
     Block,
     Approval,
@@ -46,17 +46,34 @@ pub struct Tool {
     pub permission: Permission,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonEquals {
+    pub pointer: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Rule {
     pub name: String,
     pub methods: Vec<String>,
     pub path: String,
     pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_equals: Option<JsonEquals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphql_operation: Option<String>,
+}
+
+impl Rule {
+    pub(super) fn needs_body(&self) -> bool {
+        self.json_equals.is_some() || self.graphql_operation.is_some()
+    }
 }
 
 /// Where a rule is written, which is also what it covers. The policy checks
 /// global rules, then vault rules, then service rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuleScope {
     /// The trust file's top-level `rules`: every service in every vault.
     Global,
@@ -562,10 +579,24 @@ struct RawRule {
     methods: Vec<String>,
     path: String,
     action: String,
+    #[serde(default, deserialize_with = "present")]
+    json_equals: Option<JsonEquals>,
+    #[serde(default, deserialize_with = "present")]
+    graphql_operation: Option<String>,
     #[serde(default)]
     max_requests: Option<u64>,
     #[serde(default)]
     window_secs: Option<u64>,
+}
+
+// Missing is fine; explicit null must not silently remove a constraint.
+// Don't echo predicate values or parser diagnostics into reload logs.
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid body field"))
 }
 
 impl RawConfig {
@@ -1184,11 +1215,27 @@ impl RawRule {
                 ));
             }
         };
+        if self.json_equals.as_ref().is_some_and(|test| !test.valid()) {
+            return Err(format!(
+                "{label}.json_equals: expected a bounded JSON pointer and a nonempty string, boolean or safe integer"
+            ));
+        }
+        if self
+            .graphql_operation
+            .as_deref()
+            .is_some_and(|name| !super::body::valid_name(name))
+        {
+            return Err(format!(
+                "{label}.graphql_operation: expected a GraphQL name of 1-128 bytes"
+            ));
+        }
         Ok(Rule {
             name: self.name,
             methods,
             path,
             action,
+            json_equals: self.json_equals,
+            graphql_operation: self.graphql_operation,
         })
     }
 }

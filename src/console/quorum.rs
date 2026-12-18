@@ -34,6 +34,7 @@ impl Inner {
 /// The proxy keeps the original body, headers and query while it waits. The
 /// proof is consumed at release; it cannot be cloned or used for another URL.
 pub(super) struct Proof {
+    pub evidence: std::sync::Arc<super::body::Evidence>,
     pub id: String,
     pub session_id: String,
     pub method: String,
@@ -189,6 +190,7 @@ impl Console {
                 path: &pending.path,
                 now: crate::util::unix_now(),
                 approved: true,
+                evidence: Some(&pending.evidence),
                 standing: false,
             };
             let (verdict, _) = policy::decide(&inner.config, session, query, Some(&inner.rates));

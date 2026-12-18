@@ -115,6 +115,7 @@ fn assert_denied_even_with_approval(f: &Fix, method: &str, host: &str, path: &st
         path,
         now: unix_now(),
         approved: true,
+        evidence: None,
         standing: false,
     };
     assert!(matches!(
@@ -410,6 +411,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
         now: 10,
         approved: false,
         standing: false,
+        evidence: None,
     };
     let rates = policy::Rates::default();
     let (_, both) = policy::decide(&config, &session, query("/v1/xy"), Some(&rates));

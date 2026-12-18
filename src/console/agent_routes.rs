@@ -60,7 +60,7 @@ impl Console {
         path: &str,
     ) -> Result<CheckReport, Stop> {
         let (verdict, mut why, held) = self.with_session(token, route, |inner, session| {
-            decide_now(inner, session, method, host, path, unix_now())
+            decide_now(inner, session, method, host, path, None, unix_now())
         })?;
         // An open approval window lets this call through without asking.
         if let Some(until) = held.and_then(|held| held.window_until) {

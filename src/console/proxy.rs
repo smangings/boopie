@@ -358,6 +358,49 @@ pub(super) struct Request {
     pub(super) body: Vec<u8>,
 }
 
+/// Body predicates require a single, unambiguous UTF-8 JSON representation.
+/// Other calls keep the proxy's usual media type and encoding behavior.
+pub(super) fn json_representation(headers: &[(String, String)]) -> bool {
+    if headers
+        .iter()
+        .any(|(name, _)| name == "content-transfer-encoding")
+    {
+        return false;
+    }
+    let mut types = headers.iter().filter(|(name, _)| name == "content-type");
+    let Some((_, value)) = types.next() else {
+        return false;
+    };
+    let mut parts = value.split(';').map(str::trim);
+    if types.next().is_some()
+        || !parts
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
+    {
+        return false;
+    }
+    if let Some(param) = parts.next() {
+        let Some((key, charset)) = param.split_once('=') else {
+            return false;
+        };
+        if !key.trim().eq_ignore_ascii_case("charset")
+            || !["utf-8", "\"utf-8\""]
+                .iter()
+                .any(|v| charset.trim().eq_ignore_ascii_case(v))
+            || parts.next().is_some()
+        {
+            return false;
+        }
+    }
+    let mut encodings = headers
+        .iter()
+        .filter(|(name, _)| name == "content-encoding");
+    encodings
+        .next()
+        .is_none_or(|(_, v)| v.eq_ignore_ascii_case("identity"))
+        && encodings.next().is_none()
+}
+
 async fn dispatch<'a>(
     console: &'a Console,
     mut sock: Client<'a>,
@@ -1699,6 +1742,19 @@ X_Forwarded_For: 1.2.3.4\r\n\r\n"
                     .then(|| value.trim().to_string())
             })
         };
+        if request_line.contains(" /rpc ") {
+            let length = header("content-length").and_then(|n| n.parse().ok());
+            let start = header_end(&buf).expect("headers");
+            let sent = read_body(&mut sock, buf[start..].to_vec(), length)
+                .await
+                .expect("body");
+            seen.lock()
+                .expect("seen")
+                .push(String::from_utf8(sent).expect("UTF-8"));
+            return sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
         let auth = header("authorization").unwrap_or_default();
         let key = header("x-api-key").unwrap_or_default();
         let from = header("x-from-agent").unwrap_or_default();
@@ -2301,6 +2357,152 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         assert!(metrics.contains("boopie_approvals_total{outcome=\"timed_out\"} 1\n"));
         assert!(metrics.contains("service=\"up\",outcome=\"approval_timeout\"} 1\n"));
         assert!(metrics.contains("boopie_approval_wait_seconds_count 1\n"));
+    }
+
+    fn body_request(run: &Running, reverse: bool, path: &str, headers: &str, body: &str) -> String {
+        let config = run.console.config();
+        let host = &config.vaults[0].services[0].host;
+        let (prefix, auth) = if reverse {
+            ("/r/", "Authorization")
+        } else {
+            ("http://", "Proxy-Authorization")
+        };
+        format!(
+            "PUT {prefix}{host}{path} HTTP/1.1\r\n{auth}: Bearer {}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            run.token,
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn body_rules_fail_closed_on_both_routes_and_only_charge_matching_forwards() {
+        let run = running_with_rules(Duration::from_secs(3),
+            r#"[{"name":"stop","methods":["PUT"],"path":"/rpc","action":"block","json_equals":{"pointer":"/action","value":"remove"}}]"#,
+            r#"[{"name":"cap","methods":["PUT"],"path":"/rpc","action":"rate_limit","max_requests":1,"window_secs":86400,"json_equals":{"pointer":"/action","value":"create"}}]"#).await;
+        let json = "Content-Type: application/json; charset=UTF-8\r\n";
+        let create = "  { \"action\": \"cre\\u0061te\" }\n";
+        let send =
+            |reverse, headers: &str, data: &str| body_request(&run, reverse, "/rpc", headers, data);
+        // A missing credential would give 502 if a refusal reached injection.
+        std::fs::remove_file(run.creds.join("up.token")).expect("remove file");
+        for reverse in [false, true] {
+            for (headers, data) in [
+                (json, ""),
+                (json, "{}"),
+                (json, "{\"action\":1}"),
+                (json, "{\"privateMarker\":"),
+                (json, r#"{"action":"remove"}"#),
+                (json, r#"{"action":"remove","action":"read"}"#),
+                (json, &format!("{create}{}", " ".repeat(256 * 1024))),
+                ("", create),
+                ("Content-Type: text/plain\r\n", create),
+                ("Content-Type: application/json; charset=utf-16\r\n", create),
+                (&format!("{json}{json}"), create),
+                (&format!("{json}Content-Encoding: gzip\r\n"), create),
+                (
+                    &format!("{json}Content-Transfer-Encoding: base64\r\n"),
+                    create,
+                ),
+            ] {
+                let resp = raw(run.proxy, &send(reverse, headers, data)).await;
+                assert_eq!(decision(&resp).as_deref(), Some("denied"), "{resp}");
+                assert!(!resp.contains("privateMarker"));
+            }
+        }
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        assert!(run.push.take().is_empty());
+        write_secret(&run.creds, "up.token", "file-token");
+        for reverse in [false, true] {
+            let resp = raw(run.proxy, &send(reverse, json, create)).await;
+            assert!(resp.starts_with(if reverse {
+                "HTTP/1.1 429 "
+            } else {
+                "HTTP/1.1 200 "
+            }));
+            assert_eq!(last_seen(&run.seen), create);
+        }
+        let resp = raw(run.proxy, &send(true, json, r#"{"action":"read"}"#)).await;
+        assert!(resp.starts_with("HTTP/1.1 200 "));
+        assert_eq!(run.hits.load(Ordering::SeqCst), 2);
+        // A non-candidate method still accepts an opaque body.
+        let other = send(false, "", "not-json").replacen("PUT ", "PATCH ", 1);
+        assert!(raw(run.proxy, &other).await.starts_with("HTTP/1.1 200 "));
+        assert_eq!(last_seen(&run.seen), "not-json");
+    }
+
+    #[tokio::test]
+    async fn graphql_approval_and_recheck_never_publish_inspected_values() {
+        let run = running_with_rules(Duration::from_secs(5),
+            r#"[{"name":"ask","path":"/rpc","action":"approval","graphql_operation":"SensitiveOperation"}]"#, "[]").await;
+        let data = r#"{"query":"mutation SensitiveOperation { privateMarker }","variables":{"value":"privateMarker"}}"#;
+        let mut visible = Vec::new();
+        for reverse in [false, true] {
+            let request = |path: &str, data: &str| {
+                body_request(
+                    &run,
+                    reverse,
+                    path,
+                    "Content-Type: application/json\r\n",
+                    data,
+                )
+            };
+            let spoof = data.replace("{\"query\"", "{\"operationName\":\"Other\",\"query\"");
+            for bad in [
+                request("/rpc", &spoof),
+                request("/rpc?operationName=Other", data),
+                request("/rpc", "{\"query\":\"privateMarker\"}"),
+            ] {
+                // Exercise the same handler as serve and check the error
+                // channel it prints to stderr, not just the wire response.
+                let mut addr = run.proxy;
+                addr.set_port(0);
+                let listener = TcpListener::bind(addr).await.expect("listener");
+                let (resp, result) =
+                    tokio::join!(raw(listener.local_addr().expect("address"), &bad), async {
+                        let (sock, _) = listener.accept().await.expect("accept");
+                        handle(&run.console, sock).await
+                    });
+                assert!(result.is_ok(), "refusals must produce no proxy error log");
+                assert_eq!(decision(&resp).as_deref(), Some("denied"));
+                visible.push(resp);
+            }
+            let proxy = run.proxy;
+            let req = request("/rpc", data);
+            let task = tokio::spawn(async move { raw(proxy, &req).await });
+            let approval = waiting_approval(&run.console).await;
+            assert!(!approval.standing);
+            let path = format!("/approvals/{}", approval.id);
+            visible.push(admin_page(&run.console, &path).await);
+            run.console
+                .decide_approval(&approval.id, "operator", true)
+                .expect("approve");
+            let resp = task.await.expect("task");
+            assert!(resp.starts_with("HTTP/1.1 200 "));
+            assert_eq!(last_seen(&run.seen), data);
+            visible.push(resp);
+            visible.push(admin_page(&run.console, &path).await);
+        }
+        assert_eq!(run.hits.load(Ordering::SeqCst), 2);
+        visible.push(admin_page(&run.console, "/").await);
+        visible.push(run.console.render_metrics(0));
+        visible.push(
+            std::fs::read_to_string(run.state.join(crate::audit::AUDIT_FILE)).expect("audit"),
+        );
+        let pushes = run.push.take();
+        assert_eq!(pushes.len(), 2);
+        for push in pushes {
+            visible.extend([push.title, push.body]);
+        }
+        for text in visible {
+            for hidden in [
+                "SensitiveOperation",
+                "privateMarker",
+                "file-token",
+                &run.token,
+            ] {
+                assert!(!text.contains(hidden));
+            }
+        }
     }
 
     #[tokio::test]

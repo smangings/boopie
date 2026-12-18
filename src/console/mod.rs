@@ -10,6 +10,7 @@
 mod admin;
 mod admin_socket;
 mod agent_routes;
+mod body;
 mod config;
 mod connections;
 mod issuance;
@@ -160,6 +161,8 @@ struct Pending {
     body_len: usize,
     body_sha256: String,
     preview: Option<String>,
+    // Only configured rules and match bits, for the standing-approval recheck.
+    evidence: Arc<body::Evidence>,
     /// The one service and tool this call maps to, if it maps to one.
     target: Option<Target>,
     /// Present only for a permission hold that supports standing approval.
@@ -364,6 +367,7 @@ pub(crate) struct ForwardNow {
     generation: u64,
     approval: Option<quorum::Authorization>,
     via_window: bool,
+    evidence: Arc<body::Evidence>,
 }
 
 pub(crate) struct HoldNow {
@@ -1049,6 +1053,7 @@ impl Console {
                         &pending.method,
                         &pending.host,
                         &pending.path,
+                        Some(&pending.evidence),
                         unix_now(),
                     );
                     held.is_some_and(|h| {
@@ -1118,6 +1123,7 @@ impl Console {
             // waiter leaves the staged grant uncommitted and rolls it back.
             let pending = inner.pending.get_mut(id).expect("checked under lock");
             let proof = quorum::Proof {
+                evidence: Arc::clone(&pending.evidence),
                 id: pending.id.clone(),
                 session_id: pending.session_id.clone(),
                 method: pending.method.clone(),
@@ -1243,7 +1249,7 @@ impl Console {
         let mut matched = None;
         let body = preview::Body {
             bytes: body,
-            headers: &[],
+            headers: &[("content-type".into(), "application/json".into())],
         };
         self.start_inner(
             token,
@@ -1290,7 +1296,35 @@ impl Console {
         binding: Option<&Arc<TrustConfig>>,
         matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
-        let now = unix_now();
+        let input = body::Input {
+            bytes: body.bytes,
+            json: proxy::json_representation(body.headers),
+            has_query: !client_query.is_empty(),
+        };
+        let call = policy::Query {
+            method,
+            host,
+            path,
+            now: unix_now(),
+            approved: false,
+            standing: false,
+            evidence: None,
+        };
+        let snapshot = if input.json && !input.bytes.is_empty() {
+            let inner = lock(&self.inner);
+            inner
+                .sessions
+                .find_token(token)
+                .map(|s| (Arc::clone(&inner.config), s.clone()))
+        } else {
+            None
+        };
+        let evidence = Arc::new(
+            snapshot.map_or_else(body::Evidence::default, |(config, session)| {
+                policy::inspect(&config, &session, call, input)
+            }),
+        );
+        // Reauthenticate and use current policy after unlocked inspection.
         let mut inner = lock(&self.inner);
         if self.require_running(&inner).is_err() {
             return Start::Stop(deny_stop(403, "releases paused".into()));
@@ -1312,12 +1346,9 @@ impl Console {
         // A CONNECT authorized a specific service and scheme. Never apply a
         // new definition to that connection, even after waiting for approval.
         let query = policy::Query {
-            method,
-            host,
-            path,
-            now,
-            approved: false,
-            standing: false,
+            evidence: Some(&evidence),
+            now: unix_now(),
+            ..call
         };
         if binding.is_some_and(|config| !Arc::ptr_eq(config, &inner.config)) {
             drop(inner);
@@ -1370,6 +1401,7 @@ impl Console {
                     generation,
                     approval: None,
                     via_window: window_until.is_some(),
+                    evidence,
                 })
             }
             Verdict::Hold(injection) => {
@@ -1424,6 +1456,7 @@ impl Console {
                     body_len,
                     body_sha256: body_sha256.clone(),
                     preview,
+                    evidence: Arc::clone(&evidence),
                     target,
                     basis,
                     deadline: Instant::now() + self.approval_wait,
@@ -1520,11 +1553,13 @@ impl Console {
         binding: Option<&Arc<TrustConfig>>,
         original: Option<&Injection>,
     ) -> Result<ForwardNow, Stop> {
+        let evidence = proof.evidence;
         let session_id = proof.session_id.as_str();
         let method = proof.method.as_str();
         let host = proof.host.as_str();
         let path = proof.path.as_str();
         let query = policy::Query {
+            evidence: Some(&evidence),
             method,
             host,
             path,
@@ -1622,6 +1657,7 @@ impl Console {
                         revision: proof.revision,
                     }),
                     via_window: false,
+                    evidence,
                 })
             }
             // A reload can turn a pending request's service into a decoy.
@@ -1691,6 +1727,7 @@ impl Console {
                         path,
                         now,
                         approved: forward.approval.is_some(),
+                        evidence: Some(&forward.evidence),
                         standing: false,
                     };
                     let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
@@ -1987,9 +2024,11 @@ fn decide_now(
     method: &str,
     host: &str,
     path: &str,
+    evidence: Option<&body::Evidence>,
     now: u64,
 ) -> (Verdict, policy::Why, Option<Held>) {
     let query = policy::Query {
+        evidence,
         method,
         host,
         path,
@@ -2296,7 +2335,12 @@ fn rule_label(rule: &config::Rule) -> String {
             window_secs,
         } => format!("{max_requests} per {}", policy::window_name(*window_secs)),
     };
-    format!("{} ({action})", rule.name)
+    let condition = if rule.needs_body() {
+        ", body condition"
+    } else {
+        ""
+    };
+    format!("{} ({action}{condition})", rule.name)
 }
 
 fn permission_name(permission: Permission) -> &'static str {

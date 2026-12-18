@@ -17,6 +17,7 @@ struct Patterns {
     tools: Units,
     rules: Units,
     bytes: Units,
+    body_rules: Units,
 }
 
 struct VaultIndex<'a> {
@@ -32,6 +33,7 @@ impl<'a> VaultIndex<'a> {
         // Global and vault rules are matched for every service in the vault.
         let shared = config.rules.iter().chain(&vault.rules);
         let shared_rules = Saturating(shared.clone().count() as u64);
+        let shared_body = Saturating(shared.clone().filter(|r| r.needs_body()).count() as u64);
         let shared_bytes: Units = shared.map(|r| Saturating(r.path.len() as u64)).sum();
         for service in &vault.services {
             tools.insert(
@@ -55,6 +57,7 @@ impl<'a> VaultIndex<'a> {
                     tools: Saturating(service.tools.len() as u64),
                     rules: Saturating(service.rules.len() as u64) + shared_rules,
                     bytes: tool_bytes + (rule_bytes + shared_bytes) * Saturating(2),
+                    body_rules: shared_body + Saturating(service.rules.iter().filter(|r| r.needs_body()).count() as u64),
                 },
             );
         }
@@ -159,7 +162,16 @@ impl Work {
             tools,
             rules,
             bytes,
+            body_rules,
         } = patterns;
+        if let Some(body) = &case.raw.body {
+            // One parse and a candidate scan, plus bounded pointer, scalar
+            // and rule-key comparisons for each body predicate.
+            self.matching += Saturating(body.len() as u64)
+                + bytes * Saturating(case.path.len() as u64 + 1)
+                + rules * Saturating(7)
+                + body_rules * Saturating(4096);
+        }
         // Charge all patterns even when the method or an earlier step
         // excludes them. There are at most seven distinct methods per list.
         let methods = tools
