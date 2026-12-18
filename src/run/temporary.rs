@@ -1,6 +1,5 @@
 //! The parent owns issuance, the local listener and revocation. No session
 //! file, including on error. The issuer's hard deadline covers lost replies.
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -10,7 +9,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use tokio::signal::unix::{Signal as SignalStream, SignalKind, signal};
 use tokio::time::{sleep, timeout};
 
-use super::{ChildEnv, Release, child_exit_code, https, prepare, start_failure_code};
+use super::{ChildEnv, PreparedChild, Release, child_exit_code, git, https, start_failure_code};
 use crate::session_client::{Client, Error, RunScope};
 use Error::{Failed, Usage};
 
@@ -58,7 +57,7 @@ pub fn preflight_temporary(release: &Release) -> Result<(), Error> {
 }
 
 pub fn run_temporary(
-    argv: &[OsString],
+    prepared: PreparedChild,
     env: &ChildEnv,
     services: Option<Vec<String>>,
 ) -> Result<ExitCode, Error> {
@@ -69,9 +68,17 @@ pub fn run_temporary(
         check_target(name)?;
     }
     let scope = services.map_or(RunScope::VaultDefault, RunScope::Services);
-    let mut cmd = Command::new(argv.first().ok_or(Usage("missing command"))?);
-    cmd.args(&argv[1..]);
-    prepare(&mut cmd, env);
+    let PreparedChild {
+        mut cmd,
+        git: guard,
+        ..
+    } = prepared;
+    if guard.is_some() {
+        git::check_release(&env.secrets).map_err(Usage)?;
+    }
+    for (name, value) in &env.secrets {
+        cmd.env(name, value.as_str());
+    }
     // Clear both inherited settings and the direct proxy set by prepare().
     // A clean environment still gets the authenticated local URL below.
     if env.inherit_env {
@@ -86,6 +93,9 @@ pub fn run_temporary(
         cmd.env_remove(name);
     }
     let tls = https::configure_ca(&mut cmd).map_err(Usage)?;
+    if guard.is_some() && !tls {
+        return Err(Usage("--git-host requires BOOPIE_PROXY_CA_FILE"));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

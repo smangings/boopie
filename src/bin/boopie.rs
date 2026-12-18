@@ -34,9 +34,9 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie secrets [-o FORMAT]
        boopie secret read NAME
        boopie attach <claude|codex|generic> [--dry-run]
-       boopie exec [--attached TARGET] [--no-inherit-env] [--shell SH] -- <command> [args]
+       boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
-                  [--services NAME[,NAME...]] [--shell SH] -- <command> [args]
+                  [--services NAME[,NAME...]] [--git-host HOST] [--shell SH] -- <command> [args]
        boopie state export [--to FILE]
        boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
@@ -84,6 +84,9 @@ the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
 a bundle from this identity's grants: one approval covers all of it. The
 values are not written to disk.
 
+--git-host HOST rewrites Git SSH remotes for one lowercase DNS name to
+HTTPS and sets a placeholder GH_TOKEN for gh. Requires a proxy, session
+and BOOPIE_PROXY_CA_FILE. Enable HTTPS interception on the console.
 --no-inherit-env gives the command only PATH and the variables boopie sets.
 --shell SH runs the one string after -- as SH -c STRING. The approval is
 bound to that full command.
@@ -124,7 +127,12 @@ command's own code.
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
-    let _argv0 = args.next();
+    if args
+        .next()
+        .is_some_and(|arg| Path::new(&arg).ends_with("git-remote-https"))
+    {
+        return run::git_remote_https();
+    }
     let Some(first) = args.next() else {
         return serve();
     };
@@ -644,7 +652,7 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
             eprintln!("boopie: --services requires BOOPIE_PROXY_URL and no existing session");
             return ExitCode::from(2);
         }
-        (None, _) if parsed.release.is_some() && env.session_file.is_none() => {}
+        (None, _) if parsed.allows_secret_only() && env.session_file.is_none() => {}
         _ => {
             eprintln!(
                 "boopie: set {} and {} (or {})",
@@ -657,6 +665,13 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
     }
 
     let temporary = child.proxy.is_some() && child.session.is_none();
+    let prepared = match run::prepare_child(&parsed, &child) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(2);
+        }
+    };
     if let Some(release) = &parsed.release {
         if temporary && let Err(err) = run::preflight_temporary(release) {
             return session_error(err);
@@ -684,9 +699,9 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         child.secrets = values;
     }
     if temporary {
-        return run::run_temporary(argv, &child, parsed.services).unwrap_or_else(session_error);
+        return run::run_temporary(prepared, &child, parsed.services).unwrap_or_else(session_error);
     }
-    run::run_child_with_attachment(argv, &child, parsed.attachment)
+    prepared.run(&child.secrets)
 }
 
 fn serve() -> ExitCode {

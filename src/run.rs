@@ -8,10 +8,15 @@
 //! the command.
 
 pub mod attach;
+mod git;
 mod https;
 mod temporary;
 
 pub use temporary::{preflight_temporary, run_temporary};
+
+pub use git::git_remote_https;
+#[cfg(test)]
+pub(crate) use https::prepare_with_ca;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -53,9 +58,16 @@ pub struct RunArgs {
     pub attachment: Option<attach::Target>,
     pub release: Option<Release>,
     pub inherit_env: bool,
+    git_host: Option<String>,
     /// What runs: the command as given, or `[shell, "-c", string]` with
     /// `--shell`. The command digest is taken over this.
     pub argv: Vec<OsString>,
+}
+
+impl RunArgs {
+    pub fn allows_secret_only(&self) -> bool {
+        self.release.is_some() && self.git_host.is_none()
+    }
 }
 
 /// Parse the words after `run` or `exec`. `exec` (`allow_secrets` false)
@@ -66,6 +78,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let mut services = None;
     let mut attachment = None;
     let mut inherit_env = true;
+    let mut git_host = None;
     let mut shell: Option<OsString> = None;
     let mut i = 0;
     let mut saw_dd = false;
@@ -136,6 +149,18 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
                 }
                 bundle = Some(name.to_owned());
             }
+            "--git-host" => {
+                if git_host.is_some() {
+                    return Err("give --git-host once".into());
+                }
+                let host = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .filter(|name| crate::console::proxy::valid_connect_name(name))
+                    .ok_or("--git-host needs a lowercase DNS name without a port")?;
+                git_host = Some(host.to_owned());
+                i += 1;
+            }
             "--no-inherit-env" => {
                 if !inherit_env {
                     return Err("give --no-inherit-env once".into());
@@ -154,6 +179,9 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
                     return Err("--shell needs a shell, such as /bin/sh".into());
                 }
                 shell = Some(sh.clone());
+            }
+            other if other.starts_with("--git-host=") => {
+                return Err("give --git-host HOST as two arguments".into());
             }
             other => return Err(format!("unknown option {}", clean_text(other, 64))),
         }
@@ -181,6 +209,9 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
             secret_protocol::check_mapping(&secrets).map_err(|err| format!("--secret: {err}"))?;
             for mapping in &secrets {
                 check_client_target(&mapping.env)?;
+                if git_host.is_some() {
+                    git::check_target(&mapping.env)?;
+                }
             }
             Some(Release::Secrets(secrets))
         }
@@ -190,6 +221,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
         attachment,
         release,
         inherit_env,
+        git_host,
         argv,
     })
 }
@@ -564,47 +596,70 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
     }
 }
 
-pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
-    run_child_with_attachment(argv, env, None)
+/// Keep the authenticated adapter and transport guard alive for exactly the
+/// launch. Finish all local setup before asking anyone to release secrets.
+pub struct PreparedChild {
+    cmd: Command,
+    _https: Option<tokio::runtime::Runtime>,
+    git: Option<git::Guard>,
 }
 
-pub fn run_child_with_attachment(
-    argv: &[OsString],
-    env: &ChildEnv,
-    attachment: Option<attach::Target>,
-) -> ExitCode {
-    let Some(program) = argv.first() else {
-        eprintln!("boopie: missing command");
-        return ExitCode::from(2);
-    };
+pub fn prepare_child(args: &RunArgs, env: &ChildEnv) -> Result<PreparedChild, String> {
+    let (program, rest) = args.argv.split_first().ok_or("missing command")?;
     let mut cmd = Command::new(program);
-    cmd.args(&argv[1..]);
+    cmd.args(rest);
     prepare(&mut cmd, env);
-    let ca = match attachment {
-        Some(target) => match target.ca_for(env.proxy.as_deref()) {
-            Ok(path) => {
-                cmd.env_remove("NO_PROXY").env_remove("no_proxy");
-                path
-            }
-            Err(message) => {
-                eprintln!("boopie: {message}");
-                return ExitCode::from(2);
-            }
-        },
+    let ca = match args.attachment {
+        Some(target) => {
+            let path = target.ca_for(env.proxy.as_deref())?;
+            cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+            path
+        }
         None => std::env::var_os(https::CA_FILE).map(std::path::PathBuf::from),
     };
-    let _https = match https::prepare(&mut cmd, env, ca.as_deref()) {
-        Ok(runtime) => runtime,
-        Err(message) => {
+    let https = if env.proxy.is_some() && env.session.is_none() {
+        // The command-scoped path binds its own adapter after issuance.
+        let bundle = https::ca_bundle()?;
+        if let Some(host) = args.git_host.as_deref() {
+            let path = bundle
+                .as_deref()
+                .ok_or("--git-host requires BOOPIE_PROXY_CA_FILE")?;
+            git::prepare(&mut cmd, env, host, path)?;
+        }
+        None
+    } else {
+        https::prepare(&mut cmd, env, args.git_host.as_deref(), ca.as_deref())?
+    };
+    let git = if args.git_host.is_some() {
+        git::check_release(&env.secrets)?;
+        Some(git::Guard::install(&mut cmd)?)
+    } else {
+        None
+    };
+    Ok(PreparedChild {
+        cmd,
+        _https: https,
+        git,
+    })
+}
+
+impl PreparedChild {
+    pub fn run(mut self, secrets: &[(String, Zeroizing<String>)]) -> ExitCode {
+        if self.git.is_some()
+            && let Err(message) = git::check_release(secrets)
+        {
             eprintln!("boopie: {message}");
             return ExitCode::from(2);
         }
-    };
-    match cmd.status() {
-        Ok(status) => ExitCode::from(child_exit_code(status)),
-        Err(err) => {
-            eprintln!("boopie: cannot start the command ({})", err.kind());
-            ExitCode::from(start_failure_code(err.kind()))
+        for (name, value) in secrets {
+            self.cmd.env(name, value.as_str());
+        }
+        match self.cmd.status() {
+            Ok(status) => ExitCode::from(child_exit_code(status)),
+            Err(err) => {
+                eprintln!("boopie: cannot start the command ({})", err.kind());
+                ExitCode::from(start_failure_code(err.kind()))
+            }
         }
     }
 }

@@ -36,15 +36,26 @@ pub(super) struct Adapter {
 pub(super) fn prepare(
     cmd: &mut Command,
     env: &ChildEnv,
+    git_host: Option<&str>,
     ca: Option<&Path>,
 ) -> Result<Option<Runtime>, &'static str> {
     // A secrets-only run has no proxy hop, even if the parent has a CA set.
-    if env.proxy.is_none() && env.session.is_none() {
-        return Ok(None);
-    }
-    let Some(path) = ca else {
-        return Ok(None);
+    let Some(path) = ca.filter(|_| env.proxy.is_some() || env.session.is_some()) else {
+        return if git_host.is_some() {
+            Err("--git-host requires a proxy, session and BOOPIE_PROXY_CA_FILE")
+        } else {
+            Ok(None)
+        };
     };
+    prepare_with_ca(cmd, env, git_host, path).map(Some)
+}
+
+pub(crate) fn prepare_with_ca(
+    cmd: &mut Command,
+    env: &ChildEnv,
+    git_host: Option<&str>,
+    path: &Path,
+) -> Result<Runtime, &'static str> {
     let (Some(proxy), Some(token)) = (&env.proxy, &env.session) else {
         return Err("BOOPIE_PROXY_CA_FILE requires a proxy and session");
     };
@@ -52,6 +63,9 @@ pub(super) fn prepare(
         return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
     }
     set_ca(cmd, path);
+    if let Some(host) = git_host {
+        super::git::prepare(cmd, env, host, path)?;
+    }
     let failed = "cannot start the local HTTPS proxy";
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -60,7 +74,7 @@ pub(super) fn prepare(
         .map_err(|_| failed)?;
     let (listener, adapter) = runtime.block_on(bind(cmd, proxy, token, false, true))?;
     runtime.spawn(serve(listener, adapter));
-    Ok(Some(runtime))
+    Ok(runtime)
 }
 
 pub(super) async fn bind(
@@ -375,7 +389,7 @@ mod tests {
 
     #[test]
     fn missing_ca_only_blocks_a_proxied_child() {
-        use crate::run::run_child;
+        use crate::run::{parse_run_args, prepare_child};
         use std::process::ExitCode;
 
         // Isolate the environment from other tests without mutating it in-process.
@@ -402,16 +416,25 @@ mod tests {
             inherit_env: true,
         };
         let check = r#"test "$RELEASED" = dummy && test -z "${HTTPS_PROXY+x}${https_proxy+x}${SSL_CERT_FILE+x}${CURL_CA_BUNDLE+x}${NODE_EXTRA_CA_CERTS+x}${REQUESTS_CA_BUNDLE+x}""#;
+        let command = |script: &str| {
+            parse_run_args(
+                &["--".into(), "/bin/sh".into(), "-c".into(), script.into()],
+                true,
+            )
+            .expect("command")
+        };
         assert_eq!(
-            run_child(&["/bin/sh".into(), "-c".into(), check.into()], &env),
+            prepare_child(&command(check), &env)
+                .expect("unproxied")
+                .run(&[]),
             ExitCode::SUCCESS
         );
-        let forbidden = ["/bin/sh".into(), "-c".into(), "exit 99".into()];
+        let forbidden = command("exit 99");
         env.proxy = Some("http://127.0.0.1:9".into());
-        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        assert!(prepare_child(&forbidden, &env).is_err());
         env.session = Some(Zeroizing::new(random_hex(32)));
-        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        assert!(prepare_child(&forbidden, &env).is_err());
         env.proxy = None;
-        assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
+        assert!(prepare_child(&forbidden, &env).is_err());
     }
 }
