@@ -914,17 +914,38 @@ impl Console {
     }
 
     pub fn stop_session(&self, id: &str, by: &str) -> Result<(), OpError> {
-        let now = unix_now();
-        let closed = {
-            let mut inner = lock(&self.inner);
-            inner
-                .sessions
-                .update(id, |session| sessions::stop(session, now))
-                .map_err(OpError::invalid)?;
-            inner.generation += 1;
-            inner.anomalies.remove(id);
-            inner.windows.close(|session, _, _| session == id)
-        };
+        self.stop_locked(&mut lock(&self.inner), id, by)
+    }
+
+    // Only a run's own token can end it on the issuer listener. The machine
+    // link and source are set together by issue_machine, never by the caller.
+    fn end_run(&self, token: &str) -> Result<(), OpError> {
+        let mut inner = lock(&self.inner);
+        let session = inner
+            .sessions
+            .find_token(token)
+            .filter(|s| {
+                s.machine_id
+                    .as_ref()
+                    .is_some_and(|id| s.started_by == format!("run:{id}"))
+            })
+            .ok_or_else(|| OpError::invalid("run session refused"))?;
+        if session.stopped {
+            return Ok(());
+        }
+        let id = session.id.clone();
+        self.stop_locked(&mut inner, &id, "run")
+    }
+
+    fn stop_locked(&self, inner: &mut Inner, id: &str, by: &str) -> Result<(), OpError> {
+        inner
+            .sessions
+            .update(id, |session| sessions::stop(session, unix_now()))
+            .map_err(OpError::invalid)?;
+        inner.generation += 1;
+        inner.anomalies.remove(id);
+        self.cancel_pending(inner, "session_ended", |p| p.session_id == id);
+        let closed = inner.windows.close(|session, _, _| session == id);
         self.audit("session_end", json!({"id": id, "by": by}));
         self.audit_closed(&closed, "window_revoke", by, "session_end");
         Ok(())

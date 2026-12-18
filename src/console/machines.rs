@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 use super::{Console, OpError, Session, SessionStore, lock, sessions};
 use crate::safe_file::{self, ReadFile};
 use crate::secrets::valid_name;
+use crate::session_client::RunScope;
 use crate::util::{ct_eq, random_hex, unix_now};
 
 const FILE: &str = "machines.json";
@@ -110,6 +111,11 @@ impl Machines {
         self.rows = state.machines;
         Ok(())
     }
+}
+
+enum Request<'a> {
+    File(&'a [String], u64),
+    Run(RunScope),
 }
 
 impl Console {
@@ -233,6 +239,18 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<Zeroizing<String>, OpError> {
+        self.issue_machine(key, Request::File(services, hours))
+    }
+
+    pub(super) fn run_session(
+        &self,
+        key: &str,
+        scope: RunScope,
+    ) -> Result<Zeroizing<String>, OpError> {
+        self.issue_machine(key, Request::Run(scope))
+    }
+
+    fn issue_machine(&self, key: &str, request: Request<'_>) -> Result<Zeroizing<String>, OpError> {
         let mut inner = lock(&self.inner);
         let hash = sessions::hash_token(key);
         let mut found = None;
@@ -247,13 +265,26 @@ impl Console {
             return Err(denied());
         };
         let now = unix_now();
+        let (services, hours, source) = match &request {
+            Request::File(names, hours) => (*names, *hours, "machine"),
+            Request::Run(scope) => {
+                let names = match scope {
+                    RunScope::Services(names) => names.as_slice(),
+                    RunScope::VaultDefault => inner
+                        .config
+                        .vault(&m.vault)
+                        .map_or(&[][..], |v| v.run_services.as_slice()),
+                };
+                (names, 1, "run")
+            }
+        };
         let reason = if m.expires <= now {
             Some("expired")
         } else if m.paused {
             Some("paused")
         } else if hours == 0
             || hours > m.hours
-            || now + hours * 3600 > m.expires
+            || (matches!(request, Request::File(..)) && now + hours * 3600 > m.expires)
             || services.is_empty()
             || services
                 .iter()
@@ -270,7 +301,7 @@ impl Console {
         let (mut session, token) = sessions::new_session(
             &inner.config,
             &m.name,
-            &format!("machine:{}", m.id),
+            &format!("{source}:{}", m.id),
             &m.vault,
             services,
             hours,
@@ -278,6 +309,7 @@ impl Console {
         )
         .map_err(|_| denied())?;
         session.machine_id = Some(m.id.clone());
+        session.ends_unix = session.ends_unix.min(m.expires);
         self.insert_session(&mut inner, session, token)
             .map(|(_, token)| token)
     }

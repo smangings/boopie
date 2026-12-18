@@ -1,7 +1,7 @@
 use super::*;
 use crate::console::connections::Scope;
 use crate::console::issuance::{Limits, handle};
-use crate::session_client::{CREATE, POLL, START};
+use crate::session_client::{CREATE, END, POLL, RUN, RunScope, START};
 use std::net::{IpAddr, Ipv4Addr};
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -181,6 +181,97 @@ async fn emergency_pause_blocks_machine_issuance_and_retires_connection_tickets(
     assert!(c.machine_session(&key, &["up".into()], 1).is_ok());
 }
 
+#[tokio::test]
+async fn run_scope_is_explicit_and_end_only_accepts_its_own_token() {
+    let config = |names: &str| {
+        FULL.replace(
+            "\"services\":",
+            &format!("\"run_services\":{names},\"services\":"),
+        )
+    };
+    for invalid in [r#"["missing"]"#, r#"["up","up"]"#] {
+        assert!(TrustConfig::parse(config(invalid).as_bytes()).is_err());
+    }
+    for raw in [FULL.to_owned(), config("[]"), config(r#"["up","other"]"#)] {
+        let f = fixture(&raw);
+        let (_, key) = machine(&f.console);
+        assert!(f.console.run_session(&key, RunScope::VaultDefault).is_err());
+        assert_eq!(f.console.sessions().0.len(), 1);
+    }
+    let f = fixture(&config(r#"["up"]"#));
+    let c = &f.console;
+    let (machine_id, key) = machine(c);
+    let limits = Arc::new(Mutex::new(Limits::default()));
+    for body in [
+        json!({"key":key.as_str(), "scope":{"services":[]}}),
+        json!({"key":key.as_str(), "scope":{"services":["up", "other"]}}),
+        json!({"key":key.as_str(), "scope":"vault_default", "hours":2}),
+    ] {
+        assert_eq!(
+            issue(&f, &limits, PEER, RUN, body.to_string().into()).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let file = c.machine_session(&key, &["up".into()], 1).expect("file");
+    let token = c.run_session(&key, RunScope::VaultDefault).expect("run");
+    let other = c
+        .run_session(&key, RunScope::VaultDefault)
+        .expect("second run");
+    let sid = {
+        let inner = lock(&c.inner);
+        let session = inner.sessions.find_token(&token).expect("stored");
+        assert_eq!(session.services, ["up"]);
+        assert_eq!(session.ends_unix - session.created_unix, 3600);
+        assert!(!session.is_open(session.ends_unix));
+        session.id.clone()
+    };
+    assert!(c.set_hours(&sid, EMAIL, 2).is_err());
+    let window = held(c.start_request(&token, "POST", HOST, "/v1/more", "", b""));
+    c.approve(
+        &window.approval_id,
+        EMAIL,
+        ApproveMode::Window { minutes: 5 },
+    )
+    .expect("open window");
+    assert_eq!(c.windows().len(), 1);
+    let mut pending = held(c.start_request(&token, "GET", HOST, "/v1/a", "", b""));
+    c.change_machine(EMAIL, &machine_id, "pause")
+        .expect("pause");
+    assert!(c.run_session(&key, RunScope::VaultDefault).is_err());
+    for _ in 0..30 {
+        request(&f, &limits, PEER, CREATE).await;
+    }
+    assert_eq!(
+        request(&f, &limits, PEER, RUN).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for body in [
+        json!({"token":file.as_str()}),
+        json!({"token":f.token}),
+        json!({"token":other.as_str(),"id":sid}),
+    ] {
+        assert_eq!(
+            issue(&f, &limits, PEER, END, body.to_string().into()).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for _ in 0..2 {
+        let body = json!({"token":token.as_str()});
+        assert_eq!(
+            issue(&f, &limits, PEER, END, body.to_string().into()).await,
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert!(pending.rx.try_recv().expect("cancelled").is_none());
+    assert!(c.windows().is_empty());
+    assert!(c.session(&sid).expect("ended").stopped);
+    assert_eq!(c.sessions().0.len(), 3);
+    let log = std::fs::read_to_string(f.state.join("audit.log")).expect("audit");
+    for secret in [&key, &file, &token, &other] {
+        assert!(!log.contains(secret.as_str()));
+    }
+}
+
 #[test]
 fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     let mut f = fixture(FULL);
@@ -321,6 +412,19 @@ fn expiry_is_absolute_and_an_expired_key_cannot_resume() {
         write_private(&path, &serde_json::to_vec(&data).expect("serialize"));
         f = restart(f);
         assert!(f.console.machine_session(&key, &up, 1).is_err());
+        let run = f.console.run_session(&key, RunScope::Services(up.clone()));
+        if expires > unix_now() {
+            let token = run.expect("shortened run");
+            let inner = lock(&f.console.inner);
+            assert_eq!(
+                inner.sessions.find_token(&token).expect("stored").ends_unix,
+                expires
+            );
+            drop(inner);
+            f.console.end_run(&token).expect("end");
+        } else {
+            assert!(run.is_err());
+        }
     }
     assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
 }

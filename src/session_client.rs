@@ -16,6 +16,28 @@ mod tests;
 pub(crate) const START: &str = "/connect/start";
 pub(crate) const POLL: &str = "/connect/poll";
 pub(crate) const CREATE: &str = "/sessions/create";
+pub(crate) const RUN: &str = "/sessions/run";
+pub(crate) const END: &str = "/sessions/end";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunScope {
+    VaultDefault,
+    Services(Vec<String>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Run<'a> {
+    pub key: &'a str,
+    pub scope: RunScope,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct End<'a> {
+    pub token: &'a str,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +147,13 @@ pub struct Client {
 }
 
 impl Client {
+    pub(crate) fn from_env() -> Result<Self, Error> {
+        let origin =
+            std::env::var("BOOPIE_ISSUER_URL").map_err(|_| Usage("set BOOPIE_ISSUER_URL"))?;
+        let ca = std::env::var_os("BOOPIE_ISSUER_CA_FILE").map(PathBuf::from);
+        Self::new(origin, ca.as_deref())
+    }
+
     pub fn new(origin: String, ca: Option<&Path>) -> Result<Self, Error> {
         crate::config::check_origin(&origin)
             .map_err(|_| Usage("BOOPIE_ISSUER_URL must be an HTTPS origin"))?;
@@ -163,10 +192,11 @@ impl Client {
             .await
             .map_err(transport_error)?;
         match res.status() {
+            StatusCode::NO_CONTENT if path == END => return Ok(None),
             StatusCode::ACCEPTED if path == POLL => (),
             StatusCode::FORBIDDEN => return Err(Denied),
             StatusCode::TOO_MANY_REQUESTS => return Err(Temporary("issuer rate limit reached")),
-            StatusCode::OK => (),
+            StatusCode::OK if path != END => (),
             _ => return Err(Failed("unexpected issuer status")),
         }
         let invalid = Failed("invalid issuer response");
@@ -197,6 +227,35 @@ impl Client {
         services: Vec<String>,
         hours: u64,
     ) -> Result<Zeroizing<String>, Error> {
+        let key = Self::machine_key(file)?;
+        self.post(
+            CREATE,
+            Create {
+                key: &key,
+                services,
+                hours,
+            },
+        )
+        .await?
+        .ok_or(Denied)
+    }
+
+    pub(crate) async fn start_run(
+        &self,
+        file: &Path,
+        scope: RunScope,
+    ) -> Result<Zeroizing<String>, Error> {
+        let key = Self::machine_key(file)?;
+        self.post(RUN, Run { key: &key, scope })
+            .await?
+            .ok_or(Denied)
+    }
+
+    pub(crate) async fn end_run(&self, token: &str) -> Result<(), Error> {
+        self.post(END, End { token }).await.map(|_| ())
+    }
+
+    fn machine_key(file: &Path) -> Result<Zeroizing<String>, Error> {
         let invalid = Failed("expected a private machine key file");
         let Ok(ReadFile::Bytes(bytes)) = safe_file::read_path(file, 70) else {
             return Err(invalid);
@@ -208,16 +267,7 @@ impl Client {
         if !key.strip_prefix("bmk_").is_some_and(valid_token) {
             return Err(invalid);
         }
-        self.post(
-            CREATE,
-            Create {
-                key,
-                services,
-                hours,
-            },
-        )
-        .await?
-        .ok_or(Denied)
+        Ok(Zeroizing::new(key.to_owned()))
     }
 
     pub async fn connect(&self, show: impl FnOnce(&str)) -> Result<Zeroizing<String>, Error> {
@@ -299,9 +349,7 @@ pub async fn command(name: &str, args: impl Iterator<Item = OsString>) -> Result
     if safe_file::require_private_dir(&dir).is_err() {
         return Err(bad_path);
     }
-    let origin = std::env::var("BOOPIE_ISSUER_URL").map_err(|_| Usage("set BOOPIE_ISSUER_URL"))?;
-    let ca = std::env::var_os("BOOPIE_ISSUER_CA_FILE").map(PathBuf::from);
-    let client = Client::new(origin, ca.as_deref())?;
+    let client = Client::from_env()?;
     let key = std::env::var_os("BOOPIE_MACHINE_KEY_FILE").map(PathBuf::from);
     if key.as_ref() == Some(&output) {
         return Err(Usage("machine key and session need distinct files"));

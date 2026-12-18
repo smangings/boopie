@@ -151,18 +151,101 @@ pub(crate) enum AdapterError {
     Unauthenticated,
 }
 
+pub(crate) enum AdapterRequest {
+    Connect(String),
+    Http { head: String, body: Vec<u8> },
+}
+
 pub(crate) async fn adapter_request(
     stream: &mut tokio::net::TcpStream,
     expected: &[u8],
-) -> Result<String, AdapterError> {
-    let bytes = super::read_headers(stream)
-        .await
-        .map_err(|_| AdapterError::Malformed)?;
-    let (name, auth) = parse_connect(&bytes, Hop::Adapter).map_err(|_| AdapterError::Malformed)?;
-    if !auth.is_some_and(|auth| crate::util::ct_eq(auth.as_bytes(), expected)) {
-        return Err(AdapterError::Unauthenticated);
+    http: bool,
+    https: bool,
+) -> Result<AdapterRequest, AdapterError> {
+    use AdapterError::{Malformed, Unauthenticated};
+    let mut bytes = super::read_headers(stream).await.map_err(|_| Malformed)?;
+    let authenticated = |value: &[u8]| crate::util::ct_eq(value, expected);
+    if https && bytes.starts_with(b"CONNECT ") {
+        let (name, auth) = parse_connect(&bytes, Hop::Adapter).map_err(|_| Malformed)?;
+        if !auth.is_some_and(|s| authenticated(s.as_bytes())) {
+            return Err(Unauthenticated);
+        }
+        return Ok(AdapterRequest::Connect(name));
     }
-    Ok(name)
+    if !http {
+        return Err(Malformed);
+    }
+
+    // Never replace a header in raw client bytes: rebuild one absolute-form
+    // service request. In particular, origin-form console routes cannot pass.
+    let end = header_end(&bytes).ok_or(Malformed)?;
+    let got = bytes.split_off(end);
+    let mut fields = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut fields);
+    if req.parse(&bytes) != Ok(httparse::Status::Complete(end)) {
+        return Err(Malformed);
+    }
+    let method = req
+        .method
+        .filter(|m| super::proxy_method(m))
+        .ok_or(Malformed)?;
+    let target = req.path.ok_or(Malformed)?;
+    let (host, path, _) = super::parse_target(target).map_err(|_| Malformed)?;
+    if path.starts_with(super::ROUTE_PREFIX)
+        || path.starts_with(super::REVERSE_PREFIX)
+        || path == "/metrics"
+    {
+        return Err(Malformed);
+    }
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
+    let mut auth = None;
+    let mut saw_host = false;
+    let mut length = None;
+    for field in req.headers.iter() {
+        let name = field.name.to_ascii_lowercase();
+        let value = std::str::from_utf8(field.value).map_err(|_| Malformed)?;
+        if !super::safe_token(value) {
+            return Err(Malformed);
+        }
+        match name.as_str() {
+            "host"
+                if !saw_host
+                    && canonical_host(&value.to_ascii_lowercase()).as_ref() == Ok(&host) =>
+            {
+                saw_host = true
+            }
+            "proxy-authorization" if auth.is_none() => auth = Some(field.value),
+            "content-length" if length.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                let n = value.parse::<usize>().map_err(|_| Malformed)?;
+                if n > super::MAX_BODY {
+                    return Err(Malformed);
+                }
+                length = Some(n);
+                head.push_str(&format!("Content-Length: {n}\r\n"));
+            }
+            "host"
+            | "proxy-authorization"
+            | "authorization"
+            | "x-boopie-session"
+            | "content-length"
+            | "transfer-encoding"
+            | "expect"
+            | "upgrade"
+            | "trailer" => return Err(Malformed),
+            _ if super::is_hop(&name) => (),
+            _ => head.push_str(&format!("{name}: {value}\r\n")),
+        }
+    }
+    if !saw_host && req.version != Some(0) {
+        return Err(Malformed);
+    }
+    if !auth.is_some_and(authenticated) {
+        return Err(Unauthenticated);
+    }
+    let body = super::read_body(stream, got, length)
+        .await
+        .map_err(|_| Malformed)?;
+    Ok(AdapterRequest::Http { head, body })
 }
 
 pub(super) async fn accept<'a>(

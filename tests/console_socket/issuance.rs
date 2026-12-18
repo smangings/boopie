@@ -57,12 +57,17 @@ fn between<'a>(html: &'a str, left: &str, right: &str) -> &'a str {
         .0
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
-    let lab = lab("issuer");
+struct Setup {
+    console: Arc<Console>,
+    pushes: mpsc::UnboundedReceiver<Push>,
+    server: tokio::task::JoinHandle<()>,
+    url: String,
+    key: String,
+}
+
+async fn setup(lab: &Lab, config: TrustConfig) -> Setup {
     let state = lab.dir.join("state");
-    let config = TrustConfig::load(&lab.dir.join("trust.json")).expect("config");
-    let (tx, mut pushes) = mpsc::unbounded_channel();
+    let (tx, pushes) = mpsc::unbounded_channel();
     let mut opts = OpenOpts::new(ORIGIN, "proxy");
     opts.notifier = Some(Arc::new(Capture(tx)));
     let console = Console::open(config, &state, &lab.dir.join("creds"), opts).expect("console");
@@ -91,6 +96,30 @@ async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
     assert!(!replay.contains(key));
     let machine = lab.dir.join("machine");
     write_private(&machine, key);
+    Setup {
+        console,
+        pushes,
+        server,
+        url,
+        key: key.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
+    let lab = lab("issuer");
+    let config = TrustConfig::load(&lab.dir.join("trust.json")).expect("config");
+    let Setup {
+        console,
+        mut pushes,
+        server,
+        url,
+        key,
+    } = setup(&lab, config).await;
+    let key = key.as_str();
+    let state = lab.dir.join("state");
+    let ca = lab.dir.join("issuer.pem");
+    let machine = lab.dir.join("machine");
     let session = lab.dir.join("session");
     write_private(&session, "previous");
     let command = |args: &[&str]| {
@@ -184,4 +213,157 @@ async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
     }
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use sha2::{Digest, Sha256};
+    let lab = lab("run-issuer");
+    let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","run_services":["up"],"services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"approval"}]}]}"#).expect("config");
+    let Setup {
+        console,
+        mut pushes,
+        mut server,
+        url,
+        key,
+    } = setup(&lab, config).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("proxy");
+    let proxy = format!("http://{}", listener.local_addr().expect("address"));
+    let proxy_task = tokio::spawn(aac_broker::console::serve_proxy(console.clone(), listener));
+    let state = lab.dir.join("state");
+    let command = |args: &[&str]| {
+        let mut cmd = boopie(&["run"], &[]);
+        cmd.args(args)
+            .env("BOOPIE_ISSUER_URL", &url)
+            .env("BOOPIE_ISSUER_CA_FILE", lab.dir.join("issuer.pem"))
+            .env("BOOPIE_MACHINE_KEY_FILE", lab.dir.join("machine"))
+            .env("BOOPIE_PROXY_URL", &proxy)
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("No_Proxy", "*")
+            .env("NO_PROXY", "*");
+        cmd
+    };
+    for (name, value) in [
+        ("BOOPIE_SESSION", "bad"),
+        ("BOOPIE_SESSION_FILE", "/missing"),
+        ("BOOPIE_SESSION", &"a".repeat(64)),
+    ] {
+        let out = command(&["--services", "up", "--", "true"])
+            .env(name, value)
+            .output()
+            .expect("invalid session");
+        assert_eq!(out.status.code(), Some(2));
+    }
+    for (selection, code) in [("up,", 2), ("missing", 5)] {
+        let out = command(&["--services", selection, "--", "true"])
+            .output()
+            .expect("invalid scope");
+        assert_eq!(out.status.code(), Some(code));
+    }
+    assert!(console.sessions().0.is_empty() && console.sessions().1.is_empty());
+    let mut surfaces = String::new();
+    for (args, code) in [
+        (&["--", "sh", "-c", "exit 9"][..], 9),
+        (&["--", "sh", "-c", "kill -TERM $$"], 143),
+        (&["--", "/missing-command"], 127),
+    ] {
+        let out = command(args).output().expect("run");
+        assert_eq!(out.status.code(), Some(code));
+        surfaces.push_str(&String::from_utf8_lossy(&out.stderr));
+        assert!(console.sessions().0.is_empty());
+    }
+    for case in ["http", "https", "signal", "offline"] {
+        let scheme = if case == "https" { "https" } else { "http" };
+        let mut cmd = command(&[]);
+        if case == "https" {
+            cmd.args(["--services", "up", "--no-inherit-env"])
+                .env("BOOPIE_PROXY_CA_FILE", state.join("proxy-ca.pem"));
+        }
+        let script = r#"set -eu
+            test -z "${BOOPIE_SESSION+x}${BOOPIE_SESSION_FILE+x}${BOOPIE_MACHINE_KEY_FILE+x}${BOOPIE_PROXY_URL+x}${BOOPIE_ISSUER_URL+x}${ALL_PROXY+x}${NO_PROXY+x}${No_Proxy+x}"
+            test "$HTTP_PROXY" = "$http_proxy"
+            if [ "$1" = http ]; then test -z "${HTTPS_PROXY+x}${https_proxy+x}"; fi
+            env
+            exec curl -q -sS -i --max-time 10 "$1://api.example.com/items""#;
+        let child = cmd
+            .args(["--", "sh", "-c", script, "sh", scheme])
+            .spawn()
+            .expect("run");
+        let push = tokio::time::timeout(Duration::from_secs(8), pushes.recv())
+            .await
+            .expect("approval prompt")
+            .expect("push");
+        surfaces.push_str(&format!("{push:?}"));
+        let id = push
+            .click
+            .expect("link")
+            .rsplit('/')
+            .next()
+            .expect("id")
+            .to_owned();
+        let approval = console.approval(&id).expect("pending");
+        assert_eq!(approval.service, "up");
+        if case == "offline" {
+            // Loss of the issuer must not keep the adapter alive or change
+            // the child's exit status. The server deadline still applies.
+            server.abort();
+            let _ = (&mut server).await;
+        }
+        if case == "signal" {
+            kill_process(Pid::from_child(&child), Signal::TERM).expect("signal parent");
+        } else {
+            console.deny(&id, "approver@example.com").expect("deny");
+        }
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!(
+            out.status.code(),
+            Some(if case == "signal" { 143 } else { 0 })
+        );
+        let stdout = String::from_utf8(out.stdout).expect("child environment");
+        if case != "signal" {
+            assert!(stdout.contains("approval_denied"));
+        }
+        let local = between(&stdout, "HTTP_PROXY=http://boopie:", "\n");
+        let (password, addr) = local.split_once('@').expect("auth");
+        assert_eq!(password.len(), 64);
+        assert!(addr.starts_with("127.0.0.1:"));
+        assert!(std::net::TcpStream::connect(addr).is_err());
+        let session = console.session(&approval.session_id).expect("session");
+        if case == "offline" {
+            assert!(session.open);
+            assert!(String::from_utf8_lossy(&out.stderr).contains("could not confirm session end"));
+        } else {
+            assert!(session.stopped);
+        }
+        surfaces.push_str(&stdout);
+        surfaces.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(console.sessions().1.len(), 6);
+    assert_eq!(console.sessions().0.len(), 1);
+    surfaces.push_str(&std::fs::read_to_string(state.join("audit.log")).expect("audit"));
+    assert!(!surfaces.contains(&key) && !surfaces.contains(CREDENTIAL));
+    // Compare every possible printed bearer to the persisted hashes without
+    // adding a token-reveal path for tests.
+    let rows: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("sessions.json")).expect("state"))
+            .expect("json");
+    for candidate in surfaces
+        .as_bytes()
+        .windows(64)
+        .filter(|s| s.iter().all(u8::is_ascii_hexdigit))
+    {
+        let hash = hex::encode(Sha256::digest(candidate));
+        assert!(
+            rows["sessions"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .all(|s| s["token_hash"] != hash)
+        );
+    }
+    proxy_task.abort();
 }

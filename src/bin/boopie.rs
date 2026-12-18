@@ -35,7 +35,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie secret read NAME
        boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
-                  [--shell SH] -- <command> [args]
+                  [--services NAME[,NAME...]] [--shell SH] -- <command> [args]
        boopie state export [--to FILE]
        boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
@@ -69,7 +69,10 @@ approval, and writes the exact value to stdout with no added newline.
 exec starts the command with a session token and HTTP_PROXY / http_proxy
 pointed at the proxy. Set BOOPIE_PROXY_CA_FILE to the public PEM bundle to
 also set HTTPS_PROXY. It never fetches a secret, so the command holds no
-service credential. run with no --secret or --bundle does the same.
+service credential. run with an existing session uses the same proxy mode.
+Without a session, set BOOPIE_MACHINE_KEY_FILE, BOOPIE_ISSUER_URL and
+BOOPIE_PROXY_URL for a command-scoped run. --services selects the services
+(default: the vault's run_services). Only the local proxy holds the token.
 
 --secret NAME asks central boopie for that value, set as variable NAME on
 the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
@@ -83,7 +86,7 @@ bound to that full command.
 Use a profile's proxy and session together, or set BOOPIE_PROXY_URL with
 BOOPIE_SESSION_FILE or BOOPIE_SESSION. An environment session cannot use a
 profile's proxy URL. run and exec set BOOPIE_PROXY_URL and BOOPIE_SESSION
-on the command when there is a session.
+on the command when reusing an existing session.
 
 admin runs the console's operator commands (sessions, services, grants,
 approvals, windows, reload) over BOOPIE_ADMIN_SOCKET, for root and the user
@@ -166,15 +169,10 @@ fn main() -> ExitCode {
                 eprintln!("boopie: cannot start session client");
                 return ExitCode::FAILURE;
             };
-            use session_client::Error;
-            let (code, message) = match runtime.block_on(session_client::command(name, args)) {
-                Ok(()) => return ExitCode::SUCCESS,
-                Err(Error::Denied) => (5, "session denied or expired"),
-                Err(Error::Usage(message)) => (2, message),
-                Err(Error::Failed(message) | Error::Temporary(message)) => (1, message),
-            };
-            eprintln!("boopie: {message}");
-            ExitCode::from(code)
+            match runtime.block_on(session_client::command(name, args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => session_error(err),
+            }
         }
         Some("audit-verify") => aac_broker::audit::verify_command(args),
         Some(arg) if is_client(arg) || client_option(arg).is_some() => {
@@ -565,6 +563,17 @@ impl Relay {
     }
 }
 
+fn session_error(err: session_client::Error) -> ExitCode {
+    use session_client::Error;
+    let (code, message) = match err {
+        Error::Denied => (5, "session denied or expired"),
+        Error::Usage(message) => (2, message),
+        Error::Failed(message) | Error::Temporary(message) => (1, message),
+    };
+    eprintln!("boopie: {message}");
+    ExitCode::from(code)
+}
+
 fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> ExitCode {
     let parsed = match run::parse_run_args(&args, allow_secrets) {
         Ok(parsed) => parsed,
@@ -597,16 +606,36 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         inherit_env: parsed.inherit_env,
     };
     match (&env.proxy_url, agent_cli::read_token(&env)) {
-        (Some(url), Ok(Some(session))) => {
+        (Some(url), Ok(session)) if session.is_some() || allow_secrets => {
+            if session.is_some() && parsed.services.is_some() {
+                eprintln!("boopie: --services cannot narrow an existing session");
+                return ExitCode::from(2);
+            }
+            // An environment machine key must not mint for a profile-selected
+            // destination. Empty session variables are not a request to mint.
+            if session.is_none()
+                && (std::env::var(run::proxy_url_var()).as_ref() != Ok(url)
+                    || std::env::var_os(run::session_file_var()).is_some()
+                    || std::env::var_os(agent_cli::SESSION_VAR).is_some())
+            {
+                eprintln!(
+                    "boopie: set BOOPIE_PROXY_URL and unset both session variables for a new run"
+                );
+                return ExitCode::from(2);
+            }
             if let Err(err) = run::check_proxy_url(url) {
                 eprintln!("boopie: {err}");
                 return ExitCode::from(2);
             }
             child.proxy = Some(url.clone());
-            child.session = Some(session);
+            child.session = session;
         }
         (Some(_), Err(err)) => {
             eprintln!("boopie: {err}");
+            return ExitCode::from(2);
+        }
+        (None, _) if parsed.services.is_some() => {
+            eprintln!("boopie: --services requires BOOPIE_PROXY_URL and no existing session");
             return ExitCode::from(2);
         }
         (None, _) if parsed.release.is_some() && env.session_file.is_none() => {}
@@ -643,6 +672,9 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
             };
         drop(pairing);
         child.secrets = values;
+    }
+    if child.proxy.is_some() && child.session.is_none() {
+        return run::run_temporary(argv, &child, parsed.services).unwrap_or_else(session_error);
     }
     run::run_child(argv, &child)
 }

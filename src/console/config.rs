@@ -213,6 +213,7 @@ impl Service {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     pub name: String,
+    pub run_services: Vec<String>,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
     pub anomalies: Anomalies,
@@ -543,6 +544,8 @@ impl Approvers {
 #[serde(deny_unknown_fields)]
 struct RawVault {
     name: String,
+    #[serde(default)]
+    run_services: Vec<String>,
     #[serde(default, deserialize_with = "anomaly_object")]
     anomalies: Anomalies,
     #[serde(default)]
@@ -991,8 +994,14 @@ impl RawVault {
                 "{label}.anomalies.off_hours_utc: start and end must be different hours from 0 to 23"
             ));
         }
+        for service in &self.run_services {
+            if !names.remove(service) {
+                return Err(format!("{label}.run_services: unknown or repeated service"));
+            }
+        }
         Ok(Vault {
             name: self.name,
+            run_services: self.run_services,
             approvers: self.approvers,
             anomalies: self.anomalies,
             services,

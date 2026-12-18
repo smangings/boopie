@@ -1,4 +1,4 @@
-//! Translate the Basic proxy credentials ordinary HTTPS clients send into
+//! Translate the Basic proxy credentials ordinary HTTP(S) clients send into
 //! a session Bearer, only on the fixed console hop. Never dial the target.
 
 use std::io::Read;
@@ -11,19 +11,21 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::io::{AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
-use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 use zeroize::Zeroizing;
 
 use super::ChildEnv;
-use crate::console::proxy::{AdapterError, adapter_request};
+use crate::console::proxy::{AdapterError, AdapterRequest, adapter_request};
 use crate::util::random_hex;
 
 const CA_FILE: &str = "BOOPIE_PROXY_CA_FILE";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct Adapter {
+pub(super) struct Adapter {
+    http: bool,
+    https: bool,
     console: String,
     token: Zeroizing<String>,
     auth: Zeroizing<String>,
@@ -36,44 +38,69 @@ pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtim
     if env.proxy.is_none() && env.session.is_none() {
         return Ok(None);
     }
-    let Some(path) = std::env::var_os(CA_FILE) else {
+    if std::env::var_os(CA_FILE).is_none() {
         return Ok(None);
     };
     let (Some(proxy), Some(token)) = (&env.proxy, &env.session) else {
         return Err("BOOPIE_PROXY_CA_FILE requires a proxy and session");
     };
-    let path = Path::new(&path);
-    if !valid_bundle(path) {
-        return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
-    }
-    let console = proxy
-        .strip_prefix("http://")
-        .ok_or("invalid proxy URL")?
-        .to_owned();
+    configure_ca(cmd)?;
     let failed = "cannot start the local HTTPS proxy";
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .map_err(|_| failed)?;
-    let listener = runtime
-        .block_on(TcpListener::bind("127.0.0.1:0"))
-        .map_err(|_| failed)?;
+    let (listener, adapter) = runtime.block_on(bind(cmd, proxy, token, false, true))?;
+    runtime.spawn(serve(listener, adapter));
+    Ok(Some(runtime))
+}
+
+pub(super) async fn bind(
+    cmd: &mut Command,
+    proxy: &str,
+    token: &Zeroizing<String>,
+    http: bool,
+    https: bool,
+) -> Result<(TcpListener, Arc<Adapter>), &'static str> {
+    let console = proxy
+        .strip_prefix("http://")
+        .ok_or("invalid proxy URL")?
+        .to_owned();
+    let failed = "cannot start the local proxy";
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|_| failed)?;
     let addr = listener.local_addr().map_err(|_| failed)?;
     let password = Zeroizing::new(random_hex(32));
     let credentials = Zeroizing::new(format!("boopie:{}", password.as_str()));
     let auth = Zeroizing::new(format!("Basic {}", STANDARD.encode(credentials.as_bytes())));
     let url = Zeroizing::new(format!("http://{}@{addr}", credentials.as_str()));
     let adapter = Arc::new(Adapter {
+        http,
+        https,
         console,
         token: token.clone(),
         auth,
     });
-    runtime.spawn(serve(listener, adapter));
-    cmd.env("HTTPS_PROXY", url.as_str())
-        .env("https_proxy", url.as_str())
-        .env_remove("NO_PROXY")
-        .env_remove("no_proxy");
+    if http {
+        cmd.env("HTTP_PROXY", url.as_str())
+            .env("http_proxy", url.as_str());
+    }
+    if https {
+        cmd.env("HTTPS_PROXY", url.as_str())
+            .env("https_proxy", url.as_str());
+    }
+    cmd.env_remove("NO_PROXY").env_remove("no_proxy");
+    Ok((listener, adapter))
+}
+
+pub(super) fn configure_ca(cmd: &mut Command) -> Result<bool, &'static str> {
+    let Some(path) = std::env::var_os(CA_FILE) else {
+        return Ok(false);
+    };
+    let path = Path::new(&path);
+    if !valid_bundle(path) {
+        return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
+    }
     for name in [
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
@@ -82,7 +109,7 @@ pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtim
     ] {
         cmd.env(name, path);
     }
-    Ok(Some(runtime))
+    Ok(true)
 }
 
 fn valid_bundle(path: &Path) -> bool {
@@ -112,24 +139,30 @@ fn valid_bundle(path: &Path) -> bool {
     !roots.is_empty()
 }
 
-async fn serve(listener: TcpListener, adapter: Arc<Adapter>) {
-    let slots = Arc::new(Semaphore::new(32));
+pub(super) async fn serve(listener: TcpListener, adapter: Arc<Adapter>) {
+    // Dropping the listener future also aborts established connections.
+    let mut active = JoinSet::new();
     while let Ok((client, _)) = listener.accept().await {
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
+        while active.try_join_next().is_some() {}
+        if active.len() >= 32 {
             continue;
-        };
+        }
         let adapter = Arc::clone(&adapter);
-        tokio::spawn(async move {
-            let _permit = permit;
+        active.spawn(async move {
             let _ = timeout(Duration::from_secs(300), relay(client, &adapter)).await;
         });
     }
 }
 
 async fn relay(mut client: TcpStream, adapter: &Adapter) -> std::io::Result<()> {
-    let auth = adapter_request(&mut client, adapter.auth.as_bytes());
-    let name = match timeout(SETUP_TIMEOUT, auth).await {
-        Ok(Ok(name)) => name,
+    let auth = adapter_request(
+        &mut client,
+        adapter.auth.as_bytes(),
+        adapter.http,
+        adapter.https,
+    );
+    let request = match timeout(SETUP_TIMEOUT, auth).await {
+        Ok(Ok(request)) => request,
         Ok(Err(AdapterError::Malformed)) => {
             return client
                 .write_all(
@@ -143,13 +176,26 @@ async fn relay(mut client: TcpStream, adapter: &Adapter) -> std::io::Result<()> 
         Err(_) => return Ok(()),
     };
     let mut console = timeout(SETUP_TIMEOUT, TcpStream::connect(&adapter.console)).await??;
+    let (head, body) = match request {
+        AdapterRequest::Connect(name) => (
+            format!("CONNECT {name}:443 HTTP/1.1\r\nHost: {name}:443\r\n"),
+            None,
+        ),
+        AdapterRequest::Http { head, body } => (head, Some(body)),
+    };
     let request = Zeroizing::new(format!(
-        "CONNECT {name}:443 HTTP/1.1\r\nHost: {name}:443\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+        "{head}Proxy-Authorization: Bearer {}\r\n\r\n",
         adapter.token.as_str()
     ));
     console.write_all(request.as_bytes()).await?;
     drop(request);
-    copy_bidirectional(&mut client, &mut console).await?;
+    if let Some(body) = body {
+        console.write_all(&body).await?;
+        // Do not relay pipelined requests or trailing bytes from the child.
+        tokio::io::copy(&mut console, &mut client).await?;
+    } else {
+        copy_bidirectional(&mut client, &mut console).await?;
+    }
     Ok(())
 }
 
@@ -163,6 +209,8 @@ mod tests {
         let local = TcpListener::bind("127.0.0.1:0").await.expect("local");
         let addr = local.local_addr().expect("addr");
         let adapter = Arc::new(Adapter {
+            http: true,
+            https: true,
             console: console.local_addr().expect("console address").to_string(),
             token: Zeroizing::new(random_hex(32)),
             auth: Zeroizing::new(format!("Basic {}", random_hex(32))),
@@ -248,6 +296,66 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn http_rejects_ambiguous_requests_before_dialling_and_rebuilds_one_body() {
+        let (console, addr, adapter) = fixture().await;
+        let auth = format!("Proxy-Authorization: {}\r\n", adapter.auth.as_str());
+        let url = "http://api.example.com/items";
+        for (target, headers, status) in [
+            (url, String::new(), 407),
+            (url, "Proxy-Authorization: Basic wrong\r\n".into(), 407),
+            (url, auth.repeat(2), 400),
+            (url, format!("{auth}X-Boopie-Session: other\r\n"), 400),
+            (url, format!("{auth}Authorization: Basic other\r\n"), 400),
+            (url, format!("{auth}Host: api.example.com\r\n"), 400),
+            (url, format!("{auth}Transfer-Encoding: chunked\r\n"), 400),
+            (
+                url,
+                format!("{auth}Content-Length: 0\r\nContent-Length: 0\r\n"),
+                400,
+            ),
+            (url, format!("{auth}Content-Length: 1048577\r\n"), 400),
+            ("/.boopie/v1/session", auth.clone(), 400),
+            ("/r/api.example.com/", auth.clone(), 400),
+            ("http://api.example.com/metrics", auth.clone(), 400),
+        ] {
+            let head = format!("POST {target} HTTP/1.1\r\nHost: api.example.com\r\n{headers}\r\n");
+            let reply = request(addr, &head).await;
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert!(
+                !reply.contains(adapter.token.as_str()) && !reply.contains(adapter.auth.as_str())
+            );
+        }
+        assert!(
+            timeout(Duration::from_millis(50), console.accept())
+                .await
+                .is_err()
+        );
+        let head = format!(
+            "POST {url} HTTP/1.1\r\nHost: api.example.com\r\n{auth}Proxy-Connection: keep-alive\r\nContent-Length: 4\r\n\r\ndata"
+        );
+        let upstream = async {
+            let (mut stream, _) = console.accept().await.expect("console");
+            let expected = format!(
+                "POST {url} HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\nProxy-Authorization: Bearer {}\r\n\r\ndata",
+                adapter.token.as_str()
+            );
+            let mut sent = vec![0; expected.len()];
+            stream.read_exact(&mut sent).await.expect("one request");
+            assert!(sent == expected.as_bytes());
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .expect("reply");
+        };
+        let (reply, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(request(addr, &head), upstream)
+        })
+        .await
+        .expect("relay");
+        assert!(reply.starts_with("HTTP/1.1 204 "));
     }
 
     #[test]
