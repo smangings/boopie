@@ -20,9 +20,11 @@ mustn't hold a value.
    let container logs capture it.
 
    ```sh
-   umask 077
-   set -C
-   aac-broker init-identity > identity 2> fingerprint
+   (
+     set -C
+     umask 077
+     aac-broker init-identity > identity 2> fingerprint
+   )
    ```
 
    Keep `identity` private. On success `fingerprint` holds 64 lowercase hex
@@ -131,9 +133,9 @@ files only, never prints the key and hashes the ASCII hex text without a
 newline. Don't overwrite existing identities; merge matching entries privately.
 
 ```sh
-umask 077
 python3 - <<'PY'
-import hashlib, json, pathlib, re, secrets
+import hashlib, json, os, pathlib, re, secrets
+os.umask(0o077)
 fp = pathlib.Path('fingerprint').read_text().strip()
 if not re.fullmatch('[0-9a-f]{64}', fp):
     raise SystemExit('check broker fingerprint')

@@ -250,11 +250,13 @@ can seal replacements.
 For practice in a new empty private directory on temporary memory storage:
 
 ```sh
-umask 077
-set -C
-boopie seal-key > seal_key 2> seal.pub
-boopie seal-pub < seal_key
-printf '%s\n' demo-only | boopie seal --to "$(cat seal.pub)" demo.token > demo.token.sealed
+(
+  set -eC
+  umask 077
+  boopie seal-key > seal_key 2> seal.pub
+  boopie seal-pub < seal_key
+  printf '%s\n' demo-only | boopie seal --to "$(cat seal.pub)" demo.token > demo.token.sealed
+)
 ```
 
 `seal-pub` should show the public key from `seal.pub`. Keep private stdout

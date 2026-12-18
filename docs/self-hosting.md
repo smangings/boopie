@@ -323,15 +323,18 @@ rejects `false` but a missing verification claim isn't proof of ownership.
    in `approvers`, one per line (for example `approver@example.com`). The
    comparison is case-insensitive. Never add `--email-domain=*` or a domain
    alongside the file: these are alternative ways to get in.
-3. Generate a fresh cookie key once, then make the three files readable
-   only by the login container's uid (adjust for user namespaces):
+3. In Bash, generate a fresh cookie key once, then make the three files
+   readable only by the login container's uid (adjust for user namespaces):
 
    ```sh
-   umask 077
-   openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > gate-secrets/cookie_secret
-   chmod 400 gate-secrets/approvers gate-secrets/client_secret gate-secrets/cookie_secret
-   sudo chown 65532:65532 gate-secrets/approvers gate-secrets/client_secret gate-secrets/cookie_secret
-   docker compose -f compose.yaml -f deploy/login-gates/oidc/compose.yaml up -d --build
+   (
+     set -eC -o pipefail
+     umask 077
+     openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n' > gate-secrets/cookie_secret
+     chmod 400 gate-secrets/approvers gate-secrets/client_secret gate-secrets/cookie_secret
+     sudo chown 65532:65532 gate-secrets/approvers gate-secrets/client_secret gate-secrets/cookie_secret
+     docker compose -f compose.yaml -f deploy/login-gates/oidc/compose.yaml up -d --build
+   )
    ```
 
 Trust Caddy's local CA on the phone as above. oauth2-proxy listens only

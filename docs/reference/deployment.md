@@ -115,8 +115,11 @@ The key is stdout and the fingerprint is stderr. Do not pass
 `-t`: stdout must not be a terminal, or the broker refuses to print the key.
 
 ```sh
-umask 077
-docker run --rm --log-driver none -i aac-broker init-identity > key.hex 2> fingerprint
+(
+  set -eC
+  umask 077
+  docker run --rm --log-driver none -i aac-broker init-identity > key.hex 2> fingerprint
+)
 ```
 
 `--log-driver none` keeps the key out of Docker's log.

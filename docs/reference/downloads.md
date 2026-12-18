@@ -60,27 +60,30 @@ from a local HTTP mirror.
 Use a new empty directory. Set `release_key` to the absolute path of an
 independently authenticated `release/public-key.pem`, not a key from the
 unverified archive. Set `v` and `target` to a published version and your
-platform. In Bash, stop if any check fails:
+platform. Run the entire block in Bash, including the parentheses. A failed
+check stops the subshell before installation without changing your shell options.
 
 ```sh
-set -euo pipefail
-v=0.1.0 target=x86_64-unknown-linux-gnu
-archive="boopie-v$v-$target.tar.gz"
-gh release download "v$v" --repo smangings/boopie \
-  --pattern "boopie-v$v-$target.tar.gz" --pattern SHA256SUMS --pattern SHA256SUMS.sig
-openssl pkeyutl -verify -pubin -inkey "$release_key" -rawin \
-  -in SHA256SUMS -sigfile SHA256SUMS.sig
-awk -v name="$archive" '$2 == name { print; n++ } END { exit (n != 1) }' SHA256SUMS > archive.sum
-sha256sum --check archive.sum  # macOS: shasum -a 256 -c archive.sum
-gh attestation verify "$archive" --repo smangings/boopie \
-  --signer-workflow smangings/boopie/.github/workflows/release.yml --source-ref "refs/tags/v$v"
-tar -xzf "boopie-v$v-$target.tar.gz"
-sudo install -m 0755 "boopie-v$v-$target/aac-broker" "boopie-v$v-$target/boopie" /usr/local/bin/
+(
+  set -euo pipefail
+  v=0.1.0 target=x86_64-unknown-linux-gnu
+  archive="boopie-v$v-$target.tar.gz"
+  gh release download "v$v" --repo smangings/boopie \
+    --pattern "$archive" --pattern SHA256SUMS --pattern SHA256SUMS.sig
+  openssl pkeyutl -verify -pubin -inkey "$release_key" -rawin \
+    -in SHA256SUMS -sigfile SHA256SUMS.sig
+  awk -v name="$archive" '$2 == name { print; n++ } END { exit (n != 1) }' SHA256SUMS > archive.sum
+  sha256sum --check archive.sum  # macOS: shasum -a 256 -c archive.sum
+  gh attestation verify "$archive" --repo smangings/boopie \
+    --signer-workflow smangings/boopie/.github/workflows/release.yml --source-ref "refs/tags/v$v"
+  tar -xzf "$archive"
+  sudo install -m 0755 "boopie-v$v-$target/aac-broker" "boopie-v$v-$target/boopie" /usr/local/bin/
+)
 ```
 
 `gh attestation verify` checks that the archive was built by this
 repository's release workflow from the tagged commit. The same works for
-each binary on its own, and for the image:
+each binary on its own, and for the image (set `v` again in your shell):
 `gh attestation verify oci://ghcr.io/smangings/boopie:$v --repo smangings/boopie`.
 
 The macOS binaries are not signed or notarized. A file downloaded with a

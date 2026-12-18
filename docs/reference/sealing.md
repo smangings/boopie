@@ -54,11 +54,13 @@ working directory, Bash with tracing off and a private input file. Stop on
 failure. Run separately per service; don't share a private key:
 
 ```sh
-set -eo pipefail
-umask 077
-aac-broker seal-key 2> seal.pub \
-  | systemd-creds encrypt --with-key=tpm2 --name=seal_key - /etc/credstore.encrypted/boopie.seal_key
-aac-broker seal --to "$(cat seal.pub)" ntfy_token < ntfy_token > ntfy_token.sealed
+(
+  set -eo pipefail
+  umask 077
+  aac-broker seal-key 2> seal.pub \
+    | systemd-creds encrypt --with-key=tpm2 --name=seal_key - /etc/credstore.encrypted/boopie.seal_key
+  aac-broker seal --to "$(cat seal.pub)" ntfy_token < ntfy_token > ntfy_token.sealed
+)
 ```
 
 `seal.pub` is not a secret. Keep it with your configuration. Each unit then
@@ -103,10 +105,14 @@ the new key and the new files together, then restart and reconnect the apps.
 For example, with the old key loaded by systemd for one command:
 
 ```sh
-aac-broker seal-key 2> new.pub \
-  | systemd-creds encrypt --with-key=tpm2 --name=seal_key - /etc/credstore.encrypted/boopie.seal_key.new
-systemd-run --pipe --quiet -p LoadCredentialEncrypted=seal_key:/etc/credstore.encrypted/boopie.seal_key \
-  aac-broker reseal --to "$(cat new.pub)" ntfy_token < ntfy_token.sealed > ntfy_token.sealed.new
+(
+  set -eo pipefail
+  umask 077
+  aac-broker seal-key 2> new.pub \
+    | systemd-creds encrypt --with-key=tpm2 --name=seal_key - /etc/credstore.encrypted/boopie.seal_key.new
+  systemd-run --pipe --quiet -p LoadCredentialEncrypted=seal_key:/etc/credstore.encrypted/boopie.seal_key \
+    aac-broker reseal --to "$(cat new.pub)" ntfy_token < ntfy_token.sealed > ntfy_token.sealed.new
+)
 ```
 
 Backups made before the rotation stay sealed to the old key. Destroy the old

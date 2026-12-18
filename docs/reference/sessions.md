@@ -118,8 +118,16 @@ Use the CLI unless implementing a requester. Send origin-form HTTPS POSTs
 with exactly `Content-Type: application/json`, no query or `Origin` header.
 Replies use `application/octet-stream` and `Cache-Control: no-store`. Successful
 session delivery is HTTP 200 with the **raw token**, not a JSON object. Never
-log request or response bodies. An invalid request envelope returns 400,
-a refused operation 403 and a throttled request 429.
+log request or response bodies.
+
+- **400**: wrong method or path, a query or authority in the request target,
+  an `Origin` header, or missing or incorrect `Content-Type`.
+- **403**: the operation was refused. Malformed JSON, unknown fields and
+  bodies over **16 KiB** get the same empty response as a refused key. Check
+  the body format and size before replacing credentials.
+- **429**: the request was throttled. This can also happen to invalid requests.
+
+### Request bodies
 
 - `/sessions/create` takes `key`, `services` (array of names) and integer
   `hours`. The CLI supplies 1 when `--hours` is omitted.
@@ -138,7 +146,11 @@ For [command-scoped sessions](run.md#a-session-for-one-command), use
   the request for a retained, stopped run also returns 204. Neither route
   is served on the forwarding proxy.
 
-Requests are limited to 16 KiB, 32 concurrent connections and 10 seconds each.
+### Limits and retries
+
+The issuer accepts up to 32 concurrent connections, with a 10-second deadline
+per connection including the TLS handshake.
+
 Per rolling minute, creations (including runs) allow 60 requests overall
 and 30 per peer; polls allow 600 overall and 150 per peer. Each route group
 counts invalid credentials separately with the same limits. Starts allow 4

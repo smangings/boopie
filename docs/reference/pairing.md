@@ -51,18 +51,22 @@ Never replace a live key: changing identity requires re-pairing everyone.
 Build first so Cargo's own output doesn't mix into stderr:
 
 ```sh
-set -eC
-cargo build --release --locked --quiet
-umask 077
-target/release/aac-broker init-identity > key.hex 2> fingerprint
+(
+  set -eC
+  cargo build --release --locked --quiet
+  umask 077
+  target/release/aac-broker init-identity > key.hex 2> fingerprint
+)
 ```
 
 Or, from the image:
 
 ```sh
-set -eC
-umask 077
-docker run --rm --log-driver none -i aac-broker init-identity > key.hex 2> fingerprint
+(
+  set -eC
+  umask 077
+  docker run --rm --log-driver none -i aac-broker init-identity > key.hex 2> fingerprint
+)
 ```
 
 `--log-driver none` keeps stdout out of Docker's log. The key is only the
