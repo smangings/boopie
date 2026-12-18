@@ -27,7 +27,7 @@ mod authority;
 mod connect;
 
 pub(crate) use authority::Authority;
-pub(crate) use connect::{AdapterError, adapter_request};
+pub(crate) use connect::{AdapterError, AdapterRequest, adapter_request};
 
 use std::sync::Arc;
 use std::time::Duration;

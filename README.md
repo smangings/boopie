@@ -1407,17 +1407,88 @@ unsafe config, unknown keys and unknown selected profiles are errors.
   `run --secret` or `--bundle` open the identity file. These can use a
   relay-only profile without a proxy or session. For a relay mounted at a
   subpath, use `BOOPIE_RELAY_URL` rather than putting a path in the config.
-- `run` and `exec` pass the effective `BOOPIE_PROXY_URL` with the session
-  and, unless `--no-inherit-env` is given, the selected `BOOPIE_PROFILE`.
+- When reusing a session, `run` and `exec` pass the effective `BOOPIE_PROXY_URL`
+  with the session and, unless `--no-inherit-env` is given, the selected `BOOPIE_PROFILE`.
   They don't pass credential file paths. This is not a sandbox: a command
   running as you can still open files you can read.
 
 ## Run a command
 
-`boopie run` starts a command. With no `--secret` or `--bundle`, the command receives a
-boopie session token and `HTTP_PROXY` / `http_proxy` pointed at the console
-proxy. It does not receive an upstream credential. That proxy path is the
-one where the command never holds the secret.
+`boopie run` can open a session just for one command, reuse a session, or
+fetch secrets without a proxy. Proxy requests still go through the console's
+normal service, tool and approval checks. A proxy call does not give the
+command the upstream credential. `--secret` and `--bundle` are separate:
+they explicitly put approved values in the command's environment.
+
+### A session for one command
+
+Set up a [machine key and HTTPS issuer](#machine-sessions-and-agent-connect).
+Unset `BOOPIE_SESSION_FILE` and `BOOPIE_SESSION` and use no profile session.
+Set the trusted console proxy explicitly: an environment machine key cannot
+borrow a profile's proxy destination.
+
+```sh
+BOOPIE_ISSUER_URL=https://example.com:8443 \
+BOOPIE_MACHINE_KEY_FILE=/run/boopie/machine \
+BOOPIE_PROXY_URL=http://127.0.0.1:10255 \
+  boopie run --services example-api,example-bot -- curl -fsS http://api.example.com/items
+```
+
+Give `--services` once, as comma-separated service names without spaces.
+To allow omission, set `"run_services": ["example-api"]` alongside `services`
+in the machine's vault in the trust JSON. Missing or empty defaults grant
+nothing. Names in the default must be distinct services in that vault. The
+console refuses the whole request if any selected service is outside the
+machine's scope. No standing grants are created; `approval` still prompts.
+
+When combined with `--secret` or `--bundle`, boopie checks local machine key,
+issuer and CA settings and explicit targets before requesting secrets. Bundle
+targets are checked when resolved. To avoid holding a session while waiting
+for approval, issuance follows secret release. The issuer can still refuse
+the session, for example if the machine lacks a requested service.
+
+The parent holds the token in memory, not in a session file. It sets
+`HTTP_PROXY` and `http_proxy` to a local proxy, **not** `BOOPIE_SESSION` or
+`BOOPIE_PROXY_URL`. It removes inherited `NO_PROXY`, `ALL_PROXY` and
+`HTTPS_PROXY` (including lowercase forms). For HTTPS, [opt in to interception](#opt-in-https-interception)
+to set the HTTPS proxy and CA variables. HTTP clients must support proxy
+Basic auth and absolute `http://` URLs. The adapter accepts one request per
+connection, with a `Content-Length` for a body (up to 1 MiB). It rejects
+chunking, `Authorization`, `X-Boopie-Session`, proxy control routes and reverse
+routes. It only connects to the fixed console.
+
+Before launch, INT, QUIT, TERM or HUP cancels the run. Once the command
+starts, the terminal sends INT (Ctrl-C) and QUIT directly to the foreground
+process group. Boopie does not repeat them. If the command handles an
+interrupt and continues, its proxy and session stay available. Boopie
+forwards TERM or HUP once and keeps serving for up to two seconds. It
+returns the command's exit status if it exits during that time; otherwise
+it kills the command and returns 128 plus the original signal number.
+
+On exit or failed launch, boopie closes the listener and relays and asks
+the issuer to end the session. It waits up to five seconds for confirmation
+and warns on failure. A lost reply, network outage or uncatchable kill can leave
+a session open. The console enforces **one hour or machine key expiry,
+whichever comes first**, even if the command is still running. No renewal.
+Ending cannot undo a call already authorized for forwarding.
+
+**Trust boundary.** Generic `HTTP_PROXY` clients have no portable Unix socket
+setting. The adapter listens on an ephemeral IPv4 loopback port and requires
+a fresh random 256-bit password in the proxy URL. Anyone who can read that
+URL can use the run's permissions while it listens. Keep it out of logs and
+process listings. The child can share it; same-user processes may also read
+files, environment or memory, including the parent's machine key. Use OS
+isolation for untrusted code. This is not egress enforcement: clients can
+ignore proxy settings. **Protect the console hop** with trusted local
+transport or a secure tunnel; it carries the Bearer in cleartext even for
+CONNECT. Issuer TLS does not protect that hop.
+
+### Reuse a session
+
+With a session file or inherited token, the command receives `BOOPIE_SESSION`
+and `HTTP_PROXY` / `http_proxy` pointed at the console. The session is not ended
+on exit. `--services` is refused in this mode, and an invalid session source
+never triggers automatic issuance.
 
 ```sh
 BOOPIE_PROXY_URL=http://127.0.0.1:10255 \
@@ -1434,17 +1505,17 @@ Instead of `BOOPIE_SESSION_FILE`, the token may be in `BOOPIE_SESSION`, the
 variable `boopie run` sets on its command, so a nested `boopie run` or
 `boopie exec` works. The file wins when both are set.
 
-`boopie exec -- <command>` is `boopie run` with no `--secret` or `--bundle`,
-and refuses both. It is kept as its own word because it promises something
-`run` does not: the command gets the proxy and the session token, and never a
-secret value. An agent's configuration can be limited to `exec`. It is the
-same word as OneCLI's.
+`boopie exec -- <command>` always requires an existing session and refuses
+`--services`, `--secret` and `--bundle`. An agent limited to `exec` can use
+the proxy and session token but cannot request secret values through it.
+
+### Exit codes and secret requests
 
 Once the command starts, `run` and `exec` exit with its code. A command
 killed by a signal exits 128 plus the signal number. A command that does
 not exist exits 127, and one that cannot be run exits 126. Before the command
-starts, `boopie` exits 2 for a usage error or a missing session, 5 when central
-boopie refuses the secret request (no grant, `never`, a deny-listed identity,
+starts, `boopie` exits 2 for a usage error or missing configuration, 5 when central
+boopie refuses the session or secret request (no grant, `never`, a deny-listed identity,
 or an approver who denies it or does not answer), and 1 for other errors.
 
 ```sh
@@ -1522,7 +1593,9 @@ that identity's grants. `approval` still needs a phone approval.
 `BOOPIE_SESSION_FILE`, `BOOPIE_PROFILE`, `BOOPIE_RELAY_URL`,
 `BOOPIE_IDENTITY_FILE` and `PATH` are reserved. The client refuses to set
 these through `--secret` or a bundle. If a secret has one of these names,
-map it to a different variable.
+map it to a different variable. Command-scoped sessions also reserve proxy
+variables in any case (including `ALL_PROXY`), `BOOPIE_MACHINE_KEY_FILE`,
+`BOOPIE_ISSUER_URL`, `BOOPIE_ISSUER_CA_FILE` and `BOOPIE_ISSUER_KEY_FILE`.
 
 The command does not inherit `BWS_ACCESS_TOKEN`, `BOOPIE_BWS_TOKEN_FILE`,
 `BOOPIE_IDENTITY_FILE`, `BOOPIE_IDENTITIES_FILE`, `BOOPIE_MACHINE_KEY_FILE`,
@@ -1554,9 +1627,10 @@ bundle gives the credential holder standing access to every member.
 ### A clean environment, and a shell
 
 - `--no-inherit-env` starts the command with only `PATH` and the variables
-  boopie sets: `HTTP_PROXY`, `http_proxy` `BOOPIE_PROXY_URL` and `BOOPIE_SESSION` when there is
-  a session, the HTTPS proxy and bundle variables when enabled, and the
-  released secrets. Nothing else in boopie's environment reaches the command.
+  boopie sets: `HTTP_PROXY` and `http_proxy` when proxied, `BOOPIE_PROXY_URL`
+  and `BOOPIE_SESSION` only when reusing a session, the HTTPS proxy and
+  bundle variables when enabled, and the released secrets. Nothing else in
+  boopie's environment reaches the command.
 - `--shell SH` runs the one string after `--` as `SH -c STRING`, for pipes and
   redirections: `boopie run --shell /bin/sh --secret API_TOKEN -- 'my-tool
   --once | tee out.log'`. Without it, boopie runs the command's arguments
@@ -2073,10 +2147,20 @@ to `/connect/{id}/approve` or `/connect/{id}/deny`. All machine and connect
 admin actions require the same origin checks and single-use, action-bound
 CSRF tokens as session forms.
 
-The issuer accepts JSON POSTs to `/sessions/create`, `/connect/start` and
-`/connect/poll`. Requests are limited to 16 KiB, 32 concurrent connections
-and 10 seconds each. Limits per rolling minute are 60 creations, 4 starts and
-600 polls across all agents, and 30 creations, 2 starts and 150 polls per peer.
+The issuer accepts JSON POSTs to `/sessions/create`, `/connect/start`,
+`/connect/poll` and two routes for [command-scoped sessions](#a-session-for-one-command):
+
+- `/sessions/run` takes `key` and `scope` (`{"services":["example-api"]}`
+  or `"vault_default"`). Only the server sets the deadline.
+- `/sessions/end` takes only `token`, never a session ID. It ends just the
+  matching run, cancels pending approvals and closes its windows. Repeating
+  the request for a retained, stopped run also returns 204. Neither route
+  is served on the forwarding proxy.
+
+Requests are limited to 16 KiB, 32 concurrent connections and 10 seconds each.
+Limits per rolling minute are 60 creations (including runs), 120 ends, 4 starts
+and 600 polls across all agents, and 30 creations, 60 ends, 2 starts and 150
+polls per peer.
 At most 16 connect requests (4 per peer) wait in memory for five minutes.
 The issuer uses the TCP peer IP, not forwarded headers. Agents sharing a NAT
 or reverse proxy share its limits. Multiple addresses can still exhaust global
@@ -2679,8 +2763,8 @@ HTTP/1.0 `CONNECT` without `Host` (as sent by older Python clients). If
 present, `Host` must match; HTTP/1.1 always requires it. Malformed requests
 get 400 and missing or invalid credentials get 407. The adapter connects
 only to `BOOPIE_PROXY_URL`, sending a fresh HTTP/1.1 `CONNECT` with a matching
-`Host` and `Proxy-Authorization: Bearer <session>`. The command still has
-`BOOPIE_SESSION` for the existing HTTP flow. **Protect the console hop**:
+`Host` and `Proxy-Authorization: Bearer <session>`. Only commands reusing a
+session have `BOOPIE_SESSION` for the existing HTTP flow. **Protect the console hop**:
 the bearer travels before TLS starts.
 
 A secrets-only `run` with neither proxy nor session ignores

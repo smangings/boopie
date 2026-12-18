@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use super::{Console, connections::StartError, lock};
 use crate::safe_file::{self, ReadFile};
-use crate::session_client::{CREATE, Create, POLL, Poll, START};
+use crate::session_client::{CREATE, Create, END, End, POLL, Poll, RUN, Run, START};
 
 pub struct Issuer(Option<(TcpListener, TlsAcceptor)>);
 
@@ -150,6 +150,7 @@ pub(super) struct Limits {
     // Four outstanding connections per peer at two-second intervals need 120/min.
     polls: Budget<600, 150>,
     creates: Budget<60, 30>,
+    ends: Budget<120, 60>,
 }
 
 #[test]
@@ -206,7 +207,7 @@ where
             .headers
             .get(header::CONTENT_TYPE)
             .is_some_and(|v| v == "application/json")
-        || !matches!(path, CREATE | START | POLL)
+        || !matches!(path, CREATE | RUN | END | START | POLL)
     {
         console.audit_throttled(
             "issuer_refused",
@@ -217,7 +218,8 @@ where
     }
     let admitted = match path {
         POLL => lock(&limits).polls.admit(peer),
-        CREATE => lock(&limits).creates.admit(peer),
+        CREATE | RUN => lock(&limits).creates.admit(peer),
+        END => lock(&limits).ends.admit(peer),
         // Check starts atomically with pending capacity, before queuing a push.
         START => true,
         _ => unreachable!(),
@@ -251,6 +253,15 @@ fn dispatch(console: &Console, peer: IpAddr, path: &str, body: &[u8]) -> Option<
             console
                 .machine_session(input.key, &input.services, input.hours)
                 .ok()?
+        }
+        RUN => {
+            let input: Run = serde_json::from_slice(body).ok()?;
+            console.run_session(input.key, input.scope).ok()?
+        }
+        END => {
+            let input: End = serde_json::from_slice(body).ok()?;
+            console.end_run(input.token).ok()?;
+            return Some(reply(StatusCode::NO_CONTENT, String::new()));
         }
         START if body == b"{}" => {
             let ticket = match console.start_connection(peer) {
