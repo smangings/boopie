@@ -15,6 +15,7 @@ use tower::ServiceExt;
 mod grants;
 mod issuance;
 mod voters;
+mod kill_switch;
 
 use super::*;
 use crate::admin_api::{self, ErrorKind, Request};

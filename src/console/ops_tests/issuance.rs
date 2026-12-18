@@ -165,6 +165,22 @@ fn machine(c: &Console) -> (String, Zeroizing<String>) {
     (c.machines()[0].id.clone(), key)
 }
 
+#[tokio::test]
+async fn emergency_pause_blocks_machine_issuance_and_retires_connection_tickets() {
+    use crate::admin_api::SwitchAction::{Off, On};
+    let mut f = fixture(FULL);
+    capture(&mut f);
+    let c = &f.console;
+    let (_, key) = machine(c);
+    let ticket = c.start_connection(PEER).expect("ticket");
+    c.kill_switch(On, None, EMAIL).await.expect("pause");
+    assert!(c.machine_session(&key, &["up".into()], 1).is_err());
+    assert!(c.start_connection(PEER).is_err());
+    c.kill_switch(Off, None, EMAIL).await.expect("resume");
+    assert!(c.connection_code(&ticket.id).is_none());
+    assert!(c.machine_session(&key, &["up".into()], 1).is_ok());
+}
+
 #[test]
 fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     let mut f = fixture(FULL);

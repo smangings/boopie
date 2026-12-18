@@ -38,9 +38,9 @@ pub(crate) const MAX_NONCE_BYTES: u64 = 1024 * 1024;
 const FETCH_SLOTS: usize = 2;
 pub(crate) const NONCE_FILE: &str = "secret-nonces.json";
 
-/// Runs `release` unless identity `name` is deny-listed, with no deny-list
-/// change in between. Returns false, and runs nothing, when it is.
-pub type ReleaseGate = Arc<dyn Fn(&str, &mut dyn FnMut()) -> bool + Send + Sync>;
+/// Run `release` only under the original switch revision and while the
+/// identity is allowed. Keep both checks serialized with the final send.
+pub type ReleaseGate = Arc<dyn Fn(u64, &str, &mut dyn FnMut()) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantView {
@@ -169,6 +169,7 @@ struct Target {
 
 struct Waiter {
     targets: Vec<Target>,
+    revision: u64,
     reply: oneshot::Sender<CredentialRequestReply>,
     audit: Option<ReadAudit>,
     // Keep the entire original, including the identity used at the release
@@ -365,7 +366,7 @@ impl SecretService {
             }),
             slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
             runtime,
-            gate: Mutex::new(Arc::new(|_: &str, release: &mut dyn FnMut()| {
+            gate: Mutex::new(Arc::new(|_, _: &str, release: &mut dyn FnMut()| {
                 release();
                 true
             })),
@@ -384,9 +385,21 @@ impl SecretService {
         *lock(&self.gate) = gate;
     }
 
-    fn release_denied(&self, name: &str) -> bool {
+    fn release_denied(&self, revision: u64, name: &str) -> bool {
         let gate = Arc::clone(&lock(&self.gate));
-        !gate(name, &mut || {})
+        !gate(revision, name, &mut || {})
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        let mut st = lock(&self.state);
+        for (_, waiter) in st.waiters.drain() {
+            let mut grant = waiter.original;
+            grant.status = "denied".into();
+            grant.by = "broker".into();
+            let _ = self.write_grant(&grant);
+            let _ = waiter.reply.send(denied());
+            self.metrics.denied.inc();
+        }
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
@@ -400,11 +413,12 @@ impl SecretService {
         query: &CredentialQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) -> Submit {
-        self.handle_request(psk_name, query, reply, None)
+        self.handle_at(0, psk_name, query, reply, None)
     }
 
-    pub(crate) fn handle_request(
+    pub(crate) fn handle_at(
         &self,
+        revision: u64,
         psk_name: &str,
         query: &CredentialQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
@@ -417,7 +431,7 @@ impl SecretService {
             Request::Release(q) => (&q.id_hash, &q.nonce),
             Request::Read(q) => (&q.id_hash, &q.nonce),
             Request::List(list) => {
-                let _ = reply.send(self.listing(psk_name, &list.id_hash));
+                let _ = reply.send(self.listing(revision, psk_name, &list.id_hash));
                 return Submit::Replied;
             }
         };
@@ -432,7 +446,7 @@ impl SecretService {
                 return self.finish(Outcome::Deny(reply));
             }
             match parsed {
-                Request::Release(q) => self.decide(&mut st, identity, &q, reply),
+                Request::Release(q) => self.decide(&mut st, revision, identity, &q, reply),
                 Request::Read(q) if identity.may_request_read(&q.name) => {
                     // No path from a read to the command's automatic release.
                     let Some(grant) = identity.grant(&q.name) else {
@@ -446,6 +460,7 @@ impl SecretService {
                     self.park(
                         &mut st,
                         Waiter {
+                            revision,
                             original,
                             targets,
                             two_person: grant.two_person,
@@ -464,9 +479,9 @@ impl SecretService {
     /// The names and permissions this identity may ask for. Nothing is
     /// fetched, nothing is pushed, and no nonce is kept: the reply holds no
     /// value, and the relay already refuses a replayed request ID.
-    fn listing(&self, psk_name: &str, id_hash: &str) -> CredentialRequestReply {
+    fn listing(&self, revision: u64, psk_name: &str, id_hash: &str) -> CredentialRequestReply {
         let identity = match identities::match_identity(&self.identities, psk_name, id_hash) {
-            Ok(identity) if !self.release_denied(&identity.name) => identity,
+            Ok(identity) if !self.release_denied(revision, &identity.name) => identity,
             _ => return denied(),
         };
         match secret_protocol::credential_from_listing(&identity.listing()) {
@@ -517,6 +532,7 @@ impl SecretService {
     fn decide(
         &self,
         st: &mut State,
+        revision: u64,
         identity: &Identity,
         query: &SecretQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
@@ -549,6 +565,7 @@ impl SecretService {
             Permission::Never => return Outcome::Deny(reply),
             Permission::Always => {
                 return Outcome::Release(Job {
+                    revision,
                     destination: Destination::Environment,
                     targets,
                     identity: identity.name.clone(),
@@ -574,6 +591,7 @@ impl SecretService {
             st,
             Waiter {
                 targets,
+                revision,
                 original: grant,
                 two_person: identity.requires_two(secrets),
                 first: None,
@@ -585,7 +603,8 @@ impl SecretService {
 
     fn park(&self, st: &mut State, waiter: Waiter) -> Outcome {
         let grant = &waiter.original;
-        if st.waiters.values().filter(|w| w.original.credential_hash == grant.credential_hash).count() >= PENDING_CAP
+        if self.release_denied(waiter.revision, &grant.identity)
+            || st.waiters.values().filter(|w| w.original.credential_hash == grant.credential_hash).count() >= PENDING_CAP
             || self.write_grant(grant).is_err()
         {
             return Outcome::Deny(waiter.reply);
@@ -647,7 +666,7 @@ impl SecretService {
             let Some(waiter) = st.waiters.get_mut(id) else {
                 return Decision::Failed;
             };
-            let allow = allow && !self.release_denied(&grant.identity);
+            let allow = allow && !self.release_denied(waiter.revision, &grant.identity);
             let key = if waiter.two_person {
                 let Some(key) = crate::gate::voter_key(by) else {
                     return Decision::NotFound;
@@ -715,6 +734,7 @@ impl SecretService {
             Job {
                 destination,
                 targets: waiter.targets,
+                revision: waiter.revision,
                 identity,
                 reply: waiter.reply,
             }
@@ -727,6 +747,7 @@ impl SecretService {
     /// return before the secret store answers.
     fn release_later(&self, job: Job) {
         let Job {
+            revision,
             targets,
             destination,
             identity,
@@ -743,12 +764,8 @@ impl SecretService {
                 return;
             };
             // Nothing is fetched for an identity that is already deny-listed.
-            if !gate(&identity, &mut || {}) {
-                metrics.refused.inc();
-                let _ = reply.send(denied());
-                return;
-            }
-            let credential = match (fetch_all(&sources, &targets).await, &destination) {
+            let allowed = || gate(revision, &identity, &mut || {});
+            let credential = match (fetch_all(&sources, &targets, allowed).await, &destination) {
                 (Ok(mut values), Destination::Stdout { name, nonce, .. }) if values.len() == 1 => {
                     values.pop().filter(|(key, _)| key == name).and_then(|(_, value)| {
                         secret_protocol::credential_from_read(name.clone(), nonce.clone(), value).ok()
@@ -765,7 +782,7 @@ impl SecretService {
             // The fetch can be slow. Check again and send through the gate, so
             // a deny-list added while the store answered still stops this.
             let mut out = Some((reply, credential));
-            gate(&identity, &mut || {
+            gate(revision, &identity, &mut || {
                 // The gate holds the broker lock. Use the original audit handle
                 // directly. Leave the reply for the denial path on any error.
                 if out.is_some()
@@ -968,6 +985,7 @@ impl Destination {
 struct Job {
     destination: Destination,
     targets: Vec<Target>,
+    revision: u64,
     identity: String,
     reply: oneshot::Sender<CredentialRequestReply>,
 }
@@ -977,6 +995,7 @@ struct Job {
 async fn fetch_all(
     sources: &SecretSources,
     targets: &[Target],
+    allowed: impl Fn() -> bool,
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let mut fetched = HashMap::new();
     let mut out = Vec::with_capacity(targets.len());
@@ -985,6 +1004,9 @@ async fn fetch_all(
         let value = match fetched.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
+                if !allowed() {
+                    return Err("release refused".into());
+                }
                 let source = sources.resolve(scope.as_deref())?;
                 entry.insert(source.fetch(&mapping.secret).await?)
             }
@@ -1641,7 +1663,7 @@ mod tests {
         assert_eq!(listing.secrets.len(), 1);
         assert_eq!(listing.secrets[0].name, "OTHER");
         w.svc
-            .set_release_gate(Arc::new(|name: &str, release: &mut dyn FnMut()| {
+            .set_release_gate(Arc::new(|_, name: &str, release: &mut dyn FnMut()| {
                 if name == "identity-a" {
                     return false;
                 }
@@ -2255,7 +2277,7 @@ mod tests {
         let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&blocked);
         w.svc
-            .set_release_gate(Arc::new(move |name: &str, release: &mut dyn FnMut()| {
+            .set_release_gate(Arc::new(move |_, name: &str, release: &mut dyn FnMut()| {
                 if flag.load(std::sync::atomic::Ordering::SeqCst) && name == "identity-a" {
                     return false;
                 }
@@ -2278,7 +2300,7 @@ mod tests {
             for deny_before_fetch in [true, false] {
                 let w = world();
                 let store = Arc::clone(&w.source);
-                w.svc.set_release_gate(Arc::new(move |name, send| {
+                w.svc.set_release_gate(Arc::new(move |_, name, send| {
                     assert_eq!(name, "identity-a");
                     if deny_before_fetch || !store.calls.lock().expect("calls").is_empty() {
                         return false;
@@ -2713,6 +2735,88 @@ mod tests {
         assert_eq!(w.source.calls.lock().expect("calls").len(), calls);
     }
 
+    #[test]
+    fn a_missed_pause_retires_slow_secret_jobs_and_parked_bundles() {
+        use crate::admin_api::SwitchAction;
+        use crate::broker::tests::{ORIGIN, ask_query, fixture_with, fp};
+        use crate::console::{Console, OpenOpts, TrustConfig};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let w = world();
+        let _enter = w.rt.enter();
+        let control = temp_dir("switch-control");
+        let mut opts = OpenOpts::new(ORIGIN, "proxy");
+        opts.control_directory = Some(control.clone());
+        let console = Console::open(
+            TrustConfig::parse(br#"{"vaults":[]}"#).expect("config"),
+            &temp_dir("switch-console"),
+            &temp_dir("switch-creds"),
+            opts,
+        )
+        .expect("console");
+        let mut settings = crate::config::Settings::new(ORIGIN);
+        settings.control_directory = Some(control);
+        let f = fixture_with(temp_dir("switch-broker"), settings);
+        let b = &f.broker;
+        let seen = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(Slow {
+            seen: seen.clone(),
+            go: go.clone(),
+        });
+        let svc = SecretService::open(
+            &temp_dir("switch-grants"),
+            w.svc.identities.clone(),
+            slow,
+            w.push.clone(),
+            ORIGIN,
+            b.audit_log(),
+        )
+        .expect("service");
+        b.set_secret_service(svc.clone());
+        b.set_identity_names(["identity-a".into()]);
+        let send = |bundle: &str, nonce: &str| {
+            let query = release_query(
+                &w.hash_a,
+                Release::Bundle(bundle.into()),
+                CMD_A,
+                &nonce.repeat(16),
+            );
+            ask_query(b, fp(1), "identity-a", query, nonce)
+        };
+        let parked = send("deploy", "51");
+        let pending = svc.list_pending().pop().expect("pending");
+        let slow = send("fast", "52");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !seen.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "fetch did not start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        w.rt.block_on(console.kill_switch(SwitchAction::On, None, "operator"))
+            .expect("pause");
+        let denied = send("fast", "53").blocking_recv().expect("pause denial");
+        assert!(!denied.approved && denied.credential.is_none());
+        w.rt.block_on(console.kill_switch(SwitchAction::Off, None, "operator"))
+            .expect("resume");
+        assert!(!b.relay_current());
+        assert!(b.new_session());
+        go.store(true, Ordering::SeqCst);
+        for rx in [parked, slow] {
+            let reply = rx.blocking_recv().expect("denied");
+            assert!(!reply.approved && reply.credential.is_none());
+        }
+        assert_ne!(svc.approve(&pending.id, "operator"), Decision::Done);
+        assert!(send("fast", "54").blocking_recv().expect("fresh").approved);
+        let audit = std::fs::read_to_string(f.dir.join("audit.log")).expect("audit");
+        for surface in [
+            audit,
+            format!("{:?}", w.push.take()),
+            format!("{:?}", f.push.take()),
+        ] {
+            assert!(!surface.contains("value-foo") && !surface.contains(&w.hash_a));
+        }
+    }
+
     /// The fetch is the pause between the first deny-list check and the send:
     /// a revoke that lands while the store answers must still stop the release.
     #[test]
@@ -2754,7 +2858,6 @@ mod tests {
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&svc));
         f.broker.set_identity_names(["identity-a".into()]);
-        svc.set_release_gate(f.broker.release_gate());
         let fp = crate::broker::tests::fp(1);
         let q = if stdout {
             read_query(&w.hash_a, "FOO", 1)

@@ -127,6 +127,7 @@ impl Console {
         days: u64,
     ) -> Result<Zeroizing<String>, OpError> {
         let mut inner = lock(&self.inner);
+        self.require_running(&inner)?;
         let now = unix_now();
         let mut rows = inner.machines.rows.clone();
         rows.retain(|m| m.expires > now);
@@ -178,6 +179,7 @@ impl Console {
         match action {
             "pause" if !rows[pos].paused && rows[pos].expires > now => rows[pos].paused = true,
             "resume" if rows[pos].paused && rows[pos].expires > now => {
+                self.require_running(&inner)?;
                 // Fail closed for access increases. Never prevent an operator
                 // from pausing or revoking a key during an audit outage.
                 self.audit

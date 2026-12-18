@@ -67,6 +67,7 @@ impl Console {
     pub(super) fn start_connection(&self, peer: IpAddr) -> Result<Ticket, StartError> {
         let notifier = self.notifier.as_ref().ok_or(StartError::Unavailable)?;
         let mut inner = lock(&self.inner);
+        self.require_running(&inner).map_err(|_| StartError::Unavailable)?;
         let connections = &mut inner.connections;
         self.expire_connections(connections);
         let outstanding = connections

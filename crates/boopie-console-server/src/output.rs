@@ -633,6 +633,117 @@ impl  GetActivityOutput  {
 
 #[allow(missing_docs)] // documentation missing in model
 #[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
+pub struct SetKillSwitchOutput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub location: ::std::string::String,
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub body: ::aws_smithy_types::Blob,
+}
+impl  SetKillSwitchOutput  {
+    #[allow(missing_docs)] // documentation missing in model
+    pub fn location(&self) -> &str {
+        use std::ops::Deref; self.location.deref()
+    }
+    /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+    pub fn body(&self) -> &::aws_smithy_types::Blob {
+        &self.body
+    }
+}
+static SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_LOCATION_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_LOCATION: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#SetKillSwitchOutput$location",
+                                "com.smangings.boopie.console",
+                                "SetKillSwitchOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::String,
+                            "location",
+                            0,
+                        )
+    .with_http_header("Location")
+    .with_traits(&SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_LOCATION_TRAITS);
+static SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_BODY_TRAITS: std::sync::LazyLock<::aws_smithy_schema::TraitMap> = std::sync::LazyLock::new(|| {
+                                    let mut map = ::aws_smithy_schema::TraitMap::new();
+                                    map.insert(::std::boxed::Box::new(::aws_smithy_schema::AnnotationTrait::new(::aws_smithy_schema::ShapeId::from_parts("smithy.api#required", "smithy.api", "required"))));
+
+                                    map
+                                });
+static SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_BODY: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_member(
+                            ::aws_smithy_schema::ShapeId::from_parts(
+                                "com.smangings.boopie.console#SetKillSwitchOutput$body",
+                                "com.smangings.boopie.console",
+                                "SetKillSwitchOutput",
+                            ),
+                            ::aws_smithy_schema::ShapeType::Blob,
+                            "body",
+                            1,
+                        )
+    .with_http_payload()
+    .with_media_type("text/html; charset=utf-8")
+    .with_traits(&SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_BODY_TRAITS);
+static SHAPE_SET_KILL_SWITCH_OUTPUT_SCHEMA: ::aws_smithy_schema::Schema<'static> = ::aws_smithy_schema::Schema::new_struct(
+                            ::aws_smithy_schema::ShapeId::from_parts("com.smangings.boopie.console#SetKillSwitchOutput", "com.smangings.boopie.console", "SetKillSwitchOutput"),
+                            ::aws_smithy_schema::ShapeType::Structure,
+                            &[&SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_LOCATION, &SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_BODY],
+                        )
+    .with_http(aws_smithy_schema::traits::HttpTrait::new("POST", "/kill-switch", Some(303)))
+    .with_original_name("SetKillSwitchOutput");
+impl crate::output::SetKillSwitchOutput {
+                /// The schema for this shape.
+                pub const SCHEMA: &'static ::aws_smithy_schema::Schema<'static> = &SHAPE_SET_KILL_SWITCH_OUTPUT_SCHEMA;
+            }
+impl ::aws_smithy_schema::serde::SerializableStruct for crate::output::SetKillSwitchOutput {
+                fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+                    Self::SCHEMA
+                }
+
+                #[allow(unused_variables, clippy::diverging_sub_expression)]
+                fn serialize_members(&self, ser: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+                    {
+                                let val = &self.location;
+                                ser.write_string(&SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_LOCATION, val)?;
+                            }
+{
+                                let val = &self.body;
+                                ser.write_blob(&SHAPE_SET_KILL_SWITCH_OUTPUT_MEMBER_BODY, val.clone())?;
+                            }
+                    Ok(())
+                }
+            }
+impl SetKillSwitchOutput {
+                /// Reads this shape from a [`ShapeDeserializer`](::aws_smithy_schema::serde::ShapeDeserializer) guided by [`Self::SCHEMA`].
+                ///
+                /// Returns the shape.
+                #[allow(dead_code, unused_variables, unused_mut, clippy::match_single_binding, clippy::single_match)]
+                pub(crate) fn deserialize_schema(
+                    deserializer: &mut dyn ::aws_smithy_schema::serde::ShapeDeserializer,
+                ) -> ::std::result::Result<crate::output::SetKillSwitchOutput, ::aws_smithy_schema::serde::SerdeError> {
+                    let mut builder = crate::output::set_kill_switch_output::Builder::default();
+                    deserializer.read_struct(Self::SCHEMA, &mut |member, deser| {
+                        match member.member_index() {
+                            Some(0) => { if deser.is_null() { deser.read_null()?;  } else { builder.location = Some(deser.read_string(member)?); } }
+Some(1) => { if deser.is_null() { deser.read_null()?;  } else { builder.body = Some(deser.read_blob(member)?); } }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    builder.build().map_err(|violation| ::aws_smithy_schema::serde::SerdeError::custom(violation.to_string()))
+                }
+            }
+impl  SetKillSwitchOutput  {
+    /// Creates a new builder-style object to manufacture [`SetKillSwitchOutput`](crate::output::SetKillSwitchOutput).
+    pub fn builder() -> crate::output::set_kill_switch_output::Builder  {
+        crate::output::set_kill_switch_output::Builder::default()
+    }
+}
+
+#[allow(missing_docs)] // documentation missing in model
+#[derive(::std::clone::Clone, ::std::cmp::Eq, ::std::cmp::PartialEq, ::std::fmt::Debug, ::std::hash::Hash)]
 pub struct ListSessionsOutput  {
     /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
     pub body: ::aws_smithy_types::Blob,
@@ -2960,6 +3071,84 @@ pub mod get_activity_output {
         fn build_enforcing_all_constraints(self) -> Result<crate::output::GetActivityOutput , ConstraintViolation> {
             Ok(
                 crate::output::GetActivityOutput {
+                    body: self.body
+                        .ok_or(ConstraintViolation::MissingBody)?
+                    ,
+                }
+            )
+        }
+    }
+
+
+
+
+}
+/// See [`SetKillSwitchOutput`](crate::output::SetKillSwitchOutput).
+pub mod set_kill_switch_output {
+
+    #[derive(::std::cmp::PartialEq, ::std::fmt::Debug)]
+    /// Holds one variant for each of the ways the builder can fail.
+    #[non_exhaustive]
+    #[allow(clippy::enum_variant_names)]
+                pub enum ConstraintViolation {
+        /// `location` was not provided but it is required when building `SetKillSwitchOutput`.
+        MissingLocation,
+        /// `body` was not provided but it is required when building `SetKillSwitchOutput`.
+        MissingBody,
+    }
+    impl ::std::fmt::Display for ConstraintViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ConstraintViolation::MissingLocation => write!(f, "`location` was not provided but it is required when building `SetKillSwitchOutput`"),
+                ConstraintViolation::MissingBody => write!(f, "`body` was not provided but it is required when building `SetKillSwitchOutput`"),
+            }
+        }
+    }
+    impl ::std::error::Error for ConstraintViolation { }
+    impl  ::std::convert::TryFrom<Builder > for crate::output::SetKillSwitchOutput {
+                    type Error = ConstraintViolation;
+
+                    fn try_from(builder: Builder ) -> ::std::result::Result<Self, Self::Error> {
+                        builder.build()
+                    }
+                }
+    /// A builder for [`SetKillSwitchOutput`](crate::output::SetKillSwitchOutput).
+    #[derive(::std::clone::Clone, ::std::default::Default, ::std::fmt::Debug)]
+    pub struct Builder {
+        pub(crate) location: ::std::option::Option<::std::string::String>,
+        pub(crate) body: ::std::option::Option<::aws_smithy_types::Blob>,
+    }
+    impl  Builder  {
+        #[allow(missing_docs)] // documentation missing in model
+        pub fn location(mut self, input: ::std::string::String) -> Self {
+            self.location =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// A second service, not more operations on ApprovalService. The phone page and the console are different processes, and both serve `GET /` and `GET /healthz`. One Smithy service cannot bind two operations to the same method and URI, and its generated builder requires every operation to be registered. A second service keeps each binary from stubbing the other's routes.
+        pub fn body(mut self, input: ::aws_smithy_types::Blob) -> Self {
+            self.body =
+                Some(
+                    input
+                )
+            ; self
+        }
+        /// Consumes the builder and constructs a [`SetKillSwitchOutput`](crate::output::SetKillSwitchOutput).
+        ///
+        /// The builder fails to construct a [`SetKillSwitchOutput`](crate::output::SetKillSwitchOutput) if a [`ConstraintViolation`] occurs.
+        ///
+        /// If the builder fails, it will return the _first_ encountered [`ConstraintViolation`].
+        pub fn build(self) -> Result<crate::output::SetKillSwitchOutput , ConstraintViolation> {
+                        self.build_enforcing_all_constraints()
+                    }
+        fn build_enforcing_all_constraints(self) -> Result<crate::output::SetKillSwitchOutput , ConstraintViolation> {
+            Ok(
+                crate::output::SetKillSwitchOutput {
+                    location: self.location
+                        .ok_or(ConstraintViolation::MissingLocation)?
+                    ,
                     body: self.body
                         .ok_or(ConstraintViolation::MissingBody)?
                     ,

@@ -84,6 +84,7 @@ async fn the_gate_identity_controls_visibility_decisions_and_grants() {
             },
             "uid:0"
         )
+        .await
         .ok
     );
     // Even with a valid, identity-bound CSRF token, a nonmember cannot vote.

@@ -589,7 +589,8 @@ not contain `..`, and must not be symlinks.
 | `$CREDENTIALS_DIRECTORY` | One directory with the files below: `items.json`, `identity`, `psks.json`, and the credential of each notifier in use. Any missing or malformed file stops startup. The image mounts this at `/credentials`. |
 | `AAC_BROKER_AUDIT_SYSLOG`, `AAC_BROKER_AUDIT_SYSLOG_CA` | Optional syslog destination and private CA. See *Audit verification and shipping*. |
 | `AAC_BROKER_AUDIT_OTLP_URL` | Optional HTTPS logs endpoint. See *Audit verification and shipping*. |
-| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
+| `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory shared with the console for the [kill switch](#emergency-kill-switch). Contains `kill-switch.json`, `kill-switch.commit`, `kill-switch.writer` and optionally `kill-switch.staged`. Never share the state directories. |
+| `$STATE_DIRECTORY` | One directory, no group or other access (mode 0700). Holds `kill-switch.binding` when using shared control. The image uses `/var/lib/aac-broker`. `require_dir` refuses a symlinked `STATE_DIRECTORY`, so a `DynamicUser=` unit won't start. |
 | `AAC_BROKER_ORIGIN` | Required. The page's public origin, exactly as a browser sends it in `Origin`: `https://` + lowercase host (and `:port`), no path, no trailing `/`. Every POST must carry it, and push links start with it. |
 | `AAC_BROKER_NOTIFIERS` | Optional. The notifiers pushes go to, comma-separated, lowercase: `ntfy`, `slack`, or `ntfy,slack`. Default `ntfy`, so a setup from before this setting works unchanged. Only the listed notifiers are started, and the settings and files of any other are ignored. See *Pushes*. |
 | `AAC_BROKER_NTFY_URL` | Required when ntfy is a notifier. The ntfy server, `https://` only, no trailing `/` (a path is allowed, e.g. `https://example.com/ntfy`). |
@@ -1103,6 +1104,7 @@ In `$STATE_DIRECTORY`, each file mode 0600:
 | `audit.log` | JSON lines, below |
 | `audit.lock` | Exclusive writer lock for this directory (also used by the console) |
 | `audit-ship-syslog.json`, `audit-ship-otlp.json` | Per-sink cursor (`seq` and `hash`), only for configured sinks |
+| `kill-switch.binding` | Local installation and revision pin for a participating broker. The console owns the switch and commit files in `BOOPIE_CONTROL_DIRECTORY`. |
 | `broker.lock` | Empty. An exclusive `flock` is held for the life of the process, so a second broker cannot use this directory. |
 | `replay.json` | Request IDs of the last 24 h, with the time seen |
 | `secret-nonces.json` | Recent nonces and identity hashes for secret requests |
@@ -2896,6 +2898,7 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or and remember |
 | `approvals deny ID` | Deny |
 | `windows list`, `windows revoke SESSION SERVICE[/TOOL]` | Open approval windows, and closing one |
+| `kill-switch on`, `kill-switch off`, `kill-switch status` | End all sessions and pause releases, resume, or check the scope and revision |
 | `reload` | Read the trust config again (see below) |
 
 Every change is made by the same console code as the admin page, with the
@@ -2913,6 +2916,111 @@ see `src/admin_api.rs`.
 | 2 | A usage error, or a request the console refused (a bad hours value, say) |
 | 3 | Not found: no session, approval, or window has that id |
 | 5 | The socket refused this user |
+
+### Emergency kill switch
+
+Use **End all sessions, close windows and pause releases** on the console
+overview (`GET /`), or use the operator socket:
+
+```sh
+boopie admin kill-switch on
+boopie admin kill-switch status
+boopie admin kill-switch off
+```
+
+`on` is immediate and destructive. It ends even expired sessions that could
+otherwise be extended, removes unclaimed tokens, closes approval windows,
+denies waiting requests and blocks new sessions and credential releases.
+This includes machine sessions, agent connect (pending tickets are discarded),
+intercepted HTTPS and reverse proxy requests. Machine keys remain registered
+and can issue fresh sessions after resume. Cached OAuth access tokens and
+outstanding consents are discarded, not the stored OAuth connections.
+While paused, an operator can still disconnect an app. This removes the local
+grant and, if configured, attempts revocation at the provider without following
+redirects. A provider failure does not restore the grant. Consent, minting and
+forwarding stay blocked.
+`off` allows **new** sessions and requests only. Neither command toggles:
+repeating the same action does nothing. The overview posts `action=on` or
+`off`, `revision` and a single-use `csrf` to `POST /kill-switch`, behind the
+usual login, Origin and Fetch Metadata checks. No agent route controls it.
+
+**Check scope first.** Without `BOOPIE_CONTROL_DIRECTORY`, the switch covers
+only this console and its proxy. A separate `aac-broker` is **not** stopped.
+To include the broker item, approval windows and `boopie run` secret grants:
+
+1. Give both services the same absolute `BOOPIE_CONTROL_DIRECTORY` on a
+   local filesystem supporting directory `flock`, atomic rename and sync.
+   Use an empty, persistent, mode 0700 directory owned by their common
+   service UID, without symlinks. Keep their `STATE_DIRECTORY` paths separate
+   and private. Never mount the control directory into agents or the login gate.
+2. Start one console first to initialize the switch, then start each broker
+   with that setting. For broker-only use, run a control console with an empty
+   vault list (`{"vaults":[]}`). `status` reports `paused`, `revision` and
+   `shared`; shared means brokers **using that directory**, not proof that a
+   particular broker is connected. Verify configuration on both sides.
+3. A broker checks the revision under a shared lock at release, not just on
+   its 250 ms cleanup timer. A change tears down the old relay client and
+   requires fresh handshakes, even for a rapid pause and resume. Long-running
+   fetches from the old revision cannot release their results. The console
+   stops admission and waits up to five seconds for registered proxy sends
+   and token exchanges to receive response headers or fail. It does not wait
+   for response bodies. Already dispatched calls and credentials already
+   handed out cannot be recalled. Stop affected workloads and rotate exposed
+   credentials separately.
+
+The sample systemd units use different users and `ProtectSystem=strict`.
+Shared control is **not** wired in the stock units, Compose or Helm examples.
+For systemd, pre-create the control directory with mode 0700 and add matching
+settings to **both** services, for example:
+
+```ini
+[Service]
+User=boopie
+Group=boopie
+Environment=BOOPIE_CONTROL_DIRECTORY=/var/lib/boopie-control
+ReadWritePaths=/var/lib/boopie-control
+```
+
+Keep separate `StateDirectory=` values, each with `StateDirectoryMode=0700`.
+Adjust directory and socket ownership for the common service UID. This trades
+away Unix-user isolation: unless further sandboxed, either process can access
+the other's private files and the operator socket. Only use this arrangement
+when the services share a trust boundary.
+
+The console records `kill_switch` in its audit log and queues a high-priority
+push through configured console notifiers. Delivery is best effort. A failed
+append cannot undo a pause; resume requires successful cleanup and audit.
+Reload, restart and `state import` do not turn the switch off. The switch is
+not part of `state export`; importing history onto a fresh installation does
+not transfer an emergency pause.
+
+`kill-switch.json` (version, installation ID, scope, revision and paused bit),
+`kill-switch.writer` (exclusive console lock), `kill-switch.commit` (exact
+revision receipt) and temporary `kill-switch.staged` live in the control
+directory, or the console state directory for standalone use. Each participant
+pins its switch in `kill-switch.binding` in its own state directory. Files are
+private (0600). Do not delete, edit or roll back these files.
+
+Pause removes the running receipt and syncs the directory **first**. Only after
+cleanup, drain and a synced audit record can the console issue a paused receipt.
+Resume requires that receipt. After syncing the resume authorization in the
+audit log, the console writes and syncs the new state and stages the matching
+receipt. The final directory sync occurs **before** the atomic rename from
+`kill-switch.staged` to `kill-switch.commit`, the sole resume commit point.
+A crash that loses that last rename leaves releases blocked. Neither service
+promotes a staged file on restart. Missing, torn or mismatched receipts never
+permit releases, even if the state file says running.
+
+If pause or resume reports an error, isolate the broker immediately. A storage
+failure may prevent even the pause intent from being recorded. Repair storage
+and permissions, let in-flight calls finish and choose **Retry pause** on the
+overview or run `boopie admin kill-switch on`. Check `status` before explicitly
+resuming. Startup retries session cleanup, but cannot substitute for a missing
+pause audit or receipt. A failed or interrupted transition may skip a revision.
+If the control state is lost or you must change scope, stop all participants,
+keep traffic isolated, provision fresh state and control directories, pause the
+new console, restore history with `state import`, and verify the pause before
+reconnecting brokers. Preserve any separate credential and audit backups.
 
 ### Reload the trust config
 
@@ -3013,7 +3121,8 @@ them it does not start. A trust file with no `secret` does not read either.
 | `BOOPIE_ISSUER_CERT_FILE` | Required when the issuer is enabled. Absolute path to the private PEM certificate chain file, leaf first. |
 | `BOOPIE_ISSUER_KEY_FILE` | Required when the issuer is enabled. Absolute path to the matching unencrypted PEM private key file. |
 | `BOOPIE_CONFIG` | Path to the trust JSON. `boopie config` reads it when `--config` is not given |
-| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, temporary `sessions.tmp` and `sessions.rollback` (see *Remember and recovery*), `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
+| `BOOPIE_CONTROL_DIRECTORY` | Optional absolute private directory for the [kill switch](#emergency-kill-switch). Holds `kill-switch.json`, `kill-switch.writer`, `kill-switch.commit` and temporary `kill-switch.staged`; defaults to the console state directory for console-only control. |
+| `STATE_DIRECTORY` | Absolute path to a private directory, mode 0700. Holds `kill-switch.binding`, the switch files when standalone, `console.lock` (exclusive for the console's lifetime or an import), `sessions.json`, `machines.json`, temporary `sessions.tmp` and `sessions.rollback` (see *Remember and recovery*), `audit.log`, and `oauth.json` (encrypted OAuth grants, see *OAuth apps*). **Upgrade:** even without OAuth, the console now refuses symlinks anywhere in this path, including parent directories. Use a real directory; a `DynamicUser=` unit with a symlinked state directory won't start. |
 | `CREDENTIALS_DIRECTORY` | One directory of credential files (`LoadCredential`) |
 | `BOOPIE_NOTIFIERS` | Optional. `ntfy`, `slack`, or `ntfy,slack`, as `AAC_BROKER_NOTIFIERS`. Unset, ntfy is on when its two variables are set, and no notifier otherwise |
 | `BOOPIE_NTFY_URL`, `BOOPIE_NTFY_TOPIC` | Both, or neither. Both are required when `BOOPIE_NOTIFIERS` lists `ntfy` |

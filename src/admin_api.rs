@@ -25,6 +25,9 @@ pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    KillSwitch {
+        action: SwitchAction,
+    },
     SessionsList,
     SessionGet {
         id: String,
@@ -81,6 +84,31 @@ pub enum Request {
         target: String,
     },
     Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchAction {
+    Status,
+    On,
+    Off,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SwitchStatus {
+    pub paused: bool,
+    pub revision: u64,
+    pub shared: bool,
+}
+
+impl SwitchStatus {
+    pub fn scope(&self) -> &'static str {
+        if self.shared {
+            "console and brokers using the same control directory"
+        } else {
+            "console only"
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

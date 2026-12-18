@@ -893,7 +893,13 @@ async fn unauthorized_evicts_only_the_mint_that_was_sent_and_never_replays() {
 
 #[tokio::test]
 async fn revocation_is_authenticated_best_effort_and_never_echoes_the_response() {
-    for (status, outcome) in [(200, "ok"), (503, "failed")] {
+    use crate::admin_api::SwitchAction;
+    for (status, outcome, paused) in [
+        (200, "ok", false),
+        (503, "failed", false),
+        (200, "ok", true),
+        (503, "failed", true),
+    ] {
         let lab = lab_with(|config| {
             // Substitute a loopback test endpoint after HTTPS validation.
             let app = &mut config.oauth_apps[0];
@@ -901,6 +907,12 @@ async fn revocation_is_authenticated_best_effort_and_never_echoes_the_response()
         })
         .await;
         connect(&lab).await;
+        if paused {
+            lab.console
+                .kill_switch(SwitchAction::On, None, EMAIL)
+                .await
+                .expect("pause");
+        }
         lab.provider
             .reply(status, &format!("{REFRESH_1} {CLIENT_SECRET}"));
         lab.console
@@ -922,7 +934,15 @@ async fn revocation_is_authenticated_best_effort_and_never_echoes_the_response()
                 .starts_with("Basic ")
         );
         let resp = call(&lab, "GET", "/v1/inbox").await;
-        assert_eq!(decision(&resp), "credential_unavailable");
+        assert_eq!(
+            decision(&resp),
+            if paused {
+                "denied"
+            } else {
+                "credential_unavailable"
+            }
+        );
+        assert!(lab.console.oauth_apps()[0].connection.is_none());
         assert_eq!(lab.provider.calls(), 2);
         assert_eq!(
             events(&audit_lines(&lab.state), "oauth_revoke")[0]["outcome"],
@@ -932,6 +952,104 @@ async fn revocation_is_authenticated_best_effort_and_never_echoes_the_response()
         check_private(&audit_text(&lab.state));
         check_private(&format!("{:?}", lab.push.take()));
         check_private(&page(&lab.console, "/oauth").await);
+    }
+}
+
+#[tokio::test]
+async fn paused_disconnect_does_not_revoke_through_a_replaced_app() {
+    use crate::admin_api::SwitchAction::On;
+    let lab = lab_with(|config| {
+        let app = &mut config.oauth_apps[0];
+        app.revocation_url = Some(app.token_url.replace("/token", "/revoke"));
+    })
+    .await;
+    connect(&lab).await;
+    let c = &lab.console;
+    c.kill_switch(On, None, EMAIL).await.expect("pause");
+    let (ready, release) = c.intercept_dispatch();
+    let change = async {
+        ready.await.expect("pre-revocation");
+        std::fs::write(
+            lab.state.join("trust.json"),
+            config_json(lab.provider.port, lab.upstream, "replacement"),
+        )
+        .expect("config");
+        c.reload("operator").expect("reload");
+        release.send(()).expect("continue");
+    };
+    let (result, ()) = tokio::join!(c.disconnect_oauth("mailbox", EMAIL), change);
+    result.expect("local removal");
+    assert!(c.oauth_apps()[0].connection.is_none());
+    assert_eq!(lab.provider.calls(), 1);
+    assert_eq!(
+        events(&audit_lines(&lab.state), "oauth_revoke")[0]["outcome"],
+        "failed"
+    );
+    check_private(&audit_text(&lab.state));
+    check_private(&format!("{:?}", lab.push.take()));
+    check_private(&page(c, "/oauth").await);
+}
+
+#[tokio::test]
+async fn a_consent_cannot_dispatch_after_a_pause_and_resume() {
+    use crate::admin_api::SwitchAction::{Off, On};
+    let lab = lab().await;
+    let c = &lab.console;
+    let (_, pairs) = start_consent(c).await;
+    let (ready, release) = c.intercept_dispatch();
+    let change = async {
+        ready.await.expect("pre-exchange");
+        c.kill_switch(On, None, EMAIL).await.expect("pause");
+        c.kill_switch(Off, None, EMAIL).await.expect("resume");
+        release.send(()).expect("continue");
+    };
+    let consent = c.finish_oauth_consent(
+        "mailbox",
+        EMAIL,
+        None,
+        Some(param(&pairs, "state")),
+        Some(CODE),
+        None,
+    );
+    let (result, ()) = tokio::join!(consent, change);
+    check_private(result.expect_err("consent retired").message());
+    assert_eq!(lab.provider.calls(), 0);
+    check_private(&audit_text(&lab.state));
+    check_private(&format!("{:?}", lab.push.take()));
+    check_private(&page(c, "/oauth").await);
+}
+
+#[tokio::test]
+async fn pause_before_oauth_registration_blocks_the_mint_and_cached_forward() {
+    use crate::admin_api::SwitchAction::{Off, On};
+    for refresh in [false, true] {
+        let lab = lab().await;
+        connect(&lab).await;
+        let c = &lab.console;
+        if refresh {
+            c.expire_oauth_access("mailbox");
+        }
+        let (ready, release) = c.intercept_dispatch();
+        let change = async {
+            ready.await.expect("pre-dispatch");
+            c.kill_switch(On, None, EMAIL).await.expect("pause");
+            c.kill_switch(Off, None, EMAIL).await.expect("resume");
+            release.send(()).expect("continue");
+        };
+        let (resp, ()) = tokio::join!(call(&lab, "GET", "/v1/inbox"), change);
+        assert_eq!(lab.provider.calls(), 1);
+        assert_eq!(
+            decision(&resp),
+            if refresh {
+                "credential_unavailable"
+            } else {
+                "denied"
+            }
+        );
+        check_private(&resp);
+        check_private(&audit_text(&lab.state));
+        check_private(&format!("{:?}", lab.push.take()));
+        check_private(&page(c, "/oauth").await);
     }
 }
 
@@ -1564,6 +1682,7 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         &app(ClientAuth::Post),
         Some(&secret),
         TokenGrant::Refresh(REFRESH_1),
+        tokio::sync::watch::channel(()).1,
     )
     .await
     .expect("post");
@@ -1573,6 +1692,7 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         &app(ClientAuth::Public),
         None,
         TokenGrant::Refresh(REFRESH_1),
+        tokio::sync::watch::channel(()).1,
     )
     .await
     .expect("public");
@@ -1581,6 +1701,7 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         &app(ClientAuth::Basic),
         None,
         TokenGrant::Refresh(REFRESH_1),
+        tokio::sync::watch::channel(()).1,
     )
     .await
     .err();
@@ -1660,6 +1781,63 @@ async fn in_flight_refreshes_and_first_consents_survive_only_an_unchanged_bindin
 }
 
 #[tokio::test]
+async fn kill_switch_retires_an_in_flight_refresh_and_pending_consents() {
+    use crate::admin_api::SwitchAction;
+    let lab = lab().await;
+    connect(&lab).await;
+    let console = &lab.console;
+    console.expire_oauth_access("mailbox");
+    let (_, pairs) = start_consent(console).await;
+    lab.provider
+        .reply(200, &format!(r#"{{"access_token":"{ACCESS_2}"}}"#));
+    let exchange = console.oauth_access("mailbox", &lab.session);
+    tokio::pin!(exchange);
+    tokio::select! {
+        biased;
+        _ = lab.provider.received.notified() => {}
+        _ = &mut exchange => panic!("expected a token request"),
+    }
+    let pause = console.kill_switch(SwitchAction::On, None, EMAIL);
+    tokio::pin!(pause);
+    tokio::select! {
+        biased;
+        _ = &mut pause => panic!("pause returned before token handoff"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(console.start_oauth_consent("mailbox", EMAIL).is_err());
+    assert!(console.oauth_access("mailbox", &lab.session).await.is_err());
+    let (result, paused) = tokio::join!(exchange, pause);
+    paused.expect("pause drained");
+    assert!(result.is_err());
+    console
+        .kill_switch(SwitchAction::Off, None, EMAIL)
+        .await
+        .expect("resume");
+    assert!(
+        console
+            .finish_oauth_consent(
+                "mailbox",
+                EMAIL,
+                None,
+                Some(param(&pairs, "state")),
+                Some(CODE),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        console.oauth_apps()[0]
+            .connection
+            .as_ref()
+            .expect("still connected")
+            .access_expires_unix
+            .is_none()
+    );
+    check_private(&audit_text(&lab.state));
+}
+
+#[tokio::test]
 async fn a_reload_that_changes_the_app_drops_its_refresh_token() {
     let lab = lab().await;
     connect(&lab).await;
@@ -1692,7 +1870,7 @@ async fn a_reload_that_changes_the_app_drops_its_refresh_token() {
     );
     let calls = lab.provider.calls();
     let err = console
-        .oauth_access("mailbox", "session")
+        .oauth_access("mailbox", &lab.session)
         .await
         .expect_err("not connected");
     assert!(err.contains("not connected"), "{err}");

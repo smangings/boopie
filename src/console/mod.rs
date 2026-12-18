@@ -14,6 +14,7 @@ mod config;
 mod connections;
 mod issuance;
 mod machines;
+mod kill_switch;
 mod metrics;
 mod oauth;
 mod placement;
@@ -97,6 +98,7 @@ impl OpError {
 }
 
 pub struct OpenOpts {
+    pub control_directory: Option<PathBuf>,
     pub origin: String,
     pub approval_wait: Duration,
     pub proxy_label: String,
@@ -113,6 +115,7 @@ pub struct OpenOpts {
 impl OpenOpts {
     pub fn new(origin: impl Into<String>, proxy_label: impl Into<String>) -> Self {
         Self {
+            control_directory: None,
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
             proxy_label: proxy_label.into(),
@@ -172,6 +175,11 @@ struct Decided {
 }
 
 struct Inner {
+    switch: crate::kill_switch::State,
+    switch_failed: bool,
+    /// One channel per running revision. A receiver is a drop-safe permit
+    /// covering dispatch up to response headers, not response streaming.
+    dispatches: tokio::sync::watch::Sender<()>,
     /// Swapped together with grants and windows under this lock.
     config: Arc<TrustConfig>,
     trust_revision: u64,
@@ -198,6 +206,10 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Console {
+    control: crate::kill_switch::Control,
+    transition: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    before_dispatch: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     inner: Mutex<Inner>,
     reload_lock: Mutex<()>,
     #[cfg(test)]
@@ -387,6 +399,12 @@ impl Console {
             .transpose()?;
         let audit = AuditFile::open(state)?;
         let mut sessions = SessionStore::load(state)?;
+        let (control, switch, cleanup) =
+            crate::kill_switch::Control::console(state, opts.control_directory.as_deref())?;
+        if cleanup {
+            sessions.stop_all(unix_now())?;
+        }
+        control.applied(&switch)?;
         let changes = sessions.reconcile(&config, None)?;
         let machines = machines::Machines::load(
             state_dir
@@ -396,7 +414,14 @@ impl Console {
         )?;
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
+            control,
+            transition: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            before_dispatch: Mutex::new(None),
             inner: Mutex::new(Inner {
+                switch_failed: switch.incomplete,
+                switch,
+                dispatches: tokio::sync::watch::channel(()).0,
                 generation: 0,
                 trust_revision: 0,
                 sessions,
@@ -620,8 +645,9 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<String, OpError> {
-        let (id, token) = self.new_session(label, by, vault, services, hours)?;
-        lock(&self.inner).reveals.insert(
+        let mut inner = lock(&self.inner);
+        let (id, token) = self.new_session(&mut inner, label, by, vault, services, hours)?;
+        inner.reveals.insert(
             id.clone(),
             Reveal {
                 token,
@@ -642,11 +668,12 @@ impl Console {
         services: &[String],
         hours: u64,
     ) -> Result<(String, Zeroizing<String>), OpError> {
-        self.new_session(label, by, vault, services, hours)
+        self.new_session(&mut lock(&self.inner), label, by, vault, services, hours)
     }
 
     fn new_session(
         &self,
+        inner: &mut Inner,
         label: &str,
         by: &str,
         vault: &str,
@@ -656,11 +683,10 @@ impl Console {
         if label.is_empty() || label.chars().count() > 81 {
             return Err(OpError::invalid("the label must be 1 to 80 characters"));
         }
-        let mut inner = lock(&self.inner);
         let (session, token) =
             sessions::new_session(&inner.config, label, by, vault, services, hours, unix_now())
                 .map_err(OpError::invalid)?;
-        self.insert_session(&mut inner, session, token)
+        self.insert_session(inner, session, token)
     }
 
     /// All issuers hold the same lock from authorization through insertion.
@@ -671,6 +697,7 @@ impl Console {
         session: Session,
         token: String,
     ) -> Result<(String, Zeroizing<String>), OpError> {
+        self.require_running(inner)?;
         let id = session.id.clone();
         let token = Zeroizing::new(token);
         let fields = json!({
@@ -694,6 +721,7 @@ impl Console {
     /// The session token, once, for the approver who created it.
     pub fn take_reveal(&self, id: &str, email: &str) -> Option<String> {
         let mut inner = lock(&self.inner);
+        self.require_running(&inner).ok()?;
         let reveal = inner.reveals.remove(id)?;
         if !ct_eq(reveal.email.as_bytes(), email.as_bytes())
             || reveal.issued.elapsed() >= Duration::from_secs(5 * 60)
@@ -720,6 +748,7 @@ impl Console {
         let closed = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            self.require_running(inner)?;
             quorum::authorize_change(inner, id, by)?;
             let config = Arc::clone(&inner.config);
             inner
@@ -807,6 +836,7 @@ impl Console {
         let (listed, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            self.require_running(inner)?;
             quorum::authorize_change(inner, id, by)?;
             let config = Arc::clone(&inner.config);
             let mut listed = Vec::new();
@@ -840,6 +870,7 @@ impl Console {
         let now = unix_now();
         {
             let mut inner = lock(&self.inner);
+            self.require_running(&inner)?;
             inner
                 .sessions
                 .update(id, |session| sessions::set_hours(session, hours, now))
@@ -975,6 +1006,7 @@ impl Console {
         let (session, opened, remembered, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            self.require_running(inner)?;
             let mut window = None;
             let mut remember = None;
             let mut closed = Vec::new();
@@ -1246,6 +1278,9 @@ impl Console {
     ) -> Start {
         let now = unix_now();
         let mut inner = lock(&self.inner);
+        if self.require_running(&inner).is_err() {
+            return Start::Stop(deny_stop(403, "releases paused".into()));
+        }
         let Some(session) = inner.sessions.find_token(token).cloned() else {
             drop(inner);
             self.audit_throttled(
@@ -1468,7 +1503,9 @@ impl Console {
             standing: false,
         };
         let mut inner = lock(&self.inner);
-        let invalid = if proof.id != id {
+        let invalid = if self.require_running(&inner).is_err() {
+            Some("releases_paused")
+        } else if proof.id != id {
             Some("approval_mismatch")
         } else if proof.revision != inner.trust_revision {
             Some("approval_superseded")
@@ -1565,17 +1602,27 @@ impl Console {
         }
     }
 
-    /// Last authorization point, after credential I/O and before dispatch.
-    /// Windows can expire even if housekeeping hasn't changed the generation.
+    /// The pre-fetch probe does not reserve a future send.
     fn fence(&self, forward: &ForwardNow, method: &str, path: &str) -> bool {
-        let allowed = {
+        self.dispatch_permit(forward, method, path).is_some()
+    }
+
+    /// Authorization and registration are inseparable under the request lock.
+    /// Windows can expire even if housekeeping hasn't changed the generation.
+    fn dispatch_permit(
+        &self,
+        forward: &ForwardNow,
+        method: &str,
+        path: &str,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        let permit = {
             let mut inner = lock(&self.inner);
             let now = unix_now();
             let allowed = inner
                 .sessions
                 .get(&forward.session_id)
                 .is_some_and(|session| {
-                    if !session.is_open(now)
+                    if !session.is_open(now) || self.require_running(&inner).is_err()
                         || forward
                             .approval
                             .as_ref()
@@ -1600,9 +1647,9 @@ impl Console {
             if !allowed && let Some(approval) = &forward.approval {
                 inner.cancel_history(&approval.id);
             }
-            allowed
+            allowed.then(|| inner.dispatches.subscribe())
         };
-        if !allowed {
+        if permit.is_none() {
             let mut fields = json!({
                 "session": forward.session_id, "service": forward.injection.service,
                 "method": method, "path": path, "reason": "changed_before_send",
@@ -1619,7 +1666,7 @@ impl Console {
                 );
             }
         }
-        allowed
+        permit
     }
 
     /// The value for one forward: the file is read again, or the secret is

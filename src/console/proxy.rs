@@ -459,6 +459,16 @@ async fn forward(
     }
     let verb = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "method is not accepted".to_string())?;
+    if !console.fence(permit, method, path) {
+        return write_text_ref(
+            sock,
+            403,
+            "access changed before credential lookup",
+            None,
+            Decision::Denied,
+        )
+        .await;
+    }
     let credential = &injection.credential;
     let placed = console
         .credential_value(credential, session_id)
@@ -520,7 +530,9 @@ async fn forward(
     if !body.is_empty() {
         builder = builder.body(body.to_vec());
     }
-    if !console.fence(permit, method, path) {
+    #[cfg(test)]
+    console.before_dispatch().await;
+    let Some(dispatch) = console.dispatch_permit(permit, method, path) else {
         drop(builder);
         return write_text_ref(
             sock,
@@ -530,10 +542,12 @@ async fn forward(
             Decision::Denied,
         )
         .await;
-    }
+    };
     // Time the upstream from the send until its body is read.
     let timer = sock.series.duration.timer();
-    let mut response = match builder.send().await {
+    let response = builder.send().await;
+    drop(dispatch);
+    let mut response = match response {
         Ok(response) => response,
         Err(_) => {
             return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
@@ -2802,6 +2816,87 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn pause_before_dispatch_registration_prevents_both_proxy_routes_from_sending() {
+        use crate::admin_api::SwitchAction::{Off, On};
+        for reverse in [false, true] {
+            for resume in [false, true] {
+                let run = placements().await;
+                let c = &run.console;
+                let (ready, release) = c.intercept_dispatch();
+                let request = if reverse {
+                    reverse_request(&run, "hdr", "GET", "/", "")
+                } else {
+                    request_to(&run, "hdr", "GET", "/", "")
+                };
+                let pause = async {
+                    ready.await.expect("at registration");
+                    c.kill_switch(On, None, "operator").await.expect("pause");
+                    if resume {
+                        c.kill_switch(Off, None, "operator").await.expect("resume");
+                    }
+                    release.send(()).expect("continue");
+                };
+                let (reply, ()) = tokio::join!(raw(run.proxy, &request), pause);
+                assert!(reply.starts_with("HTTP/1.1 403 "));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+                assert!(!reply.contains(HEADER_VALUE) && !reply.contains(&run.token));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_drains_a_real_forward_until_headers_not_response_body() {
+        use crate::admin_api::SwitchAction::{Off, On};
+        let mut run = placements().await;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        run.ports.insert("hdr", addr.port());
+        let config = serde_json::json!({"vaults":[{"name":"lab", "services":[{
+            "name":"hdr", "host":addr.to_string(), "scheme":"http", "permission":"always",
+            "credential":{"header":"x-api-key", "secret":"HDR_KEY"}
+        }]}]});
+        std::fs::write(run.state.join("trust.json"), config.to_string()).expect("config");
+        let c = &run.console;
+        c.reload("operator").expect("reload");
+        let upstream = async {
+            let (mut stream, _) = listener.accept().await.expect("request");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.expect("header byte"));
+            }
+            assert!(String::from_utf8_lossy(&request).contains(HEADER_VALUE));
+            let pause = c.kill_switch(On, None, "operator");
+            tokio::pin!(pause);
+            tokio::select! {
+                biased;
+                _ = &mut pause => panic!("pause returned before upstream headers"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(c.kill_switch(Off, None, "operator").await.is_err());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+                .await
+                .expect("headers");
+            assert!(
+                pause
+                    .await
+                    .expect("drained while body is still outstanding")
+                    .paused
+            );
+            stream.write_all(b"x").await.expect("body");
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(call_to(&run, "hdr", "GET", "/", ""), upstream)
+        })
+        .await
+        .expect("no deadlock");
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        assert!(!response.contains(HEADER_VALUE) && !response.contains(&run.token));
+    }
+
+    #[tokio::test]
     async fn a_slow_credential_fetch_cannot_outlive_access() {
         use crate::console::{ApproveMode, Target};
         use crate::permission::Permission;
@@ -2814,6 +2909,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
             "remove",
             "reload",
             "grant",
+            "pause-resume",
             "unchanged",
         ] {
             let run = placements().await;
@@ -2868,6 +2964,15 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                     "grant" => c
                         .grant(id, "operator", "hdr", None, Permission::Never)
                         .expect("revoke access"),
+                    "pause-resume" => {
+                        use crate::admin_api::SwitchAction;
+                        c.kill_switch(SwitchAction::On, None, "operator")
+                            .await
+                            .expect("pause");
+                        c.kill_switch(SwitchAction::Off, None, "operator")
+                            .await
+                            .expect("resume");
+                    }
                     "unchanged" => (),
                     _ => unreachable!(),
                 }

@@ -775,6 +775,7 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let metrics = aac_broker::metrics::Endpoint::from_env("BOOPIE_METRICS_BIND", &creds).await?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
     opts.config_path = Some(config_path.clone());
+    opts.control_directory = std::env::var_os("BOOPIE_CONTROL_DIRECTORY").map(Into::into);
     opts.metrics_bind = metrics.address();
     opts.audit_sinks = aac_broker::audit::Sinks::console(&creds)?;
     let notifiers =

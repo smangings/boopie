@@ -750,6 +750,179 @@ impl ::std::convert::From<crate::error::InternalError> for crate::error::GetActi
     }
 }
 
+/// Error type for the `SetKillSwitch` operation.
+/// Each variant represents an error that can occur for the `SetKillSwitch` operation.
+#[derive(::std::fmt::Debug)]
+pub enum SetKillSwitchError {
+    #[allow(missing_docs)] // documentation missing in model
+    Forbidden(crate::error::Forbidden),
+    #[allow(missing_docs)] // documentation missing in model
+    BadRequest(crate::error::BadRequest),
+    #[allow(missing_docs)] // documentation missing in model
+    InternalError(crate::error::InternalError),
+    #[allow(missing_docs)] // documentation missing in model
+    ValidationException(crate::error::ValidationException),
+}
+impl ::std::fmt::Display for SetKillSwitchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self {
+            SetKillSwitchError::Forbidden(_inner) =>
+            _inner.fmt(f)
+            ,
+            SetKillSwitchError::BadRequest(_inner) =>
+            _inner.fmt(f)
+            ,
+            SetKillSwitchError::InternalError(_inner) =>
+            _inner.fmt(f)
+            ,
+            SetKillSwitchError::ValidationException(_inner) =>
+            _inner.fmt(f)
+            ,
+        }
+    }
+}
+impl SetKillSwitchError {
+    /// Returns `true` if the error kind is `SetKillSwitchError::Forbidden`.
+    pub fn is_forbidden(&self) -> bool {
+        matches!(&self, SetKillSwitchError::Forbidden(_))
+    }
+    /// Returns `true` if the error kind is `SetKillSwitchError::BadRequest`.
+    pub fn is_bad_request(&self) -> bool {
+        matches!(&self, SetKillSwitchError::BadRequest(_))
+    }
+    /// Returns `true` if the error kind is `SetKillSwitchError::InternalError`.
+    pub fn is_internal_error(&self) -> bool {
+        matches!(&self, SetKillSwitchError::InternalError(_))
+    }
+    /// Returns `true` if the error kind is `SetKillSwitchError::ValidationException`.
+    pub fn is_validation_exception(&self) -> bool {
+        matches!(&self, SetKillSwitchError::ValidationException(_))
+    }
+    /// Returns the error name string by matching the correct variant.
+    pub fn name(&self) -> &'static str {
+        match &self {
+            SetKillSwitchError::Forbidden(_inner) =>
+            _inner.name()
+            ,
+            SetKillSwitchError::BadRequest(_inner) =>
+            _inner.name()
+            ,
+            SetKillSwitchError::InternalError(_inner) =>
+            _inner.name()
+            ,
+            SetKillSwitchError::ValidationException(_inner) =>
+            _inner.name()
+            ,
+        }
+    }
+}
+impl ::std::error::Error for SetKillSwitchError {
+    fn source(&self) -> std::option::Option<&(dyn ::std::error::Error + 'static)> {
+        match &self {
+            SetKillSwitchError::Forbidden(_inner) =>
+            Some(_inner)
+            ,
+            SetKillSwitchError::BadRequest(_inner) =>
+            Some(_inner)
+            ,
+            SetKillSwitchError::InternalError(_inner) =>
+            Some(_inner)
+            ,
+            SetKillSwitchError::ValidationException(_inner) =>
+            Some(_inner)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_schema::serde::SerializableStruct for SetKillSwitchError {
+    fn schema(&self) -> &::aws_smithy_schema::Schema<'_> {
+        match &self {
+            SetKillSwitchError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            SetKillSwitchError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            SetKillSwitchError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+            SetKillSwitchError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::schema(_inner)
+            ,
+        }
+    }
+    fn serialize_members(&self, serializer: &mut dyn ::aws_smithy_schema::serde::ShapeSerializer) -> ::std::result::Result<(), ::aws_smithy_schema::serde::SerdeError> {
+        match &self {
+            SetKillSwitchError::Forbidden(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            SetKillSwitchError::BadRequest(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            SetKillSwitchError::InternalError(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+            SetKillSwitchError::ValidationException(_inner) =>
+            ::aws_smithy_schema::serde::SerializableStruct::serialize_members(_inner, serializer)
+            ,
+        }
+    }
+}
+impl ::aws_smithy_http_server::schema::HttpModeledError for SetKillSwitchError {
+    fn status_code(&self) -> u16 {
+        match &self {
+            SetKillSwitchError::Forbidden(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            SetKillSwitchError::BadRequest(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            SetKillSwitchError::InternalError(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+            SetKillSwitchError::ValidationException(_inner) =>
+            ::aws_smithy_http_server::schema::HttpModeledError::status_code(_inner)
+            ,
+        }
+    }
+    fn operation_schema(&self) -> ::std::option::Option<&::aws_smithy_http_server::schema::OperationSchema<'_>> {
+                            ::std::option::Option::Some(<crate::operation_shape::SetKillSwitch as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA)
+                        }
+}
+impl<P> ::aws_smithy_http_server::response::IntoResponse<P> for SetKillSwitchError {
+                            fn into_response(self) -> ::aws_smithy_http_server::response::Response {
+                                let mut response = ::aws_smithy_http_server::response::Response::new(::aws_smithy_http_server::body::empty());
+                                *response.status_mut() = ::http_1x::StatusCode::from_u16(::aws_smithy_http_server::schema::HttpModeledError::status_code(&self))
+                                    .expect("modeled error status is valid");
+                                response.extensions_mut().insert(::aws_smithy_http_server::extension::ModeledErrorExtension::new(
+                                    ::aws_smithy_schema::intern_header_name(::aws_smithy_schema::serde::SerializableStruct::schema(&self).shape_id().shape_name())));
+                                response
+                            }
+                            fn into_response_with_protocol(self, protocol: &dyn ::aws_smithy_http_server::schema::ServerProtocol) -> ::aws_smithy_http_server::response::Response {
+                                protocol.serialize_error(&self)
+                            }
+                        }
+impl ::std::convert::From<crate::error::Forbidden> for crate::error::SetKillSwitchError {
+    fn from(variant: crate::error::Forbidden) -> crate::error::SetKillSwitchError {
+        Self::Forbidden(variant)
+    }
+}
+impl ::std::convert::From<crate::error::BadRequest> for crate::error::SetKillSwitchError {
+    fn from(variant: crate::error::BadRequest) -> crate::error::SetKillSwitchError {
+        Self::BadRequest(variant)
+    }
+}
+impl ::std::convert::From<crate::error::InternalError> for crate::error::SetKillSwitchError {
+    fn from(variant: crate::error::InternalError) -> crate::error::SetKillSwitchError {
+        Self::InternalError(variant)
+    }
+}
+impl ::std::convert::From<crate::error::ValidationException> for crate::error::SetKillSwitchError {
+    fn from(variant: crate::error::ValidationException) -> crate::error::SetKillSwitchError {
+        Self::ValidationException(variant)
+    }
+}
+
 
 /// Error type for the `CreateSession` operation.
 /// Each variant represents an error that can occur for the `CreateSession` operation.
