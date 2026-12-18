@@ -27,7 +27,8 @@ implemented.
   [close a window](approvals.md#stop-standing-access) or
   [revoke compromised access](operations.md#revoke-access) if something looks wrong.
 - **Requester:** No token? Ask about [connect or a machine key](console.md#obtain-a-session-over-https).
-  Given a session? [Inspect it and preview the call](proxy.md#inspect-your-access).
+  Given a session? [Inspect it and preview the call](proxy.md#inspect-your-access)
+  or [request an approval window](proxy.md#request-an-approval-window).
   Given a pairing token? Ask which kind: [item](broker.md#request-an-item)
   and [identity](broker.md#run-with-secrets) tokens look alike but aren't interchangeable.
 

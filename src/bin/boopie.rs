@@ -31,6 +31,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
+       boopie request --service NAME [--tool NAME] --for 30m --reason TEXT [-o FORMAT]
        boopie secrets [-o FORMAT]
        boopie secret read NAME
        boopie attach <claude|codex|generic> [--dry-run]
@@ -50,7 +51,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
 sessions create uses BOOPIE_MACHINE_KEY_FILE; connect asks an approver.
 Both require BOOPIE_ISSUER_URL and write only to BOOPIE_SESSION_FILE.
 
-Client options for status, services, check, secrets, secret read, exec and run:
+Client options for status, services, check, request, secrets, secret read, exec and run:
   --profile NAME        select a profile in ~/.config/boopie/config.toml
   --identity-file PATH  use this private pairing file for relay requests
 Give them before or after the command name, before --. Options override
@@ -61,6 +62,10 @@ its services and their permissions, and what the policy would do with one
 call. check sends nothing and asks nobody. They never print the session
 token or a credential. FORMAT is json, table, tsv, or none: a table at a
 terminal, JSON when piped.
+
+request asks for an approval window on this session (1–120 whole minutes).
+Name one tool if the service has tools. Keep secrets out of the reason:
+arguments can appear in shell history and process listings.
 
 secrets asks central boopie which secrets and bundles this identity may
 request, with each one's permission (always or approval). It never shows a
@@ -244,7 +249,7 @@ fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
 fn is_client(name: &str) -> bool {
     matches!(
         name,
-        "run" | "exec" | "secrets" | "secret" | "status" | "services" | "check"
+        "run" | "exec" | "secrets" | "secret" | "status" | "services" | "check" | "request"
     )
 }
 

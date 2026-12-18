@@ -17,6 +17,7 @@ pub const MAX_MINUTES: u32 = 120;
 
 #[derive(Clone, Debug)]
 pub struct Window {
+    pub approval: String,
     pub basis: String,
     pub until: Instant,
     pub until_unix: u64,
@@ -38,8 +39,14 @@ pub struct Windows {
 
 impl Windows {
     /// Open, or replace, the window for this session and target.
-    pub fn open(&mut self, session: &str, target: Target, window: Window) {
-        self.open.insert((session.to_string(), target), window);
+    pub fn open(&mut self, session: &str, target: Target, window: Window) -> Option<Closed> {
+        self.open
+            .insert((session.to_string(), target.clone()), window)
+            .map(|window| Closed {
+                session: session.to_owned(),
+                target,
+                window,
+            })
     }
 
     /// The window that covers a call now, if one is open.
@@ -110,6 +117,7 @@ mod tests {
 
     fn window(until: Instant) -> Window {
         Window {
+            approval: "test".into(),
             basis: "original".into(),
             until,
             until_unix: 2_000,

@@ -1,5 +1,5 @@
-//! `boopie status`, `boopie services`, and `boopie check`: what an agent can
-//! learn about its own access before it makes a call. The output of
+//! `boopie status`, `services`, `check` and `request`: inspect access or ask
+//! for a temporary window before making a call. The output of
 //! `boopie secrets`, which asks central boopie instead, is rendered here too.
 //!
 //! Each command asks the proxy's own routes (`agent_api`) with the session
@@ -19,8 +19,9 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::agent_api::{
-    CHECK_ROUTE, CheckReport, CheckRequest, DECISION_HEADER, Decision, Outcome, SESSION_ROUTE,
-    ServiceInfo, SessionReport, SessionState,
+    CHECK_ROUTE, CheckReport, CheckRequest, DECISION_HEADER, Decision, ElevationReport,
+    ElevationRequest, Outcome, REQUEST_ROUTE, SESSION_ROUTE, ServiceInfo, SessionReport,
+    SessionState,
 };
 use crate::permission::Permission;
 use crate::run;
@@ -90,6 +91,7 @@ pub enum Command {
     Status,
     Services { name: Option<String> },
     Check { method: String, url: String },
+    Request(ElevationRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,9 +100,52 @@ pub struct Parsed {
     pub format: Option<Format>,
 }
 
-/// Parse the words after `status`, `services`, or `check`. `-o` may come
+// Do not include supplied words in diagnostics, even for malformed options.
+fn parse_request(args: &[String]) -> Option<Parsed> {
+    let (mut service, mut tool, mut minutes, mut reason, mut format) =
+        (None, None, None, None, None);
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        let (key, value) = match arg.split_once('=') {
+            Some(pair) => pair,
+            None => (arg.as_str(), words.next()?.as_str()),
+        };
+        if value.starts_with('-') {
+            return None;
+        }
+        match key {
+            "--service" if service.is_none() => service = Some(value.to_owned()),
+            "--tool" if tool.is_none() => tool = Some(value.to_owned()),
+            "--for" if minutes.is_none() => {
+                let digits = value.strip_suffix('m')?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                minutes = Some(digits.parse().ok()?);
+            }
+            "--reason" if reason.is_none() => reason = Some(value.to_owned()),
+            "-o" | "--output" if format.is_none() => format = Some(Format::parse(value)?),
+            _ => return None,
+        }
+    }
+    let request = ElevationRequest {
+        service: service?,
+        tool,
+        minutes: minutes?,
+        reason: reason?,
+    };
+    request.valid().then_some(Parsed {
+        command: Command::Request(request),
+        format,
+    })
+}
+
+/// Parse the words after `status`, `services`, `request` or `check`. `-o` may come
 /// before or after the other arguments.
 pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
+    if name == "request" {
+        return parse_request(args).ok_or_else(|| "request needs --service NAME [--tool NAME] --for 1m..120m --reason TEXT (1–240 bytes, no secrets or controls)".into());
+    }
     let (format, words) = split_output(args)?;
     let command = match (name, words.as_slice()) {
         ("status", []) => Command::Status,
@@ -178,6 +223,7 @@ pub fn run_command(env: &AgentEnv, command: &Command, format: Format) -> Ran {
         Command::Status => status(env, &session, format),
         Command::Services { name } => services(env, &session, name.as_deref(), format),
         Command::Check { method, url } => check(env, &session, method, url, format),
+        Command::Request(input) => request(env, &session, input, format),
     };
     let scrub = |text: String| match &session {
         Ok(Some((token, _))) if text.contains(token.as_str()) => {
@@ -347,9 +393,27 @@ fn call(
     }
     drop(head);
     let mut raw = Vec::new();
-    sock.take(MAX_REPLY as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(io)?;
+    if path == REQUEST_ROUTE {
+        // One submission only. Bound the whole read, including a slow trickle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(190);
+        let mut buf = [0; 4096];
+        while raw.len() <= MAX_REPLY {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(CallError::Unreachable("approval wait ended".into()));
+            }
+            sock.set_read_timeout(Some(left)).map_err(io)?;
+            let n = sock.read(&mut buf).map_err(io)?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+    } else {
+        sock.take(MAX_REPLY as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(io)?;
+    }
     if raw.len() > MAX_REPLY {
         return Err(CallError::Garbled("the proxy reply is too large".into()));
     }
@@ -426,6 +490,56 @@ fn refused(reply: &Reply) -> (u8, String) {
             format!("the proxy answered {status} without {DECISION_HEADER}; it may not be boopie"),
         ),
     }
+}
+
+fn request(
+    env: &AgentEnv,
+    session: &Session,
+    input: &ElevationRequest,
+    format: Format,
+) -> (u8, String, String) {
+    let (url, token) = match session_setup(env, session) {
+        Ok(pair) => pair,
+        Err((code, msg)) => return fail(code, &msg),
+    };
+    if !input.valid() {
+        return fail(exit::USAGE, "invalid window request");
+    }
+    let body = serde_json::to_vec(input).expect("serializable request");
+    let uncertain = || {
+        fail(
+            exit::ERROR,
+            "no confirmed decision; check access before requesting again",
+        )
+    };
+    let Ok(reply) = call(url, "POST", REQUEST_ROUTE, Some(token), Some(&body)) else {
+        return uncertain();
+    };
+    // Never print a response body or a reflected reason, even from an older proxy.
+    match (reply.status, reply.decision) {
+        (200, None) => (),
+        (403, Some(Decision::ApprovalTimeout)) => return fail(exit::DENIED, "approval timed out"),
+        (403, Some(Decision::ApprovalDenied)) => {
+            return fail(exit::DENIED, "approval denied or cancelled");
+        }
+        (403, _) => return fail(exit::DENIED, "window request refused"),
+        (407, _) => return fail(exit::USAGE, "session refused"),
+        (400, _) => return fail(exit::USAGE, "invalid window request"),
+        (404, _) => return fail(exit::ERROR, "proxy does not support requests"),
+        (503, _) => return fail(exit::ERROR, "window requests unavailable"),
+        _ => return uncertain(),
+    }
+    let Ok(report) = serde_json::from_slice::<ElevationReport>(&reply.body) else {
+        return uncertain();
+    };
+    let rows = [("until", crate::util::rfc3339(report.until_unix))];
+    let output = match format {
+        Format::Json => json_line(&report),
+        Format::Table => kv_table(&rows),
+        Format::Tsv => kv_tsv(&rows),
+        Format::None => String::new(),
+    };
+    (exit::OK, output, String::new())
 }
 
 fn fetch_session(url: &str, token: &str) -> Result<SessionReport, (u8, String)> {
