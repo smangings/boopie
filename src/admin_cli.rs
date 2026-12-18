@@ -1,6 +1,6 @@
 //! `boopie admin`: the console's operator commands from a terminal.
 //!
-//! Each command is one request on the operator socket (`admin_api`), so it
+//! Commands use the operator socket (`admin_api`), so the CLI
 //! works only for root and the user the console runs as, on the console's
 //! host. Every change goes through the same console methods, checks and
 //! audit lines as the admin page.
@@ -17,8 +17,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::admin_api::{
-    ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REPLY, Reply, Request, SOCKET_VAR,
-    SessionInfo, SwitchAction, SwitchStatus, WindowInfo,
+    ApprovalCode, ApprovalInfo, Created, ErrorKind, GrantInfo, MAX_REPLY, Reply, Request,
+    SOCKET_VAR, SessionInfo, SwitchAction, SwitchStatus, WindowInfo,
 };
 use crate::agent_cli::{
     Format, Ran, exit, grid, json_line, kv_table, kv_tsv, permission_text, tsv,
@@ -46,6 +46,7 @@ usage: boopie admin [--socket PATH] [-o FORMAT] <command>
   grants revoke ID SERVICE[/TOOL]
   approvals list
   approvals approve ID [--minutes N | --remember]
+  approvals break-glass ID          approve once with a code from the terminal
   approvals deny ID
   windows list
   windows revoke SESSION SERVICE[/TOOL]
@@ -69,6 +70,17 @@ pub struct Parsed {
 
 /// Parse the words after `admin`. Options may come anywhere.
 pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
+    // Never reflect an accidentally supplied code in a usage error.
+    parse_words(args).map_err(|err| {
+        if args.iter().any(|arg| arg == "break-glass") {
+            "expected approvals break-glass ID; enter the code only at the prompt".into()
+        } else {
+            err
+        }
+    })
+}
+
+fn parse_words(args: &[String]) -> Result<Parsed, String> {
     let mut socket = None;
     let mut format = None;
     let mut hours = None;
@@ -184,6 +196,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 remember,
             }
         }
+        ["approvals", "break-glass", id] if crate::console::sessions::valid_id(id) => {
+            Request::ApprovalBreakGlass {
+                id: id.to_string(),
+                code: ApprovalCode::default(),
+            }
+        }
         ["approvals", "deny", id] => Request::ApprovalDeny { id: id.to_string() },
         ["windows", "list"] => Request::WindowsList,
         ["windows", "revoke", session, target] => Request::WindowRevoke {
@@ -257,7 +275,9 @@ pub fn call(socket: &Path, request: &Request) -> Result<Reply, String> {
         .map_err(|e| format!("cannot reach the console's admin socket ({})", e.kind()))?;
     let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
     let _ = stream.set_read_timeout(Some(REPLY_TIMEOUT));
-    let mut line = serde_json::to_vec(request).map_err(|_| "cannot encode the request")?;
+    let mut line = zeroize::Zeroizing::new(
+        serde_json::to_vec(request).map_err(|_| "cannot encode the request")?,
+    );
     line.push(b'\n');
     stream
         .write_all(&line)
@@ -276,6 +296,60 @@ pub fn call(socket: &Path, request: &Request) -> Result<Reply, String> {
 
 /// Ask the console and render the answer.
 pub fn run(socket: &Path, request: &Request, format: Format) -> Ran {
+    if let Request::ApprovalBreakGlass { id, .. } = request {
+        return break_glass(socket, id, format, rpassword::prompt_password);
+    }
+    send(socket, request, format)
+}
+
+pub(crate) fn break_glass(
+    socket: &Path,
+    id: &str,
+    format: Format,
+    prompt: impl FnOnce(String) -> std::io::Result<String>,
+) -> Ran {
+    let list = Request::ApprovalsList;
+    let reply = match call(socket, &list) {
+        Ok(reply) if reply.ok => reply,
+        Ok(reply) => return render(&list, &reply, format),
+        Err(message) => return fail(exit::ERROR, &message),
+    };
+    let Some(approvals) = reply
+        .result
+        .and_then(|v| serde_json::from_value::<Vec<ApprovalInfo>>(v).ok())
+    else {
+        return fail(exit::ERROR, "cannot read the approval list");
+    };
+    let Some(view) = approvals
+        .iter()
+        .find(|a| a.id == id && a.state == "waiting")
+    else {
+        return fail(exit::NOT_FOUND, "no such waiting approval");
+    };
+    if !view.offers.iter().any(|offer| offer == "break-glass") {
+        return fail(exit::USAGE, "break-glass is not offered for this approval");
+    }
+    // Do not truncate the path or let untrusted display text control the tty.
+    let mut summary = String::new();
+    for (key, value) in approval_fields(view) {
+        summary.push_str(&format!("{key}: {}\n", value.escape_default()));
+    }
+    summary.push_str("Approve once? Enter the 8-digit TOTP code: ");
+    let Ok(input) = prompt(summary) else {
+        return fail(exit::ERROR, "cannot read a code from the terminal");
+    };
+    let code = ApprovalCode(zeroize::Zeroizing::new(input));
+    if code.0.len() != 8 || !code.0.bytes().all(|b| b.is_ascii_digit()) {
+        return fail(exit::USAGE, "expected an 8-digit code");
+    }
+    let request = Request::ApprovalBreakGlass {
+        id: id.to_string(),
+        code,
+    };
+    send(socket, &request, format)
+}
+
+fn send(socket: &Path, request: &Request, format: Format) -> Ran {
     match call(socket, request) {
         Ok(reply) => render(request, &reply, format),
         Err(message) => fail(exit::ERROR, &message),
@@ -382,19 +456,19 @@ pub fn render(request: &Request, reply: &Reply, format: Format) -> Ran {
                 String::new(),
             )
         }),
-        Request::ApprovalApprove { .. } | Request::ApprovalDeny { .. } => {
-            decode::<ApprovalInfo>(result).map(|approval| {
-                let fields = approval_fields(&approval);
-                (
-                    if tsv_out {
-                        kv_tsv(&fields)
-                    } else {
-                        kv_table(&fields)
-                    },
-                    String::new(),
-                )
-            })
-        }
+        Request::ApprovalApprove { .. }
+        | Request::ApprovalBreakGlass { .. }
+        | Request::ApprovalDeny { .. } => decode::<ApprovalInfo>(result).map(|approval| {
+            let fields = approval_fields(&approval);
+            (
+                if tsv_out {
+                    kv_tsv(&fields)
+                } else {
+                    kv_table(&fields)
+                },
+                String::new(),
+            )
+        }),
         Request::WindowsList => decode::<Vec<WindowInfo>>(result).map(|list| {
             let rows = window_rows(&list);
             (
@@ -703,6 +777,17 @@ mod tests {
                 want,
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn break_glass_does_not_accept_or_echo_codes_or_offer_standing_access() {
+        let line = format!("approvals break-glass {}", "a".repeat(32));
+        let parsed = parse_args(&words(&line)).expect("break-glass");
+        assert!(matches!(parsed.request, Request::ApprovalBreakGlass { .. }));
+        for extra in ["--minutes 1", "--remember", "--code=12345678", "12345678"] {
+            let err = parse_args(&words(&format!("{line} {extra}"))).expect_err("refuse");
+            assert!(!err.contains("12345678"));
         }
     }
 

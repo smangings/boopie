@@ -12,6 +12,7 @@ mod admin_socket;
 mod agent_routes;
 mod anomalies;
 mod body;
+mod break_glass;
 mod config;
 mod connections;
 mod issuance;
@@ -102,6 +103,8 @@ impl OpError {
 }
 
 pub struct OpenOpts {
+    /// Require a TOTP for approvals over the operator socket.
+    pub break_glass: bool,
     pub control_directory: Option<PathBuf>,
     pub origin: String,
     pub approval_wait: Duration,
@@ -121,6 +124,7 @@ pub struct OpenOpts {
 impl OpenOpts {
     pub fn new(origin: impl Into<String>, proxy_label: impl Into<String>) -> Self {
         Self {
+            break_glass: false,
             control_directory: None,
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
@@ -216,6 +220,7 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Console {
+    break_glass: Option<break_glass::Verifier>,
     control: crate::kill_switch::Control,
     transition: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -398,6 +403,10 @@ impl Console {
         let state_dir = crate::safe_file::open_dir(state).map_err(state_error)?;
         crate::safe_file::require_private_dir(&state_dir).map_err(state_error)?;
         let state_lock = lock_console(&state_dir).map_err(state_error)?;
+        let break_glass = opts
+            .break_glass
+            .then(|| break_glass::Verifier::open(creds, &state_dir))
+            .transpose()?;
         check_credentials(&config, creds, opts.secret_store.is_some())?;
         check_metrics_token(&config, opts.metrics_bind.is_some())?;
         let metrics = metrics::Metrics::new(&config);
@@ -435,6 +444,7 @@ impl Console {
         )?;
         let (oauth, dropped) = oauth::OAuthState::load(state_dir, creds, &config)?;
         let console = Self {
+            break_glass,
             control,
             transition: tokio::sync::Mutex::new(()),
             #[cfg(test)]
@@ -506,6 +516,7 @@ impl Console {
                 "origin": console.origin,
                 "proxy": console.proxy_label,
                 "metrics": opts.metrics_bind,
+                "break_glass": opts.break_glass,
                 "sinks": sinks,
             }),
         )?;
@@ -1962,7 +1973,7 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        if matches!(event, "approve" | "approval_vote") {
+        if matches!(event, "approve" | "approval_vote" | "break_glass") {
             self.audit.write_durable(event, fields)
         } else if let Some(reporter) = self.reporter.get()
             && let Some(summary) = reporter.take_summary()
@@ -2471,16 +2482,34 @@ pub fn notifier(
 /// A credential file: `<name>`, or `<name>.sealed` opened with `seal_key`.
 /// Read again on each call. Both are held to the same text rules.
 pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
-    use std::os::unix::fs::PermissionsExt;
-    if !crate::secrets::valid_name(name) || name == crate::sealed::KEY_FILE {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !crate::secrets::valid_name(name)
+        || matches!(name, crate::sealed::KEY_FILE | break_glass::SEED)
+    {
         return Err(format!("{name}: not a credential file name"));
     }
     let bytes = match crate::sealed::read_if_sealed(dir, name)? {
         Some(bytes) => bytes,
         None => {
-            let path = dir.join(name);
-            let meta = std::fs::metadata(&path)
+            // Plain credentials can be symlinks. Check the file we will
+            // actually read, not just the name in the trust config.
+            use rustix::fs::{Mode, OFlags, open};
+            let file = open(
+                dir.join(name),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            .map_err(|_| format!("{name}: cannot open credential"))?;
+            let meta = file
+                .metadata()
                 .map_err(|e| format!("{name}: cannot stat ({})", e.kind()))?;
+            if std::fs::metadata(dir.join(break_glass::SEED))
+                .is_ok_and(|seed| (seed.dev(), seed.ino()) == (meta.dev(), meta.ino()))
+            {
+                return Err(format!("{name}: reserved for operator approvals"));
+            }
             if !meta.is_file() {
                 return Err(format!("{name}: not a file"));
             }
@@ -2494,8 +2523,9 @@ pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String
             if meta.len() == 0 || meta.len() > 4096 {
                 return Err(format!("{name}: must be 1 to 4096 bytes"));
             }
-            let bytes = std::fs::read(&path)
-                .map(Zeroizing::new)
+            let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+            file.take(4097)
+                .read_to_end(&mut bytes)
                 .map_err(|e| format!("{name}: cannot read ({})", e.kind()))?;
             crate::sealed::refuse_sealed_text(name, &bytes)?;
             bytes

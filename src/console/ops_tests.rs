@@ -12,6 +12,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use serde_json::Value;
 use tower::ServiceExt;
 
+mod break_glass;
 mod grants;
 mod issuance;
 mod voters;

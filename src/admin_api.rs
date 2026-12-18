@@ -21,6 +21,17 @@ pub const MAX_REQUEST: usize = 64 * 1024;
 /// The longest reply line `boopie admin` reads.
 pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 
+/// Only the socket encoder should ever print a code, not request diagnostics.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApprovalCode(pub zeroize::Zeroizing<String>);
+
+impl std::fmt::Debug for ApprovalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// What the operator asks for. A target is `service` or `service/tool`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -74,6 +85,10 @@ pub enum Request {
         minutes: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remember: bool,
+    },
+    ApprovalBreakGlass {
+        id: String,
+        code: ApprovalCode,
     },
     ApprovalDeny {
         id: String,
@@ -221,7 +236,7 @@ pub struct ApprovalInfo {
     pub by: String,
     /// The ways it can be approved while it waits: `once`, and `window`
     /// and `remember` when the call maps to one service and tool and no
-    /// approval rule holds it.
+    /// approval rule holds it. Only `break-glass` when socket TOTP is on.
     pub offers: Vec<String>,
 }
 
@@ -282,6 +297,9 @@ mod tests {
         );
         for bad in [
             r#"{"op":"session_end","id":"x","by":"someone"}"#,
+            r#"{"op":"approval_break_glass","id":"x","code":"y","remember":true}"#,
+            r#"{"op":"approval_break_glass","id":"x","code":"y","minutes":1}"#,
+            r#"{"op":"approval_break_glass","id":"x","code":"y","by":"uid:0"}"#,
             r#"{"op":"drop_everything"}"#,
             r#"{"id":"x"}"#,
             r#"{"op":"grant_set","id":"x","target":"s","permission":"sometimes"}"#,
