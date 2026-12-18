@@ -268,16 +268,8 @@ async fn run(inherited: Option<UnixListener>) -> Result<(), String> {
     if let Some(identities) = identities {
         broker.set_identity_names(identities.iter().map(|id| id.name.clone()));
         let token = BwsSource::read_token(&creds.join("bws_token"))?;
-        let source = BwsSource::from_env(token)?;
-        let source: Arc<dyn aac_broker::bws::SecretSource> = Arc::new(source);
-        let svc = SecretService::open(
-            &state,
-            identities,
-            source,
-            notifier,
-            &origin,
-            broker.audit_log(),
-        )?;
+        let sources = BwsSource::scoped_from_env(token)?;
+        let svc = SecretService::open_scoped(&state, identities, sources, notifier, &origin, broker.audit_log())?;
         svc.set_release_gate(broker.release_gate());
         broker.set_secret_service(svc);
     }

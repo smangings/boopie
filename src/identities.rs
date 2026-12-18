@@ -36,6 +36,8 @@ const VERSION: u32 = 1;
 pub struct IdentityGrant {
     pub secret: String,
     pub two_person: bool,
+    /// Broker-local store alias. Only an omitted scope uses the default.
+    pub scope: Option<String>,
     pub permission: Permission,
     /// Opt in to requesting a one-time stdout disclosure, never automatic.
     pub readable: bool,
@@ -60,7 +62,7 @@ pub struct Identity {
 }
 
 impl IdentityGrant {
-    fn effective(&self) -> Permission {
+    pub(crate) fn effective(&self) -> Permission {
         if self.two_person {
             self.permission.stricter(Permission::Approval)
         } else {
@@ -76,11 +78,12 @@ impl Identity {
             .any(|g| g.two_person && secrets.iter().any(|m| m.secret == g.secret))
     }
 
+    pub fn grant(&self, secret: &str) -> Option<&IdentityGrant> {
+        self.grants.iter().find(|grant| grant.secret == secret)
+    }
+
     pub fn permission(&self, secret: &str) -> Option<Permission> {
-        self.grants
-            .iter()
-            .find(|grant| grant.secret == secret)
-            .map(IdentityGrant::effective)
+        self.grant(secret).map(IdentityGrant::effective)
     }
 
     pub fn may_request_read(&self, secret: &str) -> bool {
@@ -211,11 +214,26 @@ enum RawMember {
 #[serde(deny_unknown_fields)]
 struct RawGrant {
     secret: String,
+    // Reject explicit null rather than silently choosing the default store.
+    #[serde(default, deserialize_with = "parse_scope")]
+    scope: Option<String>,
     /// Omitted grants are `approval`, not `always`.
     #[serde(default)]
     permission: Option<Permission>,
     #[serde(default)]
     readable: bool,
+}
+
+pub(crate) fn valid_scope(alias: &str) -> bool {
+    alias.len() <= 32 && secrets::valid_name(alias)
+}
+
+fn parse_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let alias = String::deserialize(de)?;
+    if !valid_scope(&alias) {
+        return Err(serde::de::Error::custom("invalid secret scope"));
+    }
+    Ok(Some(alias))
 }
 
 fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
@@ -283,6 +301,7 @@ fn parse_identities(bytes: &[u8]) -> Result<Vec<Identity>, String> {
             grants.push(IdentityGrant {
                 two_person: protected.contains(&grant.secret),
                 secret: grant.secret,
+                scope: grant.scope,
                 permission: grant.permission.unwrap_or(Permission::Approval),
                 readable: grant.readable,
             });
@@ -594,6 +613,36 @@ mod tests {
             let grant = format!(r#"[{{"secret":"KEY","readable":{bad}}}]"#);
             assert!(parse_one(&grant, "[]").is_err_and(|e| !e.contains("token-canary")));
         }
+    }
+
+    #[test]
+    fn scopes_are_grant_only_and_cannot_make_a_name_ambiguous() {
+        let grants = r#"[{"secret":"KEY","scope":"build"},{"secret":"OTHER"}]"#;
+        let id = parse_one(grants, "[]").expect("mixed grants");
+        assert_eq!(id.grants[0].scope.as_deref(), Some("build"));
+        assert_eq!(id.grants[1].scope, None);
+        assert!(
+            !serde_json::to_string(&id.listing())
+                .expect("listing")
+                .contains("build")
+        );
+        for bad in [
+            r#"[{"secret":"KEY","scope":"build"},{"secret":"KEY","scope":"publish"}]"#,
+            r#"[{"secret":"KEY","scope":null}]"#,
+            r#"[{"secret":"KEY","scope":""}]"#,
+            r#"[{"secret":"KEY","scope":"canary invalid"}]"#,
+            r#"[{"secret":"KEY","scope":"01234567-89ab-cdef-0123-456789abcdef"}]"#,
+        ] {
+            let err = parse_one(bad, "[]").expect_err("bad scope");
+            assert!(!err.contains("canary") && !err.contains("01234567"));
+        }
+        assert!(
+            parse_one(
+                grants,
+                r#"[{"name":"test","secrets":[{"env":"A","secret":"KEY","scope":"publish"}]}]"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

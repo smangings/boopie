@@ -906,6 +906,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         grants: vec![IdentityGrant {
             two_person: false,
             secret: "TOKEN".into(),
+            scope: None,
             permission: Permission::Always,
             readable: false,
         }],

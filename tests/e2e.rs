@@ -695,6 +695,7 @@ mod secret_release {
         .expect("broker");
         broker.set_identity_names(["ci".into()]);
         let grant = |secret: &str, permission| IdentityGrant {
+            scope: None,
             two_person: two_person && secret == "DEPLOY_KEY",
             secret: secret.into(),
             permission,
@@ -1037,6 +1038,357 @@ mod secret_release {
         assert_eq!(count("secret_list"), 1, "{events:?}");
         assert_eq!(count("secret_read_release_authorized"), 2, "{events:?}");
         assert_eq!(count("release"), 4, "{events:?}");
+    }
+}
+
+mod scoped_release {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::Arc;
+
+    use aac_broker::broker::Broker;
+    use aac_broker::bws::BwsSource;
+    use aac_broker::config::Settings;
+    use aac_broker::identities::{Bundle, Identity, IdentityGrant, credential_hash};
+    use aac_broker::permission::Permission;
+    use aac_broker::push::{Notifier, Recorder};
+    use aac_broker::run::{self, RelayError};
+    use aac_broker::secret_grant::SecretService;
+    use aac_broker::secret_protocol::{Mapping, Release};
+    use aac_broker::{relay, secrets, util, web};
+    use aac_broker_server::server::body::RequestBody;
+    use ap_client::Psk;
+    use ap_proxy_protocol::IdentityKeyPair;
+    use bytes::Bytes;
+    use http::{Request, StatusCode, header};
+    use http_body_util::{BodyExt, Empty, Full};
+    use tower::ServiceExt;
+    use zeroize::Zeroizing;
+
+    use super::{EMAIL, Hub, ITEM, ORIGIN, temp_dir, wait_for};
+
+    const BUILD: &str = "11111111-1111-4111-8111-111111111111";
+    const PUBLISH: &str = "22222222-2222-4222-8222-222222222222";
+    const TOKEN: &str = "e2e-store-token-canary";
+    const NPM_VALUE: &str = "e2e-npm-value-canary";
+    const DEPLOY_VALUE: &str = "e2e-deploy-value-canary";
+    const OTHER: &str = "e2e-wrong-scope-canary";
+
+    fn assert_clean(text: &str) {
+        for private in [
+            TOKEN,
+            NPM_VALUE,
+            DEPLOY_VALUE,
+            OTHER,
+            BUILD,
+            PUBLISH,
+            "scope-build",
+            "scope-publish",
+        ] {
+            assert!(!text.contains(private), "private store data escaped");
+        }
+    }
+
+    // Run the relay test in isolation to configure the broker environment and
+    // inspect its real process logs. The CLI deliberately writes secrets to stderr.
+    fn run_with_store() {
+        let dir = temp_dir("scoped-store");
+        let bin = dir.join("store");
+        std::fs::write(&bin, format!(r#"#!/bin/sh
+set -eu
+test "$BWS_ACCESS_TOKEN" = '{TOKEN}'
+test -z "${{BOOPIE_BWS_PROJECTS+x}}"
+test "$#" = 5 && test "$1 $2 $4 $5" = 'secret list --output json' || exit 1
+printf '%s\n' "$3" >> "$0.calls"
+echo "$BWS_ACCESS_TOKEN {NPM_VALUE} {DEPLOY_VALUE}" >&2
+case "$3" in
+  {BUILD}) echo '[{{"key":"NPM_TOKEN","value":"{NPM_VALUE}"}},{{"key":"MISSING_KEY","value":"{OTHER}"}}]' ;;
+  {PUBLISH}) echo '[{{"key":"DEPLOY_KEY","value":"{DEPLOY_VALUE}"}},{{"key":"NPM_TOKEN","value":"{OTHER}"}}]' ;;
+  *) exit 2 ;;
+esac
+"#)).expect("store stub");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let result = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--no-capture",
+                "--exact",
+                "scoped_release::listing_a_mapping_and_an_approved_bundle_over_the_relay",
+            ])
+            .env("BOOPIE_TEST_STORE_DIR", &dir)
+            .env("BOOPIE_BWS_BIN", &bin)
+            .env_remove("BOOPIE_BWS_PROJECT")
+            .env_remove("BWS_SERVER_URL")
+            .env(
+                "BOOPIE_BWS_PROJECTS",
+                format!("scope-build={BUILD},scope-publish={PUBLISH}"),
+            )
+            .output()
+            .expect("relay test");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert_clean(&stdout);
+        assert_clean(&String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "scoped relay test failed"
+        );
+    }
+
+    /// The approval page, as the approver's browser sees it. A body makes
+    /// it a same-origin form post.
+    async fn page(broker: &Arc<Broker>, uri: &str, form: Option<String>) -> (StatusCode, String) {
+        let req = Request::builder()
+            .uri(uri)
+            .header(web::APPROVER_HEADER, EMAIL);
+        let req = match form {
+            Some(form) => req
+                .method("POST")
+                .header(header::ORIGIN, ORIGIN)
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(RequestBody::new(Full::new(Bytes::from(form)))),
+            None => req.body(RequestBody::new(Empty::<Bytes>::new())),
+        }
+        .expect("request");
+        let resp = web::router(Arc::clone(broker))
+            .oneshot(req)
+            .await
+            .expect("infallible");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn listing_a_mapping_and_an_approved_bundle_over_the_relay() {
+        let Some(store_dir) = std::env::var_os("BOOPIE_TEST_STORE_DIR") else {
+            return run_with_store();
+        };
+        let calls = || {
+            std::fs::read_to_string(std::path::Path::new(&store_dir).join("store.calls"))
+                .unwrap_or_default()
+        };
+        let dir = temp_dir("e2e-secrets");
+        let item = secrets::parse_items(
+            format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
+                .as_bytes(),
+        )
+        .expect("items");
+        let mac = Psk::generate();
+        let ci = Psk::generate();
+        let psks = secrets::parse_psks(
+            format!(r#"{{"mac": "{}", "ci": "{}"}}"#, mac.to_hex(), ci.to_hex()).as_bytes(),
+        )
+        .expect("psks");
+        let key = IdentityKeyPair::generate();
+        let broker_fp = key.identity().fingerprint();
+        let push = Arc::new(Recorder::default());
+        let broker = Broker::new(
+            Settings::new(ORIGIN),
+            item,
+            vec!["mac".into(), "ci".into()],
+            &broker_fp,
+            &dir,
+            Arc::clone(&push) as Arc<dyn Notifier>,
+        )
+        .expect("broker");
+        broker.set_identity_names(["ci".into()]);
+        let grant = |secret: &str, scope: &str, permission| IdentityGrant {
+            secret: secret.into(),
+            scope: Some(scope.into()),
+            two_person: false,
+            readable: false,
+            permission,
+        };
+        let identity = Identity {
+            name: "ci".into(),
+            hash: credential_hash(&ci.to_hex()),
+            grants: vec![
+                grant("NPM_TOKEN", "scope-build", Permission::Always),
+                grant("DEPLOY_KEY", "scope-publish", Permission::Approval),
+                grant("OLD_KEY", "scope-publish", Permission::Never),
+                grant("MISSING_KEY", "scope-publish", Permission::Always),
+            ],
+            bundles: vec![Bundle {
+                name: "deploy".into(),
+                secrets: vec![
+                    Mapping {
+                        env: "NPM_CONFIG_TOKEN".into(),
+                        secret: "NPM_TOKEN".into(),
+                    },
+                    Mapping::same("DEPLOY_KEY"),
+                ],
+                permission: None,
+            }],
+        };
+        let sources = BwsSource::scoped_from_env(Zeroizing::new(TOKEN.into())).expect("sources");
+        let svc = SecretService::open_scoped(
+            &dir,
+            vec![identity],
+            sources,
+            Arc::clone(&push) as Arc<dyn Notifier>,
+            ORIGIN,
+            broker.audit_log(),
+        )
+        .expect("secret service");
+        broker.set_secret_service(Arc::clone(&svc));
+        let hub = Hub::default();
+        let factory: relay::ProxyFactory = {
+            let hub = hub.clone();
+            Box::new(move || Box::new(hub.client()))
+        };
+        tokio::spawn(relay::run(Arc::clone(&broker), key, psks, factory));
+        let b = Arc::clone(&broker);
+        wait_for("relay", move || b.relay_up()).await;
+
+        let token_path = dir.join("identity-token");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&token_path)
+                .expect("token file");
+            writeln!(file, "{}_{}", ci.to_hex(), util::fp_hex(&broker_fp)).expect("write");
+        }
+        let pairing = run::read_pairing(&token_path).expect("pairing");
+
+        // boopie secrets: names and permissions, no value, nothing fetched.
+        let listing = run::list_secrets(Box::new(hub.client()), &pairing)
+            .await
+            .expect("listing");
+        let names: Vec<_> = listing
+            .secrets
+            .iter()
+            .map(|s| (s.name.as_str(), s.permission))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("NPM_TOKEN", Permission::Always),
+                ("DEPLOY_KEY", Permission::Approval),
+                ("MISSING_KEY", Permission::Always)
+            ]
+        );
+        assert_eq!(listing.bundles.len(), 1);
+        assert_eq!(listing.bundles[0].name, "deploy");
+        assert_eq!(listing.bundles[0].permission, Permission::Approval);
+        assert_clean(&serde_json::to_string(&listing).expect("listing JSON"));
+        assert!(calls().is_empty());
+
+        // --secret VAR=NAME: always, so released at once, as VAR.
+        let tool = ["tool".into()];
+        let cmd = run::command_line_digest(&tool).expect("digest");
+        let mapped = Release::Secrets(vec![Mapping {
+            env: "NPM_CONFIG_TOKEN".into(),
+            secret: "NPM_TOKEN".into(),
+        }]);
+        let values = run::fetch_secrets(Box::new(hub.client()), &pairing, &mapped, &cmd, &tool)
+            .await
+            .expect("mapped");
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].0, "NPM_CONFIG_TOKEN");
+        assert_eq!(values[0].1.as_str(), NPM_VALUE);
+
+        // A never grant is refused as a denial, and nothing is fetched.
+        assert_eq!(calls(), format!("{BUILD}\n"));
+        let never = Release::Secrets(vec![Mapping::same("OLD_KEY")]);
+        let refused =
+            run::fetch_secrets(Box::new(hub.client()), &pairing, &never, &cmd, &tool).await;
+        assert_eq!(refused.err(), Some(RelayError::Denied));
+        assert_eq!(calls(), format!("{BUILD}\n"));
+
+        // A key available only in the wrong scope must not be returned, even
+        // when the first member of this release was already fetched.
+        let missing = Release::Secrets(vec![
+            Mapping::same("NPM_TOKEN"),
+            Mapping::same("MISSING_KEY"),
+        ]);
+        let Err(err) =
+            run::fetch_secrets(Box::new(hub.client()), &pairing, &missing, &cmd, &tool).await
+        else {
+            panic!("partial release");
+        };
+        assert_clean(&format!("{err:?}"));
+        assert_eq!(err, RelayError::Denied);
+        let before = format!("{BUILD}\n{BUILD}\n{PUBLISH}\n");
+        assert_eq!(calls(), before);
+
+        // --bundle deploy: one member needs approval, so the whole bundle
+        // waits for one approval on the page, which shows the mapping.
+        let script = format!("deploy.sh --prod #{}", "x".repeat(1006));
+        assert_eq!(script.len(), 1024);
+        let argv = run::parse_run_args(
+            &["--shell", "/bin/sh", "--", &script].map(std::ffi::OsString::from),
+            true,
+        )
+        .expect("shell")
+        .argv;
+        let bundle_cmd = run::command_line_digest(&argv).expect("digest");
+        let client = hub.client();
+        let waiting = tokio::spawn(async move {
+            run::fetch_secrets(
+                Box::new(client),
+                &pairing,
+                &Release::Bundle("deploy".into()),
+                &bundle_cmd,
+                &argv,
+            )
+            .await
+        });
+        let s = Arc::clone(&svc);
+        wait_for("a pending grant", move || !s.list_pending().is_empty()).await;
+        let id = svc.list_pending().remove(0).id;
+        assert_eq!(calls(), before);
+        assert_clean(
+            &std::fs::read_to_string(dir.join("secret-grants").join(format!("{id}.json")))
+                .expect("grant"),
+        );
+        let (status, html) = page(&broker, &format!("/g/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<strong>deploy</strong>"), "{html}");
+        assert!(html.contains("<code>NPM_CONFIG_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
+        assert!(html.contains("/bin/sh -c deploy.sh --prod"));
+        assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
+        assert!(!html.contains(&script));
+        assert_clean(&html);
+        let at = html
+            .find(&format!("action=\"/g/{id}/approve\""))
+            .expect("approve form");
+        let rest = &html[at..];
+        let v = rest.find("name=\"csrf\" value=\"").expect("token") + 19;
+        let csrf = &rest[v..v + rest[v..].find('"').expect("quote")];
+        let (status, response) = page(
+            &broker,
+            &format!("/g/{id}/approve"),
+            Some(format!("csrf={csrf}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_clean(&response);
+        let mut values = waiting.await.expect("join").expect("bundle released");
+        assert_eq!(calls(), format!("{before}{BUILD}\n{PUBLISH}\n"));
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        let got: Vec<_> = values
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("DEPLOY_KEY", DEPLOY_VALUE),
+                ("NPM_CONFIG_TOKEN", NPM_VALUE)
+            ]
+        );
+        let pushes = push.take();
+        assert!(!pushes.is_empty());
+        assert_clean(&format!("{pushes:?}"));
+        assert_clean(&std::fs::read_to_string(dir.join("audit.log")).expect("audit log"));
+        // The listing is not audited as a release; the two releases are.
+        let events = super::audit_events(&dir);
+        let count = |name: &str| events.iter().filter(|e| *e == name).count();
+        assert_eq!(count("secret_list"), 1, "{events:?}");
+        assert_eq!(count("release"), 2, "{events:?}");
     }
 }
 
