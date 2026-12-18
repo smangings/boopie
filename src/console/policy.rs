@@ -374,6 +374,13 @@ fn evaluate_with<'a, T>(
         );
     }
 
+    // Recheck after reload and service additions, not just at issuance.
+    if session.machine_id.is_some() && service.spend.is_some_and(|meter| !meter.has_shared_cap()) {
+        return (
+            deny(403, "machine sessions require a shared spend cap"),
+            why.at(1, "shared_spend_required"),
+        );
+    }
     let injection = match prepare(service) {
         Ok(injection) => injection,
         Err(action) => {
@@ -1005,6 +1012,12 @@ mod tests {
         allowed.approved = true;
         let verdict = evaluate(&cfg, &watched, allowed, &rates);
         assert!(matches!(verdict, Verdict::Forward(_)));
+        // Configured never is a default, not a block rule.
+        cfg.vaults[0].services[0].permission = Permission::Never;
+        assert!(matches!(
+            evaluate(&cfg, &session, at("GET", "/health", 1_500_000), &rates),
+            Verdict::Forward(_)
+        ));
     }
 
     fn why(cfg: &TrustConfig, session: &Session, method: &str, path: &str, rates: &Rates) -> Why {

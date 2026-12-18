@@ -54,6 +54,15 @@ pub(super) struct Connections {
     starts: Budget<4, 2>,
 }
 
+impl Connections {
+    pub(super) fn authenticates(&self, id: &str, secret: &str) -> bool {
+        self.pending.get(id).is_some_and(|req| {
+            req.deadline > Instant::now()
+                && ct_eq(req.hash.as_bytes(), sessions::hash_token(secret).as_bytes())
+        })
+    }
+}
+
 impl Console {
     pub(super) fn expire_connections(&self, requests: &mut Connections) {
         let now = Instant::now();

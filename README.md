@@ -1258,9 +1258,10 @@ become `�`. The header is limited to 150 characters and the body to 2500.
 Link previews are off. The notification fallback contains no requester text.
 
 Sending never blocks a request or an approval. Each notifier has its own queue
-of 32 pushes and one sender. Pending approvals and reminders go first, then
-other high-priority pushes, then default pushes, oldest first within each
-group. A full queue drops the oldest lower-priority push, or the new push if
+of 32 pushes and one sender. Linkless high-priority alerts (including canaries
+and emergency pauses) go first, then prompts and other high-priority page
+links, then high-priority origin links, then default pushes. Within each
+group the oldest goes first. A full queue drops the oldest lower-priority push, or the new push if
 none ranks lower. Immediate denials, including unmatched request IDs, use the
 audit throttle for all notifiers: at most one push per fingerprint and
 refusal reason per minute. Every request still gets its own decision.
@@ -2162,7 +2163,9 @@ A call is checked in this order. The first step that decides wins:
    verification. A `two_person` service needs two approvals. These requirements
    combine. A session grant of approval also holds the request.
 6. An approval rule holds it, even when a grant says always.
-7. A service's allow rule forwards, even when the service permission is approval.
+7. A matching service `allow` rule overrides the configured service or tool
+   permission, **including `never`**. It cannot override a `never` grant or any
+   earlier denial. Use a `block` rule for an unconditional prohibition.
 8. Otherwise the effective permission decides: never denies, approval holds,
    always forwards.
 
@@ -2488,9 +2491,12 @@ The issuer accepts JSON POSTs to `/sessions/create`, `/connect/start`,
   is served on the forwarding proxy.
 
 Requests are limited to 16 KiB, 32 concurrent connections and 10 seconds each.
-Limits per rolling minute are 60 creations (including runs), 120 ends, 4 starts
-and 600 polls across all agents, and 30 creations, 60 ends, 2 starts and 150
-polls per peer.
+Per rolling minute, creations (including runs) allow 60 requests overall
+and 30 per peer; polls allow 600 overall and 150 per peer. Each route group
+counts invalid credentials separately with the same limits. Starts allow 4
+overall and 2 per peer. Failed ends allow 120 overall and 60 per peer; valid
+run cleanup is independent of these limits. On 429 or transient failure the
+CLI retries the same end up to three times within its five-second deadline.
 At most 16 connect requests (4 per peer) wait in memory for five minutes.
 The issuer uses the TCP peer IP, not forwarded headers. Agents sharing a NAT
 or reverse proxy share its limits. Multiple addresses can still exhaust global
@@ -2542,8 +2548,12 @@ comes first. All sessions together may use 200,000 tokens on `model`:
   uncapped sessions from then on. Already assigned limits and totals stay
   with a session, even across expiry extensions and changes to defaults.
 - `spend.shared` belongs to the vault and service name, not the session,
-  key file or host. Either budget can stand alone. For just a session token
-  cap, use `"spend": {}` on each participating service. Use `tokens`,
+  key file or host. **Machine-issued sessions, including per-command runs,
+  require a shared cap on each metered service they request.** A fresh session
+  gets a fresh personal allowance; there is no per-machine ledger. Removing
+  the shared cap while keeping metering denies those calls even for existing
+  machine sessions. For non-machine sessions with only a session cap, use
+  `"spend": {}` on each participating service. Use `tokens`,
   `cost_micros`, or both in a budget. Caps and prices are positive integers.
   Do not expose the same key through an unmetered service.
 - One million micros is one currency unit. For **any** cost cap, set input
@@ -2590,11 +2600,15 @@ Reservations and totals live in `sessions.json`. **An error status does not
 prove zero spend.** Boopie charges valid usage even on error responses.
 Missing or ambiguous usage, including a 429 or 5xx without counts, returns
 a generic 502 instead of the upstream response, ends the spending session
-and blocks any shared budget for **all sessions** until an operator resets
-it. Restart alone does not clear the block. Missing prices block the affected
-cost budgets. Overflow, a truncated response or a transport failure after
-dispatch also blocks affected spending. Only a call cancelled before sending
-can release its reservation without usage.
+and blocks any shared budget for **all sessions** until operator recovery.
+Even a wrong path returning 404 without counts can cause this: restrict
+allowed paths and methods. Restart alone does not clear the block. Missing
+prices block the affected cost budgets. Overflow, a truncated response or an
+ambiguous transport failure also blocks affected spending. Cancellation
+before send or a definite connection failure releases the reservation at
+zero. Metered calls allow 180 seconds for the upstream request and response
+(instead of 30), including up to 10 seconds to connect. A timeout can still
+mean a billed completion with unknown usage. Set client deadlines accordingly.
 
 A failed settlement write leaves the reservation in force. Fix storage and
 restart to recover interrupted reservations; inspect upstream charges and
@@ -2602,6 +2616,14 @@ correct any missing prices before issuing replacement sessions or resetting
 a shared budget. Import keeps local shared ledgers and blocks newly restored
 ones because a snapshot may omit later charges. Older binaries cannot read
 metered state.
+
+To unblock an **unknown** shared budget without discarding recorded totals,
+first reconcile against provider records. If you cannot account for missing
+usage safely, leave it blocked. Otherwise increase `spend.recover` (an integer,
+default `0`, for example to `1`) and reload, keeping limits and `reset` unchanged.
+This acknowledges one incident; it cannot add missing charges, clear an
+exhausted cap, release an in-flight reservation or reopen a stopped session.
+Keep the new number in config. A later incident requires another increase.
 
 To start a new shared budget or change its limits, wait for calls to finish,
 **increase** `spend.reset` (default `0`) and reload the trust config. Do not
@@ -2876,9 +2898,10 @@ A field the service sets wins over the template:
 
 The service `permission` is the most any **inherited** tool allows. With
 `always`, the tools keep the permissions in the table below. With `approval`,
-even reads need approval. With `never`, all inherited tools deny. A call that
-matches no tool is denied. Explicit `tools` keep their own permissions, and
-rules and session grants still apply as described in *Trust model*.
+even reads need approval. With `never`, inherited tools deny by default. A
+matching `allow` rule can override this or open a path with no matching tool.
+Explicit `tools` keep their own permissions. Rules and session grants still
+apply as described in *Trust model*.
 
 Templates can change on upgrade. To keep a policy fixed across upgrades,
 write the service out in full instead of using a template.
@@ -3160,7 +3183,7 @@ have no decision header.
 | 429 | `rate_limited` | A rate limit is already spent (`Retry-After` is set) |
 | 502 | `credential_unavailable` | The credential cannot be read, fetched, issued or placed. The service request is not sent |
 | 502 | `upstream_error` | The upstream failed, its body passed 1 MiB, or it sent a compressed body that boopie cannot check. The body does not include the upstream URL or the value |
-| 503 | `busy` | More than 4 approvals are waiting for this session, more than 16 are waiting in total, more than 64 requests are in flight, or all eight issuer slots are occupied |
+| 503 | `busy` | Approval capacity reached (4 per session, 16 total; disconnected waits still count until their deadline), 64 requests in flight, or all eight issuer slots occupied |
 
 ### Opt-in HTTPS interception
 
@@ -3856,7 +3879,7 @@ sudo -u boopie BOOPIE_ADMIN_SOCKET=/run/boopie-admin/admin.sock boopie admin rel
 | `sessions end ID` | End the session. Final |
 | `services add ID SERVICE...`, `services remove ID SERVICE...` | Change the session's services. Removing one drops its grants and windows |
 | `grants list ID` | The session's grants, including stale restrictions that apply to the whole service |
-| `grants set ID SERVICE[/TOOL] always\|approval\|never` | Set a grant, as the session page's *Grant* form |
+| `grants set ID SERVICE[/TOOL] always\|approval\|never` | Set a grant. Socket `always` grants are refused when break-glass is enabled |
 | `grants revoke ID SERVICE[/TOOL]` | Remove a grant |
 | `approvals list` | Waiting approvals and the last 64 decided, with what each offers (`once`, `window`, `remember`) |
 | `approvals approve ID [--minutes N \| --remember]` | Approve once, for N minutes, or with a remembered grant. Refused when break-glass is enabled |
@@ -3890,6 +3913,14 @@ is **off by default**. A read grant, session, vault permission or access to
 an approval page does not authorize a write. A change affects every consumer
 of that name in the selected scope, not just one vault. It does not create a
 read grant, update running processes or revoke a credential at its issuer.
+
+**Write-only describes the operator interface, not process isolation.** The
+agent-facing console holds the read/write token in memory for its lifetime.
+A compromised console can read or change **every project the token covers**,
+not just the names allowed below. Keep service credentials, OAuth client
+secrets and issuer keys in separate projects outside that token's reach.
+If you need a process boundary, leave the writer disabled and manage those
+changes externally. The emergency pause blocks new writes through Boopie.
 
 #### Enable the writer
 
@@ -3927,9 +3958,9 @@ read grant, update running processes or revoke a credential at its issuer.
      "python": "/opt/secret-writer/bin/python",
      "organization": "5f0c7a2e-3b1d-4e8a-9c6f-0d2b4a8e1c37",
      "scopes": [
-       {"scope": "build", "operators": ["operator@example.com"],
-        "uids": [0], "approvers": ["review@example.com"]},
-       {"scope": "", "uids": [0]}
+       {"scope": "build", "names": ["BUILD_KEY"],
+        "operators": ["operator@example.com"], "uids": [0],
+        "approvers": ["review@example.com"]}
      ]
    }
    ```
@@ -3937,8 +3968,10 @@ read grant, update running processes or revoke a credential at its issuer.
    The writer is independent of reader aliases. A console using a custom
    reader file for service credentials cannot also use the legacy project
    variables required by this writer. Use separate deployments in that case.
-   Each scope must reference a distinct configured project. `""` explicitly
-   enables the default; unknown aliases never fall back. `operators` are
+   Each scope must reference a distinct configured project. Its required
+   `names` list permits set, rotate and delete only for those exact names,
+   including names not yet created. No empty lists, duplicates or wildcards.
+   `""` enables the default; unknown aliases never fall back. `operators` are
    login-gate identities; `uids` are numeric operator-socket peers (still
    limited to root and the console user). Omit a channel to deny it. At least
    one operator is required per scope. **Omitting `approvers` permits direct
@@ -4028,9 +4061,11 @@ Off by default. To enable it, while the console is stopped:
 
 4. Set `BOOPIE_BREAK_GLASS=1` and restart. Missing or invalid configuration
    prevents startup. This **replaces** code-free socket approvals, including
-   windows and remembered grants. Web decisions, denials, and other operator
-   powers are unchanged. A code cannot supply a login-gate identity, satisfy
-   a two-person or passkey requirement, approve a queued prompt, or
+   windows and remembered grants. The socket also refuses `grants set` with
+   `always`. Existing grants and windows are not revoked. Web decisions,
+   denials, grant revocation and other operator powers are unchanged. A code
+   cannot supply a login-gate identity, satisfy a two-person or passkey
+   requirement, approve a queued prompt, or
    override the kill switch. This is not protection
    against a compromised operator account: it can already read the seed.
 

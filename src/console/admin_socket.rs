@@ -241,6 +241,12 @@ fn dispatch_sync(console: &Console, request: Request, by: &str) -> Reply {
             target,
             permission,
         } => {
+            if console.break_glass.is_some() && permission == super::Permission::Always {
+                return Reply::error(
+                    ErrorKind::BadRequest,
+                    "standing allow grants disabled during break-glass mode",
+                );
+            }
             let Some(target) = parse_target(&target) else {
                 return Reply::error(ErrorKind::BadRequest, "a target is SERVICE or SERVICE/TOOL");
             };

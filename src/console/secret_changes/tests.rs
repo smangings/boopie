@@ -95,9 +95,10 @@ impl Lab {
             opts,
         )
         .expect("console");
-        let mut rule: Rule =
-            serde_json::from_value(json!({"scope":"build", "operators":[OP], "uids":[0]}))
-                .expect("rule");
+        let mut rule: Rule = serde_json::from_value(
+            json!({"scope":"build", "names":["KEY"], "operators":[OP], "uids":[0]}),
+        )
+        .expect("rule");
         if approval {
             rule.approvers = Approvers::try_from(vec![OP.into(), REVIEW.into()]).expect("voters");
         }
@@ -486,6 +487,7 @@ async fn web_and_socket_refusals_audit_only_safe_metadata() {
         (OP, VALUE, "KEY", "unknown_scope"),
         (REVIEW, "build", "KEY", "unauthorized"),
         (OP, "build", VALUE, "invalid_payload"),
+        (OP, "build", "UNLISTED", "unauthorized"),
     ] {
         let csrf = lab
             .console

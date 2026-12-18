@@ -252,6 +252,13 @@ impl Client {
     }
 
     pub(crate) async fn end_run(&self, token: &str) -> Result<(), Error> {
+        // Only END is idempotent. The caller also bounds total cleanup time.
+        for delay in [250, 500, 1000] {
+            match self.post(END, End { token }).await {
+                Err(Temporary(_)) => tokio::time::sleep(Duration::from_millis(delay)).await,
+                result => return result.map(|_| ()),
+            }
+        }
         self.post(END, End { token }).await.map(|_| ())
     }
 

@@ -35,6 +35,9 @@ fn rank(item: &QueuedPush) -> u8 {
     };
     match push.priority {
         Priority::Default => 0,
+        // Linkless alerts (including canaries and emergency pauses) must
+        // survive a queue full of agent-triggered approval prompts.
+        Priority::High if push.click.is_none() => 3,
         Priority::High => match push.click.as_deref().and_then(|url| url.split_once("://")) {
             Some((_, rest)) if rest.contains('/') => 2,
             _ => 1,
@@ -492,10 +495,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linkless_security_alert_survives_a_full_prompt_queue() {
+        let queue = Queue::default();
+        for n in 0..QUEUE_LEN {
+            assert!(!queue.enqueue(push(n)));
+        }
+        assert!(queue.enqueue(Push {
+            click: None,
+            ..push(99)
+        }));
+        assert!(queue.enqueue(push(100)));
+        assert_eq!(
+            queue
+                .next()
+                .await
+                .expect("queued")
+                .current()
+                .expect("live")
+                .title,
+            push(99).title
+        );
+    }
+
+    #[tokio::test]
     async fn eviction_uses_age_and_delivery_preserves_fifo_within_rank() {
         let queue = Queue::default();
         let alert = |n| Push {
-            click: None,
+            click: Some("https://example.com".into()),
             ..push(n)
         };
         assert!(!queue.enqueue(alert(0)));

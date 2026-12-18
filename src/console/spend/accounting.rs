@@ -33,6 +33,8 @@ pub(in crate::console) struct Shared {
     vault: String,
     service: String,
     reset: u64,
+    #[serde(default)]
+    recover: u64,
     budget: Budget,
 }
 
@@ -173,6 +175,7 @@ impl Shared {
                 let Some(Meter {
                     shared: Some(limits),
                     reset,
+                    recover,
                     ..
                 }) = service.spend
                 else {
@@ -182,12 +185,23 @@ impl Shared {
                     vault: vault.name.clone(),
                     service: service.name.clone(),
                     reset,
+                    recover,
                     budget: Budget::new(limits),
                 };
                 match rows.iter_mut().find(|r| r.matches(&vault.name, &service.name)) {
                     None => rows.push(fresh()),
                     Some(row) if reset > row.reset && row.budget.state != State::Pending => *row = fresh(),
-                    Some(row) if reset == row.reset && limits == row.budget.limits => (),
+                    Some(row) if reset == row.reset && limits == row.budget.limits => {
+                        // Acknowledgement is single-use. Never pre-authorize a future
+                        // unknown result, revive an exhausted cap or forgive a live call.
+                        if recover != row.recover {
+                            if recover < row.recover || row.budget.state != State::Unknown {
+                                return Err("shared spend: increase recover only for an unknown budget".into());
+                            }
+                            row.recover = recover;
+                            row.budget.state = State::Ready;
+                        }
+                    }
                     Some(_) => return Err("shared spend: increase reset after all calls settle to change limits or clear totals".into()),
                 }
             }

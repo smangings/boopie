@@ -202,7 +202,7 @@ come from the upstream or an intermediary. Don't automatically retry writes.
 | 407 or reverse 401 `unauthenticated` | Verify the right header for the route and run `status`. A proxy environment variable alone isn't enough. |
 | 403 `denied` | Use `check` with the exact method and URL. Check [pause status](operations.md#pause-and-recover), body evidence, membership, block rules, stale restrictions and `changed_before_send` in audit. Ending access during fetch can still stop a call; a call already sent isn't cancelled. |
 | 403 `approval_denied` or `approval_timeout` | Consult the approver. A fresh request is needed after denial or timeout. Don't loop. |
-| 408 `timeout`, 429 `rate_limited`, 503 `busy` | Finish headers within 10 s and body within 30 s. Respect `Retry-After`. Check 4 waiting per session, 16 total, 64 in flight and the separate eight-slot mint limit. |
+| 408 `timeout`, 429 `rate_limited`, 503 `busy` | Finish headers within 10 s and body within 30 s. Respect `Retry-After`. Check 4 waiting per session, 16 total (disconnected waits count until their original deadline), 64 in flight and the separate eight-slot mint limit. |
 | 502 `credential_unavailable` | No service call; a credential issuer may already have been contacted. Operator checks file/store/placement, [issuer](console.md#mint-a-credential-per-call) or [OAuth](oauth.md#troubleshoot-renewal). |
 | 502 `upstream_error` | Check connectivity and the 1 MiB response limit. `response_refused` can mean nonempty encoded content or partial content (206, `Content-Range`, multipart ranges). Request whole uncompressed data, not ranges. The API might already have acted. |
 

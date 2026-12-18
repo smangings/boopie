@@ -32,7 +32,8 @@ shared ceiling. Test it before issuing sessions.
 - Normally each service needs a source and placement. A [canary](operations.md#set-a-canary)
   has neither. Always set an explicit `permission`:
   `always` skips the ordinary permission prompt, `approval` waits, `never`
-  refuses. Rules, grants, paired votes and decoys still matter. With no
+  refuses **by default**. A matching service `allow` overrides even configured
+  `never`. Use a `block` rule to prohibit a call. With no
   tools the permission applies to the entire service. With tools, the
   **tool permissions** apply, not a fallback to the service permission.
 - A built-in `template` can supply host, HTTPS scheme, placement and tools.
@@ -122,8 +123,9 @@ rule action, global precedes vault, then service, in file order.
 5. [Passkey and two-person services](approvals.md#who-can-vote) hold every otherwise
    eligible call for fresh verification or votes, or both. An `approval` grant can also hold a call.
 6. An `approval` rule holds even with an `always` grant or open window.
-7. An `allow` rule (service scope only) can open **even a path with no
-   matching tool**. Treat it as an explicit exception.
+7. An `allow` rule (service scope only) overrides configured service or tool
+   permissions including `never`, even on a path with no matching tool. It
+   does not override a `never` grant, a `block` rule or any earlier denial.
 8. Otherwise the effective permission decides. Without a matching tool on
    a service that defines tools, deny. A whole-service grant alone can't
    open that path.
@@ -317,7 +319,7 @@ export BOOPIE_SESSION_FILE=/run/boopie/job.session
   filtering variables won't isolate another process with the same UID.
 
   ```sh
-  BOOPIE_MACHINE_KEY_FILE=/run/boopie/job.key \
+  BOOPIE_MACHINE_KEY_FILE=/run/boopie-issuer/job.key \
     boopie sessions create --service example-api --hours 1
   ```
 
@@ -327,7 +329,10 @@ export BOOPIE_SESSION_FILE=/run/boopie/job.session
   Limit **16 open per machine**. At 16 rows for that key or 180 stored rows
   overall, only its own inactive rows can be recycled; the final 20 of 200
   slots are reserved for interactive use. Check scope, expiry and capacity
-  before retrying a refusal.
+  before retrying a refusal. For [metered services](../README.md#spend-caps-for-model-apis),
+  set `spend.shared`: machine sessions and per-command runs cannot use
+  session-only metering. Each new session starts a new personal allowance;
+  the shared cap applies to all sessions using that service in the vault.
 
 Both commands atomically replace the output file (`0600`) on success. **Check
 exit status first**: failure can leave the old token intact. If delivery or

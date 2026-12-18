@@ -76,6 +76,23 @@ pub(super) struct Machines {
 }
 
 impl Machines {
+    fn find_key(&self, key: &str) -> Option<&Machine> {
+        let hash = sessions::hash_token(key);
+        let mut found = None;
+        for m in &self.rows {
+            if ct_eq(hash.as_bytes(), m.key_hash.as_bytes()) {
+                found = Some(m);
+            }
+        }
+        found
+    }
+
+    pub(super) fn authenticates(&self, key: &str) -> bool {
+        let now = unix_now();
+        self.find_key(key)
+            .is_some_and(|m| !m.paused && m.created <= now && now < m.expires)
+    }
+
     pub(super) fn subscribe(&self, id: &str) -> Option<watch::Receiver<bool>> {
         let machine = self.rows.iter().find(|m| m.id == id)?;
         Some(machine.dispatches.subscribe())
@@ -348,13 +365,7 @@ impl Console {
 
     fn issue_machine(&self, key: &str, request: Request<'_>) -> Result<Zeroizing<String>, OpError> {
         let mut inner = lock(&self.inner);
-        let hash = sessions::hash_token(key);
-        let mut found = None;
-        for m in &inner.machines.rows {
-            if ct_eq(hash.as_bytes(), m.key_hash.as_bytes()) {
-                found = Some(m);
-            }
-        }
+        let found = inner.machines.find_key(key);
         let denied = || OpError::invalid("machine session refused");
         let Some(m) = found else {
             self.audit("machine_refused", json!({"reason":"unknown"}));
@@ -384,9 +395,13 @@ impl Console {
             || hours > m.hours
             || (matches!(request, Request::File(..)) && now + hours * 3600 > m.expires)
             || services.is_empty()
-            || services
-                .iter()
-                .any(|s| !m.services.contains(s) || inner.config.service(&m.vault, s).is_none())
+            || services.iter().any(|s| {
+                !m.services.contains(s)
+                    || inner
+                        .config
+                        .service(&m.vault, s)
+                        .is_none_or(|svc| svc.spend.is_some_and(|meter| !meter.has_shared_cap()))
+            })
         {
             Some("scope")
         } else {

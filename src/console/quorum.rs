@@ -68,7 +68,8 @@ impl Pending {
         !self.protected(old)
             && !self.protected(new)
             && new.service(&self.vault, &self.service).is_some_and(|s| {
-                !s.two_person && !s.step_up
+                !s.two_person
+                    && !s.step_up
                     && old
                         .service(&self.vault, &self.service)
                         .is_some_and(|prior| prior.spend == s.spend)
@@ -116,6 +117,11 @@ impl Console {
     ) {
         let cancelled: Vec<_> = inner.pending.extract_if(|_, p| affected(p)).collect();
         for (id, pending) in cancelled {
+            if reason == "request_ended" {
+                inner
+                    .abandoned
+                    .push((pending.session_id.clone(), pending.deadline));
+            }
             self.count_outcome(&pending, "denied");
             record(inner, &pending, ApprovalState::Cancelled, None, "");
             self.audit("approval_cancelled", json!({"id": id, "reason": reason}));

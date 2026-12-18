@@ -40,7 +40,7 @@ impl<'a> Reservation<'a> {
         })
     }
 
-    /// A machine revocation won before the upstream send was polled.
+    /// Revocation before polling or a definitive connection failure.
     pub(in crate::console) fn cancel_unsent(mut self) {
         self.settle(Some(Charge::ZERO));
     }

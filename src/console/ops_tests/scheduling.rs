@@ -97,6 +97,26 @@ async fn a_pause_retires_both_queued_proxy_and_connect_prompts() {
     assert!(primary.take().is_empty() && backup.take().is_empty());
 }
 
+#[tokio::test]
+async fn disconnected_waiters_cannot_recycle_prompt_capacity() {
+    let (f, primary, _) = scheduled(FULL, RULES);
+    f.console.schedule.set_time(61);
+    for _ in 0..MAX_PENDING_PER_SESSION {
+        drop(held(start(&f, "GET", "/v1/private")));
+        f.console.schedule_tick();
+    }
+    assert!(lock(&f.console.inner).pending.is_empty());
+    assert!(matches!(
+        start(&f, "GET", "/v1/private"),
+        Start::Stop(Stop { status: 503, .. })
+    ));
+    assert_eq!(primary.take().len(), MAX_PENDING_PER_SESSION);
+    for (_, deadline) in &mut lock(&f.console.inner).abandoned {
+        *deadline = Instant::now();
+    }
+    drop(held(start(&f, "GET", "/v1/private")));
+}
+
 #[tokio::test(start_paused = true)]
 async fn no_escalation_for_an_ineligible_backup_or_after_cancellation() {
     let mut config: Value = serde_json::from_str(FULL).expect("trust");

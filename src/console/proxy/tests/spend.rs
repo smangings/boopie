@@ -58,6 +58,38 @@ async fn reply_status(mut sock: TcpStream, status: &str, data: &str) {
 }
 
 #[tokio::test]
+async fn non_streaming_completions_can_exceed_the_normal_timeout() {
+    let (run, upstream) = metered().await;
+    let call = request(&run, false, "/", "{}");
+    let (response, ()) = tokio::join!(raw(run.proxy, &call), async {
+        let sock = accept(&upstream).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        reply(sock, r#"{"usage":{"input_tokens":1,"output_tokens":1}}"#).await
+    });
+    assert!(response.starts_with("HTTP/1.1 200 "));
+}
+
+#[tokio::test]
+async fn failed_connection_does_not_consume_or_freeze_spend() {
+    let (run, upstream) = metered().await;
+    let addr = upstream.local_addr().expect("upstream");
+    drop(upstream);
+    let call = request(&run, false, "/", "{}");
+    assert!(raw(run.proxy, &call).await.starts_with("HTTP/1.1 502 "));
+    let upstream = TcpListener::bind(addr).await.expect("restore listener");
+    let (response, ()) = tokio::join!(raw(run.proxy, &call), async {
+        reply(
+            accept(&upstream).await,
+            r#"{"usage":{"input_tokens":1,"output_tokens":1}}"#,
+        )
+        .await
+    });
+    assert!(response.starts_with("HTTP/1.1 200 "));
+}
+
+#[tokio::test]
 async fn both_routes_settle_before_delivery_and_block_pending_approvals_and_new_sessions() {
     let (run, upstream) = metered().await;
     let proxy = run.proxy;

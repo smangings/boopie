@@ -76,6 +76,9 @@ Comparison ignores ASCII case.
 assertion for each approval. If paired voting also applies, both people
 verify, even when separate members of a bundle trigger the two requirements.
 An operator code is never a substitute for a passkey or a second voter.
+With [break-glass](../README.md#terminal-break-glass-approval) enabled, the
+operator socket refuses code-free approvals and new `always` grants. Existing
+grants and windows do not change.
 
 Two-person pushes carry only the approval link, not a command or request
 contents. Every two-person request requires fresh votes even with `always`,

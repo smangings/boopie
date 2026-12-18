@@ -37,6 +37,7 @@ struct Settings {
 #[serde(deny_unknown_fields)]
 struct Rule {
     scope: String,
+    names: Vec<String>,
     #[serde(default)]
     operators: Approvers,
     #[serde(default)]
@@ -87,6 +88,15 @@ impl Writes {
         let (sdk, mut projects) = Sdk::load(dir, settings.python, settings.organization)?;
         let mut seen = HashSet::new();
         for rule in settings.scopes {
+            let mut names = HashSet::new();
+            if rule.names.is_empty()
+                || rule
+                    .names
+                    .iter()
+                    .any(|name| !crate::identities::valid_env_name(name) || !names.insert(name))
+            {
+                return Err("writer scopes need a nonempty list of distinct valid names".into());
+            }
             let project = projects
                 .remove(&rule.scope)
                 .ok_or("unknown or duplicate writer scope")?;
@@ -349,6 +359,9 @@ impl Console {
             }
         {
             return Err(refuse("invalid_payload"));
+        }
+        if !rule.names.contains(&change.name) {
+            return Err(refuse("unauthorized"));
         }
         let slot = self
             .writes

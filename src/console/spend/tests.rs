@@ -86,6 +86,73 @@ async fn machine_revocation_before_send_releases_the_shared_reservation() {
     assert!(reserve(&c, &start(&c, &other, FIRST)).finish(ONE));
 }
 
+#[tokio::test]
+async fn machine_file_and_command_sessions_require_shared_metering_even_after_reload() {
+    use crate::session_client::RunScope;
+    let state = temp_dir("machine-shared");
+    let mut raw = config();
+    let c = open(&state, &raw);
+    let services = vec!["first".to_string()];
+    let key = c
+        .create_machine("operator", "worker", "lab".into(), services.clone(), 1, 1)
+        .expect("key");
+    let token = c.machine_session(&key, &services, 1).expect("issued");
+    let call = start(&c, &token, FIRST);
+    raw["vaults"][0]["services"][0]["spend"]
+        .as_object_mut()
+        .expect("meter")
+        .remove("shared");
+    std::fs::write(state.join("trust.json"), raw.to_string()).expect("trust");
+    c.reload("operator").expect("reload");
+    assert!(!c.fence(&call, "POST", "/"));
+    assert!(matches!(
+        c.start_request(&token, "POST", FIRST, "/", "", b"{}"),
+        Start::Stop(_)
+    ));
+    assert!(c.machine_session(&key, &services, 1).is_err());
+    assert!(c.run_session(&key, RunScope::Services(services)).is_err());
+    let (_, human) = session(&c);
+    assert!(reserve(&c, &start(&c, &human, FIRST)).finish(ONE));
+}
+
+#[tokio::test]
+async fn recovery_is_single_use_and_keeps_known_shared_totals() {
+    let state = temp_dir("recover-shared");
+    let mut raw = config();
+    raw["vaults"][0]["services"][0]["spend"]["shared"]["tokens"] = json!(2);
+    let c = open(&state, &raw);
+    let reload = |recover| {
+        let mut next = raw.clone();
+        next["vaults"][0]["services"][0]["spend"]["recover"] = json!(recover);
+        std::fs::write(state.join("trust.json"), next.to_string()).expect("trust");
+        c.reload("operator")
+    };
+    let (_, token) = session(&c);
+    assert!(reserve(&c, &start(&c, &token, FIRST)).finish(ONE));
+    let pending = start(&c, &token, FIRST);
+    let hold = reserve(&c, &pending);
+    assert!(reload(1).is_err());
+    drop(hold);
+    reload(1).expect("acknowledge");
+    let (_, token) = session(&c);
+    drop(reserve(&c, &start(&c, &token, FIRST)));
+    reload(1).expect("unchanged");
+    let (_, token) = session(&c);
+    assert!(matches!(
+        c.start_request(&token, "POST", FIRST, "/", "", b"{}"),
+        Start::Stop(_)
+    ));
+    assert!(reload(0).is_err());
+    reload(2).expect("acknowledge again");
+    assert!(reserve(&c, &start(&c, &token, FIRST)).finish(ONE));
+    assert!(reload(3).is_err());
+    let (_, token) = session(&c);
+    assert!(matches!(
+        c.start_request(&token, "POST", FIRST, "/", "", b"{}"),
+        Start::Stop(_)
+    ));
+}
+
 #[test]
 fn invalid_settings_and_ambiguous_usage_fail_closed() {
     for invalid in [

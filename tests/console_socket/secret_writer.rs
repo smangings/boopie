@@ -30,7 +30,8 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     let uid = rustix::process::geteuid().as_raw();
     let mut settings = json!({
         "python": python, "organization":"00000000-0000-0000-0000-000000000001",
-        "scopes":[{"scope":"", "uids":[uid]}, {"scope":"build", "uids":[uid]}]
+        "scopes":[{"scope":"", "uids":[uid], "names":["NEW","EXISTING","MISSING","DUP","SHARED","CHANGED","ECHO","PARTIAL"]},
+                  {"scope":"build", "uids":[uid], "names":["EXISTING"]}]
     });
     write_private(&dir.join("writer.json"), &settings.to_string());
     let admin = lab.dir.join("run/operator.sock");
@@ -134,9 +135,13 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     }
     // Invalid settings cannot silently enable ungated writes or alias one project twice.
     for bad in [
-        json!({"scope":"", "uids":[uid]}),
-        json!({"scope":"build", "uids":[uid],"approvers":[]}),
-        json!({"scope":"build"}),
+        json!({"scope":"", "uids":[uid], "names":["KEY"]}),
+        json!({"scope":"build", "uids":[uid],"names":["KEY"],"approvers":[]}),
+        json!({"scope":"build", "names":["KEY"]}),
+        json!({"scope":"build", "uids":[uid]}),
+        json!({"scope":"build", "uids":[uid],"names":[]}),
+        json!({"scope":"build", "uids":[uid],"names":["*"]}),
+        json!({"scope":"build", "uids":[uid],"names":["KEY","KEY"]}),
     ] {
         settings["scopes"][1] = bad;
         write_private(&dir.join("writer.json"), &settings.to_string());

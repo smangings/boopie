@@ -118,6 +118,50 @@ async fn bogus_polls_and_invalid_keys_leave_room_for_other_peers() {
     }
 }
 
+#[tokio::test]
+async fn exhausted_invalid_budgets_do_not_block_authenticated_issuance_or_cleanup() {
+    let f = fixture(FULL);
+    let (_, key) = machine(&f.console);
+    let token = f
+        .console
+        .run_session(&key, RunScope::Services(vec!["up".into()]))
+        .expect("run");
+    let limits = Arc::new(Mutex::new(Limits::default()));
+    for peer in [PEER, IpAddr::from([127, 0, 0, 2])] {
+        for (path, count) in [(CREATE, 30), (END, 60)] {
+            for _ in 0..count {
+                assert_eq!(
+                    request(&f, &limits, peer, path).await,
+                    StatusCode::FORBIDDEN
+                );
+            }
+        }
+    }
+    for path in [RUN, END] {
+        assert_eq!(
+            request(&f, &limits, IpAddr::from([127, 0, 0, 3]), path).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let run = json!({"key":key.as_str(), "scope":{"services":["up"]}});
+    assert_eq!(
+        issue(&f, &limits, PEER, RUN, run.to_string().into()).await,
+        StatusCode::OK
+    );
+    let end = json!({"token":token.as_str()});
+    assert_eq!(
+        issue(&f, &limits, PEER, END, end.to_string().into()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        lock(&f.console.inner)
+            .sessions
+            .find_token(&token)
+            .expect("session")
+            .stopped
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn connect_limits_charge_only_admitted_starts_and_bound_pending_pushes() {
     let mut f = fixture(FULL);
@@ -235,7 +279,8 @@ async fn run_scope_is_explicit_and_end_only_accepts_its_own_token() {
     .expect("open window");
     assert_eq!(c.windows().len(), 1);
     let mut pending = held(c.start_request(&token, "GET", HOST, "/v1/a", "", b""));
-    c.change_machine(EMAIL, &machine_id, "pause").await
+    c.change_machine(EMAIL, &machine_id, "pause")
+        .await
         .expect("pause");
     assert!(c.run_session(&key, RunScope::VaultDefault).is_err());
     for _ in 0..30 {

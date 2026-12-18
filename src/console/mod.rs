@@ -242,6 +242,8 @@ struct Inner {
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
+    // A disconnected waiter loses authority immediately, not its queue charge.
+    abandoned: Vec<(String, Instant)>,
     secret_vote: Option<secret_changes::PendingChange>,
     secret_epoch: u64,
     #[cfg(test)]
@@ -532,6 +534,7 @@ impl Console {
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
+                abandoned: Vec::new(),
                 secret_vote: None,
                 secret_epoch: 0,
                 #[cfg(test)]
@@ -1631,11 +1634,18 @@ impl Console {
                         json!({"session":session.id, "vault":session.vault, "message":"quiet hours"}));
                     return Start::Stop(deny_stop(403, "quiet hours".into()));
                 };
+                let now = Instant::now();
+                inner.abandoned.retain(|(_, deadline)| *deadline > now);
                 let session_waiting = inner
-                    .pending
-                    .values()
-                    .filter(|pending| pending.session_id == session.id)
-                    .count();
+                    .abandoned
+                    .iter()
+                    .filter(|(id, _)| *id == session.id)
+                    .count()
+                    + inner
+                        .pending
+                        .values()
+                        .filter(|pending| pending.session_id == session.id)
+                        .count();
                 if session_waiting >= MAX_PENDING_PER_SESSION {
                     return Start::Stop(Stop {
                         status: 503,
@@ -1644,7 +1654,7 @@ impl Console {
                         decision: Decision::Busy,
                     });
                 }
-                if inner.pending.len() >= MAX_PENDING {
+                if inner.pending.len() + inner.abandoned.len() >= MAX_PENDING {
                     return Start::Stop(Stop {
                         status: 503,
                         message: "too many approvals are already waiting".into(),

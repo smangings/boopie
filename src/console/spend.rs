@@ -94,6 +94,8 @@ pub(super) struct Meter {
     shared: Option<Limits>,
     #[serde(default)]
     reset: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    recover: u64,
     #[serde(
         default,
         deserialize_with = "positive",
@@ -120,7 +122,15 @@ pub(super) struct Meter {
     cache_creation_micros_per_million: Option<NonZeroU64>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl Meter {
+    pub(super) fn has_shared_cap(self) -> bool {
+        self.shared.is_some()
+    }
+
     pub(super) fn validate(
         self,
         service: &Service,
@@ -133,9 +143,10 @@ impl Meter {
             return Err("requires a file, secret store or OAuth credential");
         }
         if self.shared.is_some_and(Limits::empty)
-            || (self.shared.is_none() && (session.is_none() || self.reset != 0))
+            || (self.shared.is_none()
+                && (session.is_none() || self.reset != 0 || self.recover != 0))
         {
-            return Err("set a session or shared cap; reset requires a shared cap");
+            return Err("set a session or shared cap; reset and recover require a shared cap");
         }
         let cost = [session, self.shared]
             .into_iter()

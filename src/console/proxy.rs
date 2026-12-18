@@ -579,6 +579,10 @@ async fn forward(
     }
     let credential = &injection.credential;
     let mut builder = console.http().request(verb, url.as_str());
+    if injection.spend.is_some() {
+        // Non-streaming completions may take longer than the normal 30s.
+        builder = builder.timeout(Duration::from_secs(180));
+    }
     for (name, value) in headers {
         if forward_request_header(name, credential.header()) {
             builder = builder.header(name.as_str(), value.as_str());
@@ -710,7 +714,14 @@ async fn forward(
     }
     let mut response = match result {
         Ok(response) => response,
-        Err(_) => {
+        Err(error) => {
+            // No redirects or retries: a failed connection could not have
+            // carried this request. Ambiguous failures still settle unknown.
+            if error.is_connect()
+                && let Some(reservation) = reservation
+            {
+                reservation.cancel_unsent();
+            }
             return write_text_ref(sock, 502, "upstream failed", None, Decision::UpstreamError)
                 .await;
         }

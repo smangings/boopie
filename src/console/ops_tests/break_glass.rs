@@ -130,6 +130,20 @@ async fn disabled_by_default_and_a_code_never_supplies_a_gate_identity() {
 }
 
 #[tokio::test]
+async fn break_glass_blocks_socket_standing_allow_but_not_restrictions() {
+    let f = enabled(FULL);
+    for permission in [Permission::Always, Permission::Never] {
+        let req = Request::GrantSet {
+            id: f.id.clone(),
+            target: "up/read".into(),
+            permission,
+        };
+        let reply = admin_socket::dispatch(&f.console, req, "uid:0").await;
+        assert_eq!(reply.ok, permission == Permission::Never);
+    }
+}
+
+#[tokio::test]
 async fn a_terminal_code_cannot_replace_a_passkey_or_release_a_queued_request() {
     let mut config: Value = serde_json::from_str(FULL).expect("config");
     config["vaults"][0]["services"][0]["step_up"] = json!(true);
