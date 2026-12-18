@@ -15,6 +15,7 @@ use tower::ServiceExt;
 mod break_glass;
 mod grants;
 mod scheduling;
+mod session_templates;
 mod issuance;
 mod voters;
 mod kill_switch;

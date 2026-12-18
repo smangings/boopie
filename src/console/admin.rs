@@ -10,6 +10,7 @@ mod activity;
 
 mod issuance;
 mod secret_changes;
+mod session_templates;
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -328,31 +329,40 @@ async fn create_session(
 ) -> Result<output::CreateSessionOutput, error::CreateSessionError> {
     let text = form_text(&approver, &input.form)?;
     let pairs = form_pairs(&text);
-    if !console.take_csrf(field(&pairs, "csrf"), "session-new", &approver.email) {
+    let id = if pairs.iter().any(|(key, _)| key == "template") {
+        session_templates::create(&console, &pairs, &approver.email)?
+    } else {
+        create_manual_session(&console, &pairs, &approver)?
+    };
+    let (location, body) = redirect(&format!("/sessions/{id}/token"));
+    Ok(output::CreateSessionOutput { location, body })
+}
+
+fn create_manual_session(
+    console: &Console,
+    pairs: &[(String, String)],
+    approver: &Approver,
+) -> Result<String, error::CreateSessionError> {
+    if !console.take_csrf(field(pairs, "csrf"), "session-new", &approver.email) {
         return Err(
             err_forbidden("This form has expired or was already used. Reload the page.").into(),
         );
     }
-    let label = clean_text(field(&pairs, "label"), 80);
-    let hours = match parse_hours(field(&pairs, "hours")) {
+    let label = clean_text(field(pairs, "label"), 80);
+    let hours = match parse_hours(field(pairs, "hours")) {
         Ok(hours) => hours,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    let services = fields(&pairs, "service");
+    let services = fields(pairs, "service");
     let (vault, services) = match chosen_services(&services) {
         Ok(chosen) => chosen,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
-    let limits = super::spend::Limits::form(field(&pairs, "tokens"), field(&pairs, "cost_micros"))
+    let limits = super::spend::Limits::form(field(pairs, "tokens"), field(pairs, "cost_micros"))
         .map_err(err_bad_request)?;
-    match console.create_limited_session(&label, &approver.email, &vault, &services, hours, limits)
-    {
-        Ok(id) => {
-            let (location, body) = redirect(&format!("/sessions/{id}/token"));
-            Ok(output::CreateSessionOutput { location, body })
-        }
-        Err(err) => Err(fail(err)),
-    }
+    console
+        .create_limited_session(&label, &approver.email, &vault, &services, hours, limits)
+        .map_err(fail)
 }
 
 #[derive(Deserialize)]
@@ -1179,6 +1189,8 @@ fn render_new(console: &Console, email: &str) -> String {
     }
     service_picker(&mut body, console);
     body.push_str("<button type=\"submit\">Create session</button></form>");
+    // Keep the manual form first for clients that select by action alone.
+    session_templates::render(&mut body, console, email);
     page("New agent session", &body)
 }
 

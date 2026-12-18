@@ -12,7 +12,10 @@
 //! template (see `templates`) for the host, placement, and tools it leaves
 //! out.
 
+mod session_templates;
 mod templates;
+
+pub(super) use session_templates::SessionTemplate;
 
 use super::issuer::CredentialIssuer;
 use super::spend::{Limits, Meter};
@@ -219,6 +222,7 @@ impl Service {
 pub struct Vault {
     pub name: String,
     pub run_services: Vec<String>,
+    pub(super) session_templates: Vec<SessionTemplate>,
     pub(super) session_spend: Option<Limits>,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
@@ -558,6 +562,8 @@ struct RawVault {
     name: String,
     #[serde(default)]
     run_services: Vec<String>,
+    #[serde(default, deserialize_with = "session_templates::objects")]
+    session_templates: Vec<SessionTemplate>,
     #[serde(default, deserialize_with = "super::spend::setting")]
     session_spend: Option<Limits>,
     #[serde(default, deserialize_with = "anomaly_object")]
@@ -686,6 +692,16 @@ impl RawConfig {
             oauth_apps.push(app.into_app(&label)?);
         }
         let mut names = HashSet::new();
+        // One form and one live CSRF proof per template on the new-session page.
+        if self
+            .vaults
+            .iter()
+            .map(|v| v.session_templates.len())
+            .sum::<usize>()
+            > 64
+        {
+            return Err("session_templates: at most 64 across all vaults".into());
+        }
         let mut vaults = Vec::with_capacity(self.vaults.len());
         for (i, vault) in self.vaults.into_iter().enumerate() {
             let label = format!("vaults[{i}]");
@@ -1036,8 +1052,10 @@ impl RawVault {
                 "{label}.session_spend needs a cap and a metered service"
             ));
         }
+        session_templates::validate(&self.session_templates, &services, label)?;
         Ok(Vault {
             name: self.name,
+            session_templates: self.session_templates,
             run_services: self.run_services,
             session_spend: self.session_spend,
             approvers: self.approvers,

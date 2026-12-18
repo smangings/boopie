@@ -84,6 +84,11 @@ default, ignoring environment proxy settings. Use only a trusted `agent`
    `formFields(page.body, action)` in TypeScript, imported from the package
    root. Use `forms` or a third match argument to distinguish repeated forms.
    Merge the chosen inputs, using lists for repeated fields like `service`.
+   For `/sessions`, the first form is manual. To select a [session template](console.md#session-templates),
+   match its hidden `template` field, for example
+   `form_fields(page.body, "/sessions", {"template": "agents/item-review"})`.
+   Submit **only** the returned fields, without manual inputs. Verify the
+   displayed scope first; a template name alone doesn't guarantee access limits.
 3. Submit that form **once** with the modeled method. The client supplies
    `Origin` and `Sec-Fetch-Site`; origin defaults to the endpoint origin.
    For example, to deny a known test item request with the Python client:

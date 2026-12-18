@@ -423,7 +423,7 @@ impl Console {
         .map_err(|_| denied())?;
         session.machine_id = Some(m.id.clone());
         session.ends_unix = session.ends_unix.min(m.expires);
-        self.insert_session(&mut inner, session, token)
+        self.insert_session(&mut inner, session, token, None)
             .map(|(_, token)| token)
     }
 }
