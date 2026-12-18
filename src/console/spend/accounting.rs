@@ -82,10 +82,14 @@ impl Budget {
 
     fn settle(&mut self, charge: Option<Charge>) -> Option<Alert> {
         let totals = charge.and_then(|c| {
-            Some((
-                self.tokens.checked_add(c.tokens)?,
-                self.picos.checked_add(c.picos)?,
-            ))
+            // Check the actual reserved limits, not the vault's current
+            // defaults: a session can retain a cost cap across reloads.
+            let picos = match c.picos {
+                Some(cost) => self.picos.checked_add(cost)?,
+                None if self.limits.cost_micros.is_none() => self.picos,
+                None => return None,
+            };
+            Some((self.tokens.checked_add(c.tokens)?, picos))
         });
         let Some((tokens, picos)) = totals else {
             self.state = State::Unknown;

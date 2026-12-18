@@ -45,9 +45,13 @@ async fn accept(upstream: &TcpListener) -> TcpStream {
     sock
 }
 
-async fn reply(mut sock: TcpStream, data: &str) {
+async fn reply(sock: TcpStream, data: &str) {
+    reply_status(sock, "200 OK", data).await;
+}
+
+async fn reply_status(mut sock: TcpStream, status: &str, data: &str) {
     let msg = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
         data.len()
     );
     sock.write_all(msg.as_bytes()).await.expect("response");
@@ -121,6 +125,20 @@ async fn both_routes_settle_before_delivery_and_block_pending_approvals_and_new_
     }
 }
 
+// Handle a single connection so we can check the actual proxy log boundary
+// and release the console's directory lock for a real restart.
+async fn exchange(console: &Console, call: &str) -> String {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("proxy");
+    let (response, log) = tokio::join!(raw(listener.local_addr().expect("address"), call), async {
+        let (sock, _) = listener.accept().await.expect("client");
+        handle(console, sock).await.err().map(|err| log_line(&err))
+    });
+    assert!(log.is_none());
+    response
+}
+
 #[tokio::test]
 async fn unsupported_calls_never_fetch_and_unaccountable_responses_are_not_forwarded() {
     let (run, upstream) = metered().await;
@@ -136,23 +154,9 @@ async fn unsupported_calls_never_fetch_and_unaccountable_responses_are_not_forwa
     assert!(run.store.calls.lock().expect("calls").is_empty() && run.push.take().is_empty());
     let call = request(&run, false, "/", "{}");
     let data = json!({"usage":{"input_tokens":HEADER_VALUE,"output_tokens":1},"text":"private-output", "echo":run.token});
-    // Exercise the actual connection log boundary rather than inspecting
-    // the fixed client-facing error alone.
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("proxy");
-    let (response, log, ()) = tokio::join!(
-        raw(listener.local_addr().expect("address"), &call),
-        async {
-            let (sock, _) = listener.accept().await.expect("client");
-            handle(&run.console, sock)
-                .await
-                .err()
-                .map(|err| log_line(&err))
-        },
-        async { reply(accept(&upstream).await, &data.to_string()).await }
-    );
-    assert!(log.is_none());
+    let (response, ()) = tokio::join!(exchange(&run.console, &call), async {
+        reply(accept(&upstream).await, &data.to_string()).await
+    });
     assert!(response.starts_with("HTTP/1.1 502 "));
     assert!(raw(run.proxy, &call).await.starts_with("HTTP/1.1 403 "));
     run.console.flush_anomalies().await;
@@ -164,6 +168,103 @@ async fn unsupported_calls_never_fetch_and_unaccountable_responses_are_not_forwa
         admin_page(&run.console, "/activity").await
     );
     for private in [&run.token[..], HEADER_VALUE, "private-output"] {
+        assert!(!visible.contains(private));
+    }
+}
+
+#[tokio::test]
+async fn missing_usage_on_429_blocks_shared_spend_until_reset_but_503_with_usage_counts() {
+    let upstream = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("upstream");
+    let addr = upstream.local_addr().expect("address");
+    let state = temp_dir("spend-errors");
+    let creds = temp_dir("spend-errors-creds");
+    write_secret(&creds, "key", HEADER_VALUE);
+    let path = state.join("trust.json");
+    let mut trust = json!({"vaults":[{"name":"lab","services":[{
+        "name":"model", "host":addr.to_string(), "scheme":"http", "permission":"always",
+        "credential":{"header":"x-key","value_file":"key"}, "spend":{"shared":{"tokens":100}}
+    }]}]});
+    std::fs::write(&path, trust.to_string()).expect("trust");
+    let pushes = Arc::new(Recorder::default());
+    let open = || {
+        let mut opts = OpenOpts::new("https://example.com", "proxy");
+        opts.config_path = Some(path.clone());
+        opts.notifier = Some(pushes.clone());
+        Console::open(
+            TrustConfig::load(&path).expect("trust"),
+            &state,
+            &creds,
+            opts,
+        )
+        .expect("open")
+    };
+    let console = open();
+    let issue = || {
+        console
+            .create_session_with_token("test", "operator", "lab", &["model".into()], 1)
+            .expect("session")
+    };
+    let (first, token) = issue();
+    let (second, other) = issue();
+    let call = |bearer: &str| {
+        format!(
+            "POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nProxy-Authorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+    };
+    let body = json!({"error":"private-error-body", "echo":token.as_str(), "key":HEADER_VALUE});
+    let request = call(&token);
+    let (response, ()) = tokio::join!(exchange(&console, &request), async {
+        reply_status(
+            accept(&upstream).await,
+            "429 Too Many Requests",
+            &body.to_string(),
+        )
+        .await
+    });
+    assert!(response.starts_with("HTTP/1.1 502 ") && response.contains("cannot account"));
+    assert!(console.session(&first).expect("first").stopped);
+    let request = call(&other);
+    let denied = exchange(&console, &request).await;
+    assert!(denied.starts_with("HTTP/1.1 403 "));
+    console.flush_anomalies().await;
+    drop(console);
+
+    let console = open();
+    assert!(console.session(&second).expect("second").open);
+    let after_restart = exchange(&console, &request).await;
+    assert!(after_restart.starts_with("HTTP/1.1 403 "));
+    trust["vaults"][0]["services"][0]["spend"]["reset"] = json!(1);
+    std::fs::write(&path, trust.to_string()).expect("reset");
+    console.reload("operator").expect("reload");
+    assert!(console.session(&first).expect("first").stopped);
+    let (charged, ()) = tokio::join!(exchange(&console, &request), async {
+        reply_status(
+            accept(&upstream).await,
+            "503 Service Unavailable",
+            r#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":98}}"#,
+        )
+        .await
+    });
+    assert!(charged.starts_with("HTTP/1.1 503 "));
+    assert!(console.session(&second).expect("second").stopped);
+    console.flush_anomalies().await;
+    let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    assert!(audit.contains(r#""reason":"unknown""#) && audit.contains(r#""reason":"cap""#));
+    let visible = format!(
+        "{response}{denied}{after_restart}{charged}{audit}{:?}{}{}{}",
+        pushes.take(),
+        admin_page(&console, "/sessions").await,
+        admin_page(&console, "/activity").await,
+        std::fs::read_to_string(state.join("sessions.json")).expect("state")
+    );
+    for private in [
+        token.as_str(),
+        other.as_str(),
+        HEADER_VALUE,
+        "private-error-body",
+    ] {
         assert!(!visible.contains(private));
     }
 }

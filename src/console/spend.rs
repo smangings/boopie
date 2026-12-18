@@ -106,6 +106,18 @@ pub(super) struct Meter {
         skip_serializing_if = "Option::is_none"
     )]
     output_micros_per_million: Option<NonZeroU64>,
+    #[serde(
+        default,
+        deserialize_with = "positive",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cache_read_micros_per_million: Option<NonZeroU64>,
+    #[serde(
+        default,
+        deserialize_with = "positive",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cache_creation_micros_per_million: Option<NonZeroU64>,
 }
 
 impl Meter {
@@ -141,15 +153,35 @@ impl Meter {
         let json = body::parse_json(bytes)?;
         let usage = json.get("usage")?.as_object()?;
         let pair = |a, b| Some((usage.get(a)?.as_u64()?, usage.get(b)?.as_u64()?));
+        // Only the input/output format has additive cache counters. Nested
+        // breakdowns describe tokens already included in their parent counts.
+        let read = usage.get("cache_read_input_tokens");
+        let creation = usage.get("cache_creation_input_tokens");
         let (input, output) = match (
             usage.contains_key("input_tokens") || usage.contains_key("output_tokens"),
             usage.contains_key("prompt_tokens") || usage.contains_key("completion_tokens"),
         ) {
             (true, false) => pair("input_tokens", "output_tokens")?,
-            (false, true) => pair("prompt_tokens", "completion_tokens")?,
+            (false, true) if read.is_none() && creation.is_none() => {
+                pair("prompt_tokens", "completion_tokens")?
+            }
             _ => return None,
         };
-        let tokens = input.checked_add(output)?;
+        let parts = [
+            (input, self.input_micros_per_million),
+            (output, self.output_micros_per_million),
+            (
+                read.map_or(Some(0), Value::as_u64)?,
+                self.cache_read_micros_per_million,
+            ),
+            (
+                creation.map_or(Some(0), Value::as_u64)?,
+                self.cache_creation_micros_per_million,
+            ),
+        ];
+        let tokens = parts
+            .iter()
+            .try_fold(0u64, |sum, (n, _)| sum.checked_add(*n))?;
         if usage
             .get("total_tokens")
             .is_some_and(|v| v.as_u64() != Some(tokens))
@@ -158,19 +190,28 @@ impl Meter {
         }
         // One micro per million tokens is one pico per token. Keep the
         // fractional micros across calls, even when prices differ.
-        let price = |count: u64, rate: Option<NonZeroU64>| {
-            u128::from(count) * u128::from(rate.map_or(0, NonZeroU64::get))
-        };
-        let picos = price(input, self.input_micros_per_million)
-            .checked_add(price(output, self.output_micros_per_million))?;
+        // An unpriced component makes the cost unknown, not the token count.
+        let picos = parts
+            .into_iter()
+            .filter(|(n, _)| *n != 0)
+            .try_fold(0u128, |sum, (n, rate)| {
+                sum.checked_add(u128::from(n) * u128::from(rate?.get()))
+            });
         Some(Charge { tokens, picos })
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Charge {
     tokens: u64,
-    picos: u128,
+    picos: Option<u128>,
+}
+
+impl Charge {
+    const ZERO: Self = Self {
+        tokens: 0,
+        picos: Some(0),
+    };
 }
 
 pub(super) fn supported(method: &str, query: &str, request: &preview::Body<'_>) -> bool {

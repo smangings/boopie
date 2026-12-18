@@ -28,7 +28,7 @@ impl<'a> Reservation<'a> {
         if !still_allowed(inner) {
             let _ = inner
                 .sessions
-                .settle_spend(call, meter, personal, Some(Charge::default()));
+                .settle_spend(call, meter, personal, Some(Charge::ZERO));
             return None;
         }
         Some(Self {

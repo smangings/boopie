@@ -22,13 +22,11 @@ fn parse(config: &Value) -> TrustConfig {
 fn open(dir: &Path, config: &Value) -> Arc<Console> {
     let creds = temp_dir("spend-creds");
     write_private(&creds.join("key"), b"private-key-marker");
-    Console::open(
-        parse(config),
-        dir,
-        &creds,
-        OpenOpts::new("https://example.com", "proxy"),
-    )
-    .expect("open console")
+    let mut opts = OpenOpts::new("https://example.com", "proxy");
+    let path = dir.join("trust.json");
+    std::fs::write(&path, config.to_string()).expect("trust file");
+    opts.config_path = Some(path);
+    Console::open(parse(config), dir, &creds, opts).expect("open console")
 }
 
 fn session(console: &Console) -> (String, String) {
@@ -78,6 +76,16 @@ fn invalid_settings_and_ambiguous_usage_fail_closed() {
         let err = TrustConfig::parse(raw.to_string().as_bytes()).expect_err("invalid spend");
         assert!(!err.contains("private-marker"));
     }
+    for (field, value) in [
+        ("cache_read_micros_per_million", json!(0)),
+        ("cache_creation_micros_per_million", Value::Null),
+        ("cache_read_micros_per_million", json!("private-marker")),
+    ] {
+        let mut raw = config();
+        raw["vaults"][0]["services"][0]["spend"][field] = value;
+        let err = TrustConfig::parse(raw.to_string().as_bytes()).expect_err("bad cache rate");
+        assert!(!err.contains("private-marker"));
+    }
     let meter = parse(&config())
         .service("lab", "first")
         .expect("service")
@@ -95,9 +103,126 @@ fn invalid_settings_and_ambiguous_usage_fail_closed() {
         r#"{"usage":{"input_tokens":1.5,"output_tokens":1}}"#,
         r#"{"usage":{"input_tokens":-1,"output_tokens":1}}"#,
         r#"{"usage":{"input_tokens":18446744073709551615,"output_tokens":1}}"#,
+        r#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":null}}"#,
+        r#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":-1}}"#,
+        r#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":98,"total_tokens":2}}"#,
+        r#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":18446744073709551615}}"#,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1,"cache_read_input_tokens":1}}"#,
     ] {
         assert_eq!(meter.charge(invalid.as_bytes()), None);
     }
+}
+
+const CACHED: &[u8] =
+    br#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":98}}"#;
+
+#[tokio::test]
+async fn cached_reads_exhaust_token_only_budgets_even_without_prices_or_total() {
+    let mut raw = config();
+    raw["vaults"][0]["session_spend"] = json!({"tokens":100});
+    raw["vaults"][0]["services"][0]["spend"] = json!({"shared":{"tokens":100}});
+    let state = temp_dir("cached-reads");
+    let c = open(&state, &raw);
+    let (id, token) = session(&c);
+    let call = start(&c, &token, FIRST);
+    assert!(reserve(&c, &call).finish(CACHED));
+    assert!(c.session(&id).expect("session").stopped);
+    let (_, other) = session(&c);
+    for bearer in [token, other] {
+        assert!(matches!(
+            c.start_request(&bearer, "POST", FIRST, "/", "", b"{}"),
+            Start::Stop(_)
+        ));
+    }
+    let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    assert_eq!(audit.matches(r#""reason":"cap""#).count(), 2);
+}
+
+#[tokio::test]
+async fn additive_cache_components_use_dispatch_prices_and_ignore_inclusive_breakdowns() {
+    let state = temp_dir("cache-prices");
+    let mut raw = config();
+    let spend = &mut raw["vaults"][0]["services"][0]["spend"];
+    spend["cache_read_micros_per_million"] = json!(50_000);
+    spend["cache_creation_micros_per_million"] = json!(400_000);
+    let c = open(&state, &raw);
+    let (id, token) = session(&c);
+    let call = start(&c, &token, FIRST);
+    let hold = reserve(&c, &call);
+    raw["vaults"][0]["services"][0]["spend"]["cache_creation_micros_per_million"] = json!(900_000);
+    std::fs::write(state.join("trust.json"), raw.to_string()).expect("new prices");
+    c.reload("operator").expect("reload");
+    // 100k + 200k + 2 * 50k + 400k = 800k picos, exactly 80%.
+    assert!(hold.finish(br#"{"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":1},"total_tokens":5}}"#));
+    assert!(c.session(&id).expect("session").open);
+    let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    assert!(audit.contains(r#""reason":"warning""#));
+    let call = start(&c, &token, FIRST);
+    assert!(
+        reserve(&c, &call).finish(
+            br#"{"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":4}}"#
+        )
+    );
+    assert!(c.session(&id).expect("session").stopped);
+
+    let meter = parse(&raw)
+        .service("lab", "first")
+        .expect("service")
+        .spend
+        .expect("meter");
+    for data in [
+        r#"{"usage":{"input_tokens":4,"output_tokens":1,"input_tokens_details":{"cached_tokens":3},"total_tokens":5}}"#,
+        r#"{"usage":{"prompt_tokens":4,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":3},"total_tokens":5}}"#,
+    ] {
+        assert_eq!(
+            meter.charge(data.as_bytes()),
+            Some(Charge {
+                tokens: 5,
+                picos: Some(600_000)
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_cache_prices_fail_closed_for_retained_session_and_shared_cost_caps() {
+    let state = temp_dir("missing-cache-rate");
+    let mut raw = config();
+    let c = open(&state, &raw);
+    let (id, token) = session(&c);
+    raw["vaults"][0]["session_spend"] = json!({"tokens":100});
+    raw["vaults"][0]["services"][1]["spend"]["shared"] = json!({"cost_micros":5});
+    raw["vaults"][0]["services"][1]["spend"]["reset"] = json!(1);
+    std::fs::write(state.join("trust.json"), raw.to_string()).expect("new defaults");
+    c.reload("operator").expect("reload");
+    let call = start(&c, &token, FIRST);
+    let write =
+        br#"{"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1}}"#;
+    assert!(!reserve(&c, &call).finish(write));
+    assert!(c.session(&id).expect("retained session").stopped);
+    // Only the affected cost budget is unknown. The shared token budget
+    // still accounts for the write, and a token-only caller can use it.
+    let (_, next) = session(&c);
+    let call = start(&c, &next, FIRST);
+    assert!(reserve(&c, &call).finish(write));
+    let call = start(&c, &next, SECOND);
+    assert!(
+        !reserve(&c, &call).finish(
+            br#"{"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":1}}"#
+        )
+    );
+    let (_, another) = session(&c);
+    assert!(matches!(
+        c.start_request(&another, "POST", SECOND, "/", "", b"{}"),
+        Start::Stop(_)
+    ));
+    let call = start(&c, &another, FIRST);
+    assert!(
+        reserve(&c, &call).finish(
+            br#"{"usage":{"input_tokens":98,"output_tokens":0,"cache_read_input_tokens":0}}"#
+        )
+    );
+    assert!(!c.fence(&call, "POST", "/"));
 }
 
 #[tokio::test]

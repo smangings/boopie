@@ -2113,7 +2113,9 @@ comes first. All sessions together may use 200,000 tokens on `model`:
       "spend": {
         "shared": {"tokens": 200000}, "reset": 0,
         "input_micros_per_million": 2000000,
-        "output_micros_per_million": 8000000
+        "output_micros_per_million": 8000000,
+        "cache_read_micros_per_million": 200000,
+        "cache_creation_micros_per_million": 4000000
       }
     }]
   }]
@@ -2130,13 +2132,15 @@ comes first. All sessions together may use 200,000 tokens on `model`:
   cap, use `"spend": {}` on each participating service. Use `tokens`,
   `cost_micros`, or both in a budget. Caps and prices are positive integers.
   Do not expose the same key through an unmetered service.
-- One million micros is one currency unit. For **any** cost cap, set both
-  prices on each applicable service, in micros per million tokens in the
-  same currency. Here input costs 2 and output costs 8 per million. Boopie
-  sums exact fractions of a micro across calls and uses the prices in force
-  at dispatch. It does not consult client prices, infer model or cache rates,
-  or include other fees. Restrict policy to trusted completion endpoints
-  reporting accurate counts, with prices that cover every allowed model.
+- One million micros is one currency unit. For **any** cost cap, set input
+  and output prices on each applicable service, in micros per million tokens
+  in the same currency. Here input costs 2 and output costs 8 per million.
+  For separately reported cache reads or writes, also set the corresponding
+  `cache_read_micros_per_million` or `cache_creation_micros_per_million`.
+  Choose rates covering the most expensive model and cache lifetime allowed
+  by policy. Boopie uses the prices in force at dispatch and sums exact
+  fractions of a micro. It does not infer prices or include other fees.
+  Restrict policy to trusted completion endpoints reporting accurate counts.
 
 Forward, reverse and intercepted HTTPS use the same accounting. The upstream
 must use HTTPS except on loopback. Use a file, secret store or OAuth
@@ -2144,8 +2148,17 @@ credential and a non-streaming `application/json` POST
 object without a client query. Omit `stream` or set it to `false`. The
 bounded JSON response must have a top-level `usage` object with nonnegative
 integer `input_tokens` and `output_tokens`, or `prompt_tokens` and
-`completion_tokens`. `total_tokens`, if present, must equal their sum and
-is not added again. The proxy's 1 MiB limit and the JSON inspection bounds
+`completion_tokens`. With the first pair, Boopie also adds any top-level
+`cache_read_input_tokens` and `cache_creation_input_tokens` in `usage`.
+For example, 1 input, 1 output and 98 cache reads count as 100 tokens.
+Do not mix these separate counters with the prompt/completion format.
+Nested cache breakdowns are already included in their parent counts and
+are not added again. `total_tokens`, if present, must match the inclusive
+sum. A nonzero separate cache count without its own price makes the cost
+unknown, even for a session whose cost limit predates a config reload.
+Token-only budgets still count all tokens without requiring prices.
+
+The proxy's 1 MiB limit and the JSON inspection bounds
 (32 levels, 8192 values, no duplicate keys) apply. Boopie accounts before
 scrubbing the response, even if the client disconnects.
 
@@ -2159,14 +2172,22 @@ cap (`spend_alert` in the audit log); crossing both at once sends only the
 cap alert. Only identifiers, scope and reason are reported, never prompts,
 responses or keys. Notification failures do not relax enforcement.
 
-Reservations and totals live in `sessions.json`. Missing or ambiguous usage
-(including an upstream error without counts), overflow, a truncated response
-or an interrupted reservation blocks affected spending rather than counting
-zero. A failed settlement write leaves the reservation in force. Fix storage
-and restart to recover interrupted reservations; inspect upstream charges
-before issuing replacement sessions or resetting a shared budget. Import
-keeps local shared ledgers and blocks newly restored ones because a snapshot
-may omit later charges. Older binaries cannot read metered state.
+Reservations and totals live in `sessions.json`. **An error status does not
+prove zero spend.** Boopie charges valid usage even on error responses.
+Missing or ambiguous usage, including a 429 or 5xx without counts, returns
+a generic 502 instead of the upstream response, ends the spending session
+and blocks any shared budget for **all sessions** until an operator resets
+it. Restart alone does not clear the block. Missing prices block the affected
+cost budgets. Overflow, a truncated response or a transport failure after
+dispatch also blocks affected spending. Only a call cancelled before sending
+can release its reservation without usage.
+
+A failed settlement write leaves the reservation in force. Fix storage and
+restart to recover interrupted reservations; inspect upstream charges and
+correct any missing prices before issuing replacement sessions or resetting
+a shared budget. Import keeps local shared ledgers and blocks newly restored
+ones because a snapshot may omit later charges. Older binaries cannot read
+metered state.
 
 To start a new shared budget or change its limits, wait for calls to finish,
 **increase** `spend.reset` (default `0`) and reload the trust config. Do not
