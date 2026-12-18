@@ -63,8 +63,15 @@ pub(super) async fn change(
     input: input::ChangeSecretInput,
     Extension(approver): Extension<Approver>,
 ) -> Result<output::ChangeSecretOutput, error::ChangeSecretError> {
-    let actor =
-        gate::voter_key(&approver.email).ok_or_else(|| err_forbidden("Not an operator."))?;
+    let actor = gate::voter_key(&approver.email).ok_or_else(|| {
+        // Do not let a gate header impersonate a local UID in the audit log.
+        console.audit_secret_refusal("[invalid gate identity]", None, "unauthorized");
+        err_forbidden("Not an operator.")
+    })?;
+    let invalid_form = || {
+        console.audit_secret_refusal(&actor, None, "invalid_form");
+        err_bad_request("Invalid secret form.")
+    };
     let form: Form = {
         let encoded = Zeroizing::new(input.form.into_inner());
         // serde_urlencoded silently replaces invalid UTF-8. A changed byte
@@ -72,10 +79,9 @@ pub(super) async fn change(
         let decoded =
             Zeroizing::new(percent_encoding::percent_decode(&encoded).collect::<Vec<_>>());
         if !approver.form_content_type || std::str::from_utf8(&decoded).is_err() {
-            return Err(err_bad_request("Invalid secret form.").into());
+            return Err(invalid_form().into());
         }
-        serde_urlencoded::from_bytes(&encoded)
-            .map_err(|_| err_bad_request("Invalid secret form."))?
+        serde_urlencoded::from_bytes(&encoded).map_err(|_| invalid_form())?
     };
     let binding = match form.action {
         SecretAction::Delete if form.confirm.as_deref() == Some("delete") => {
@@ -84,9 +90,13 @@ pub(super) async fn change(
         SecretAction::Set | SecretAction::Rotate if form.confirm.is_none() => {
             format!("secret-write:{}", form.scope)
         }
-        _ => return Err(err_bad_request("Invalid or unconfirmed operation.").into()),
+        _ => {
+            console.audit_secret_refusal(&actor, Some(form.action), "confirmation");
+            return Err(err_bad_request("Invalid or unconfirmed operation.").into());
+        }
     };
     if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        console.audit_secret_refusal(&actor, Some(form.action), "csrf");
         return Err(err_forbidden("Reload the overview.").into());
     }
     let change = SecretChange {

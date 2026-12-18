@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
-use std::os::unix::net::UnixDatagram;
+use std::io::Read;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 
 const VALUE: &str = "write-value-sentinel";
 const TOKEN: &str = "writer-token-sentinel";
@@ -49,6 +50,30 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     ]);
     let mut server = boopie(&[], &lab.env).spawn().expect("start");
     wait_for_socket(&admin, &mut server);
+    // Exercise both parsers before the typed store path. Rejected inputs must
+    // not escape in diagnostics, in the local audit or through syslog.
+    let send = |socket: &Path, data: String| {
+        let mut stream = UnixStream::connect(socket).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        stream.write_all(data.as_bytes()).expect("send");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("reply");
+        redacted(reply.as_bytes());
+        reply
+    };
+    let malformed = json!({"op":"secret_change","change":{"action":TOKEN,"scope":VALUE,"name":VALUE,"value":VALUE}});
+    assert!(send(&admin, format!("{malformed}\n")).contains("\"ok\":false"));
+    let form = format!("action=set&name={VALUE}&scope={VALUE}&value={VALUE}&csrf={TOKEN}");
+    let response = send(
+        &lab.socket,
+        format!(
+            "POST /secret-changes HTTP/1.1\r\nHost: boopie.example.com\r\nOrigin: https://boopie.example.com\r\nSec-Fetch-Site: same-origin\r\nX-Approver-Email: operator@example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+            form.len()
+        ),
+    );
+    assert!(response.starts_with("HTTP/1.1 403 "));
     let invoke = |args: &str| {
         let mut cmd = boopie(&["admin", "secret"], &lab.env);
         cmd.args(args.split_whitespace());
@@ -99,6 +124,10 @@ fn secret_writer_uses_private_stdin_and_only_ships_change_metadata() {
     let local = std::fs::read_to_string(lab.dir.join("state/audit.log")).expect("local log");
     for log in [local, shipped] {
         redacted(log.as_bytes());
+        assert_eq!(log.matches("secret_change_refused").count(), 8);
+        for reason in ["csrf", "invalid_payload", "unknown_scope", "recheck"] {
+            assert_eq!(log.matches(&format!("\"reason\":\"{reason}\"")).count(), 1);
+        }
         assert_eq!(log.matches("secret_change_intent").count(), 6);
         assert_eq!(log.matches("\"outcome\":\"applied\"").count(), 4);
         assert_eq!(log.matches("\"outcome\":\"uncertain\"").count(), 2);

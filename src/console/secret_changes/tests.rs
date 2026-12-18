@@ -10,6 +10,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Barrier;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
@@ -23,6 +24,9 @@ const ROUTE: &str = "/secret-changes";
 struct Store {
     commits: Arc<AtomicUsize>,
     hang: bool,
+    fail_recheck: bool,
+    recheck_barrier: Option<Arc<Barrier>>,
+    commit_barrier: Option<Arc<Barrier>>,
 }
 
 #[async_trait]
@@ -36,11 +40,19 @@ impl SecretWriter for Store {
 #[async_trait]
 impl Prepared for Store {
     async fn recheck(&mut self) -> Result<(), ()> {
-        Ok(())
+        if let Some(barrier) = &self.recheck_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        (!self.fail_recheck).then_some(()).ok_or(())
     }
     async fn commit(self: Box<Self>, value: &str) -> Result<(), ()> {
         assert!(value == VALUE || value.is_empty());
         self.commits.fetch_add(1, Ordering::SeqCst);
+        if let Some(barrier) = &self.commit_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         if self.hang {
             std::future::pending().await
         } else {
@@ -58,6 +70,16 @@ struct Lab {
 
 impl Lab {
     fn new(approval: bool, hang: bool) -> Self {
+        Self::with_store(
+            approval,
+            Store {
+                hang,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn with_store(approval: bool, store: Store) -> Self {
         let state = temp_dir("writer-state");
         let creds = temp_dir("writer-creds");
         let config = creds.join("trust.json");
@@ -73,10 +95,6 @@ impl Lab {
             opts,
         )
         .expect("console");
-        let store = Store {
-            hang,
-            ..Default::default()
-        };
         let mut rule: Rule =
             serde_json::from_value(json!({"scope":"build", "operators":[OP], "uids":[0]}))
                 .expect("rule");
@@ -104,6 +122,42 @@ impl Lab {
         let text = std::fs::read_to_string(self.state.join("audit.log")).expect("audit");
         assert!(!text.contains(VALUE));
         text
+    }
+
+    fn events(&self, name: &str) -> Vec<Value> {
+        self.audit()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("audit record"))
+            .filter(|row| row["event"] == name)
+            .collect()
+    }
+
+    fn assert_outcome(&self, id: &str, expected: &str) {
+        let outcomes = self
+            .events("secret_change_outcome")
+            .into_iter()
+            .filter(|row| row["id"] == id)
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["outcome"], expected);
+    }
+
+    async fn waiting(
+        &self,
+    ) -> (
+        String,
+        std::pin::Pin<Box<impl Future<Output = StatusCode> + '_>>,
+    ) {
+        let token = csrf(&self.page(OP).await, ROUTE, 0);
+        let form = format!("csrf={token}&name=KEY&action=rotate&scope=build&value={VALUE}");
+        let mut submit = Box::pin(async move { self.post(OP, ROUTE, &form).await });
+        tokio::select! { biased; _ = &mut submit => panic!("must wait"), _ = std::future::ready(()) => {} }
+        let id = self
+            .console
+            .secret_vote_for(REVIEW)
+            .expect("waiting for approval")
+            .id;
+        (id, submit)
     }
 
     async fn page(&self, who: &str) -> String {
@@ -188,7 +242,10 @@ async fn web_write_is_masked_scoped_confirmed_and_one_use() {
     // A valid CSRF token alone is not write authority.
     let forged = lab.console.issue_csrf("secret-write:build", REVIEW);
     let body = format!("csrf={forged}&name=KEY&action=set&scope=build&value={VALUE}");
-    assert_eq!(lab.post(REVIEW, ROUTE, &body).await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        lab.post(REVIEW, ROUTE, &body).await,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(lab.count(), 0);
     let token = csrf(&page, ROUTE, 0);
     let form = format!("csrf={token}&name=KEY&action=set&scope=build&value={VALUE}");
@@ -227,14 +284,7 @@ async fn web_write_is_masked_scoped_confirmed_and_one_use() {
 #[tokio::test]
 async fn approval_is_distinct_once_only_and_shared_across_surfaces() {
     let lab = Lab::new(true, false);
-    let page = lab.page(OP).await;
-    let form = format!(
-        "csrf={}&name=KEY&action=rotate&scope=build&value={VALUE}",
-        csrf(&page, ROUTE, 0)
-    );
-    let submit = lab.post(OP, ROUTE, &form);
-    tokio::pin!(submit);
-    tokio::select! { biased; _ = &mut submit => panic!("must wait"), _ = tokio::task::yield_now() => {} }
+    let (id, submit) = lab.waiting().await;
     let pushes = lab.pushes.take();
     assert_eq!(pushes.len(), 1);
     assert!(!format!("{pushes:?}").contains(VALUE));
@@ -246,7 +296,6 @@ async fn approval_is_distinct_once_only_and_shared_across_surfaces() {
             && page.contains("build")
             && page.contains(OP)
     );
-    let id = lab.console.secret_vote_for(REVIEW).expect("pending").id;
     for actor in ["uid:0", "OPERATOR@example.com", "unknown"] {
         assert!(lab.console.decide_secret(&id, actor, true).is_err());
     }
@@ -254,6 +303,22 @@ async fn approval_is_distinct_once_only_and_shared_across_surfaces() {
         !admin_socket::dispatch(&lab.console, request(), "uid:0")
             .await
             .ok
+    );
+    let competing = format!(
+        "csrf={}&name=KEY&action=set&scope=build&value={VALUE}",
+        csrf(&lab.page(OP).await, ROUTE, 0)
+    );
+    assert_eq!(
+        lab.post(OP, ROUTE, &competing).await,
+        StatusCode::BAD_REQUEST
+    );
+    let busy = lab.events("secret_change_refused");
+    assert_eq!(busy.len(), 2);
+    assert!(busy.iter().all(|r| r["reason"] == "busy" && r["id"] != id));
+    assert_eq!(lab.events("secret_change_requested").len(), 1);
+    assert_eq!(
+        lab.console.secret_vote_for(REVIEW).expect("original").id,
+        id
     );
     assert_eq!(lab.count(), 0);
     let route = format!("{ROUTE}/{id}/decision");
@@ -268,6 +333,7 @@ async fn approval_is_distinct_once_only_and_shared_across_surfaces() {
     );
     assert_eq!(submit.await, StatusCode::SEE_OTHER);
     assert_eq!(lab.count(), 1);
+    lab.assert_outcome(&id, "applied");
     let log = lab.audit();
     for event in ["requested", "decision", "intent", "outcome"] {
         assert!(
@@ -308,9 +374,171 @@ async fn socket_vote_denial_expiry_reload_and_pause_never_commit() {
         }
         assert!(lab.console.decide_secret(&id, REVIEW, true).is_err());
         assert!(!submit.await.ok);
+        lab.assert_outcome(
+            &id,
+            match mode {
+                "deny" => "denied",
+                "expire" => "expired",
+                _ => "cancelled",
+            },
+        );
     }
     assert_eq!(lab.count(), 0);
     assert!(!lab.audit().contains("secret_change_intent"));
+}
+
+#[tokio::test]
+async fn disconnect_while_waiting_or_rechecking_closes_only_that_request() {
+    for approved in [false, true] {
+        let barrier = Arc::new(Barrier::new(2));
+        let lab = Lab::with_store(
+            true,
+            Store {
+                recheck_barrier: Some(barrier.clone()),
+                ..Default::default()
+            },
+        );
+        let (id, mut submit) = lab.waiting().await;
+        if approved {
+            lab.console
+                .decide_secret(&id, REVIEW, true)
+                .expect("approve");
+            tokio::select! {
+                _ = &mut submit => panic!("must wait at recheck"),
+                _ = barrier.wait() => {}
+            }
+        }
+        drop(submit);
+        assert!(lab.console.secret_vote_for(REVIEW).is_none());
+        assert!(lab.console.decide_secret(&id, REVIEW, true).is_err());
+        lab.assert_outcome(&id, "cancelled");
+        let (next, submit) = lab.waiting().await;
+        assert_ne!(next, id);
+        lab.console
+            .decide_secret(&next, REVIEW, false)
+            .expect("deny");
+        assert_eq!(submit.await, StatusCode::BAD_REQUEST);
+        lab.assert_outcome(&next, "denied");
+        assert_eq!(lab.count(), 0);
+        assert!(lab.events("secret_change_intent").is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_after_dispatch_preserves_the_commit_outcome() {
+    for hang in [false, true] {
+        let barrier = Arc::new(Barrier::new(2));
+        let lab = Lab::with_store(
+            true,
+            Store {
+                hang,
+                commit_barrier: Some(barrier.clone()),
+                ..Default::default()
+            },
+        );
+        let (id, mut submit) = lab.waiting().await;
+        lab.console
+            .decide_secret(&id, REVIEW, true)
+            .expect("approve");
+        tokio::select! {
+            _ = &mut submit => panic!("must wait at commit"),
+            _ = barrier.wait() => {}
+        }
+        drop(submit);
+        assert!(lab.events("secret_change_outcome").is_empty());
+        assert!(lab.console.writes.slot.try_acquire().is_err());
+        barrier.wait().await;
+        let _slot = lab
+            .console
+            .writes
+            .slot
+            .acquire()
+            .await
+            .expect("commit finished");
+        lab.assert_outcome(&id, if hang { "uncertain" } else { "applied" });
+        assert_eq!(lab.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn recheck_failure_is_not_also_a_cancellation() {
+    let lab = Lab::with_store(
+        true,
+        Store {
+            fail_recheck: true,
+            ..Default::default()
+        },
+    );
+    let (id, submit) = lab.waiting().await;
+    lab.console
+        .decide_secret(&id, REVIEW, true)
+        .expect("approve");
+    assert_eq!(submit.await, StatusCode::BAD_REQUEST);
+    lab.assert_outcome(&id, "refused");
+    assert_eq!(lab.count(), 0);
+}
+
+#[tokio::test]
+async fn web_and_socket_refusals_audit_only_safe_metadata() {
+    let lab = Lab::new(false, false);
+    let mut ids = HashSet::new();
+    for (actor, scope, name, reason) in [
+        (OP, VALUE, "KEY", "unknown_scope"),
+        (REVIEW, "build", "KEY", "unauthorized"),
+        (OP, "build", VALUE, "invalid_payload"),
+    ] {
+        let csrf = lab
+            .console
+            .issue_csrf(&format!("secret-write:{scope}"), actor);
+        let form = format!("csrf={csrf}&name={name}&action=set&scope={scope}&value={VALUE}");
+        assert_eq!(lab.post(actor, ROUTE, &form).await, StatusCode::BAD_REQUEST);
+        assert!(!lab.audit().contains(&csrf));
+        let uid = if actor == OP { "uid:0" } else { "uid:1" };
+        let req = Request::SecretChange {
+            change: SecretChange {
+                action: SecretAction::Set,
+                scope: Some(scope.into()),
+                name: name.into(),
+                value: Zeroizing::new(VALUE.into()),
+            },
+        };
+        let reply = admin_socket::dispatch(&lab.console, req, uid).await;
+        assert!(!reply.ok && !format!("{reply:?}").contains(VALUE));
+        let rows = lab.events("secret_change_refused");
+        assert_eq!(rows.len(), ids.len() + 2);
+        for (row, by) in rows.iter().rev().zip([uid, actor]) {
+            assert_eq!(row["by"], by);
+            assert_eq!(row["action"], "set");
+            assert_eq!(row["reason"], reason);
+            assert!(ids.insert(row["id"].as_str().expect("id").to_owned()));
+        }
+    }
+    for (form, reason) in [
+        (format!("csrf={VALUE}&action={VALUE}"), "invalid_form"),
+        (
+            format!("csrf={VALUE}&action=delete&scope=build&name=KEY"),
+            "confirmation",
+        ),
+        (
+            format!("csrf={VALUE}&action=set&scope=build&name=KEY&value={VALUE}"),
+            "csrf",
+        ),
+    ] {
+        assert!(lab.post(OP, ROUTE, &form).await.is_client_error());
+        let rows = lab.events("secret_change_refused");
+        assert_eq!(rows.len(), ids.len() + 1);
+        let row = rows.last().expect("one refusal");
+        assert_eq!(row["reason"], reason);
+        assert!(ids.insert(row["id"].as_str().expect("id").to_owned()));
+    }
+    assert!(
+        lab.events("secret_change_refused")
+            .iter()
+            .all(|r| r.get("scope").is_none() && r.get("name").is_none())
+    );
+    assert!(lab.pushes.take().is_empty());
+    assert_eq!(lab.count(), 0);
+    assert!(lab.events("secret_change_intent").is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::config::Approvers;
@@ -134,16 +134,112 @@ impl Inner {
     }
 }
 
-struct Waiter<'a>(&'a Console);
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Cancelled,
+    Denied,
+    Expired,
+    Refused,
+    Applied,
+    Uncertain,
+}
 
-impl Drop for Waiter<'_> {
+/// Own the slot and the terminal audit record together. No secret material.
+/// Once a request is durable, dropping its future must close it even between
+/// the vote and dispatch. After dispatch only the commit task owns this guard.
+struct ChangeGuard {
+    console: Arc<Console>,
+    summary: Summary,
+    _slot: OwnedSemaphorePermit,
+    on_drop: Option<Outcome>,
+}
+
+impl ChangeGuard {
+    fn finish(&mut self, outcome: Outcome) -> Result<(), OpError> {
+        // Disarm before the append: even a failed sync can leave a complete line.
+        self.on_drop = None;
+        let mut fields = if matches!(outcome, Outcome::Applied | Outcome::Uncertain) {
+            self.summary.fields()
+        } else {
+            let mut inner = lock(&self.console.inner);
+            if inner
+                .secret_vote
+                .as_ref()
+                .is_some_and(|v| v.summary.id == self.summary.id)
+            {
+                inner.secret_vote = None;
+            }
+            json!({"id": self.summary.id})
+        };
+        fields["outcome"] = json!(outcome);
+        self.console
+            .audit
+            .write_durable("secret_change_outcome", fields)
+            .map_err(|_| OpError::failed(UNCONFIRMED))
+    }
+
+    fn check_write(&self, inner: &Inner, epoch: u64) -> Result<(), OpError> {
+        let s = &self.summary;
+        if self.console.require_running(inner).is_err()
+            || inner.secret_epoch != epoch
+            || !self.console.writes.scopes[&s.scope].0.permits(&s.actor)
+        {
+            // An armed guard already owes a correlated cancellation instead.
+            if self.on_drop.is_none() {
+                self.console
+                    .audit_secret_refusal(&s.actor, Some(s.action), "invalidated");
+            }
+            return Err(OpError::invalid(REFUSED));
+        }
+        Ok(())
+    }
+
+    fn authorize_dispatch(
+        &mut self,
+        epoch: u64,
+        deadline: Instant,
+    ) -> Result<tokio::sync::watch::Receiver<()>, OpError> {
+        let inner = lock(&self.console.inner);
+        self.check_write(&inner, epoch)?;
+        self.console
+            .audit
+            .write_durable("secret_change_intent", self.summary.fields())
+            .map_err(|_| OpError::failed("Cannot audit secret change."))?;
+        self.on_drop = Some(Outcome::Cancelled);
+        if Instant::now() >= deadline || self.console.require_running(&inner).is_err() {
+            return Err(OpError::invalid(REFUSED));
+        }
+        self.on_drop = Some(Outcome::Uncertain);
+        Ok(inner.dispatches.subscribe())
+    }
+}
+
+impl Drop for ChangeGuard {
     fn drop(&mut self) {
-        // Still holding the sole writer slot, even on HTTP cancellation.
-        lock(&self.0.inner).secret_vote = None;
+        if let Some(outcome) = self.on_drop {
+            let _ = self.finish(outcome);
+        }
     }
 }
 
 impl Console {
+    /// Rejected targets and parser diagnostics may contain pasted secrets.
+    /// Accept only the authenticated principal and bounded, typed metadata.
+    pub(super) fn audit_secret_refusal(
+        &self,
+        actor: &str,
+        action: Option<SecretAction>,
+        reason: &'static str,
+    ) {
+        self.audit(
+            "secret_change_refused",
+            json!({
+                "id": random_hex(16), "by": actor, "action": action, "reason": reason,
+            }),
+        );
+    }
+
     pub(super) fn writable_scopes(&self, email: &str) -> impl Iterator<Item = &str> {
         let key = voter_key(email);
         self.writes.scopes.values().filter_map(move |(rule, _)| {
@@ -192,24 +288,25 @@ impl Console {
 
     async fn await_secret_vote(
         &self,
-        summary: &Summary,
+        guard: &mut ChangeGuard,
         epoch: u64,
         deadline: Instant,
     ) -> Result<(), OpError> {
+        let summary = &guard.summary;
         let (tx, rx) = oneshot::channel();
         {
             let mut inner = lock(&self.inner);
-            self.check_write(&inner, epoch, summary)?;
+            guard.check_write(&inner, epoch)?;
             self.audit
                 .write_durable("secret_change_requested", summary.fields())
                 .map_err(|_| OpError::failed("Cannot audit request."))?;
+            guard.on_drop = Some(Outcome::Cancelled);
             inner.secret_vote = Some(PendingChange {
                 summary: summary.clone(),
                 deadline,
                 decision: tx,
             });
         }
-        let _waiter = Waiter(self);
         if let Some(notifier) = &self.notifier {
             notifier.send(Push {
                 title: "boopie: secret change".into(),
@@ -220,23 +317,12 @@ impl Console {
         }
         let outcome = match timeout_at(deadline, rx).await {
             Ok(Ok(true)) => return Ok(()),
-            Ok(Ok(false)) => "denied",
-            Ok(Err(_)) => "cancelled",
-            Err(_) => "expired",
+            Ok(Ok(false)) => Outcome::Denied,
+            Ok(Err(_)) => Outcome::Cancelled,
+            Err(_) => Outcome::Expired,
         };
-        self.audit(
-            "secret_change_outcome",
-            json!({"id":summary.id,"outcome":outcome}),
-        );
+        guard.finish(outcome)?;
         Err(OpError::invalid(REFUSED))
-    }
-
-    fn check_write(&self, inner: &Inner, epoch: u64, s: &Summary) -> Result<(), OpError> {
-        self.require_running(inner)?;
-        if inner.secret_epoch != epoch || !self.writes.scopes[&s.scope].0.permits(&s.actor) {
-            return Err(OpError::invalid(REFUSED));
-        }
-        Ok(())
     }
 
     pub(super) async fn change_secret(
@@ -244,26 +330,32 @@ impl Console {
         change: SecretChange,
         actor: &str,
     ) -> Result<(), OpError> {
+        let refuse = |reason| {
+            self.audit_secret_refusal(actor, Some(change.action), reason);
+            OpError::invalid(REFUSED)
+        };
         let scope = change.scope.as_deref().unwrap_or_default();
         let Some((rule, writer)) = self.writes.scopes.get(scope) else {
-            return Err(OpError::invalid(REFUSED));
+            return Err(refuse("unknown_scope"));
         };
-        if !rule.permits(actor)
-            || !crate::identities::valid_env_name(&change.name)
+        if !rule.permits(actor) {
+            return Err(refuse("unauthorized"));
+        }
+        if !crate::identities::valid_env_name(&change.name)
             || change.scope.as_deref() == Some("")
             || match change.action {
                 SecretAction::Delete => !change.value.is_empty(),
                 _ => !crate::bws::acceptable(&change.value),
             }
         {
-            return Err(OpError::invalid(REFUSED));
+            return Err(refuse("invalid_payload"));
         }
         let slot = self
             .writes
             .slot
             .clone()
             .try_acquire_owned()
-            .map_err(|_| OpError::invalid("Another secret change is in progress."))?;
+            .map_err(|_| refuse("busy"))?;
         let summary = Summary {
             id: random_hex(16),
             scope: scope.into(),
@@ -273,59 +365,45 @@ impl Console {
         };
         let epoch = {
             let inner = lock(&self.inner);
-            self.require_running(&inner)?;
+            self.require_running(&inner)
+                .map_err(|_| refuse("unavailable"))?;
             inner.secret_epoch
         };
         let Ok(Ok(mut prepared)) =
             timeout(STORE_TIMEOUT, writer.prepare(summary.action, &summary.name)).await
         else {
-            self.audit("secret_change_refused", summary.fields());
-            return Err(OpError::invalid(
-                "Store unavailable or secret target not valid for this operation.",
-            ));
+            return Err(refuse("store_target"));
+        };
+        let mut guard = ChangeGuard {
+            console: self.clone(),
+            summary,
+            _slot: slot,
+            on_drop: None,
         };
         let deadline = Instant::now() + self.approval_wait;
         if rule.approvers.restricted() {
-            self.await_secret_vote(&summary, epoch, deadline).await?;
+            self.await_secret_vote(&mut guard, epoch, deadline).await?;
         }
         if !matches!(timeout(STORE_TIMEOUT, prepared.recheck()).await, Ok(Ok(()))) {
-            self.audit("secret_change_refused", summary.fields());
-            return Err(OpError::invalid(REFUSED));
+            if guard.on_drop.is_some() {
+                guard.finish(Outcome::Refused)?;
+                return Err(OpError::invalid(REFUSED));
+            }
+            return Err(refuse("recheck"));
         }
         // Once dispatched, keep the slot and the pause drain permit through
         // the outcome record, even if the submitting client disconnects.
-        let console = self.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            let _dispatch = {
-                let inner = lock(&console.inner);
-                if let Err(err) = console.check_write(&inner, epoch, &summary) {
-                    console.audit("secret_change_refused", summary.fields());
-                    return Err(err);
-                }
-                console
-                    .audit
-                    .write_durable("secret_change_intent", summary.fields())
-                    .map_err(|_| OpError::failed("Cannot audit secret change."))?;
-                if Instant::now() >= deadline || console.require_running(&inner).is_err() {
-                    console.audit(
-                        "secret_change_outcome",
-                        json!({"id":summary.id,"outcome":"cancelled"}),
-                    );
-                    return Err(OpError::invalid(REFUSED));
-                }
-                inner.dispatches.subscribe()
-            };
+            let _dispatch = guard.authorize_dispatch(epoch, deadline)?;
             let success = matches!(
                 timeout(STORE_TIMEOUT, prepared.commit(&change.value)).await,
                 Ok(Ok(()))
             );
-            let mut fields = summary.fields();
-            fields["outcome"] = json!(if success { "applied" } else { "uncertain" });
-            console
-                .audit
-                .write_durable("secret_change_outcome", fields)
-                .map_err(|_| OpError::failed(UNCONFIRMED))?;
+            guard.finish(if success {
+                Outcome::Applied
+            } else {
+                Outcome::Uncertain
+            })?;
             if !success {
                 return Err(OpError::failed(UNCONFIRMED));
             }

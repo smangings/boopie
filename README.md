@@ -3372,11 +3372,21 @@ or restart invalidates a pending change. One change runs at a time; competing
 requests are refused, not queued. Allow time for approval and up to 20 seconds
 each for lookup, recheck and commit when configuring proxy timeouts.
 
-Audit records use a common change ID. `secret_change_requested` and
-`secret_change_decision` cover approval, `secret_change_refused` a failed
-store check, and a durable `secret_change_intent` must precede the mutation.
-`secret_change_outcome` records completion without values, provider IDs or
-tokens. **An uncertain outcome, missing outcome after intent, or lost reply
+Authenticated attempts rejected before approval or dispatch (including a busy
+writer, invalid input and denied scope access) record `secret_change_refused`
+with a fresh ID, actor, action when known and a reason code. Refusals omit the
+submitted name, scope, body and parser details.
+
+`secret_change_requested` and `secret_change_decision` share the change ID
+with `secret_change_outcome`. Denial, expiry, a failed target recheck or
+cancellation of a pending approval closes that request without a write. This
+includes the server dropping the submitting request while waiting for a vote
+or rechecking an approved target. A durable `secret_change_intent` must
+precede the mutation. After dispatch, losing the caller does not cancel the
+write: the console records `applied` or `uncertain` under the same ID. No
+record includes values, provider IDs or tokens.
+
+**An uncertain outcome, missing outcome after intent, or lost reply
 may mean the write succeeded.** Check the store before retrying. The console
 never retries a write automatically; pause cannot undo one already dispatched.
 

@@ -105,7 +105,24 @@ async fn handle(console: Arc<Console>, stream: UnixStream, me: u32) {
                     drop(line);
                     dispatch(&console, request, &format!("uid:{uid}")).await
                 }
-                Err(_) => Reply::error(ErrorKind::BadRequest, "not a request this console knows"),
+                Err(_) => {
+                    // Identify a malformed change without retaining the payload
+                    // or forwarding the parser's diagnostics into audit.
+                    #[derive(serde::Deserialize)]
+                    struct Envelope {
+                        op: String,
+                    }
+                    if serde_json::from_slice::<Envelope>(&line)
+                        .is_ok_and(|e| e.op == "secret_change")
+                    {
+                        console.audit_secret_refusal(
+                            &format!("uid:{uid}"),
+                            None,
+                            "invalid_payload",
+                        );
+                    }
+                    Reply::error(ErrorKind::BadRequest, "not a request this console knows")
+                }
             },
             Ok(Err(message)) => Reply::error(ErrorKind::BadRequest, message),
             Err(_) => Reply::error(ErrorKind::BadRequest, "the request did not arrive in time"),
