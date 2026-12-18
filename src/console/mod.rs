@@ -27,6 +27,7 @@ mod preview;
 pub(crate) mod proxy;
 mod quorum;
 mod reload;
+mod scheduling;
 mod scrub;
 pub(crate) mod sessions;
 mod url_privacy;
@@ -102,6 +103,7 @@ impl OpError {
 }
 
 pub struct OpenOpts {
+    pub schedule: crate::schedule::Schedule,
     pub control_directory: Option<PathBuf>,
     pub origin: String,
     pub approval_wait: Duration,
@@ -124,6 +126,7 @@ impl OpenOpts {
             control_directory: None,
             origin: origin.into(),
             approval_wait: Duration::from_secs(180),
+            schedule: Default::default(),
             proxy_label: proxy_label.into(),
             metrics_bind: None,
             audit_sinks: Default::default(),
@@ -148,6 +151,8 @@ struct Reveal {
 }
 
 struct Pending {
+    prompt: crate::schedule::Prompt,
+    public_label: bool,
     vault: String,
     two_person: bool,
     first: Option<String>,
@@ -216,6 +221,7 @@ fn lock<T>(inner: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Console {
+    schedule: crate::schedule::Schedule,
     control: crate::kill_switch::Control,
     transition: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -375,6 +381,7 @@ pub(crate) struct ForwardNow {
 }
 
 pub(crate) struct HoldNow {
+    deadline: Instant,
     pub original: Injection,
     pub approval_id: String,
     rx: oneshot::Receiver<Option<quorum::Proof>>,
@@ -470,7 +477,8 @@ impl Console {
             reporter: std::sync::OnceLock::new(),
             creds: creds.to_path_buf(),
             origin: opts.origin,
-            approval_wait: opts.approval_wait,
+            approval_wait: opts.schedule.wait(opts.approval_wait),
+            schedule: opts.schedule,
             proxy_label: opts.proxy_label,
             http,
             interception,
@@ -597,7 +605,7 @@ impl Console {
         let mut views: Vec<ApprovalView> = inner
             .pending
             .values()
-            .filter(|pending| pending.visible(&inner.config, by))
+            .filter(|pending| !pending.prompt.queued() && pending.visible(&inner.config, by))
             .map(|pending| pending_view(&inner, pending))
             .collect();
         for item in &inner.history {
@@ -1005,6 +1013,15 @@ impl Console {
     }
 
     fn count_outcome(&self, pending: &Pending, outcome: &str) {
+        use crate::schedule::Outcome;
+        self.schedule.record(
+            match outcome {
+                "approved" => Outcome::Approved,
+                "denied" => Outcome::Denied,
+                _ => Outcome::Expired,
+            },
+            pending.public_label.then_some(&pending.service),
+        );
         self.metrics
             .settled(&pending.deadline, self.approval_wait, outcome);
     }
@@ -1238,7 +1255,7 @@ impl Console {
         let Some(pending) = inner
             .pending
             .get(id)
-            .filter(|p| p.visible(&inner.config, by))
+            .filter(|p| !p.prompt.queued() && p.visible(&inner.config, by))
         else {
             return Err(OpError::invalid("unknown approval"));
         };
@@ -1424,6 +1441,14 @@ impl Console {
                 })
             }
             Verdict::Hold(injection) => {
+                let Some(prompt) = self.schedule.start() else {
+                    drop(inner);
+                    self.schedule.record(crate::schedule::Outcome::Denied, None);
+                    self.metrics.denied.inc();
+                    self.audit_throttled("proxy_deny", &format!("{session_id}\tquiet", session_id = session.id),
+                        json!({"session":session.id, "vault":session.vault, "message":"quiet hours"}));
+                    return Start::Stop(deny_stop(403, "quiet hours".into()));
+                };
                 let session_waiting = inner
                     .pending
                     .values()
@@ -1457,7 +1482,10 @@ impl Console {
                     .unwrap_or_default();
                 let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
-                let pending = Pending {
+                let deadline = Instant::now() + self.approval_wait;
+                let mut pending = Pending {
+                    prompt,
+                    public_label: false,
                     vault: session.vault.clone(),
                     two_person: config
                         .service(&session.vault, &injection.service)
@@ -1478,17 +1506,19 @@ impl Console {
                     evidence: Arc::clone(&evidence),
                     target,
                     basis,
-                    deadline: Instant::now() + self.approval_wait,
+                    deadline,
                     #[cfg(test)]
                     expire_during_vote: false,
                     tx: Some(tx),
                 };
                 let session_id = session.id.clone();
                 let protected = pending.protected(&config);
+                pending.public_label = !protected;
                 inner.pending.insert(id.clone(), pending);
                 self.metrics.requested.inc();
-                drop(inner);
-                if let Some(notifier) = &self.notifier {
+                if !prompt.queued()
+                    && let Some(notifier) = &self.notifier
+                {
                     // The notifier may be shared across vaults. Keep protected
                     // request details on the gate-authorized page only.
                     let body = if protected {
@@ -1511,6 +1541,7 @@ impl Console {
                         click: Some(format!("{}/approvals/{id}", self.origin)),
                     });
                 }
+                drop(inner);
                 self.audit(
                     "approval_request",
                     json!({
@@ -1523,6 +1554,7 @@ impl Console {
                     }),
                 );
                 Start::Hold(HoldNow {
+                    deadline,
                     original: injection,
                     approval_id: id,
                     rx,
@@ -1687,6 +1719,7 @@ impl Console {
                     approval: Some(quorum::Authorization {
                         id: proof.id,
                         revision: proof.revision,
+                        deadline: proof.deadline,
                     }),
                     via_window: false,
                     evidence,
@@ -1758,10 +1791,10 @@ impl Console {
                 if expires.is_some_and(|end| end <= now)
                     || !session.is_open(now)
                     || self.require_running(inner).is_err()
-                    || forward
-                        .approval
-                        .as_ref()
-                        .is_some_and(|approval| approval.revision != inner.trust_revision)
+                    || forward.approval.as_ref().is_some_and(|approval| {
+                        approval.revision != inner.trust_revision
+                            || Instant::now() >= approval.deadline
+                    })
                 {
                     return false;
                 }

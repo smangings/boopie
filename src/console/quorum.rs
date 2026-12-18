@@ -18,6 +18,7 @@ pub(super) enum Stage {
 pub(super) type CommitHook = Box<dyn FnMut(Stage, &mut Pending, &crate::audit::AuditFile) + Send>;
 
 pub(super) struct Authorization {
+    pub deadline: Instant,
     pub id: String,
     pub revision: u64,
 }

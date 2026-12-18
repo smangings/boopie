@@ -123,7 +123,10 @@ impl Console {
         if *inner.config != config {
             inner.trust_revision += 1;
             let old = Arc::clone(&inner.config);
-            self.cancel_pending(inner, "config_changed", |p| !p.can_carry(&old, &config));
+            self.cancel_pending(inner, "config_changed", |p| {
+                self.schedule.scheduled() || !p.can_carry(&old, &config)
+            });
+            self.schedule.forget_names();
             // Redact before publishing the new audience. Keep a status-only
             // slot for an approval whose proof may still be in flight.
             inner.history.retain_mut(|item| {

@@ -14,6 +14,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Semaphore, oneshot};
+use tokio::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use crate::audit::AuditFile;
@@ -25,6 +26,7 @@ use crate::metrics::Counter;
 use crate::permission::Permission;
 use crate::push::{Notifier, Priority, Push};
 use crate::safe_file::{self, ReadFile};
+use crate::schedule::{Outcome as DecisionOutcome, Prompt, Schedule};
 use crate::secret_protocol::{self, Mapping, Release, Request, SecretQuery};
 use crate::util::{random_hex, scrub_hex_runs, unix_now};
 
@@ -169,6 +171,8 @@ struct Target {
 }
 
 struct Waiter {
+    prompt: Prompt,
+    deadline: Instant,
     targets: Vec<Target>,
     revision: u64,
     reply: oneshot::Sender<CredentialRequestReply>,
@@ -182,6 +186,10 @@ struct Waiter {
 }
 
 impl Waiter {
+    fn expired(&self, now: u64) -> bool {
+        Instant::now() >= self.deadline || now >= self.original.expires_unix
+    }
+
     // Only the validated, in-memory request supplies audit metadata. A read
     // cannot be parked or approved if the broker cannot record the decision.
     fn record(&self, outcome: &str, by: &str) -> bool {
@@ -205,6 +213,7 @@ struct NonceRec {
 }
 
 struct State {
+    schedule: Schedule,
     waiters: HashMap<String, Waiter>,
     nonces: HashMap<String, NonceRec>,
     now: Option<u64>,
@@ -372,6 +381,7 @@ impl SecretService {
             canaries,
             origin: origin.trim_end_matches('/').to_owned(),
             state: Mutex::new(State {
+                schedule: Schedule::default(),
                 waiters: HashMap::new(),
                 nonces,
                 now: None,
@@ -403,14 +413,22 @@ impl SecretService {
         !gate(revision, name, &mut || {})
     }
 
+    pub(crate) fn set_schedule(&self, schedule: Schedule) {
+        lock(&self.state).schedule = schedule;
+    }
+
     pub(crate) fn cancel_pending(&self) {
         let mut st = lock(&self.state);
+        let schedule = st.schedule.clone();
         for (_, waiter) in st.waiters.drain() {
+            schedule.record(DecisionOutcome::Denied, None);
             waiter.record("cancelled", "broker");
-            let mut grant = waiter.original;
-            grant.status = "denied".into();
-            grant.by = "broker".into();
-            let _ = self.write_grant(&grant);
+            if !waiter.prompt.queued() {
+                let mut grant = waiter.original;
+                grant.status = "denied".into();
+                grant.by = "broker".into();
+                let _ = self.write_grant(&grant);
+            }
             let _ = waiter.reply.send(denied());
             self.metrics.denied.inc();
         }
@@ -480,6 +498,8 @@ impl SecretService {
                     self.park(
                         &mut st,
                         Waiter {
+                            prompt: Prompt::Queued,
+                            deadline: Instant::now(),
                             revision,
                             original,
                             targets,
@@ -593,6 +613,7 @@ impl SecretService {
             Permission::Never => return Outcome::Deny(reply),
             Permission::Always => {
                 return Outcome::Release(Job {
+                    deadline: None,
                     revision,
                     destination: Destination::Environment,
                     targets,
@@ -618,6 +639,8 @@ impl SecretService {
         self.park(
             st,
             Waiter {
+                prompt: Prompt::Queued,
+                deadline: Instant::now(),
                 targets,
                 revision,
                 original: grant,
@@ -629,11 +652,24 @@ impl SecretService {
         )
     }
 
-    fn park(&self, st: &mut State, waiter: Waiter) -> Outcome {
+    fn park(&self, st: &mut State, mut waiter: Waiter) -> Outcome {
+        let Some(prompt) = st.schedule.start() else {
+            st.schedule.record(DecisionOutcome::Denied, None);
+            let _ = self.audit.write(
+                "secret_deny",
+                serde_json::json!({"reason":"quiet hours"}),
+            );
+            waiter.record("denied", "broker");
+            return Outcome::Deny(waiter.reply);
+        };
+        let wait = st.schedule.wait(Duration::from_secs(EXPIRY_SECS));
+        waiter.deadline += wait;
+        waiter.prompt = prompt;
+        waiter.original.expires_unix = waiter.original.created_unix.saturating_add(wait.as_secs());
         let grant = &waiter.original;
         if self.release_denied(waiter.revision, &grant.identity)
             || st.waiters.values().filter(|w| w.original.credential_hash == grant.credential_hash).count() >= PENDING_CAP
-            || self.write_grant(grant).is_err()
+            || (!prompt.queued() && self.write_grant(grant).is_err())
         {
             return Outcome::Deny(waiter.reply);
         }
@@ -641,6 +677,15 @@ impl SecretService {
         if !waiter.record("pending", "broker") {
             self.retire(st, &id);
             return Outcome::Deny(waiter.reply);
+        }
+        if waiter.expired(now_of(st)) {
+            st.waiters.insert(id.clone(), waiter);
+            self.expire_waiter(st, &id);
+            return Outcome::Expired;
+        }
+        if prompt.queued() {
+            st.waiters.insert(id.clone(), waiter);
+            return Outcome::Parked(id);
         }
         let title = if grant.read.is_some() {
             "Approve secret read? Value goes to stdout"
@@ -652,6 +697,7 @@ impl SecretService {
         } else {
             format!("Command (client-reported, masked): {}", grant.command_line)
         };
+        waiter.prompt = Prompt::Sent(Instant::now());
         st.waiters.insert(id.clone(), waiter);
         self.notifier.send(Push {
             title: title.into(),
@@ -660,6 +706,60 @@ impl SecretService {
             click: Some(self.page_url(&id)),
         });
         Outcome::Parked(id)
+    }
+
+    // A deferred grant has no file and no page until its first prompt. The
+    // nonce is still consumed. Never hold the broker lock over disk I/O.
+    pub(crate) fn schedule_tick(&self) {
+        let mut st = lock(&self.state);
+        let schedule = st.schedule.clone();
+        let gate = Arc::clone(&lock(&self.gate));
+        let ids: Vec<_> = st.waiters.keys().cloned().collect();
+        for id in ids {
+            let w = &st.waiters[&id];
+            if w.expired(now_of(&st)) {
+                self.expire_waiter(&mut st, &id);
+                continue;
+            }
+            if w.reply.is_closed() {
+                self.fail_waiter(&mut st, &id, "cancelled");
+                continue;
+            }
+            if !schedule.due(w.prompt) || schedule.quiet() {
+                continue;
+            }
+            if w.prompt.queued() {
+                if self.write_grant(&w.original).is_err() {
+                    self.fail_waiter(&mut st, &id, "binding_failed");
+                    continue;
+                }
+            } else if !self.checked_grant(&mut st, &id).is_ok_and(|g| g.status == "pending") {
+                continue;
+            }
+            let pinned_time = st.now;
+            let w = st.waiters.get_mut(&id).expect("live grant");
+            let live = gate(w.revision, &w.original.identity, &mut || {
+                if !w.reply.is_closed()
+                    && Instant::now() < w.deadline
+                    && pinned_time.unwrap_or_else(unix_now) < w.original.expires_unix
+                {
+                    schedule.dispatch(
+                        &mut w.prompt,
+                        Some(self.notifier.as_ref()),
+                        self.page_url(&id),
+                        |actor| w.first.as_deref() != Some(actor),
+                    );
+                }
+            });
+            if w.expired(pinned_time.unwrap_or_else(unix_now)) {
+                self.expire_waiter(&mut st, &id);
+            } else if !live || w.reply.is_closed() {
+                self.fail_waiter(&mut st, &id, "cancelled");
+            } else if w.prompt.queued() {
+                // The calendar changed during the write. Stay memory-only.
+                self.retire(&mut st, &id);
+            }
+        }
     }
 
     fn refuse(&self, reply: oneshot::Sender<CredentialRequestReply>) -> Submit {
@@ -689,6 +789,7 @@ impl SecretService {
                 self.refuse(reply)
             }
             Outcome::Deny(reply) => self.refuse(reply),
+            Outcome::Expired => Submit::Replied,
             Outcome::Parked(id) => {
                 self.metrics.held.inc();
                 Submit::Pending(id)
@@ -711,10 +812,13 @@ impl SecretService {
                 Ok(_) => return Decision::Expired,
                 Err(decision) => return decision,
             };
+            let pinned_time = st.now;
             let Some(waiter) = st.waiters.get_mut(id) else {
                 return Decision::Failed;
             };
-            let allow = allow && !self.release_denied(waiter.revision, &grant.identity);
+            let allow = allow
+                && !waiter.reply.is_closed()
+                && !self.release_denied(waiter.revision, &grant.identity);
             let key = if waiter.two_person {
                 let Some(key) = crate::gate::voter_key(by) else {
                     return Decision::NotFound;
@@ -735,12 +839,17 @@ impl SecretService {
                     "required": if waiter.two_person { 2 } else { 1 }}),
                 )
                 .is_ok();
+            if waiter.expired(pinned_time.unwrap_or_else(unix_now)) {
+                self.expire_waiter(&mut st, id);
+                return Decision::Expired;
+            }
             if logged && allow && waiter.two_person && count == 1 {
                 waiter.first = key;
                 return Decision::Done;
             }
             let waiter = st.waiters.remove(id).expect("checked under lock");
-            if !logged || !allow || now_of(&st) >= grant.expires_unix {
+            if !logged || !allow {
+                st.schedule.record(DecisionOutcome::Denied, None);
                 self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
@@ -760,9 +869,15 @@ impl SecretService {
             grant.by = by.to_owned();
             let identity = grant.identity.clone();
             if self.write_grant(&grant).is_err() || !waiter.record("approved", by) {
+                st.schedule.record(DecisionOutcome::Denied, None);
                 self.metrics.refused.inc();
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
+            }
+            if waiter.expired(now_of(&st)) {
+                st.waiters.insert(id.to_owned(), waiter);
+                self.expire_waiter(&mut st, id);
+                return Decision::Expired;
             }
             let destination = match (waiter.original.read.as_ref(), waiter.audit) {
                 (Some(name), Some(audit)) => Destination::Stdout {
@@ -778,8 +893,10 @@ impl SecretService {
                     return Decision::Failed;
                 }
             };
+            st.schedule.record(DecisionOutcome::Approved, None);
             self.metrics.approved.inc();
             Job {
+                deadline: Some(waiter.deadline),
                 destination,
                 targets: waiter.targets,
                 revision: waiter.revision,
@@ -795,6 +912,7 @@ impl SecretService {
     /// return before the secret store answers.
     fn release_later(&self, job: Job) {
         let Job {
+            deadline,
             revision,
             targets,
             destination,
@@ -812,7 +930,8 @@ impl SecretService {
                 return;
             };
             // Nothing is fetched for an identity that is already deny-listed.
-            let allowed = || gate(revision, &identity, &mut || {});
+            let live = || deadline.is_none_or(|end| Instant::now() < end);
+            let allowed = || !reply.is_closed() && gate(revision, &identity, &mut || {}) && live();
             let credential = match (fetch_all(&sources, &targets, allowed).await, &destination) {
                 (Ok(mut values), Destination::Stdout { name, nonce, .. }) if values.len() == 1 => {
                     values.pop().filter(|(key, _)| key == name).and_then(|(_, value)| {
@@ -834,7 +953,9 @@ impl SecretService {
                 // The gate holds the broker lock. Use the original audit handle
                 // directly. Leave the reply for the denial path on any error.
                 if out.is_some()
+                    && live()
                     && destination.authorize_release()
+                    && live()
                     && let Some((reply, credential)) = out.take()
                 {
                     if reply
@@ -858,6 +979,27 @@ impl SecretService {
         });
     }
 
+    fn fail_waiter(&self, st: &mut State, id: &str, reason: &'static str) {
+        if let Some(waiter) = st.waiters.remove(id) {
+            st.schedule.record(DecisionOutcome::Denied, None);
+            self.metrics.denied.inc();
+            waiter.record(reason, "broker");
+            let _ = waiter.reply.send(denied());
+        }
+        self.retire(st, id);
+    }
+
+    fn expire_waiter(&self, st: &mut State, id: &str) {
+        if let Some(waiter) = st.waiters.remove(id) {
+            st.schedule.record(DecisionOutcome::Expired, None);
+            self.metrics.expired.inc();
+            let _ = self.audit.write("secret_expire", serde_json::json!({"id": id}));
+            waiter.record("expired", "broker");
+            let _ = waiter.reply.send(denied());
+        }
+        self.retire(st, id);
+    }
+
     /// Check the raw binding under the state lock before *any* display or
     /// rewrite. Masking an edited preview could make it match the original.
     fn checked_grant(&self, st: &mut State, id: &str) -> Result<Stored, Decision> {
@@ -866,15 +1008,17 @@ impl SecretService {
             self.retire(st, id);
             return Err(Decision::NotFound);
         };
+        if waiter.prompt.queued() {
+            if waiter.expired(now_of(st)) {
+                self.expire_waiter(st, id);
+                return Err(Decision::Expired);
+            }
+            return Err(Decision::NotFound);
+        }
         let mut grant = match self.read_grant(id) {
             Some(grant) if grant == waiter.original => grant,
             other => {
-                if let Some(waiter) = st.waiters.remove(id) {
-                    self.metrics.denied.inc();
-                    waiter.record("binding_failed", "broker");
-                    let _ = waiter.reply.send(denied());
-                }
-                self.retire(st, id);
+                self.fail_waiter(st, id, "binding_failed");
                 return Err(if other.is_some_and(|g| g.status != "pending") {
                     Decision::AlreadyDecided
                 } else {
@@ -882,14 +1026,9 @@ impl SecretService {
                 });
             }
         };
-        if now_of(st) >= grant.expires_unix {
+        if waiter.expired(now_of(st)) {
             grant.status = "expired".into();
-            if let Some(waiter) = st.waiters.remove(id) {
-                self.metrics.expired.inc();
-                waiter.record("expired", "broker");
-                let _ = waiter.reply.send(denied());
-            }
-            self.retire(st, id);
+            self.expire_waiter(st, id);
         }
         Ok(grant)
     }
@@ -994,6 +1133,7 @@ impl SecretService {
 }
 
 enum Outcome {
+    Expired,
     Deny(oneshot::Sender<CredentialRequestReply>),
     Canary {
         action: Canary,
@@ -1037,6 +1177,7 @@ impl Destination {
 }
 
 struct Job {
+    deadline: Option<Instant>,
     destination: Destination,
     targets: Vec<Target>,
     revision: u64,
@@ -1242,6 +1383,8 @@ mod tests {
     use crate::push::Recorder;
     use crate::secret_protocol::{self, ListQuery, Listing, Mapping, Release, SecretQuery};
     use crate::testutil::temp_dir;
+
+    mod scheduling;
 
     struct MapSource {
         values: HashMap<String, String>,
