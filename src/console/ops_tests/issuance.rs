@@ -243,6 +243,35 @@ async fn machine_seen_times_follow_issuance_not_creation_views_or_retention() {
 }
 
 #[tokio::test]
+async fn backward_clock_step_preserves_machine_history_and_lifetime_limits() {
+    use crate::util::rfc3339;
+    for legacy in [false, true] {
+        let mut f = fixture(FULL);
+        let (_, key) = machine(&f.console);
+        let path = f.state.join("machines.json");
+        let mut data: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("state")).expect("json");
+        let now = unix_now();
+        let first = (!legacy).then_some(now);
+        let last = now + 600;
+        data["machines"][0]["usage"] = json!({"issued": {"first": first, "last": last}});
+        write_private(&path, &serde_json::to_vec(&data).expect("serialize"));
+        f = restart(f);
+        f.console
+            .machine_session(&key, &["up".into()], 1)
+            .expect("still valid");
+        f = restart(f);
+        let page = machine_page(&f).await;
+        assert!(page.contains(&format!(
+            "First seen: {} · Last seen: {}",
+            first.map(rfc3339).unwrap_or_else(|| "unknown".into()),
+            rfc3339(last)
+        )));
+        assert!(f.console.machine_session(&key, &["up".into()], 3).is_err());
+    }
+}
+
+#[tokio::test]
 async fn legacy_keys_never_claim_a_known_first_use() {
     let mut f = fixture(FULL);
     let (_, key) = machine(&f.console);
@@ -356,15 +385,21 @@ fn machine_list_and_revoke_process_logs_are_credential_free() {
         .args([
             "revoke_form_cancels_only_its_children",
             "failed_machine_save_neither_issues",
+            "machine_revoke_timeout_after_pruning",
+            "machine_revoke_cancels_a_registered_send",
+            "machine_revoke_drains_only_its_session_bound",
+            "revoking_a_renamed_fingerprint",
             "--nocapture",
         ])
         .output()
         .expect("run machine form tests");
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("2 passed"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("6 passed"));
     for stream in [output.stdout, output.stderr] {
         let text = String::from_utf8_lossy(&stream);
-        assert!(!text.contains("bmk_") && !text.contains("up-value"));
+        assert!(
+            !text.contains("bmk_") && !text.contains("up-value") && !text.contains("value-foo")
+        );
         // Session tokens and both stored hashes are 64 hex characters.
         assert!(
             !stream
@@ -374,8 +409,65 @@ fn machine_list_and_revoke_process_logs_are_credential_free() {
     }
 }
 
-#[test]
-fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
+#[tokio::test(start_paused = true)]
+async fn machine_revoke_timeout_after_pruning_is_incomplete_but_stays_revoked() {
+    use crate::admin_api::SwitchAction::On;
+    let mut f = fixture(FULL);
+    let c = &f.console;
+    let (id, key) = machine(c);
+    let token = c.machine_session(&key, &["up".into()], 1).expect("issue");
+    let sid = lock(&c.inner)
+        .sessions
+        .find_token(&token)
+        .expect("child")
+        .id
+        .clone();
+    c.grant(&sid, EMAIL, "up", Some("read".into()), Permission::Always)
+        .expect("grant");
+    let forward = forwarded(c.start_request(&token, "GET", HOST, "/v1/a", "", b""));
+    let permit = c
+        .dispatch_permit(&forward, "GET", "/v1/a")
+        .expect("registered");
+    c.stop_session(&sid, EMAIL).expect("stop");
+    lock(&c.inner)
+        .sessions
+        .purge(unix_now() + 8 * 86400)
+        .expect("prune");
+    assert!(c.session(&sid).is_none());
+    let path = format!("/machines/{id}/revoke");
+    let body = format!("csrf={}", csrf_for(&machine_page(&f).await, &path));
+    let response = send(c, post(&path, true, true, &body)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let error = text(response).await;
+    assert!(error.contains("Drain incomplete"));
+    let log = audit(&f);
+    assert_eq!(events(&log, "machine_revoke_incomplete").len(), 1);
+    assert!(events(&log, "machine_change").is_empty());
+    for marker in [key.as_str(), token.as_str(), "up-value"] {
+        assert!(!error.contains(marker) && !format!("{log:?}").contains(marker));
+    }
+    assert!(permit.revoked());
+    assert!(c.machine_session(&key, &["up".into()], 1).is_err());
+    // A timed-out machine drain must not make the global switch lose track
+    // of a send. Cancelling its future drops both guards.
+    {
+        let pause = c.kill_switch(On, None, EMAIL);
+        tokio::pin!(pause);
+        tokio::select! {
+            biased;
+            _ = &mut pause => panic!("global pause missed registered send"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(permit);
+        assert!(pause.await.expect("drained").paused);
+    }
+    f = restart(f);
+    assert!(f.console.machines().is_empty());
+    assert!(f.console.session(&sid).is_none());
+}
+
+#[tokio::test]
+async fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     let mut f = fixture(FULL);
     let (id, key) = machine(&f.console);
     let up = ["up".into()];
@@ -405,12 +497,14 @@ fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     assert!(f.console.set_hours(sid, EMAIL, 3).is_err());
     f.console
         .change_machine(EMAIL, &id, "pause")
+        .await
         .expect("pause");
     f = restart(f);
     assert!(f.console.machine_session(&key, &up, 1).is_err());
     assert!(f.console.session(sid).expect("session").open);
     f.console
         .change_machine(EMAIL, &id, "resume")
+        .await
         .expect("resume");
     let second = f
         .console
@@ -418,9 +512,15 @@ fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
         .expect("resume issued");
     f.console
         .change_machine(EMAIL, &id, "revoke")
+        .await
         .expect("revoke");
     f = restart(f);
-    assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
+    assert!(
+        f.console
+            .change_machine(EMAIL, &id, "resume")
+            .await
+            .is_err()
+    );
     assert!(f.console.machine_session(&key, &up, 1).is_err());
     assert!(f.console.session(sid).is_none(), "revocation freed the row");
     for token in [token, second] {
@@ -437,8 +537,8 @@ fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
     assert_eq!(events(&audit(&f), "machine_change").len(), 3);
 }
 
-#[test]
-fn machine_capacity_isolated_across_restart_recycles_closed_slots_and_reclaims_on_revoke() {
+#[tokio::test]
+async fn machine_capacity_isolated_across_restart_recycles_closed_slots_and_reclaims_on_revoke() {
     let mut f = fixture(FULL);
     let (id, key) = machine(&f.console);
     let up = ["up".to_string()];
@@ -467,7 +567,9 @@ fn machine_capacity_isolated_across_restart_recycles_closed_slots_and_reclaims_o
     c.machine_session(&key, &up, 1).expect("reuse stopped row");
     assert_eq!(children().len(), sessions::PER_MACHINE);
     c.stop_session(&children()[0], EMAIL).expect("end");
-    c.change_machine(EMAIL, &id, "revoke").expect("revoke");
+    c.change_machine(EMAIL, &id, "revoke")
+        .await
+        .expect("revoke");
     assert!(children().is_empty());
     assert_eq!(c.sessions().0.len(), 3, "other sessions remained open");
 }
@@ -492,8 +594,8 @@ fn machines_cannot_consume_the_interactive_reserve() {
         .expect("interactive slot");
 }
 
-#[test]
-fn expiry_is_absolute_and_an_expired_key_cannot_resume() {
+#[tokio::test]
+async fn expiry_is_absolute_and_an_expired_key_cannot_resume() {
     let mut f = fixture(FULL);
     let up = vec!["up".into()];
     for days in [0, 366] {
@@ -515,11 +617,16 @@ fn expiry_is_absolute_and_an_expired_key_cannot_resume() {
         f = restart(f);
         assert!(f.console.machine_session(&key, &up, 1).is_err());
     }
-    assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
+    assert!(
+        f.console
+            .change_machine(EMAIL, &id, "resume")
+            .await
+            .is_err()
+    );
 }
 
-#[test]
-fn an_audit_failure_does_not_create_an_identity_or_session() {
+#[tokio::test]
+async fn an_audit_failure_does_not_create_an_identity_or_session() {
     let f = fixture(FULL);
     f.console.audit.fail_next_append(0);
     assert!(
@@ -534,29 +641,37 @@ fn an_audit_failure_does_not_create_an_identity_or_session() {
     assert_eq!(f.console.sessions().0.len(), 1);
     f.console
         .change_machine(EMAIL, &id, "pause")
+        .await
         .expect("pause");
     f.console.audit.fail_next_append(0);
-    assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
+    assert!(
+        f.console
+            .change_machine(EMAIL, &id, "resume")
+            .await
+            .is_err()
+    );
     assert!(f.console.machines()[0].paused);
     f.console.audit.fail_next_append(0);
     f.console
         .change_machine(EMAIL, &id, "revoke")
+        .await
         .expect("revocation must remain possible");
     assert!(f.console.machines().is_empty());
 }
 
-#[test]
-fn racing_revocation_leaves_no_live_machine_session() {
+#[tokio::test]
+async fn racing_revocation_leaves_no_live_machine_session() {
     let f = fixture(FULL);
     let (id, key) = machine(&f.console);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _ = f.console.machine_session(&key, &["up".into()], 1);
-        });
-        f.console
-            .change_machine(EMAIL, &id, "revoke")
-            .expect("revoke");
+    let issuer = f.console.clone();
+    let issue = std::thread::spawn(move || {
+        let _ = issuer.machine_session(&key, &["up".into()], 1);
     });
+    f.console
+        .change_machine(EMAIL, &id, "revoke")
+        .await
+        .expect("revoke");
+    issue.join().expect("issuer");
     assert_eq!(f.console.sessions().0.len(), 1);
 }
 

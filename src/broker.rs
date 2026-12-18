@@ -45,6 +45,7 @@ use crate::audit::{AuditFile, Throttle, Verdict};
 use crate::config::Settings;
 use crate::persist::{DenyEntry, DenyList, DenyName, Observed, Pairings, ReplayCheck, ReplaySet};
 use crate::push::{Notifier, Priority, Push};
+use crate::secret_grant::RequestOrigin;
 use crate::secret_protocol;
 use crate::secrets::Item;
 use crate::util::{clean_text, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now};
@@ -425,18 +426,30 @@ impl Broker {
 
     /// Run `release` unless PSK name `name` is on the deny-list, under the
     /// lock `deny_list_add` takes: a revoke is either fully before the release
-    /// (nothing runs and this returns false) or fully after it. Secret grants
-    /// call this when they send, which can be long after the request.
+    /// (nothing runs and this returns false) or fully after it. Relay grants
+    /// additionally require their original fingerprint and switch revision.
     pub fn release_unless_psk_denied(&self, name: &str, release: &mut dyn FnMut()) -> bool {
         self.release_at(None, name, release)
     }
 
-    fn release_at(&self, expected: Option<u64>, name: &str, release: &mut dyn FnMut()) -> bool {
+    fn release_at(
+        &self,
+        origin: Option<RequestOrigin>,
+        name: &str,
+        release: &mut dyn FnMut(),
+    ) -> bool {
         let inner = lock(&self.inner);
         let Ok(_permit) = self.permit(&inner) else {
             return false;
         };
-        if expected.is_some_and(|rev| rev != inner.revision) || inner.deny.contains_psk(name) {
+        let denied = match origin {
+            Some(request) => {
+                request.revision != inner.revision
+                    || inner.denied(&request.fp, Some(name)).is_some()
+            }
+            None => inner.deny.contains_psk(name),
+        };
+        if denied {
             return false;
         }
         release();
@@ -448,9 +461,11 @@ impl Broker {
     /// the broker is gone, nothing is released.
     pub fn release_gate(self: &Arc<Self>) -> crate::secret_grant::ReleaseGate {
         let weak = Arc::downgrade(self);
-        Arc::new(move |revision, name: &str, release: &mut dyn FnMut()| {
-            weak.upgrade()
-                .is_some_and(|b| b.release_at(Some(revision), name, release))
+        Arc::new(move |origin, name: &str, release: &mut dyn FnMut()| {
+            origin.is_some()
+                && weak
+                    .upgrade()
+                    .is_some_and(|b| b.release_at(origin, name, release))
         })
     }
 
@@ -1763,7 +1778,11 @@ impl Broker {
                 log: Arc::clone(&self.audit),
                 request_id: seen.request_id.clone(),
             });
-        svc.handle_at(seen.revision, &name, &query, reply, audit);
+        let origin = RequestOrigin {
+            revision: seen.revision,
+            fp: seen.fp,
+        };
+        svc.handle_at(Some(origin), &name, &query, reply, audit);
     }
 
     /// Requests still waiting, for the shutdown log line.

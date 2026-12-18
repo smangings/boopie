@@ -1041,9 +1041,12 @@ fingerprint starts a new row. Eviction does not lift a block.
 
 **Revoke** blocks the fingerprint *and* the PSK name it proved. That also
 blocks other devices sharing the name, closes matching approval windows and
-denies waiting item requests. **Allow again** on a pairing removes both
-blocks; allowing just the PSK name leaves individually revoked fingerprints
-blocked. Reload if the pairing changed since you opened the page. Blocks
+denies waiting item requests. Delayed secret releases check both the original
+fingerprint and identity, even if the pairing has since changed names.
+**Allow again** on a pairing unblocks the fingerprint and the **currently
+displayed PSK name** for all devices sharing it. It leaves a block on a former
+name in place. Allowing just the PSK name leaves individually revoked
+fingerprints blocked. Reload if the pairing changed since you opened the page. Blocks
 survive restarts but don't erase a copied key: **rotate a compromised PSK
 before allowing access again**.
 
@@ -2070,11 +2073,18 @@ unknown. One-time `connect` sessions have no machine ID; manage them under
   /machines/{id}/revoke` ends all sessions from that machine and permanently
   removes the key and all its session rows. This cancels their pending approvals
   and closes their windows. Reusing the name creates a different identity.
-  Revocation blocks future authorization but cannot recall an in-flight request that
-  already passed the proxy's final authorization check.
+  Revoke closes admission, cancels queued calls where possible, and waits up
+  to five seconds for that machine's registered sends, including credential
+  issuance and session-bound token exchanges. Success means those sends have
+  finished through upstream response headers or certificate delivery, not that
+  response bodies have finished streaming. Already transmitted requests cannot
+  be recalled. If the wait times out, the page reports an incomplete drain
+  and the console audits `machine_revoke_incomplete`. The key and sessions
+  stay revoked, but previously registered calls may still be in flight.
 - `STATE_DIRECTORY/machines.json` (version 1, 0600, at most 200 machines and
   1 MiB) stores only key SHA-256 hashes and metadata. The optional `usage`
-  field preserves seen times across restarts and session pruning. Expired
+  field preserves seen times across restarts and session pruning. Last seen
+  never moves backward if the clock is corrected. Expired
   rows are pruned on creation. `sessions.json` links children by immutable
   `machine_id`.
   State export does not include machine keys or their hashes. Provision new

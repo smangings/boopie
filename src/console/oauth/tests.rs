@@ -1020,6 +1020,52 @@ async fn a_consent_cannot_dispatch_after_a_pause_and_resume() {
 }
 
 #[tokio::test]
+async fn machine_revoke_drains_only_its_session_bound_oauth_exchange() {
+    let lab = lab().await;
+    let c = &lab.console;
+    let key = c
+        .create_machine(EMAIL, "worker", "lab".into(), vec!["mail".into()], 1, 1)
+        .expect("machine");
+    let id = c.machines()[0].id.clone();
+    let token = c.machine_session(&key, &["mail".into()], 1).expect("child");
+    let sid = lock(&c.inner)
+        .sessions
+        .find_token(&token)
+        .expect("session")
+        .id
+        .clone();
+    let turn = c.oauth_turn("mailbox").expect("app");
+    let permit = c
+        .exchange_permit("mailbox", &turn, Some(&sid))
+        .expect("refresh");
+    let other = c
+        .exchange_permit("mailbox", &turn, Some(&lab.session))
+        .expect("unrelated");
+    let revoke = c.change_machine(EMAIL, &id, "revoke");
+    tokio::pin!(revoke);
+    tokio::select! {
+        biased;
+        _ = &mut revoke => panic!("lost the registered exchange"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(c.exchange_permit("mailbox", &turn, Some(&sid)).is_err());
+    let error = token_request(
+        c.http(),
+        c.config().oauth_app("mailbox").expect("app"),
+        Some(&CLIENT_SECRET.to_string()),
+        TokenGrant::Refresh(REFRESH_1),
+        permit,
+    )
+    .await
+    .err();
+    assert_eq!(error, Some(TokenError::Failed("session_ended")));
+    revoke.await.expect("child drained");
+    assert!(!other.revoked());
+    assert_eq!(lab.provider.calls(), 0);
+    check_private(&audit_text(&lab.state));
+}
+
+#[tokio::test]
 async fn pause_before_oauth_registration_blocks_the_mint_and_cached_forward() {
     use crate::admin_api::SwitchAction::{Off, On};
     for refresh in [false, true] {
@@ -1675,6 +1721,10 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         scopes: Vec::new(),
         authorize_params: Vec::new(),
     };
+    let guard = || crate::console::DispatchGuard {
+        _global: tokio::sync::watch::channel(()).1,
+        machine: None,
+    };
     let secret = CLIENT_SECRET.to_string();
     provider.reply(200, r#"{"access_token":"a1"}"#);
     token_request(
@@ -1682,7 +1732,7 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         &app(ClientAuth::Post),
         Some(&secret),
         TokenGrant::Refresh(REFRESH_1),
-        tokio::sync::watch::channel(()).1,
+        guard(),
     )
     .await
     .expect("post");
@@ -1692,7 +1742,7 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         &app(ClientAuth::Public),
         None,
         TokenGrant::Refresh(REFRESH_1),
-        tokio::sync::watch::channel(()).1,
+        guard(),
     )
     .await
     .expect("public");
@@ -1701,7 +1751,7 @@ async fn post_and_public_clients_send_their_id_in_the_body() {
         &app(ClientAuth::Basic),
         None,
         TokenGrant::Refresh(REFRESH_1),
-        tokio::sync::watch::channel(()).1,
+        guard(),
     )
     .await
     .err();

@@ -644,6 +644,9 @@ async fn pairing_forms_require_the_same_actor_action_and_current_pair() {
     );
     let page = text(send(&f, get("/", Some(EMAIL))).await).await;
     let _renamed = ask(&f.broker, fp(1), "mac", ITEM);
+    // A different device also put the newly displayed name on the deny-list.
+    let _other = ask(&f.broker, fp(2), "mac", ITEM);
+    assert_eq!(f.broker.deny_list_add(&fp(2), EMAIL), Ok(true));
     assert_eq!(
         send(&f, good_post(remove, &form(&page, remove)))
             .await
@@ -653,15 +656,21 @@ async fn pairing_forms_require_the_same_actor_action_and_current_pair() {
     let ov = f.broker.overview();
     assert!(ov.pairings[0].fingerprint_revoked);
     assert_eq!(ov.deny_psks[0].name, "alpha");
+    assert_eq!(ov.deny_psks[1].name, "mac");
     let page = text(send(&f, get("/", Some(EMAIL))).await).await;
+    assert!(page.contains("currently displayed PSK name for all devices sharing it"));
+    assert!(page.contains("A former name stays blocked"));
     assert_eq!(
         send(&f, good_post(remove, &form(&page, remove)))
             .await
             .status(),
         StatusCode::SEE_OTHER
     );
-    assert!(f.broker.overview().deny_list.is_empty());
-    assert_eq!(f.broker.overview().deny_psks[0].name, "alpha");
+    let ov = f.broker.overview();
+    assert_eq!(ov.deny_list.len(), 1);
+    assert_eq!(ov.deny_list[0].fp, crate::util::fp_hex(&fp(2)));
+    assert_eq!(ov.deny_psks.len(), 1);
+    assert_eq!(ov.deny_psks[0].name, "alpha");
 }
 
 #[tokio::test]

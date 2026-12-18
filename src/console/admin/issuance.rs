@@ -126,6 +126,7 @@ pub(super) async fn change(
     }
     console
         .change_machine(&user.email, &input.id, &input.action)
+        .await
         .map_err(fail::<error::ChangeMachineError>)?;
     let (location, body) = redirect("/machines");
     Ok(output::ChangeMachineOutput { location, body })

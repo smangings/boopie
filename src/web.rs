@@ -563,7 +563,8 @@ fn render_index(broker: &Broker, ov: &Overview, email: &str) -> String {
     } else {
         b.push_str(
             "<p>Revoke blocks the fingerprint and its proven PSK name, including other devices using that name. \
-             Allow again removes both blocks. Rotate a compromised credential before allowing it again.</p>\
+             Allow again unblocks the fingerprint and the currently displayed PSK name for all devices sharing it. \
+             A former name stays blocked. Rotate a compromised credential before allowing it again.</p>\
              <table><tr><th>Identity</th><th>Fingerprint</th><th>Seen</th><th>Status</th></tr>",
         );
         for p in &ov.pairings {

@@ -622,8 +622,9 @@ async fn forward(
     };
     let (scrubber, expires, revoke) = match issued {
         Issued::Certificate { public, expires } => {
-            let Some((_dispatch, alerts)) =
-                console.register_dispatch(permit, method, path, Some(expires))
+            let Some((_dispatch, alerts)) = console
+                .register_dispatch(permit, method, path, Some(expires))
+                .filter(|(guard, _)| !guard.revoked())
             else {
                 return write_text_ref(
                     sock,
@@ -656,8 +657,18 @@ async fn forward(
     };
     #[cfg(test)]
     console.before_dispatch().await;
-    let Some((dispatch, alerts)) = console.register_dispatch(permit, method, path, Some(expires))
-    else {
+    let registered = console.register_dispatch(permit, method, path, Some(expires));
+    #[cfg(test)]
+    if registered.is_some() {
+        let barrier = super::lock(&console.after_registration).take();
+        if let Some((ready, resume)) = barrier {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
+    }
+    // Cancel queued work if revocation won the race. Otherwise the guard
+    // keeps revoke waiting through execute, up to the upstream headers.
+    let Some((dispatch, alerts)) = registered.filter(|(guard, _)| !guard.revoked()) else {
         if let Some(revoke) = revoke {
             revoke.send(console.http()).await;
         }
@@ -3162,7 +3173,73 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn machine_revoke_cancels_a_registered_send_without_blocking_another_machine() {
+        use tokio::sync::oneshot;
+        for reverse in [false, true] {
+            let run = placements().await;
+            let c = &run.console;
+            let issue = |name| {
+                let key = c
+                    .create_machine("operator", name, "lab".into(), vec!["hdr".into()], 1, 1)
+                    .expect("key");
+                c.machine_session(&key, &["hdr".into()], 1).expect("child")
+            };
+            let token = issue("worker");
+            let id = c.machines()[0].id.clone();
+            let other = issue("other");
+            let template = if reverse {
+                reverse_request(&run, "hdr", "GET", "/", "")
+            } else {
+                request_to(&run, "hdr", "GET", "/", "")
+            };
+            let request = template.replace(&run.token, &token);
+            let (ready, registered) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            *crate::console::lock(&c.after_registration) = Some((ready, wait));
+            let revoke = async {
+                registered.await.expect("registered before execute");
+                let revoke = c.change_machine("operator", &id, "revoke");
+                tokio::pin!(revoke);
+                tokio::select! {
+                    biased;
+                    _ = &mut revoke => panic!("revoke returned with a send queued"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert!(!c.machines().iter().any(|m| m.id == id));
+                let denied = raw(run.proxy, &request).await;
+                assert!(!denied.starts_with("HTTP/1.1 200"));
+                assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+                let allowed = raw(run.proxy, &template.replace(&run.token, &other)).await;
+                assert!(allowed.starts_with("HTTP/1.1 200"));
+                release.send(()).expect("resume queued send");
+                revoke.await.expect("drained");
+            };
+            let (reply, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(raw(run.proxy, &request), revoke)
+            })
+            .await
+            .expect("drain must not deadlock");
+            assert!(reply.starts_with("HTTP/1.1 403"));
+            assert_eq!(run.hits.load(Ordering::SeqCst), 1);
+            for output in [reply, audit_text(&run), format!("{:?}", run.push.take())] {
+                for marker in [HEADER_VALUE, token.as_str(), other.as_str()] {
+                    assert!(!output.contains(marker));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pause_drains_a_real_forward_until_headers_not_response_body() {
+        drain_through_headers(false).await;
+    }
+
+    #[tokio::test]
+    async fn machine_revoke_drains_a_real_forward_until_headers_not_response_body() {
+        drain_through_headers(true).await;
+    }
+
+    async fn drain_through_headers(machine: bool) {
         use crate::admin_api::SwitchAction::{Off, On};
         let mut run = placements().await;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -3177,6 +3254,16 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         std::fs::write(run.state.join("trust.json"), config.to_string()).expect("config");
         let c = &run.console;
         c.reload("operator").expect("reload");
+        let machine_id = machine.then(|| {
+            let key = c
+                .create_machine("operator", "worker", "lab".into(), vec!["hdr".into()], 1, 1)
+                .expect("machine");
+            run.token = c
+                .machine_session(&key, &["hdr".into()], 1)
+                .expect("child")
+                .to_string();
+            c.machines()[0].id.clone()
+        });
         let upstream = async {
             let (mut stream, _) = listener.accept().await.expect("request");
             let mut request = Vec::new();
@@ -3184,24 +3271,35 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 request.push(stream.read_u8().await.expect("header byte"));
             }
             assert!(String::from_utf8_lossy(&request).contains(HEADER_VALUE));
-            let pause = c.kill_switch(On, None, "operator");
-            tokio::pin!(pause);
+            let drain = async {
+                if let Some(id) = &machine_id {
+                    c.change_machine("operator", id, "revoke")
+                        .await
+                        .expect("revoke");
+                } else {
+                    assert!(
+                        c.kill_switch(On, None, "operator")
+                            .await
+                            .expect("pause")
+                            .paused
+                    );
+                }
+            };
+            tokio::pin!(drain);
             tokio::select! {
                 biased;
-                _ = &mut pause => panic!("pause returned before upstream headers"),
-                _ = tokio::task::yield_now() => {}
+                _ = &mut drain => panic!("returned before upstream headers"),
+                _ = std::future::ready(()) => {}
             }
-            assert!(c.kill_switch(Off, None, "operator").await.is_err());
+            if !machine {
+                assert!(c.kill_switch(Off, None, "operator").await.is_err());
+            }
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
                 .await
                 .expect("headers");
-            assert!(
-                pause
-                    .await
-                    .expect("drained while body is still outstanding")
-                    .paused
-            );
+            // Drain must finish while the body is still outstanding.
+            drain.await;
             stream.write_all(b"x").await.expect("body");
         };
         let (response, ()) = tokio::time::timeout(Duration::from_secs(8), async {

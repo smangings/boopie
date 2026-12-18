@@ -212,6 +212,7 @@ impl CredentialIssuer {
             // Store I/O can outlive a grant, session, or trust binding.
             let _issuance = console
                 .dispatch_permit(permit, request.method().as_str(), request.url().path())
+                .filter(|guard| !guard.revoked())
                 .ok_or(CredentialError::Denied)?;
             let patterns = permit.injection.scrub_patterns;
             let http = console.http();

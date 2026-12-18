@@ -183,6 +183,32 @@ struct Decided {
     view: ApprovalView,
 }
 
+/// Every send participates in the global pause. Machine sessions also
+/// register on the issuing key so revocation drains only its own sends.
+struct DispatchGuard {
+    _global: tokio::sync::watch::Receiver<()>,
+    machine: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl DispatchGuard {
+    fn revoked(&self) -> bool {
+        self.machine.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+}
+
+impl Inner {
+    fn dispatch_guard(&self, session: Option<&Session>) -> Option<DispatchGuard> {
+        let machine = match session.and_then(|s| s.machine_id.as_deref()) {
+            Some(id) => Some(self.machines.subscribe(id)?),
+            None => None,
+        };
+        Some(DispatchGuard {
+            _global: self.dispatches.subscribe(),
+            machine,
+        })
+    }
+}
+
 struct Inner {
     switch: crate::kill_switch::State,
     switch_failed: bool,
@@ -220,6 +246,8 @@ pub struct Console {
     transition: tokio::sync::Mutex<()>,
     #[cfg(test)]
     before_dispatch: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    #[cfg(test)]
+    after_registration: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     inner: Mutex<Inner>,
     reload_lock: Mutex<()>,
     #[cfg(test)]
@@ -439,6 +467,8 @@ impl Console {
             transition: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             before_dispatch: Mutex::new(None),
+            #[cfg(test)]
+            after_registration: Mutex::new(None),
             inner: Mutex::new(Inner {
                 switch_failed: switch.incomplete,
                 switch,
@@ -1742,7 +1772,7 @@ impl Console {
         forward: &ForwardNow,
         method: &str,
         path: &str,
-    ) -> Option<tokio::sync::watch::Receiver<()>> {
+    ) -> Option<DispatchGuard> {
         self.register_dispatch(forward, method, path, None)
             .map(|(guard, _)| guard)
     }
@@ -1754,7 +1784,7 @@ impl Console {
         method: &str,
         path: &str,
         expires: Option<u64>,
-    ) -> Option<(tokio::sync::watch::Receiver<()>, Vec<anomalies::Alert>)> {
+    ) -> Option<(DispatchGuard, Vec<anomalies::Alert>)> {
         let permit = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
@@ -1798,7 +1828,9 @@ impl Console {
                 } else {
                     Vec::new()
                 };
-                Some((inner.dispatches.subscribe(), alerts))
+                inner
+                    .dispatch_guard(Some(session))
+                    .map(|guard| (guard, alerts))
             } else {
                 if let Some(approval) = &forward.approval {
                     inner.cancel_history(&approval.id);
