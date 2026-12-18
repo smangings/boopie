@@ -13,6 +13,9 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod grants;
+mod issuance;
+mod voters;
+mod kill_switch;
 
 use super::*;
 use crate::admin_api::{self, ErrorKind, Request};
@@ -103,6 +106,24 @@ fn held(start: Start) -> HoldNow {
     }
 }
 
+fn assert_denied_even_with_approval(f: &Fix, method: &str, host: &str, path: &str) {
+    let inner = lock(&f.console.inner);
+    let session = inner.sessions.get(&f.id).expect("session");
+    let query = policy::Query {
+        method,
+        host,
+        path,
+        now: unix_now(),
+        approved: true,
+        evidence: None,
+        standing: false,
+    };
+    assert!(matches!(
+        policy::decide(&inner.config, session, query, None).0,
+        Verdict::Deny { .. }
+    ));
+}
+
 fn forwarded(start: Start) -> ForwardNow {
     match start {
         Start::Forward(forward) => forward,
@@ -130,6 +151,69 @@ fn read() -> Target {
     }
 }
 
+#[test]
+fn only_live_in_scope_canary_attempts_activate_even_when_notifications_are_lost() {
+    struct Offline;
+    impl Notifier for Offline {
+        fn send(&self, _: Push) {}
+    }
+
+    let state = temp_dir("canary-state");
+    let creds = temp_dir("canary-creds");
+    write_private(&creds.join("other.token"), b"other-value\n");
+    let parse = |action: &str| {
+        let json = FULL.replace(
+            r#""credential":{"header":"authorization","value_file":"up.token"}"#,
+            &format!(r#""canary":"{action}""#),
+        );
+        TrustConfig::parse(json.as_bytes()).expect("config")
+    };
+    let mut opts = OpenOpts::new(ORIGIN, "proxy");
+    assert!(Console::open(parse("alert"), &state, &creds, opts).is_err());
+    opts = OpenOpts::new(ORIGIN, "proxy");
+    opts.notifier = Some(Arc::new(Offline));
+    // A callback can re-enter the console to revoke access. A weak reference
+    // avoids a cycle; try_lock turns a lock-order regression into a test failure.
+    let owner = Arc::new(std::sync::OnceLock::<std::sync::Weak<Console>>::new());
+    let target = owner.clone();
+    opts.activate = Some(Arc::new(move || {
+        let console = target.get().expect("owner").upgrade().expect("live");
+        assert!(console.inner.try_lock().is_ok());
+        for session in console.sessions().0 {
+            console.stop_session(&session.id, "operator").expect("stop");
+        }
+        Ok(())
+    }));
+    let console = Console::open(parse("kill"), &state, &creds, opts).expect("console");
+    owner.set(Arc::downgrade(&console)).expect("bind");
+    let session = |service: &str| {
+        console
+            .create_session_with_token("agent", EMAIL, "lab", &[service.into()], 2)
+            .expect("session")
+    };
+    let (id, token) = session("up");
+    let (_, excluded) = session("other");
+    let (ended_id, ended) = session("up");
+    console.stop_session(&ended_id, EMAIL).expect("stop");
+    let attempt = |token: &str| {
+        assert!(matches!(
+            console.start_request(token, "POST", HOST, "/v1/danger", "", b"private-body"),
+            Start::Stop(_)
+        ));
+    };
+    for invalid in ["invalid", &excluded, &ended] {
+        attempt(invalid);
+    }
+    assert!(console.session(&id).expect("session").open);
+    attempt(&token);
+    assert!(!console.session(&id).expect("session").open);
+    attempt(&token);
+    let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+    assert_eq!(audit.matches(r#""event":"canary""#).count(), 1);
+    assert!(audit.contains(r#""switch":"paused""#));
+    assert!(!audit.contains(token.as_str()) && !audit.contains("private-body"));
+}
+
 // ---- windows ---------------------------------------------------------------
 
 #[test]
@@ -146,7 +230,7 @@ fn a_window_sends_the_same_calls_until_it_is_revoked_or_runs_out() {
             ApproveMode::Window { minutes: 15 },
         )
         .expect("approve");
-    assert_eq!(first.rx.try_recv(), Ok(true));
+    assert!(matches!(first.rx.try_recv(), Ok(Some(_))));
 
     // Use: the same session, service and tool goes through without asking.
     let next = forwarded(start(&f, "GET", "/v1/b"));
@@ -309,6 +393,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
     let session = sessions::Session {
         id: "a".repeat(32),
         token_hash: "b".repeat(64),
+        machine_id: None,
         label: "agent".into(),
         started_by: EMAIL.into(),
         vault: "lab".into(),
@@ -326,6 +411,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
         now: 10,
         approved: false,
         standing: false,
+        evidence: None,
     };
     let rates = policy::Rates::default();
     let (_, both) = policy::decide(&config, &session, query("/v1/xy"), Some(&rates));
@@ -350,7 +436,7 @@ fn approve_and_remember_grants_always_for_that_tool_and_is_audited() {
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Remember)
         .expect("remember");
-    assert_eq!(hold.rx.try_recv(), Ok(true));
+    assert!(matches!(hold.rx.try_recv(), Ok(Some(_))));
     let session = f.console.session(&f.id).expect("session");
     assert_eq!(
         session.grants,
@@ -503,11 +589,7 @@ fn a_stale_whole_service_grant_can_only_tighten_each_tool() {
                 start(f, "POST", "/admin/a"),
                 Start::Stop(Stop { status: 403, .. })
             ));
-            assert!(
-                f.console
-                    .release_request(&f.id, "POST", HOST, "/admin/a")
-                    .is_err()
-            );
+            assert_denied_even_with_approval(f, "POST", HOST, "/admin/a");
             assert_eq!(session_file(f), before);
         };
         if reload_first {
@@ -583,7 +665,7 @@ fn a_window_is_bound_to_the_definition_not_just_the_name() {
 #[test]
 fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
     let f = fixture(FULL);
-    let hold = held(start(&f, "GET", "/v1/a"));
+    let mut hold = held(start(&f, "GET", "/v1/a"));
     std::fs::write(&f.config_path, FULL.replace("/v1/*", "/v1/a*")).expect("change path");
     f.console.reload("test").expect("reload");
     assert!(
@@ -604,7 +686,8 @@ fn a_stale_prompt_can_only_approve_the_original_call_under_current_policy() {
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Once)
         .expect("once");
-    let Ok(permit) = f.console.release_request(&f.id, "GET", HOST, "/v1/a") else {
+    let proof = hold.rx.try_recv().expect("decision").expect("approved");
+    let Ok(permit) = f.console.release_request(&hold.approval_id, proof) else {
         panic!("release failed")
     };
     f.console.set_hours(&f.id, EMAIL, 1).expect("hours");
@@ -1108,9 +1191,26 @@ async fn the_operator_socket_answers_each_request() {
     assert_eq!(got.services, vec!["up".to_string()]);
     assert!(got.grants.is_empty());
 
-    // Approvals: listed with what each can offer, then approved for a window.
-    let hold = held(start(&f, "GET", "/v1/a"));
+    // Body context is confined to the waiting page, not the operator socket.
+    let start_call = f.console.start_inner(
+        &f.token,
+        "GET",
+        HOST,
+        "/v1/a",
+        "",
+        preview::Body {
+            bytes: br#"{"action":"deploy","token":"canary-approval"}"#,
+            headers: &[("content-type".into(), "application/json".into())],
+        },
+        None,
+        &mut None,
+    );
+    let hold = held(start_call);
+    let approval = f.console.approval(&hold.approval_id).expect("waiting");
+    assert!(approval.preview.expect("masked").contains("deploy"));
     let approvals = ask(&path, Request::ApprovalsList).await;
+    let result = approvals.result.as_ref().expect("result").to_string();
+    assert!(!result.contains("deploy") && !result.contains("canary-approval"));
     let approvals: Vec<admin_api::ApprovalInfo> =
         serde_json::from_value(approvals.result.expect("result")).expect("approvals");
     let waiting = approvals
@@ -1132,6 +1232,7 @@ async fn the_operator_socket_answers_each_request() {
     assert_eq!(approved.state, "approved");
     assert_eq!(approved.mode.as_deref(), Some("window"));
     assert_eq!(approved.by, me);
+    assert!(forwarded(start(&f, "GET", "/v1/b")).via_window);
     let windows = ask(&path, Request::WindowsList).await;
     let windows: Vec<admin_api::WindowInfo> =
         serde_json::from_value(windows.result.expect("result")).expect("windows");

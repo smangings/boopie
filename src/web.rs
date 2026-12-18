@@ -647,7 +647,11 @@ denied from any fingerprint. Rotating the PSK is the real revoke.</p>\
         esc(&ov.psk_names.join(", "))
     );
     if let Some(svc) = broker.secret_service() {
-        let open = svc.list_pending();
+        let open: Vec<_> = svc
+            .list_pending()
+            .into_iter()
+            .filter(|grant| grant.quorum_votes.is_none() || gate::voter_key(email).is_some())
+            .collect();
         if !open.is_empty() {
             b.push_str(
                 "<h2>Secret grants</h2><table><tr><th>Identity</th><th>Names</th><th></th></tr>",
@@ -738,7 +742,9 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
                     page("Method", "<p>Method not allowed.</p>"),
                 );
             }
-            match svc.view(&id) {
+            match svc.view(&id).filter(|grant| {
+                grant.quorum_votes.is_none() || gate::voter_key(&approver.email).is_some()
+            }) {
                 Some(view) => html(
                     StatusCode::OK,
                     render_grant(&broker, &view, &approver.email),
@@ -762,7 +768,12 @@ async fn handle_grant(broker: Arc<Broker>, req: Request<RequestBody>) -> Respons
                     page("Bad request", "<p>Bad request.</p>"),
                 );
             }
-            let Ok(form) = serde_urlencoded::from_bytes::<CsrfForm>(&bytes) else {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GrantForm {
+                csrf: String,
+            }
+            let Ok(form) = serde_urlencoded::from_bytes::<GrantForm>(&bytes) else {
                 return html(
                     StatusCode::BAD_REQUEST,
                     page("Bad request", "<p>Bad request.</p>"),
@@ -808,6 +819,48 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
         "<table><tr><th>Identity</th><td>{}</td></tr>",
         esc(&view.identity)
     );
+    let scope = if let Some(name) = &view.read {
+        let _ = write!(
+            b,
+            "<tr><th>Secret</th><td><code>{}</code></td></tr>\
+<tr><th>Destination</th><td><strong>Value goes to stdout</strong></td></tr>",
+            esc(name)
+        );
+        "One approval covers only this read. The requester can capture the value."
+    } else {
+        render_command_grant(&mut b, view);
+        "One approval covers only these secrets, set as these variables, and this command."
+    };
+    let _ = write!(
+        b,
+        "<tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
+        esc(&view.status)
+    );
+    if view.status == "pending" {
+        if let Some(votes) = view.quorum_votes {
+            let _ = write!(b, "<p>{votes} of 2 approvals. Two different approvers are required.</p>");
+        }
+        let binding = grant_binding(&view.id);
+        let _ = write!(
+            b,
+            "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
+<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
+<p class=\"muted\">{left} s left. {scope}</p>",
+            id = esc(&view.id),
+            csrf = csrf_input(broker, &binding, email),
+            csrf2 = csrf_input(broker, &binding, email),
+            left = view.secs_left,
+        );
+    }
+    let _ = write!(
+        b,
+        "<p><a href=\"/\">All requests</a> · signed in as {}</p>",
+        esc(email)
+    );
+    page("Secret grant", &b)
+}
+
+fn render_command_grant(b: &mut String, view: &crate::secret_grant::GrantView) {
     if let Some(bundle) = &view.bundle {
         let _ = write!(
             b,
@@ -831,9 +884,12 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     let _ = write!(
         b,
         "</td></tr>\
-<tr><th>Command (client-reported)</th><td><code>{}</code>",
+<tr><th>Command (client-reported, masked)</th><td><code>{}</code>",
         esc(&view.command_line),
     );
+    if view.command_line.contains("[redacted]") {
+        b.push_str("<br><strong>Command details are hidden. Verify the command independently or deny this request.</strong>");
+    }
     let shown = view.command_line.chars().count();
     match view.command_line_len {
         Some(total) if total > shown => {
@@ -850,30 +906,9 @@ fn render_grant(broker: &Broker, view: &crate::secret_grant::GrantView, email: &
     let _ = write!(
         b,
         "</td></tr>\
-<tr><th>Digest</th><td><code>{}</code></td></tr>\
-<tr><th>Status</th><td><strong>{}</strong></td></tr></table>",
+<tr><th>Digest</th><td><code>{}</code></td></tr>",
         esc(&view.command_sha256),
-        esc(&view.status),
     );
-    if view.status == "pending" {
-        let binding = grant_binding(&view.id);
-        let _ = write!(
-            b,
-            "<p><form method=\"post\" action=\"/g/{id}/approve\">{csrf}<button>Approve once</button></form></p>\
-<p><form method=\"post\" action=\"/g/{id}/deny\">{csrf2}<button>Deny</button></form></p>\
-<p class=\"muted\">{left} s left. One approval covers only these secrets, set as these variables, and this command.</p>",
-            id = esc(&view.id),
-            csrf = csrf_input(broker, &binding, email),
-            csrf2 = csrf_input(broker, &binding, email),
-            left = view.secs_left,
-        );
-    }
-    let _ = write!(
-        b,
-        "<p><a href=\"/\">All requests</a> · signed in as {}</p>",
-        esc(email)
-    );
-    page("Secret grant", &b)
 }
 
 fn html(status: StatusCode, body: String) -> Response<BoxBody> {

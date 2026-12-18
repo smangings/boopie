@@ -1,30 +1,32 @@
 //! One-time secret grants held by central boopie.
 //!
 //! A grant binds an identity hash, the exact secrets and the variables they
-//! are set as (or one bundle), the command digest, and an expiry. It is
-//! single use. Pending grants are capped per identity.
+//! are set as (or one bundle) and the command digest, or one name for stdout.
+//! Grants expire, are single use and are capped per identity.
 //! Decided and expired grants are removed. One file that cannot be read does
 //! not stop the others. Secret values are fetched only after the decision, and
 //! only into the reply for that request.
 
 use ap_client::{CredentialQuery, CredentialRequestReply};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Semaphore, oneshot};
 use zeroize::Zeroizing;
 
+use crate::audit::AuditFile;
 use crate::broker::Decision;
-use crate::bws::SecretSource;
+use crate::bws::{SecretSource, SecretSources};
+use crate::canary::{Canary, Hit, Response};
 use crate::identities::{self, Identity};
 use crate::metrics::Counter;
 use crate::permission::Permission;
 use crate::push::{Notifier, Priority, Push};
 use crate::safe_file::{self, ReadFile};
 use crate::secret_protocol::{self, Mapping, Release, Request, SecretQuery};
-use crate::util::{random_hex, unix_now};
+use crate::util::{random_hex, scrub_hex_runs, unix_now};
 
 const EXPIRY_SECS: u64 = 100;
 const PENDING_CAP: usize = 4;
@@ -37,14 +39,16 @@ pub(crate) const MAX_NONCE_BYTES: u64 = 1024 * 1024;
 const FETCH_SLOTS: usize = 2;
 pub(crate) const NONCE_FILE: &str = "secret-nonces.json";
 
-/// Runs `release` unless identity `name` is deny-listed, with no deny-list
-/// change in between. Returns false, and runs nothing, when it is.
-pub type ReleaseGate = Arc<dyn Fn(&str, &mut dyn FnMut()) -> bool + Send + Sync>;
+/// Run `release` only under the original switch revision and while the
+/// identity is allowed. Keep both checks serialized with the final send.
+pub type ReleaseGate = Arc<dyn Fn(u64, &str, &mut dyn FnMut()) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantView {
     pub id: String,
     pub identity: String,
+    /// A stdout read has no bundle, environment or command.
+    pub read: Option<String>,
     /// The bundle asked for, if any. `secrets` is then its members.
     pub bundle: Option<String>,
     pub secrets: Vec<Mapping>,
@@ -54,12 +58,16 @@ pub struct GrantView {
     pub status: String,
     pub secs_left: u64,
     pub by: String,
+    pub quorum_votes: Option<u8>,
 }
 
 impl GrantView {
     /// One line for the request list: `VAR=SECRET` where they differ, and
     /// the bundle name first when there is one.
     pub fn summary(&self) -> String {
+        if let Some(name) = &self.read {
+            return format!("Read {name} to stdout");
+        }
         let members = self
             .secrets
             .iter()
@@ -85,11 +93,14 @@ pub enum Submit {
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Stored {
     version: u32,
     id: String,
     identity: String,
     credential_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<String>,
     /// Secret names. `env` is the variable each is set as; empty means the
     /// same names.
     names: Vec<String>,
@@ -110,6 +121,27 @@ struct Stored {
 }
 
 impl Stored {
+    fn pending(identity: &Identity, nonce: String, now: u64) -> Self {
+        Self {
+            version: 1,
+            id: random_hex(16),
+            identity: identity.name.clone(),
+            credential_hash: identity.hash.clone(),
+            read: None,
+            names: Vec::new(),
+            env: Vec::new(),
+            bundle: None,
+            command_sha256: String::new(),
+            command_line: String::new(),
+            command_line_len: None,
+            nonce,
+            created_unix: now,
+            expires_unix: now.saturating_add(EXPIRY_SECS),
+            status: "pending".into(),
+            by: String::new(),
+        }
+    }
+
     fn secrets(&self) -> Vec<Mapping> {
         if self.env.is_empty() {
             return self.names.iter().map(|n| Mapping::same(n)).collect();
@@ -125,11 +157,46 @@ impl Stored {
     }
 }
 
+pub(crate) struct ReadAudit {
+    pub log: Arc<AuditFile>,
+    pub request_id: String,
+}
+
+/// Bound by the authenticated grant, never decoded from the wire or disk.
+struct Target {
+    mapping: Mapping,
+    scope: Option<String>,
+}
+
 struct Waiter {
+    targets: Vec<Target>,
+    revision: u64,
     reply: oneshot::Sender<CredentialRequestReply>,
+    audit: Option<ReadAudit>,
     // Keep the entire original, including the identity used at the release
     // gate, the expiry and the preview shown to the approver.
     original: Stored,
+    // Never persisted: neither a restarted broker nor an edited file can vote.
+    two_person: bool,
+    first: Option<String>,
+}
+
+impl Waiter {
+    // Only the validated, in-memory request supplies audit metadata. A read
+    // cannot be parked or approved if the broker cannot record the decision.
+    fn record(&self, outcome: &str, by: &str) -> bool {
+        let Some(name) = &self.original.read else {
+            return true;
+        };
+        let Some(audit) = &self.audit else {
+            return false;
+        };
+        audit.log.write("secret_read", serde_json::json!({
+            "request_id": audit.request_id, "grant_id": self.original.id,
+            "identity": scrub_hex_runs(&self.original.identity), "secret": scrub_hex_runs(name),
+            "destination": "stdout", "outcome": outcome, "by": scrub_hex_runs(by),
+        })).is_ok()
+    }
 }
 
 struct NonceRec {
@@ -141,6 +208,61 @@ struct State {
     waiters: HashMap<String, Waiter>,
     nonces: HashMap<String, NonceRec>,
     now: Option<u64>,
+    cleanup: Cleanup,
+}
+
+#[derive(Default)]
+struct Cleanup {
+    failed: bool,
+    warned_at: Option<u64>,
+    #[cfg(test)]
+    fail_unlink: bool,
+    #[cfg(test)]
+    fail_listing: bool,
+    #[cfg(test)]
+    warnings: Vec<&'static str>,
+}
+
+impl Cleanup {
+    fn unlink(&self, dir: &OwnedFd, id: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_unlink {
+            return Err("canary-unlink-error".into());
+        }
+        safe_file::unlink_in_dir(dir, &file_name(id))
+    }
+
+    fn grant_ids(&self, dir: &OwnedFd) -> Result<HashSet<String>, String> {
+        #[cfg(test)]
+        if self.fail_listing {
+            return Err("canary-listing-error".into());
+        }
+        Ok(safe_file::list_names(dir)?
+            .into_iter()
+            .filter_map(|name| {
+                let id = name.strip_suffix(".json")?;
+                valid_id(id).then(|| id.to_owned())
+            })
+            .collect())
+    }
+}
+
+impl State {
+    fn cleanup_failed(&mut self) {
+        const WARNING: &str = "secret grant cleanup failed; will retry on the next expiry sweep";
+        self.cleanup.failed = true;
+        let now = now_of(self);
+        if self
+            .cleanup
+            .warned_at
+            .is_none_or(|last| now.saturating_sub(last) >= 60)
+        {
+            self.cleanup.warned_at = Some(now);
+            eprintln!("{WARNING}");
+            #[cfg(test)]
+            self.cleanup.warnings.push(WARNING);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -156,10 +278,12 @@ pub(crate) struct SecretMetrics {
 pub struct SecretService {
     pub(crate) metrics: Arc<SecretMetrics>,
     grants: OwnedFd,
+    audit: Arc<AuditFile>,
     nonce_path: PathBuf,
     identities: Vec<Identity>,
-    source: Arc<dyn SecretSource>,
+    sources: Arc<SecretSources>,
     notifier: Arc<dyn Notifier>,
+    canaries: Option<Response>,
     origin: String,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
@@ -174,13 +298,63 @@ impl SecretService {
         source: Arc<dyn SecretSource>,
         notifier: Arc<dyn Notifier>,
         origin: &str,
+        audit: Arc<AuditFile>,
+        canaries: Option<Response>,
     ) -> Result<Arc<Self>, String> {
+        Self::open_scoped(
+            state_dir,
+            identities,
+            SecretSources {
+                default: Some(source),
+                ..Default::default()
+            },
+            notifier,
+            origin,
+            audit,
+            canaries,
+        )
+    }
+
+    pub fn open_scoped(
+        state_dir: &Path,
+        identities: Vec<Identity>,
+        sources: SecretSources,
+        notifier: Arc<dyn Notifier>,
+        origin: &str,
+        audit: Arc<AuditFile>,
+        canaries: Option<Response>,
+    ) -> Result<Arc<Self>, String> {
+        Response::check(
+            canaries.as_ref(),
+            identities
+                .iter()
+                .flat_map(|id| &id.grants)
+                .filter_map(|grant| grant.canary),
+        )?;
         if identities.is_empty() {
             return Err("no identities".into());
+        }
+        for identity in &identities {
+            for grant in &identity.grants {
+                sources.resolve(grant.scope.as_deref())?;
+            }
         }
         let state = safe_file::open_dir(state_dir)?;
         safe_file::require_private_dir(&state)?;
         let grants = safe_file::ensure_private_dir(&state, "secret-grants")?;
+        // Waiters are process-local. No old file can authorize a release,
+        // and pre-upgrade files may contain an unmasked command. Unlink the
+        // grant entries themselves without opening them or following links.
+        let cleanup_error = |_| "cannot retire old secret grants".to_string();
+        for name in safe_file::list_names(&grants).map_err(cleanup_error)? {
+            // The final file and safe_file's interrupted write can coexist.
+            let temporary = name
+                .strip_prefix('.')
+                .and_then(|s| s.strip_suffix(".json.tmp"));
+            if name.strip_suffix(".json").is_some_and(valid_id) || temporary.is_some_and(valid_id) {
+                safe_file::unlink_in_dir(&grants, &name).map_err(cleanup_error)?;
+            }
+        }
         let nonce_path = state_dir.join(NONCE_FILE);
         let mut nonces = load_nonces(&nonce_path)?;
         prune_nonces(&mut nonces, unix_now());
@@ -190,19 +364,22 @@ impl SecretService {
         Ok(Arc::new(Self {
             metrics: Arc::default(),
             grants,
+            audit,
             nonce_path,
             identities,
-            source,
+            sources: Arc::new(sources),
             notifier,
+            canaries,
             origin: origin.trim_end_matches('/').to_owned(),
             state: Mutex::new(State {
                 waiters: HashMap::new(),
                 nonces,
                 now: None,
+                cleanup: Cleanup::default(),
             }),
             slots: Arc::new(Semaphore::new(FETCH_SLOTS)),
             runtime,
-            gate: Mutex::new(Arc::new(|_: &str, release: &mut dyn FnMut()| {
+            gate: Mutex::new(Arc::new(|_, _: &str, release: &mut dyn FnMut()| {
                 release();
                 true
             })),
@@ -221,45 +398,99 @@ impl SecretService {
         *lock(&self.gate) = gate;
     }
 
-    fn release_denied(&self, name: &str) -> bool {
+    fn release_denied(&self, revision: u64, name: &str) -> bool {
         let gate = Arc::clone(&lock(&self.gate));
-        !gate(name, &mut || {})
+        !gate(revision, name, &mut || {})
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        let mut st = lock(&self.state);
+        for (_, waiter) in st.waiters.drain() {
+            waiter.record("cancelled", "broker");
+            let mut grant = waiter.original;
+            grant.status = "denied".into();
+            grant.by = "broker".into();
+            let _ = self.write_grant(&grant);
+            let _ = waiter.reply.send(denied());
+            self.metrics.denied.inc();
+        }
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
         lock(&self.state).waiters.len()
     }
 
+    /// Without a broker audit context, stdout reads fail closed.
     pub fn handle(
         &self,
         psk_name: &str,
         query: &CredentialQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) -> Submit {
-        let parsed = match secret_protocol::decode_request(query) {
-            Ok(Request::Release(parsed)) => parsed,
-            Ok(Request::List(list)) => {
-                let _ = reply.send(self.listing(psk_name, &list.id_hash));
-                return Submit::Replied;
-            }
-            Err(_) => {
-                self.metrics.refused.inc();
-                let _ = reply.send(denied());
+        self.handle_at(0, psk_name, query, reply, None)
+    }
+
+    pub(crate) fn handle_at(
+        &self,
+        revision: u64,
+        psk_name: &str,
+        query: &CredentialQuery,
+        reply: oneshot::Sender<CredentialRequestReply>,
+        audit: Option<ReadAudit>,
+    ) -> Submit {
+        let Ok(parsed) = secret_protocol::decode_request(query) else {
+            return self.finish(Outcome::Deny(reply));
+        };
+        let (id_hash, nonce) = match &parsed {
+            Request::Release(q) => (&q.id_hash, &q.nonce),
+            Request::Read(q) => (&q.id_hash, &q.nonce),
+            Request::List(list) => {
+                let _ = reply.send(self.listing(revision, psk_name, &list.id_hash));
                 return Submit::Replied;
             }
         };
         let outcome = {
             let mut st = lock(&self.state);
             self.expire_locked(&mut st);
-            match identities::match_identity(&self.identities, psk_name, &parsed.id_hash) {
-                Err(_) => Outcome::Deny(reply),
-                Ok(identity) => {
-                    if !self.remember_nonce(&mut st, &parsed.nonce, &identity.hash) {
-                        Outcome::Deny(reply)
-                    } else {
-                        self.decide(&mut st, identity, &parsed, reply)
+            let Ok(identity) = identities::match_identity(&self.identities, psk_name, id_hash)
+            else {
+                return self.finish(Outcome::Deny(reply));
+            };
+            if !self.remember_nonce(&mut st, nonce, &identity.hash) {
+                return self.finish(Outcome::Deny(reply));
+            }
+            match parsed {
+                Request::Release(q) => self.decide(&mut st, revision, identity, &q, reply),
+                Request::Read(q) if identity.grant(&q.name).is_some_and(|grant| grant.canary.is_some()) => {
+                    Outcome::Canary {
+                        action: identity.grant(&q.name).and_then(|g| g.canary).expect("matched decoy"),
+                        identity: identity.name.clone(), secret: q.name, reply,
                     }
                 }
+                Request::Read(q) if identity.may_request_read(&q.name) => {
+                    // No path from a read to the command's automatic release.
+                    let Some(grant) = identity.grant(&q.name) else {
+                        return self.finish(Outcome::Deny(reply));
+                    };
+                    let targets = vec![Target { mapping: Mapping::same(&q.name), scope: grant.scope.clone() }];
+                    let original = Stored {
+                        read: Some(q.name),
+                        ..Stored::pending(identity, q.nonce, now_of(&st))
+                    };
+                    self.park(
+                        &mut st,
+                        Waiter {
+                            revision,
+                            original,
+                            targets,
+                            two_person: grant.two_person,
+                            first: None,
+                            reply,
+                            audit,
+                        },
+                    )
+                }
+                _ => Outcome::Deny(reply),
             }
         };
         self.finish(outcome)
@@ -268,9 +499,9 @@ impl SecretService {
     /// The names and permissions this identity may ask for. Nothing is
     /// fetched, nothing is pushed, and no nonce is kept: the reply holds no
     /// value, and the relay already refuses a replayed request ID.
-    fn listing(&self, psk_name: &str, id_hash: &str) -> CredentialRequestReply {
+    fn listing(&self, revision: u64, psk_name: &str, id_hash: &str) -> CredentialRequestReply {
         let identity = match identities::match_identity(&self.identities, psk_name, id_hash) {
-            Ok(identity) if !self.release_denied(&identity.name) => identity,
+            Ok(identity) if !self.release_denied(revision, &identity.name) => identity,
             _ => return denied(),
         };
         match secret_protocol::credential_from_listing(&identity.listing()) {
@@ -296,24 +527,19 @@ impl SecretService {
             return None;
         }
         let mut st = lock(&self.state);
-        self.expire_locked(&mut st);
-        let now = now_of(&st);
-        let grant = self.read_grant(id)?;
-        Some(to_view(&grant, now))
+        let grant = self.checked_grant(&mut st, id).ok()?;
+        to_view(&grant, now_of(&st), st.waiters.get(id))
     }
 
     pub fn list_pending(&self) -> Vec<GrantView> {
         let mut st = lock(&self.state);
-        self.expire_locked(&mut st);
         let now = now_of(&st);
         let mut out = Vec::new();
-        for id in self.ids() {
-            if let Some(grant) = self.read_grant(&id)
-                && grant.status == "pending"
-            {
-                out.push(to_view(&grant, now));
+        self.sweep_locked(&mut st, |grant, waiter| {
+            if grant.status == "pending" && let Some(view) = to_view(grant, now, waiter) {
+                out.push(view);
             }
-        }
+        });
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
@@ -326,49 +552,57 @@ impl SecretService {
     fn decide(
         &self,
         st: &mut State,
+        revision: u64,
         identity: &Identity,
         query: &SecretQuery,
         reply: oneshot::Sender<CredentialRequestReply>,
     ) -> Outcome {
         // A name with no grant, or a bundle this identity does not have, is
         // `never`. Otherwise the strictest permission among the secrets wins.
-        let (secrets, bundle, permission) = match &query.release {
+        let (secrets, bundle, mut permission) = match &query.release {
             Release::Bundle(name) => match identity.bundle(name) {
                 Some(bundle) => (
-                    bundle.secrets.clone(),
+                    &bundle.secrets,
                     Some(bundle.name.clone()),
-                    identity.bundle_permission(bundle),
+                    bundle.permission.unwrap_or(Permission::Always),
                 ),
                 None => return Outcome::Deny(reply),
             },
-            Release::Secrets(list) => {
-                let permission = list.iter().fold(Permission::Always, |acc, m| {
-                    acc.stricter(identity.permission(&m.secret).unwrap_or(Permission::Never))
-                });
-                (list.clone(), None, permission)
-            }
+            Release::Secrets(list) => (list, None, Permission::Always),
         };
+        if let Some((action, secret)) = identity.canary(secrets.iter().map(|m| m.secret.as_str())) {
+            return Outcome::Canary {
+                action,
+                identity: identity.name.clone(),
+                secret: secret.to_owned(),
+                reply,
+            };
+        }
+        let mut targets = Vec::with_capacity(secrets.len());
+        for mapping in secrets {
+            let Some(grant) = identity.grant(&mapping.secret) else {
+                return Outcome::Deny(reply);
+            };
+            permission = permission.stricter(grant.effective());
+            targets.push(Target {
+                mapping: mapping.clone(),
+                scope: grant.scope.clone(),
+            });
+        }
         match permission {
             Permission::Never => return Outcome::Deny(reply),
             Permission::Always => {
-                return Outcome::Release {
-                    secrets,
+                return Outcome::Release(Job {
+                    revision,
+                    destination: Destination::Environment,
+                    targets,
                     identity: identity.name.clone(),
                     reply,
-                };
+                });
             }
             Permission::Approval => {}
         }
-        if self.pending_count(&identity.hash) >= PENDING_CAP {
-            return Outcome::Deny(reply);
-        }
-        let id = random_hex(16);
-        let now = now_of(st);
         let grant = Stored {
-            version: 1,
-            id: id.clone(),
-            identity: identity.name.clone(),
-            credential_hash: identity.hash.clone(),
             names: secrets.iter().map(|m| m.secret.clone()).collect(),
             env: if secrets.iter().all(|m| m.env == m.secret) {
                 Vec::new()
@@ -379,48 +613,88 @@ impl SecretService {
             command_sha256: query.cmd.clone(),
             command_line: query.line.clone(),
             command_line_len: query.line_len,
-            nonce: query.nonce.clone(),
-            created_unix: now,
-            expires_unix: now.saturating_add(EXPIRY_SECS),
-            status: "pending".into(),
-            by: String::new(),
+            ..Stored::pending(identity, query.nonce.clone(), now_of(st))
         };
-        if self.write_grant(&grant).is_err() {
-            return Outcome::Deny(reply);
-        }
-        st.waiters.insert(
-            id.clone(),
+        self.park(
+            st,
             Waiter {
-                reply,
+                targets,
+                revision,
                 original: grant,
+                two_person: identity.requires_two(secrets),
+                first: None,
+                reply,
+                audit: None,
             },
-        );
+        )
+    }
+
+    fn park(&self, st: &mut State, waiter: Waiter) -> Outcome {
+        let grant = &waiter.original;
+        if self.release_denied(waiter.revision, &grant.identity)
+            || st.waiters.values().filter(|w| w.original.credential_hash == grant.credential_hash).count() >= PENDING_CAP
+            || self.write_grant(grant).is_err()
+        {
+            return Outcome::Deny(waiter.reply);
+        }
+        let id = grant.id.clone();
+        if !waiter.record("pending", "broker") {
+            self.retire(st, &id);
+            return Outcome::Deny(waiter.reply);
+        }
+        let title = if grant.read.is_some() {
+            "Approve secret read? Value goes to stdout"
+        } else {
+            "Secret grant"
+        };
+        let body = if grant.read.is_some() || waiter.two_person {
+            self.page_url(&id)
+        } else {
+            format!("Command (client-reported, masked): {}", grant.command_line)
+        };
+        st.waiters.insert(id.clone(), waiter);
         self.notifier.send(Push {
-            title: "Secret grant".into(),
-            body: self.page_url(&id),
+            title: title.into(),
+            body,
             priority: Priority::High,
             click: Some(self.page_url(&id)),
         });
         Outcome::Parked(id)
     }
 
+    fn refuse(&self, reply: oneshot::Sender<CredentialRequestReply>) -> Submit {
+        self.metrics.refused.inc();
+        let _ = reply.send(denied());
+        Submit::Replied
+    }
+
     fn finish(&self, outcome: Outcome) -> Submit {
         match outcome {
-            Outcome::Deny(reply) => {
-                self.metrics.refused.inc();
-                let _ = reply.send(denied());
-                Submit::Replied
+            Outcome::Canary {
+                action,
+                identity,
+                secret,
+                reply,
+            } => {
+                // handle has dropped the state lock: activation may revoke grants.
+                if let Some(response) = &self.canaries {
+                    response.fire(
+                        action,
+                        Hit::Grant {
+                            identity: &identity,
+                            secret: &secret,
+                        },
+                    );
+                }
+                self.refuse(reply)
             }
+            Outcome::Deny(reply) => self.refuse(reply),
             Outcome::Parked(id) => {
                 self.metrics.held.inc();
                 Submit::Pending(id)
             }
-            Outcome::Release {
-                secrets,
-                identity,
-                reply,
-            } => {
-                self.release_later(secrets, identity, reply);
+            Outcome::Release(job) => {
+                self.release_later(job);
                 Submit::Replied
             }
         }
@@ -432,69 +706,102 @@ impl SecretService {
         }
         let job = {
             let mut st = lock(&self.state);
-            self.expire_locked(&mut st);
-            let Some(mut grant) = self.read_grant(id) else {
-                return Decision::NotFound;
+            let mut grant = match self.checked_grant(&mut st, id) {
+                Ok(grant) if grant.status == "pending" => grant,
+                Ok(_) => return Decision::Expired,
+                Err(decision) => return decision,
             };
-            if grant.status != "pending" {
-                return if grant.status == "expired" {
-                    Decision::Expired
-                } else {
-                    Decision::AlreadyDecided
+            let Some(waiter) = st.waiters.get_mut(id) else {
+                return Decision::Failed;
+            };
+            let allow = allow && !self.release_denied(waiter.revision, &grant.identity);
+            let key = if waiter.two_person {
+                let Some(key) = crate::gate::voter_key(by) else {
+                    return Decision::NotFound;
                 };
-            }
-            let Some(waiter) = st.waiters.remove(id) else {
-                grant.status = "expired".into();
-                let _ = self.write_grant(&grant);
-                return Decision::Failed;
+                if allow && waiter.first.as_ref() == Some(&key) {
+                    return Decision::AlreadyDecided;
+                }
+                Some(key)
+            } else {
+                None
             };
-            if waiter.original != grant {
-                self.metrics.denied.inc();
-                grant.status = "denied".into();
-                grant.by = "binding".into();
-                let _ = self.write_grant(&grant);
-                let _ = waiter.reply.send(denied());
-                return Decision::Failed;
+            let count = u8::from(waiter.first.is_some()) + u8::from(allow);
+            let logged = self
+                .audit
+                .write(
+                    if allow { "secret_vote" } else { "secret_deny" },
+                    serde_json::json!({"id": id, "by": by, "count": count,
+                    "required": if waiter.two_person { 2 } else { 1 }}),
+                )
+                .is_ok();
+            if logged && allow && waiter.two_person && count == 1 {
+                waiter.first = key;
+                return Decision::Done;
             }
-            if !allow || self.release_denied(&grant.identity) {
+            let waiter = st.waiters.remove(id).expect("checked under lock");
+            if !logged || !allow || now_of(&st) >= grant.expires_unix {
                 self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
-                if self.write_grant(&grant).is_err() {
+                let recorded = waiter.record("denied", by);
+                if self.write_grant(&grant).is_err() || !recorded {
                     let _ = waiter.reply.send(denied());
                     return Decision::Failed;
                 }
                 let _ = waiter.reply.send(denied());
-                return Decision::Done;
+                return if logged {
+                    Decision::Done
+                } else {
+                    Decision::Failed
+                };
             }
             grant.status = "used".into();
             grant.by = by.to_owned();
             let identity = grant.identity.clone();
-            if self.write_grant(&grant).is_err() {
+            if self.write_grant(&grant).is_err() || !waiter.record("approved", by) {
                 self.metrics.refused.inc();
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
+            let destination = match (waiter.original.read.as_ref(), waiter.audit) {
+                (Some(name), Some(audit)) => Destination::Stdout {
+                    name: name.clone(),
+                    nonce: waiter.original.nonce,
+                    grant_id: waiter.original.id,
+                    audit,
+                },
+                (None, None) => Destination::Environment,
+                _ => {
+                    self.metrics.refused.inc();
+                    let _ = waiter.reply.send(denied());
+                    return Decision::Failed;
+                }
+            };
             self.metrics.approved.inc();
             Job {
-                secrets: waiter.original.secrets(),
+                destination,
+                targets: waiter.targets,
+                revision: waiter.revision,
                 identity,
                 reply: waiter.reply,
             }
         };
-        self.release_later(job.secrets, job.identity, job.reply);
+        self.release_later(job);
         Decision::Done
     }
 
     /// Fetch off the caller. The relay consumer and the approval page both
     /// return before the secret store answers.
-    fn release_later(
-        &self,
-        secrets: Vec<Mapping>,
-        identity: String,
-        reply: oneshot::Sender<CredentialRequestReply>,
-    ) {
-        let source = Arc::clone(&self.source);
+    fn release_later(&self, job: Job) {
+        let Job {
+            revision,
+            targets,
+            destination,
+            identity,
+            reply,
+        } = job;
+        let sources = Arc::clone(&self.sources);
         let slots = Arc::clone(&self.slots);
         let metrics = self.metrics.clone();
         let gate = Arc::clone(&lock(&self.gate));
@@ -505,14 +812,15 @@ impl SecretService {
                 return;
             };
             // Nothing is fetched for an identity that is already deny-listed.
-            if !gate(&identity, &mut || {}) {
-                metrics.refused.inc();
-                let _ = reply.send(denied());
-                return;
-            }
-            let credential = match fetch_all(source.as_ref(), &secrets).await {
-                Ok(values) => secret_protocol::credential_from_values(&values).ok(),
-                Err(_) => None,
+            let allowed = || gate(revision, &identity, &mut || {});
+            let credential = match (fetch_all(&sources, &targets, allowed).await, &destination) {
+                (Ok(mut values), Destination::Stdout { name, nonce, .. }) if values.len() == 1 => {
+                    values.pop().filter(|(key, _)| key == name).and_then(|(_, value)| {
+                        secret_protocol::credential_from_read(name.clone(), nonce.clone(), value).ok()
+                    })
+                }
+                (Ok(values), Destination::Environment) => secret_protocol::credential_from_values(&values).ok(),
+                _ => None,
             };
             let Some(credential) = credential else {
                 metrics.refused.inc();
@@ -522,13 +830,18 @@ impl SecretService {
             // The fetch can be slow. Check again and send through the gate, so
             // a deny-list added while the store answered still stops this.
             let mut out = Some((reply, credential));
-            gate(&identity, &mut || {
-                if let Some((reply, credential)) = out.take() {
+            gate(revision, &identity, &mut || {
+                // The gate holds the broker lock. Use the original audit handle
+                // directly. Leave the reply for the denial path on any error.
+                if out.is_some()
+                    && destination.authorize_release()
+                    && let Some((reply, credential)) = out.take()
+                {
                     if reply
                         .send(CredentialRequestReply {
                             approved: true,
+                            credential_id: credential.credential_id.clone(),
                             credential: Some(credential),
-                            credential_id: Some("boopie-secret".into()),
                         })
                         .is_ok()
                     {
@@ -545,34 +858,74 @@ impl SecretService {
         });
     }
 
-    fn pending_count(&self, hash: &str) -> usize {
-        self.ids()
-            .iter()
-            .filter_map(|id| self.read_grant(id))
-            .filter(|grant| grant.status == "pending" && grant.credential_hash == hash)
-            .count()
-    }
-
-    /// Mark expired grants, deny their waiters, and delete decided files.
-    fn expire_locked(&self, st: &mut State) {
-        let now = now_of(st);
-        for id in self.ids() {
-            let Some(mut grant) = self.read_grant(&id) else {
-                continue;
-            };
-            if grant.status == "pending" && now >= grant.expires_unix {
-                grant.status = "expired".into();
-                if self.write_grant(&grant).is_ok()
-                    && let Some(waiter) = st.waiters.remove(&id)
-                {
-                    self.metrics.expired.inc();
+    /// Check the raw binding under the state lock before *any* display or
+    /// rewrite. Masking an edited preview could make it match the original.
+    fn checked_grant(&self, st: &mut State, id: &str) -> Result<Stored, Decision> {
+        let Some(waiter) = st.waiters.get(id) else {
+            // Already decided or orphaned. Never rewrite an unbound file.
+            self.retire(st, id);
+            return Err(Decision::NotFound);
+        };
+        let mut grant = match self.read_grant(id) {
+            Some(grant) if grant == waiter.original => grant,
+            other => {
+                if let Some(waiter) = st.waiters.remove(id) {
+                    self.metrics.denied.inc();
+                    waiter.record("binding_failed", "broker");
                     let _ = waiter.reply.send(denied());
                 }
-            } else if matches!(grant.status.as_str(), "used" | "denied" | "expired") {
-                let _ = self.remove_grant(&id);
-                st.waiters.remove(&id);
+                self.retire(st, id);
+                return Err(if other.is_some_and(|g| g.status != "pending") {
+                    Decision::AlreadyDecided
+                } else {
+                    Decision::Failed
+                });
+            }
+        };
+        if now_of(st) >= grant.expires_unix {
+            grant.status = "expired".into();
+            if let Some(waiter) = st.waiters.remove(id) {
+                self.metrics.expired.inc();
+                waiter.record("expired", "broker");
+                let _ = waiter.reply.send(denied());
+            }
+            self.retire(st, id);
+        }
+        Ok(grant)
+    }
+
+    // The waiter is already gone. A leftover file is the retry record, not
+    // authority to display or release anything.
+    fn retire(&self, st: &mut State, id: &str) {
+        if st.cleanup.unlink(&self.grants, id).is_err() {
+            st.cleanup_failed();
+        }
+    }
+
+    fn sweep_locked(&self, st: &mut State, mut visit: impl FnMut(&Stored, Option<&Waiter>)) {
+        st.cleanup.failed = false;
+        let mut ids = match st.cleanup.grant_ids(&self.grants) {
+            Ok(ids) => ids,
+            Err(_) => {
+                st.cleanup_failed();
+                HashSet::new()
+            }
+        };
+        // Even if listing fails, check every in-memory waiter for edits and expiry.
+        ids.extend(st.waiters.keys().cloned());
+        for id in ids {
+            if let Ok(grant) = self.checked_grant(st, &id) {
+                visit(&grant, st.waiters.get(&id));
             }
         }
+        if !st.cleanup.failed {
+            st.cleanup.warned_at = None;
+        }
+    }
+
+    fn expire_locked(&self, st: &mut State) {
+        self.sweep_locked(st, |_, _| {});
+        let now = now_of(st);
         prune_nonces(&mut st.nonces, now);
     }
 
@@ -604,19 +957,6 @@ impl SecretService {
         format!("{}/g/{id}", self.origin)
     }
 
-    fn ids(&self) -> Vec<String> {
-        let Ok(names) = safe_file::list_names(&self.grants) else {
-            return Vec::new();
-        };
-        names
-            .into_iter()
-            .filter_map(|name| {
-                let id = name.strip_suffix(".json")?;
-                valid_id(id).then(|| id.to_owned())
-            })
-            .collect()
-    }
-
     fn read_grant(&self, id: &str) -> Option<Stored> {
         if !valid_id(id) {
             return None;
@@ -638,10 +978,6 @@ impl SecretService {
         safe_file::write_in_dir(&self.grants, &file_name(&grant.id), &bytes)
     }
 
-    fn remove_grant(&self, id: &str) -> Result<(), String> {
-        safe_file::unlink_in_dir(&self.grants, &file_name(id))
-    }
-
     #[cfg(test)]
     fn nonce_count(&self) -> usize {
         lock(&self.state).nonces.len()
@@ -659,16 +995,51 @@ impl SecretService {
 
 enum Outcome {
     Deny(oneshot::Sender<CredentialRequestReply>),
-    Release {
-        secrets: Vec<Mapping>,
+    Canary {
+        action: Canary,
         identity: String,
+        secret: String,
         reply: oneshot::Sender<CredentialRequestReply>,
     },
+    Release(Job),
     Parked(String),
 }
 
+enum Destination {
+    Environment,
+    Stdout {
+        name: String,
+        nonce: String,
+        grant_id: String,
+        audit: ReadAudit,
+    },
+}
+
+impl Destination {
+    fn authorize_release(&self) -> bool {
+        match self {
+            Self::Environment => true,
+            Self::Stdout {
+                grant_id, audit, ..
+            } => audit
+                .log
+                .write_durable(
+                    "secret_read_release_authorized",
+                    serde_json::json!({
+                        "request_id": audit.request_id,
+                        "grant_id": grant_id,
+                        "destination": "stdout",
+                    }),
+                )
+                .is_ok(),
+        }
+    }
+}
+
 struct Job {
-    secrets: Vec<Mapping>,
+    destination: Destination,
+    targets: Vec<Target>,
+    revision: u64,
     identity: String,
     reply: oneshot::Sender<CredentialRequestReply>,
 }
@@ -676,24 +1047,25 @@ struct Job {
 /// Each secret is fetched once, even when it is set as two variables. The
 /// result is keyed by variable.
 async fn fetch_all(
-    source: &dyn SecretSource,
-    secrets: &[Mapping],
+    sources: &SecretSources,
+    targets: &[Target],
+    allowed: impl Fn() -> bool,
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
-    let mut fetched: Vec<(&str, Zeroizing<String>)> = Vec::new();
-    for mapping in secrets {
-        if fetched.iter().any(|(name, _)| *name == mapping.secret) {
-            continue;
-        }
-        fetched.push((
-            mapping.secret.as_str(),
-            source.fetch(&mapping.secret).await?,
-        ));
-    }
-    let mut out = Vec::new();
-    for mapping in secrets {
-        if let Some((_, value)) = fetched.iter().find(|(name, _)| *name == mapping.secret) {
-            out.push((mapping.env.clone(), value.clone()));
-        }
+    let mut fetched = HashMap::new();
+    let mut out = Vec::with_capacity(targets.len());
+    for Target { mapping, scope } in targets {
+        let key = (scope.as_deref(), mapping.secret.as_str());
+        let value = match fetched.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if !allowed() {
+                    return Err("release refused".into());
+                }
+                let source = sources.resolve(scope.as_deref())?;
+                entry.insert(source.fetch(&mapping.secret).await?)
+            }
+        };
+        out.push((mapping.env.clone(), value.clone()));
     }
     Ok(out)
 }
@@ -706,11 +1078,18 @@ fn denied() -> CredentialRequestReply {
     }
 }
 
-fn to_view(grant: &Stored, now: u64) -> GrantView {
+fn to_view(grant: &Stored, now: u64, waiter: Option<&Waiter>) -> Option<GrantView> {
+    if grant.status == "pending" && !waiter.is_some_and(|w| w.original == *grant) {
+        return None;
+    }
     let secs_left = grant.expires_unix.saturating_sub(now);
-    GrantView {
+    Some(GrantView {
+        quorum_votes: waiter
+            .filter(|w| w.two_person)
+            .map(|w| u8::from(w.first.is_some())),
         id: grant.id.clone(),
         identity: grant.identity.clone(),
+        read: grant.read.clone(),
         bundle: grant.bundle.clone(),
         secrets: grant.secrets(),
         command_sha256: grant.command_sha256.clone(),
@@ -719,7 +1098,7 @@ fn to_view(grant: &Stored, now: u64) -> GrantView {
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
-    }
+    })
 }
 
 fn file_name(id: &str) -> String {
@@ -907,8 +1286,12 @@ mod tests {
             grants: grants
                 .iter()
                 .map(|(secret, permission)| crate::identities::IdentityGrant {
+                    two_person: false,
                     secret: (*secret).into(),
+                    scope: None,
                     permission: *permission,
+                    readable: *secret != "OTHER",
+                    canary: None,
                 })
                 .collect(),
             bundles: Vec::new(),
@@ -930,6 +1313,10 @@ mod tests {
     }
 
     fn world() -> World {
+        world_with_quorum(false)
+    }
+
+    fn world_with_quorum(protect_foo: bool) -> World {
         let dir = temp_dir("grants");
         let hash_a = "aa".repeat(32);
         let hash_b = "bb".repeat(32);
@@ -957,6 +1344,7 @@ mod tests {
                 ("NOPE", Permission::Never),
             ],
         );
+        a.grants[0].two_person = protect_foo;
         a.bundles = vec![
             bundle("fast", &[("FOO", "FOO")]),
             bundle("deploy", &[("FOO", "FOO"), ("KEY", "BAR")]),
@@ -971,6 +1359,8 @@ mod tests {
             Arc::clone(&source) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            Arc::new(AuditFile::open(&dir).expect("audit")),
+            None,
         )
         .expect("open");
         svc.set_now(1_700_000_000);
@@ -996,7 +1386,7 @@ mod tests {
             cmd: cmd.into(),
             nonce: nonce.into(),
             id_hash: hash.into(),
-            line: "my-tool".into(),
+            line: "cargo test".into(),
             line_len: None,
         };
         CredentialQuery::Id(secret_protocol::encode(&q).expect("encode"))
@@ -1084,6 +1474,203 @@ mod tests {
         rx.blocking_recv().expect("reply")
     }
 
+    fn read_query(hash: &str, name: &str, n: u8) -> CredentialQuery {
+        let read = secret_protocol::ReadQuery {
+            name: name.into(),
+            nonce: format!("{n:032x}"),
+            id_hash: hash.into(),
+        };
+        CredentialQuery::Id(secret_protocol::encode_read(&read).expect("read"))
+    }
+
+    #[test]
+    fn protected_stdout_reads_require_two_distinct_votes_before_fetch() {
+        use crate::broker::tests::{ask_query, fixture, fp};
+        let w = world_with_quorum(true);
+        let f = fixture();
+        f.broker.set_secret_service(w.svc.clone());
+        f.broker.set_identity_names(["identity-a".into()]);
+        w.svc.set_release_gate(f.broker.release_gate());
+        let rx = ask_query(&f.broker, fp(1), "identity-a", read_query(&w.hash_a, "FOO", 1), "read");
+        let id = w.svc.list_pending().remove(0).id;
+        assert_eq!(w.svc.approve(&id, "first@example.com"), Decision::Done);
+        assert_eq!(w.svc.approve(&id, "first@example.com"), Decision::AlreadyDecided);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        assert_eq!(w.svc.approve(&id, "second@example.com"), Decision::Done);
+        assert!(rx.blocking_recv().expect("reply").approved);
+    }
+
+    #[test]
+    fn stdout_approval_is_single_use_bound_to_the_operation_and_fails_closed() {
+        use crate::broker::tests::{ask_query, fixture, fp};
+        let w = world();
+        let f = fixture();
+        f.broker.set_secret_service(w.svc.clone());
+        f.broker.set_identity_names(["identity-a".into()]);
+        w.svc.set_release_gate(f.broker.release_gate());
+        let request = |n, id: &str| {
+            ask_query(
+                &f.broker,
+                fp(1),
+                "identity-a",
+                read_query(&w.hash_a, "BAR", n),
+                id,
+            )
+        };
+        let pending = || w.svc.list_pending().remove(0).id;
+
+        let rx = request(1, "first");
+        let id = pending();
+        assert!(
+            !request(1, "repeat-nonce")
+                .blocking_recv()
+                .expect("reply")
+                .approved
+        );
+        assert!(!request(2, "first").blocking_recv().expect("reply").approved);
+        assert_eq!(w.push.take().len(), 1);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::Done);
+        assert!(rx.blocking_recv().expect("reply").approved);
+        assert_ne!(w.svc.approve(&id, "approver"), Decision::Done);
+        assert_eq!(w.source.calls.lock().expect("calls").as_slice(), ["BAR"]);
+
+        for (n, name) in [(3, None), (4, Some("FOO".into()))] {
+            let rx = request(n, &format!("tampered-{n}"));
+            let id = pending();
+            let mut grant = w.svc.read_grant(&id).expect("read grant");
+            grant.read = name;
+            w.svc.write_grant(&grant).expect("rewrite");
+            assert!(w.svc.view(&id).is_none());
+            assert!(w.svc.list_pending().is_empty());
+            assert!(w.svc.read_grant(&id).is_none(), "edited grant retired on view");
+            assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+            assert!(!rx.blocking_recv().expect("reply").approved);
+        }
+        let rx = request(5, "expired");
+        let id = pending();
+        w.svc.set_now(1_700_000_000 + EXPIRY_SECS);
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::Expired);
+        assert!(!rx.blocking_recv().expect("reply").approved);
+
+        w.push.take();
+        f.broker.fail_next_audit();
+        assert!(
+            !request(6, "no-audit")
+                .blocking_recv()
+                .expect("reply")
+                .approved
+        );
+        assert!(w.push.take().is_empty());
+        let rx = request(7, "audit-down");
+        let id = pending();
+        f.broker.fail_next_audit();
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed);
+        assert!(!rx.blocking_recv().expect("reply").approved);
+        assert_eq!(w.source.calls.lock().expect("calls").len(), 1);
+    }
+
+    #[test]
+    fn startup_refuses_unknown_scopes_and_missing_defaults() {
+        let w = world();
+        let _enter = w.rt.enter();
+        let mut id = identity("a", &w.hash_a, &[("FOO", Permission::Always)]);
+        let mut sources = SecretSources::default();
+        sources.named.insert("build".into(), w.source.clone());
+        let open = |id, sources| {
+            SecretService::open_scoped(&w.dir, vec![id], sources, w.push.clone(), "", w.svc.audit.clone(), None)
+                .err()
+                .expect("invalid scope configuration")
+        };
+        assert!(open(id.clone(), sources).contains("default"));
+        id.grants[0].scope = Some("unknown-canary".into());
+        let err = open(
+            id,
+            SecretSources {
+                default: Some(w.source.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(err.contains("unknown") && !err.contains("canary"));
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn only_the_authenticated_grant_selects_the_store() {
+        let mut w = world();
+        let _enter = w.rt.enter();
+        let second = Arc::new(MapSource {
+            values: HashMap::from([("FOO".into(), "second-foo".into())]),
+            calls: StdMutex::new(Vec::new()),
+        });
+        let mut sources = SecretSources {
+            default: Some(w.source.clone()),
+            ..Default::default()
+        };
+        sources.named.insert("second".into(), second.clone());
+        let a = identity("identity-a", &w.hash_a, &[("FOO", Permission::Always)]);
+        let mut b = identity(
+            "identity-b",
+            &w.hash_b,
+            &[("FOO", Permission::Always), ("BAR", Permission::Approval)],
+        );
+        for grant in &mut b.grants {
+            grant.scope = Some("second".into());
+        }
+        b.bundles
+            .push(bundle("both", &[("FOO", "FOO"), ("KEY", "BAR")]));
+        w.svc = SecretService::open_scoped(&w.dir, vec![a, b], sources, w.push.clone(), "", w.svc.audit.clone(), None)
+            .expect("mixed scopes");
+        assert!(list(&w, "identity-b", &w.hash_b).approved);
+
+        // Adding a scope to a valid client request must not select another source.
+        let raw = serde_json::json!({
+            "v": 1, "names": ["FOO"], "scope": "second", "cmd": CMD_A,
+            "line": "tool", "nonce": "a0".repeat(16), "id_hash": w.hash_a,
+        });
+        let q = CredentialQuery::Id(format!(
+            "{}{}",
+            secret_protocol::PREFIX,
+            hex::encode(raw.to_string())
+        ));
+        let (tx, rx) = oneshot::channel();
+        w.svc.handle("identity-a", &q, tx);
+        assert!(!rx.blocking_recv().expect("refusal").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        assert!(second.calls.lock().expect("calls").is_empty());
+
+        for (name, hash, nonce, expected) in [
+            ("identity-a", &w.hash_a, "a1", "value-foo"),
+            ("identity-b", &w.hash_b, "a2", "second-foo"),
+        ] {
+            let (_, rx) = ask(&w, name, hash, &["FOO"], CMD_A, &nonce.repeat(16));
+            assert_eq!(
+                values(&rx.blocking_recv().expect("release"))["FOO"],
+                expected
+            );
+        }
+        // BAR exists only in the default. Neither a denial nor a failed
+        // bundle may look there; no partial value can reach the caller.
+        for (nonce, approve) in [("a3", false), ("a4", true)] {
+            let q = release_query(
+                &w.hash_b,
+                Release::Bundle("both".into()),
+                CMD_A,
+                &nonce.repeat(16),
+            );
+            let (tx, rx) = oneshot::channel();
+            let Submit::Pending(id) = w.svc.handle("identity-b", &q, tx) else {
+                panic!("expected approval");
+            };
+            assert_eq!(*second.calls.lock().expect("calls"), ["FOO"]);
+            assert_eq!(w.svc.settle(&id, "approver", approve), Decision::Done);
+            let reply = rx.blocking_recv().expect("denial");
+            assert!(!reply.approved && reply.credential.is_none());
+        }
+        assert_eq!(*w.source.calls.lock().expect("calls"), ["FOO"]);
+        assert_eq!(*second.calls.lock().expect("calls"), ["FOO", "FOO", "BAR"]);
+    }
+
     #[test]
     fn a_listing_shows_names_and_permissions_and_fetches_nothing() {
         let w = world();
@@ -1132,7 +1719,7 @@ mod tests {
         assert_eq!(listing.secrets.len(), 1);
         assert_eq!(listing.secrets[0].name, "OTHER");
         w.svc
-            .set_release_gate(Arc::new(|name: &str, release: &mut dyn FnMut()| {
+            .set_release_gate(Arc::new(|_, name: &str, release: &mut dyn FnMut()| {
                 if name == "identity-a" {
                     return false;
                 }
@@ -1140,6 +1727,121 @@ mod tests {
                 true
             }));
         assert!(!list(&w, "identity-a", &w.hash_a).approved);
+    }
+
+    #[test]
+    fn canaries_deny_whole_requests_once_after_identity_and_replay_checks() {
+        let mut w = world();
+        let mut id = w.svc.identities[0].clone();
+        id.grants[0].canary = Some(Canary::Alert);
+        id.grants[1].canary = Some(Canary::Kill);
+        id.grants.push(crate::identities::IdentityGrant {
+            secret: "OTHER".into(),
+            scope: None,
+            two_person: false,
+            readable: false,
+            permission: Permission::Always,
+            canary: None,
+        });
+        let log = w.svc.audit.clone();
+        let open = |activate| {
+            let _enter = w.rt.enter();
+            SecretService::open(
+                &w.dir,
+                vec![id.clone()],
+                w.source.clone(),
+                w.push.clone(),
+                "",
+                log.clone(),
+                Some(Response::new(log.clone(), w.push.clone(), activate)),
+            )
+        };
+        assert!(open(None).is_err());
+        let pauses = Arc::new(StdMutex::new(0));
+        let counter = pauses.clone();
+        w.svc = open(Some(Arc::new(move || {
+            *counter.lock().expect("counter") += 1;
+            Err("private-switch-error".into())
+        })))
+        .expect("open");
+        let listing = list(&w, "identity-a", &w.hash_a);
+        assert!(listing.approved);
+        assert!(!password(&listing).contains("canary"));
+        let nonce = "12".repeat(16);
+        let attempt = |name: &str| {
+            let (submit, rx) = ask(&w, name, &w.hash_a, &["FOO"], CMD_A, &nonce);
+            assert!(matches!(submit, Submit::Replied));
+            assert!(!rx.blocking_recv().expect("denial").approved);
+        };
+        attempt("identity-b");
+        assert!(w.push.take().is_empty());
+        attempt("identity-a");
+        attempt("identity-a");
+        assert_eq!(w.push.take().len(), 1);
+        let mapped = Release::Secrets(vec![
+            Mapping::same("OTHER"),
+            Mapping::same("UNKNOWN"),
+            Mapping {
+                env: "PRIVATE_ALIAS".into(),
+                secret: "BAR".into(),
+            },
+            Mapping::same("FOO"),
+        ]);
+        for (i, request) in [mapped, Release::Bundle("deploy".into())]
+            .into_iter()
+            .enumerate()
+        {
+            let (submit, rx) = ask_release(&w, request, CMD_A, &format!("{i:032x}"));
+            assert!(matches!(submit, Submit::Replied));
+            let reply = rx.blocking_recv().expect("denial");
+            assert!(!reply.approved && reply.credential.is_none() && reply.credential_id.is_none());
+        }
+        assert_eq!(*pauses.lock().expect("counter"), 2);
+        assert!(w.svc.list_pending().is_empty());
+        assert!(safe_file::list_names(&w.svc.grants).expect("grant files").is_empty());
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        let pushes = w.push.take();
+        assert_eq!(pushes.len(), 2);
+        assert!(pushes.iter().all(|p| p.priority == Priority::High
+            && p.click.is_none()
+            && p.body.contains("pause failed")));
+        let audit = std::fs::read_to_string(w.dir.join("audit.log")).expect("audit");
+        assert_eq!(
+            audit
+                .lines()
+                .filter(|line| line.contains(r#""event":"canary""#))
+                .count(),
+            3
+        );
+        let shown = format!("{audit}{pushes:?}");
+        for hidden in [
+            "value-foo",
+            "value-bar",
+            "my-tool",
+            "PRIVATE_ALIAS",
+            "UNKNOWN",
+            "private-switch-error",
+            &w.hash_a,
+            &nonce,
+        ] {
+            assert!(!shown.contains(hidden));
+        }
+        let (tx, rx) = oneshot::channel();
+        w.svc.handle("identity-a", &read_query(&w.hash_a, "FOO", 42), tx);
+        assert!(!rx.blocking_recv().expect("stdout denied").approved);
+        assert_eq!(w.push.take().len(), 1);
+        assert!(w.source.calls.lock().expect("no fetch").is_empty());
+        // An environment alias alone is not an attempt on the decoy.
+        let ordinary = Release::Secrets(vec![Mapping {
+            env: "FOO".into(),
+            secret: "OTHER".into(),
+        }]);
+        let (_, rx) = ask_release(&w, ordinary, CMD_A, &"34".repeat(16));
+        assert_eq!(
+            values(&rx.blocking_recv().expect("reply"))["FOO"],
+            "value-other"
+        );
+        assert!(w.push.take().is_empty());
     }
 
     #[test]
@@ -1181,6 +1883,118 @@ mod tests {
         let view = w.svc.view(&id).expect("view");
         assert_eq!(view.bundle, None);
         assert_eq!(view.summary(), "TOKEN=BAR");
+    }
+
+    #[test]
+    fn protected_direct_mapped_and_mixed_requests_need_distinct_audited_votes() {
+        for release in [
+            Release::Secrets(vec![Mapping::same("FOO")]),
+            Release::Secrets(vec![Mapping {
+                secret: "FOO".into(),
+                env: "RENAMED".into(),
+            }]),
+            Release::Bundle("deploy".into()),
+        ] {
+            let w = world_with_quorum(true);
+            let expected = if matches!(release, Release::Bundle(_)) {
+                2
+            } else {
+                1
+            };
+            let (submit, mut rx) = ask_release(&w, release, CMD_B, &"81".repeat(16));
+            let Submit::Pending(id) = submit else {
+                panic!()
+            };
+            assert_eq!(w.svc.approve(&id, "one"), Decision::Done);
+            assert_eq!(w.svc.approve(&id, "ONE"), Decision::AlreadyDecided);
+            assert_eq!(w.svc.approve(&id, "uid:0"), Decision::NotFound);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let view = w.svc.view(&id).expect("grant");
+            assert_eq!(view.quorum_votes, Some(1));
+            assert!(w.source.calls.lock().expect("calls").is_empty());
+            let pushes = w.push.take();
+            assert_eq!(pushes.len(), 1);
+            assert_eq!(pushes[0].body, w.svc.page_url(&id));
+            assert_eq!(w.svc.approve(&id, "two"), Decision::Done);
+            assert!(rx.blocking_recv().expect("released").approved);
+            assert_ne!(w.svc.approve(&id, "three"), Decision::Done);
+            assert_eq!(w.source.calls.lock().expect("calls").len(), expected);
+            let audit = std::fs::read_to_string(w.dir.join("audit.log")).expect("audit");
+            let lines: Vec<_> = audit
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("audit line"))
+                .filter(|line| line["event"] == "secret_vote")
+                .collect();
+            assert_eq!(lines.len(), 2);
+            for (i, by) in ["one", "two"].iter().enumerate() {
+                let row = &lines[i];
+                assert_eq!(row["id"], id);
+                assert_eq!(row["by"], *by);
+                assert_eq!(row["count"], i + 1);
+            }
+            let shown = format!("{audit}{pushes:?}{view:?}");
+            for value in [&w.hash_a, "value-foo", "value-bar"] {
+                assert!(!shown.contains(value));
+            }
+        }
+    }
+
+    #[test]
+    fn partial_secret_votes_do_not_survive_failure_expiry_tampering_or_restart() {
+        for reason in ["deny", "expire", "edit", "audit", "restart"] {
+            let w = world_with_quorum(true);
+            let (submit, rx) = ask(
+                &w,
+                "identity-a",
+                &w.hash_a,
+                &["FOO"],
+                CMD_A,
+                &"82".repeat(16),
+            );
+            let Submit::Pending(id) = submit else {
+                panic!()
+            };
+            assert_eq!(w.svc.approve(&id, "one"), Decision::Done);
+            match reason {
+                "deny" => assert_eq!(w.svc.deny(&id, "one"), Decision::Done),
+                "expire" => w.svc.set_now(1_700_000_000 + EXPIRY_SECS),
+                "audit" => w.svc.audit.fail_next_append(5),
+                "edit" => {
+                    let mut file = w.svc.read_grant(&id).expect("grant");
+                    file.names[0] = "BAR".into();
+                    w.svc.write_grant(&file).expect("edit");
+                }
+                "restart" => {
+                    let _enter = w.rt.enter();
+                    let ids = w.svc.identities.clone();
+                    let audit = Arc::clone(&w.svc.audit);
+                    drop(w.svc);
+                    assert!(rx.blocking_recv().is_err());
+                    let svc = SecretService::open(
+                        &w.dir,
+                        ids,
+                        w.source.clone(),
+                        w.push.clone(),
+                        "",
+                        audit,
+                        None,
+                    )
+                    .expect("restart");
+                    svc.set_now(1_700_000_001);
+                    assert!(svc.list_pending().is_empty());
+                    assert_ne!(svc.approve(&id, "two"), Decision::Done);
+                    assert!(w.source.calls.lock().expect("calls").is_empty());
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert_ne!(w.svc.approve(&id, "two"), Decision::Done);
+            assert!(!rx.blocking_recv().expect("refused").approved);
+            assert!(w.source.calls.lock().expect("calls").is_empty());
+        }
     }
 
     #[test]
@@ -1391,7 +2205,8 @@ mod tests {
         };
         let pushes = w.push.take();
         assert_eq!(pushes.len(), 1);
-        assert_eq!(pushes[0].body, format!("https://aac.example.com/g/{id}"));
+        assert_eq!(pushes[0].click, Some(w.svc.page_url(&id)));
+        assert_eq!(pushes[0].body, "Command (client-reported, masked): cargo test");
         assert!(!pushes[0].body.contains("value-bar"));
 
         let (_submit, mut rx_b) = ask(&w, "identity-b", &w.hash_b, &["OTHER"], CMD_A, &"33".repeat(16));
@@ -1527,7 +2342,7 @@ mod tests {
             w.svc.approve(&id, "approver@example.com"),
             Decision::AlreadyDecided
         );
-        assert!(rx.try_recv().is_err());
+        assert!(!rx.try_recv().expect("denied tampered grant").approved);
         assert!(w.source.calls.lock().expect("calls").is_empty());
     }
 
@@ -1591,12 +2406,15 @@ mod tests {
             &"aa".repeat(32),
             &[("FOO", Permission::Always)],
         )];
+        let audit = Arc::new(AuditFile::open(&dir).expect("audit"));
         let svc = SecretService::open(
             &dir,
             identities.clone(),
             Arc::clone(&source) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            Arc::clone(&audit),
+            None,
         )
         .expect("oversized nonce file still starts");
         assert_eq!(svc.nonce_count(), 0);
@@ -1611,8 +2429,16 @@ mod tests {
             .expect("nonce file");
         file.write_all(b"{").expect("bad");
         drop(file);
-        let svc = SecretService::open(&dir, identities, source, push, "https://aac.example.com")
-            .expect("malformed nonce file still starts");
+        let svc = SecretService::open(
+            &dir,
+            identities,
+            source,
+            push,
+            "https://aac.example.com",
+            audit,
+            None,
+        )
+        .expect("malformed nonce file still starts");
         assert_eq!(svc.nonce_count(), 0);
     }
 
@@ -1626,7 +2452,7 @@ mod tests {
         let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&blocked);
         w.svc
-            .set_release_gate(Arc::new(move |name: &str, release: &mut dyn FnMut()| {
+            .set_release_gate(Arc::new(move |_, name: &str, release: &mut dyn FnMut()| {
                 if flag.load(std::sync::atomic::Ordering::SeqCst) && name == "identity-a" {
                     return false;
                 }
@@ -1649,7 +2475,7 @@ mod tests {
             for deny_before_fetch in [true, false] {
                 let w = world();
                 let store = Arc::clone(&w.source);
-                w.svc.set_release_gate(Arc::new(move |name, send| {
+                w.svc.set_release_gate(Arc::new(move |_, name, send| {
                     assert_eq!(name, "identity-a");
                     if deny_before_fetch || !store.calls.lock().expect("calls").is_empty() {
                         return false;
@@ -1687,6 +2513,8 @@ mod tests {
             slow,
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            w.svc.audit.clone(),
+            None,
         )
         .expect("open");
         let (tx, mut rx) = oneshot::channel();
@@ -1711,6 +2539,241 @@ mod tests {
     }
 
     #[test]
+    fn an_older_client_cannot_put_raw_argv_in_grants_or_notifications() {
+        let w = world();
+        let mut wire = serde_json::json!({
+            "v": 1, "names": ["BAR"], "cmd": CMD_A, "nonce": "cd".repeat(16),
+            "id_hash": w.hash_a, "line": "curl --fail -H 'Authorization: Bearer canary-argv' <script>"
+        });
+        let encode = |value: &serde_json::Value| {
+            format!("{}{}", secret_protocol::PREFIX, hex::encode(value.to_string()))
+        };
+        let request = CredentialQuery::Id(encode(&wire));
+        let (tx, rx) = oneshot::channel();
+        let Submit::Pending(id) = w.svc.handle("identity-a", &request, tx) else {
+            panic!("expected hold")
+        };
+        let view = w.svc.view(&id).expect("view");
+        assert_eq!(view.command_line, "curl --fail [redacted]");
+        assert_eq!(view.command_sha256, CMD_A);
+        let file = std::fs::read_to_string(w.dir.join("secret-grants").join(file_name(&id)))
+            .expect("grant");
+        let push = w.push.take().pop().expect("push");
+        assert!(push.body.contains(&view.command_line));
+        assert_eq!(push.click, Some(w.svc.page_url(&id)));
+        for text in [file, format!("{view:?}"), push.body, push.title] {
+            for private in ["canary-argv", "Authorization", "<script>", "value-bar"] {
+                assert!(!text.contains(private));
+            }
+        }
+        assert_eq!(w.svc.deny(&id, "approver"), Decision::Done);
+        let file = std::fs::read_to_string(w.dir.join("secret-grants").join(file_name(&id)))
+            .expect("denied grant");
+        assert!(!file.contains("canary-argv"));
+        assert!(!rx.blocking_recv().expect("denied").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+
+        wire["line"] = format!("git push {}", "x".repeat(191)).into();
+        let legacy = secret_protocol::decode(&encode(&wire)).expect("legacy");
+        assert_eq!(legacy.line, "git push [redacted] [possibly truncated]");
+        wire["line"] = "curl \u{202e}canary-argv".into();
+        assert_eq!(
+            secret_protocol::decode(&encode(&wire)).expect_err("control"),
+            "malformed secret request"
+        );
+    }
+
+    // Simulate a pre-upgrade file or live edit with raw I/O, bypassing
+    // production serialization. The edit masks to exactly the original.
+    fn seed_unmasked(w: &World, nonce: &str) -> (String, oneshot::Receiver<CredentialRequestReply>) {
+        let request = SecretQuery {
+            release: Release::Secrets(vec![Mapping::same("BAR")]),
+            cmd: CMD_A.into(),
+            nonce: nonce.into(),
+            id_hash: w.hash_a.clone(),
+            line: "curl --fail [redacted]".into(),
+            line_len: None,
+        };
+        let query = CredentialQuery::Id(secret_protocol::encode(&request).expect("wire"));
+        let (tx, rx) = oneshot::channel();
+        let Submit::Pending(id) = w.svc.handle("identity-a", &query, tx) else {
+            panic!("pending")
+        };
+        let path = w.dir.join("secret-grants").join(file_name(&id));
+        let text = std::fs::read_to_string(&path).expect("read");
+        let raw = "curl --fail --user canary-argv";
+        assert_eq!(secret_protocol::reported_command(raw, None).0, request.line);
+        assert!(text.contains(&request.line));
+        std::fs::write(&path, text.replace(&request.line, raw)).expect("seed raw preview");
+        assert!(std::fs::read_to_string(path).expect("raw").contains(raw));
+        (id, rx)
+    }
+
+    fn restart(mut w: World) -> Result<World, String> {
+        let identities = w.svc.identities.clone();
+        let origin = w.svc.origin.clone();
+        let audit = w.svc.audit.clone();
+        drop(w.svc);
+        {
+            let _enter = w.rt.enter();
+            w.svc = SecretService::open(&w.dir, identities, w.source.clone(), w.push.clone(), &origin, audit, None)?;
+        }
+        Ok(w)
+    }
+
+    #[test]
+    fn restart_retires_old_grants_without_following_links_or_forgetting_nonces() {
+        let w = world();
+        w.svc.set_now(unix_now());
+        let nonce = "5a".repeat(16);
+        let (id, rx) = seed_unmasked(&w, &nonce);
+        let dir = w.dir.join("secret-grants");
+        let path = dir.join(file_name(&id));
+        let paired = dir.join(format!(".{id}.json.tmp"));
+        let temporary = dir.join(format!(".{}.json.tmp", "d".repeat(32)));
+        for temp in [&paired, &temporary] {
+            std::fs::copy(&path, temp).expect("interrupted write");
+        }
+        let unrelated = [
+            dir.join("other.json"),
+            dir.join(format!("{id}.json.tmp")),
+            dir.join(format!(".{id}.json.tmp.bak")),
+            dir.join(format!(".{}.json.tmp", "A".repeat(32))),
+            dir.join(format!(".{}.json.tmp", "b".repeat(31))),
+        ];
+        for entry in &unrelated {
+            std::fs::write(entry, "keep").expect("unrelated");
+        }
+        let target = w.dir.join("target");
+        std::fs::write(&target, "untouched").expect("target");
+        let link = dir.join(file_name(&"e".repeat(32)));
+        let temp_link = dir.join(format!(".{}.json.tmp", "e".repeat(32)));
+        symlink(&target, &link).expect("link");
+        symlink(&target, &temp_link).expect("temp link");
+        let w = restart(w).expect("restart");
+        assert!(rx.blocking_recv().is_err());
+        for entry in [path, paired, temporary, link, temp_link] {
+            assert_eq!(
+                std::fs::symlink_metadata(entry).expect_err("retired").kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert_eq!(std::fs::read_to_string(target).expect("target"), "untouched");
+        for entry in unrelated {
+            assert_eq!(std::fs::read_to_string(entry).expect("other"), "keep");
+        }
+        assert!(w.svc.view(&id).is_none());
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+        assert_eq!(w.svc.nonce_count(), 1);
+        let (submit, replay) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &nonce);
+        assert!(matches!(submit, Submit::Replied));
+        assert!(!replay.blocking_recv().expect("replay").approved);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn startup_fails_closed_if_an_orphan_cannot_be_retired() {
+        let name = file_name(&"b".repeat(32));
+        for entry in [format!(".{name}.tmp"), name] {
+            let w = world();
+            let obstacle = w.dir.join("secret-grants").join(entry);
+            std::fs::create_dir(&obstacle).expect("non-file");
+            assert_eq!(
+                restart(w).err().as_deref(),
+                Some("cannot retire old secret grants")
+            );
+            assert!(obstacle.is_dir());
+        }
+    }
+
+    #[test]
+    fn failed_retirement_warns_without_details_and_retries_without_a_waiter() {
+        let w = world();
+        let (id, mut rx) = seed_unmasked(&w, &"5b".repeat(16));
+        let path = w.dir.join("secret-grants").join(file_name(&id));
+        let raw = std::fs::read(&path).expect("tampered file");
+        lock(&w.svc.state).cleanup.fail_unlink = true;
+        assert!(w.svc.view(&id).is_none());
+        assert!(!rx.try_recv().expect("immediate denial").approved);
+        assert_eq!(w.svc.waiting_count(), 0);
+        assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+        assert!(w.svc.list_pending().is_empty());
+        w.svc.expire();
+        assert_eq!(std::fs::read(&path).expect("not rewritten"), raw);
+        {
+            let mut st = lock(&w.svc.state);
+            assert_eq!(
+                st.cleanup.warnings,
+                ["secret grant cleanup failed; will retry on the next expiry sweep"]
+            );
+            assert!(st.cleanup.warned_at.is_some());
+            st.cleanup.fail_unlink = false;
+        }
+        w.svc.expire();
+        assert!(!path.try_exists().expect("removed on retry"));
+        assert!(lock(&w.svc.state).cleanup.warned_at.is_none());
+        assert!(w.svc.view(&id).is_none());
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        assert_eq!(w.svc.metrics.denied.get(), 1);
+    }
+
+    #[test]
+    fn listing_failure_still_expires_waiters_and_only_a_clean_sweep_resets_warnings() {
+        let w = world();
+        let (submit, mut rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"5c".repeat(16));
+        let Submit::Pending(id) = submit else {
+            panic!("pending")
+        };
+        lock(&w.svc.state).cleanup.fail_listing = true;
+        assert_eq!(w.svc.list_pending().len(), 1);
+        assert!(w.svc.view(&id).is_some());
+        w.svc.expire();
+        assert_eq!(lock(&w.svc.state).cleanup.warnings.len(), 1);
+        w.svc.set_now(1_700_000_000 + EXPIRY_SECS);
+        w.svc.expire();
+        assert!(!rx.try_recv().expect("expired").approved);
+        assert_eq!(w.svc.waiting_count(), 0);
+        assert!(w.source.calls.lock().expect("calls").is_empty());
+        {
+            let mut st = lock(&w.svc.state);
+            assert!(st.cleanup.warned_at.is_some());
+            assert_eq!(st.cleanup.warnings.len(), 2);
+            for warning in &st.cleanup.warnings {
+                assert!(!warning.contains("canary") && !warning.contains(&id));
+            }
+            st.cleanup.fail_listing = false;
+        }
+        w.svc.expire();
+        assert!(lock(&w.svc.state).cleanup.warned_at.is_none());
+    }
+
+    #[test]
+    fn a_changed_preview_is_removed_and_denied_before_display_decision_or_expiry() {
+        for action in ["view", "list", "approve", "deny", "expire"] {
+            let w = world();
+            let nonce = "4b".repeat(16);
+            let (id, rx) = seed_unmasked(&w, &nonce);
+            let path = w.dir.join("secret-grants").join(file_name(&id));
+            match action {
+                "view" => assert!(w.svc.view(&id).is_none()),
+                "list" => assert!(w.svc.list_pending().is_empty()),
+                "approve" => assert_eq!(w.svc.approve(&id, "approver"), Decision::Failed),
+                "deny" => assert_eq!(w.svc.deny(&id, "approver"), Decision::Failed),
+                "expire" => {
+                    w.svc.set_now(1_700_000_000 + EXPIRY_SECS);
+                    w.svc.expire();
+                }
+                _ => unreachable!(),
+            }
+            assert!(!path.try_exists().expect("retired"), "{action}");
+            assert_eq!(w.svc.waiting_count(), 0);
+            assert!(!rx.blocking_recv().expect("denied").approved);
+            assert_eq!(w.svc.approve(&id, "approver"), Decision::NotFound);
+            assert!(w.source.calls.lock().expect("calls").is_empty());
+        }
+    }
+
+    #[test]
     fn the_page_view_keeps_the_command_line_and_the_full_digest() {
         let w = world();
         let (submit, _rx) = ask(&w, "identity-a", &w.hash_a, &["BAR"], CMD_A, &"25".repeat(16));
@@ -1718,7 +2781,7 @@ mod tests {
             panic!("pending")
         };
         let view = w.svc.view(&id).expect("view");
-        assert_eq!(view.command_line, "my-tool");
+        assert_eq!(view.command_line, "cargo test");
         assert_eq!(view.command_sha256, CMD_A);
     }
 
@@ -1762,7 +2825,7 @@ mod tests {
             &w.hash_a,
             "BAR",
             "value-bar",
-            "my-tool",
+            "cargo test",
             CMD_A,
             "approver@example.com",
         ] {
@@ -1848,10 +2911,120 @@ mod tests {
         assert_eq!(w.source.calls.lock().expect("calls").len(), calls);
     }
 
+    #[test]
+    fn a_missed_pause_retires_slow_secret_jobs_and_parked_bundles() {
+        use crate::admin_api::SwitchAction;
+        use crate::broker::tests::{ORIGIN, ask_query, fixture_with, fp};
+        use crate::console::{Console, OpenOpts, TrustConfig};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let w = world();
+        let _enter = w.rt.enter();
+        let control = temp_dir("switch-control");
+        let mut opts = OpenOpts::new(ORIGIN, "proxy");
+        opts.control_directory = Some(control.clone());
+        let console = Console::open(
+            TrustConfig::parse(br#"{"vaults":[]}"#).expect("config"),
+            &temp_dir("switch-console"),
+            &temp_dir("switch-creds"),
+            opts,
+        )
+        .expect("console");
+        let mut settings = crate::config::Settings::new(ORIGIN);
+        settings.control_directory = Some(control);
+        let f = fixture_with(temp_dir("switch-broker"), settings);
+        let b = &f.broker;
+        let seen = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(Slow {
+            seen: seen.clone(),
+            go: go.clone(),
+        });
+        let svc = SecretService::open(
+            &temp_dir("switch-grants"),
+            w.svc.identities.clone(),
+            slow,
+            w.push.clone(),
+            ORIGIN,
+            b.audit_log(),
+            None,
+        )
+        .expect("service");
+        b.set_secret_service(svc.clone());
+        b.set_identity_names(["identity-a".into()]);
+        let send = |bundle: &str, nonce: &str| {
+            let query = release_query(
+                &w.hash_a,
+                Release::Bundle(bundle.into()),
+                CMD_A,
+                &nonce.repeat(16),
+            );
+            ask_query(b, fp(1), "identity-a", query, nonce)
+        };
+        let parked = send("deploy", "51");
+        let pending = svc.list_pending().pop().expect("pending");
+        let parked_read = ask_query(
+            b,
+            fp(1),
+            "identity-a",
+            read_query(&w.hash_a, "FOO", 5),
+            "read-before-pause",
+        );
+        let slow = send("fast", "52");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !seen.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "fetch did not start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        w.rt.block_on(console.kill_switch(SwitchAction::On, None, "operator"))
+            .expect("pause");
+        let denied = send("fast", "53").blocking_recv().expect("pause denial");
+        assert!(!denied.approved && denied.credential.is_none());
+        w.rt.block_on(console.kill_switch(SwitchAction::Off, None, "operator"))
+            .expect("resume");
+        assert!(!b.relay_current());
+        assert!(b.new_session());
+        go.store(true, Ordering::SeqCst);
+        for rx in [parked, parked_read, slow] {
+            let reply = rx.blocking_recv().expect("denied");
+            assert!(!reply.approved && reply.credential.is_none());
+        }
+        assert_ne!(svc.approve(&pending.id, "operator"), Decision::Done);
+        assert!(send("fast", "54").blocking_recv().expect("fresh").approved);
+        let audit = std::fs::read_to_string(f.dir.join("audit.log")).expect("audit");
+        assert!(audit.lines().any(|line| {
+            line.contains("read-before-pause") && line.contains("cancelled")
+        }));
+        for surface in [
+            audit,
+            format!("{:?}", w.push.take()),
+            format!("{:?}", f.push.take()),
+        ] {
+            assert!(!surface.contains("value-foo") && !surface.contains(&w.hash_a));
+        }
+    }
+
     /// The fetch is the pause between the first deny-list check and the send:
     /// a revoke that lands while the store answers must still stop the release.
     #[test]
     fn a_revoke_while_the_store_answers_blocks_the_release() {
+        interrupt_fetch(false, Interruption::Revoke);
+        interrupt_fetch(true, Interruption::Revoke);
+    }
+
+    #[test]
+    fn a_read_is_refused_if_release_authorization_cannot_be_appended_or_synced() {
+        interrupt_fetch(true, Interruption::AppendFailure);
+        interrupt_fetch(true, Interruption::SyncFailure);
+    }
+
+    enum Interruption {
+        Revoke,
+        AppendFailure,
+        SyncFailure,
+    }
+
+    fn interrupt_fetch(stdout: bool, interruption: Interruption) {
         let w = world();
         let _enter = w.rt.enter();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1866,15 +3039,24 @@ mod tests {
             slow,
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            w.svc.audit.clone(),
+            None,
         )
         .expect("open");
         let f = crate::broker::tests::fixture();
         f.broker.set_secret_service(Arc::clone(&svc));
         f.broker.set_identity_names(["identity-a".into()]);
-        svc.set_release_gate(f.broker.release_gate());
         let fp = crate::broker::tests::fp(1);
-        let q = query(&w.hash_a, &["FOO"], CMD_A, &"51".repeat(16));
+        let q = if stdout {
+            read_query(&w.hash_a, "FOO", 1)
+        } else {
+            query(&w.hash_a, &["FOO"], CMD_A, &"51".repeat(16))
+        };
         let mut rx = crate::broker::tests::ask_query(&f.broker, fp, "identity-a", q, "req-slow");
+        let grant = stdout.then(|| svc.list_pending().remove(0).id);
+        if let Some(id) = &grant {
+            assert_eq!(svc.approve(id, "approver"), Decision::Done);
+        }
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !started.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1886,14 +3068,30 @@ mod tests {
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert!(
-            f.broker
-                .deny_list_add(&fp, "approver@example.com")
-                .expect("deny")
-        );
+        match interruption {
+            Interruption::Revoke => assert!(f.broker.deny_list_add(&fp, "approver").expect("deny")),
+            Interruption::AppendFailure => f.broker.fail_next_audit(),
+            Interruption::SyncFailure => f.broker.fail_next_audit_sync(),
+        }
         go.store(true, std::sync::atomic::Ordering::SeqCst);
         let reply = rx.blocking_recv().expect("a reply");
-        assert!(!reply.approved, "released after the revoke");
-        assert!(reply.credential.is_none());
+        assert!(!reply.approved);
+        assert!(reply.credential.is_none() && reply.credential_id.is_none());
+        assert_eq!(svc.metrics.released.get(), 0);
+        assert_eq!(svc.metrics.refused.get(), 1);
+        if let Some(id) = grant {
+            assert_ne!(svc.approve(&id, "approver"), Decision::Done);
+        }
+        let log = std::fs::read_to_string(f.dir.join(crate::audit::AUDIT_FILE)).expect("audit");
+        assert!(!log.contains("value-foo"));
+        // A failed sync may still leave a complete line, unlike a revoke
+        // (which must not attempt authorization) or our partial append.
+        assert_eq!(
+            log.contains("secret_read_release_authorized"),
+            matches!(interruption, Interruption::SyncFailure)
+        );
+        if !matches!(interruption, Interruption::Revoke) {
+            assert_eq!(f.broker.audit_health(), "audit writable: no\n");
+        }
     }
 }

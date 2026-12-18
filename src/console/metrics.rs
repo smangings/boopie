@@ -76,6 +76,7 @@ pub(super) struct Metrics {
     pub store: Histogram,
     /// Getting an OAuth access token: from memory, or minted again.
     pub oauth: Histogram,
+    pub mint: Histogram,
 }
 
 impl Metrics {
@@ -103,6 +104,7 @@ impl Metrics {
             file: Histogram::new(IO_MS),
             store: Histogram::new(IO_MS),
             oauth: Histogram::new(IO_MS),
+            mint: Histogram::new(IO_MS),
         }
     }
 
@@ -203,6 +205,7 @@ impl Console {
         text.histogram(FETCH, "source=\"file\",", &m.file);
         text.histogram(FETCH, "source=\"secret_store\",", &m.store);
         text.histogram(FETCH, "source=\"oauth\",", &m.oauth);
+        text.histogram(FETCH, "source=\"mint\",", &m.mint);
         let services = m.services.iter().chain([&m.other]);
         text.family(REQUESTS, "counter");
         for s in services.clone().chain([&m.unmatched]) {

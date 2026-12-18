@@ -108,6 +108,39 @@ pub fn load(dir: &Path) -> Result<Secrets, String> {
     })
 }
 
+/// Legacy tokens keep their own file rules. The other implementations
+/// share one private, single-line JSON format in both binaries.
+pub fn load_notifier(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
+    use crate::safe_file::{self, ReadFile};
+    match name {
+        NTFY_TOKEN_FILE => return load_ntfy_token(dir),
+        SLACK_WEBHOOK_FILE => return load_slack_webhook_url(dir),
+        _ => crate::sealed::check_name(name)?,
+    }
+    const LIMIT: usize = 4096;
+    let bytes = match crate::sealed::read_if_sealed(dir, name)? {
+        Some(value) => value,
+        None => {
+            let fd = safe_file::open_dir(dir)?;
+            match safe_file::read_in_dir(&fd, name, LIMIT as u64)? {
+                ReadFile::Bytes(bytes) => Zeroizing::new(bytes),
+                ReadFile::Missing => return Err(format!("{name}: missing")),
+                ReadFile::Skip(why) => return Err(format!("{name}: refused ({why})")),
+            }
+        }
+    };
+    let line = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(&bytes);
+    if bytes.len() > LIMIT || line.is_empty() || !line.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return Err(format!(
+            "{name}: expected one ASCII line, at most {LIMIT} bytes"
+        ));
+    }
+    Ok(Zeroizing::new(String::from_utf8_lossy(line).into_owned()))
+}
+
 /// `ntfy_token`, when ntfy is a notifier.
 pub fn load_ntfy_token(dir: &Path) -> Result<Zeroizing<String>, String> {
     parse_ntfy_token(&read(dir, NTFY_TOKEN_FILE)?)

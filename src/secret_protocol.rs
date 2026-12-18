@@ -1,7 +1,7 @@
 //! The body of a secret request carried inside an Agent Access credential query.
 //!
 //! The identity credential itself is the PSK: it authenticates the relay
-//! session and is not copied into this payload. Two requests share the
+//! session and is not copied into this payload. Three requests share the
 //! channel:
 //!
 //! - A release (`boopie run --secret` or `--bundle`) carries the SHA-256 of
@@ -10,6 +10,8 @@
 //!   keyed by variable.
 //! - A listing (`boopie secrets`) carries only the credential hash. The reply
 //!   is the names and permissions this identity may ask for, and no value.
+//! - A read (`boopie secret read`) asks for one value for stdout. Its own
+//!   prefix and reply ID keep it separate even on older peers.
 
 use std::ffi::OsStr;
 
@@ -25,6 +27,8 @@ use crate::permission::Permission;
 pub const PREFIX: &str = "boopie-secret:v1:";
 /// A listing request. It names no secret and no command.
 pub const LIST_PREFIX: &str = "boopie-secret-list:v1:";
+const READ_PREFIX: &str = "boopie-secret-read:v1:";
+pub const READ_CREDENTIAL_ID: &str = "boopie-secret-read";
 pub const MAX_NAMES: usize = 16;
 /// Bundles one identity may have.
 pub const MAX_BUNDLES: usize = 16;
@@ -83,9 +87,32 @@ pub struct ListQuery {
     pub id_hash: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadQuery {
+    pub name: String,
+    pub nonce: String,
+    pub id_hash: String,
+}
+
+impl ReadQuery {
+    fn valid(&self) -> bool {
+        valid_env_name(&self.name) && is_hex(&self.nonce, 32) && is_hex(&self.id_hash, 64)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadReply {
+    name: String,
+    nonce: String,
+    value: Zeroizing<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Release(SecretQuery),
+    Read(ReadQuery),
     List(ListQuery),
 }
 
@@ -161,34 +188,123 @@ pub fn command_digest(args: &[impl AsRef<OsStr>]) -> Result<String, &'static str
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// A capped preview and its full character count. Make display controls
-/// visible (a newline can separate shell commands). Only the digest binds argv.
+/// Mask while argument boundaries are still known. Only the digest binds argv.
 pub fn command_line(args: &[impl AsRef<OsStr>]) -> (String, usize) {
-    let mut line = String::new();
-    let mut len = 0;
-    let mut append = |ch| {
-        if len < MAX_COMMAND_LINE {
-            line.push(ch);
-        }
-        len += 1;
-    };
-    for (i, arg) in args.iter().enumerate() {
-        if i != 0 {
-            append(' ');
-        }
-        for ch in arg.as_ref().to_string_lossy().chars() {
-            if crate::util::is_display_control(ch) {
-                ch.escape_default().for_each(&mut append);
-            } else {
-                append(ch);
+    summarize(args.iter().map(|s| s.as_ref().to_str().unwrap_or_default()))
+}
+
+// Even a program name or a flag can be a credential. Use a fixed vocabulary,
+// not a blacklist of sensitive option spellings. At the first ambiguous word
+// stop altogether: the rest may be a value, a header, or a shell script.
+fn summarize<'a>(mut words: impl Iterator<Item = &'a str>) -> (String, usize) {
+    const HIDDEN: &str = "[redacted]";
+    const PROGRAMS: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "dash", "env", "curl", "wget", "npx", "node", "python",
+        "python3", "pip", "uv", "ruby", "ansible",
+    ];
+    const WITH_SUBCOMMAND: &[&str] = &[
+        "make",
+        "git",
+        "gh",
+        "npm",
+        "pnpm",
+        "yarn",
+        "go",
+        "cargo",
+        "docker",
+        "kubectl",
+        "terraform",
+        "boopie",
+    ];
+    const SUBCOMMANDS: &[&str] = &[
+        "run", "test", "build", "publish", "deploy", "install", "push", "pull", "fetch", "get",
+        "apply", "plan", "delete", "create", "status", "exec",
+    ];
+    const SWITCHES: &[&str] = &[
+        "--dry-run",
+        "--verbose",
+        "--quiet",
+        "--release",
+        "--locked",
+        "--force",
+        "--help",
+        "--version",
+        "--silent",
+        "--fail",
+        "--json",
+    ];
+    let executable = words.next().unwrap_or_default();
+    let program = executable
+        .strip_prefix("/usr/local/bin/")
+        .or_else(|| executable.strip_prefix("/usr/bin/"))
+        .or_else(|| executable.strip_prefix("/bin/"))
+        .unwrap_or(executable);
+    if !PROGRAMS.contains(&program) && !WITH_SUBCOMMAND.contains(&program) {
+        return (HIDDEN.into(), HIDDEN.len());
+    }
+    // Keep an explicitly supplied, allowlisted path distinct from a PATH lookup.
+    let mut line = executable.to_string();
+    for (index, word) in words.enumerate() {
+        line.push(' ');
+        let subcommand =
+            index == 0 && WITH_SUBCOMMAND.contains(&program) && SUBCOMMANDS.contains(&word);
+        if subcommand || SWITCHES.contains(&word) {
+            line.push_str(word);
+        } else {
+            if word == "-c"
+                && matches!(
+                    program,
+                    "sh" | "bash" | "zsh" | "dash" | "fish" | "python" | "python3"
+                )
+            {
+                line.push_str("-c ");
             }
+            line.push_str(HIDDEN);
+            break;
         }
     }
+    let len = line.len();
+    line.truncate(MAX_COMMAND_LINE); // ASCII by construction
     (line, len)
 }
 
+/// Older or untrusted clients can submit arbitrary text. Never reconstruct
+/// quoting. Preserve a truncation warning even when masking shortens the line.
+pub(crate) fn reported_command(line: &str, total: Option<usize>) -> (String, Option<usize>) {
+    const CUT: &str = " [truncated]";
+    const UNKNOWN: &str = " [possibly truncated]";
+    // The old length may refer to unmasked text. Carry just a warning, not
+    // a potentially misleading character count, across the wire and storage.
+    let warning = if total.is_some_and(|n| n > MAX_COMMAND_LINE) || line.ends_with(CUT) {
+        CUT
+    } else if (line.chars().count() >= MAX_COMMAND_LINE && total.is_none())
+        || line.ends_with(UNKNOWN)
+    {
+        UNKNOWN
+    } else {
+        ""
+    };
+    let words = line.strip_suffix(warning).unwrap_or(line);
+    let (mut safe, len) = summarize(words.split(' '));
+    let warning = if len > MAX_COMMAND_LINE { CUT } else { warning };
+    if safe.len() + warning.len() > MAX_COMMAND_LINE {
+        // Never split a switch or the redaction marker.
+        let prefix = &safe[..MAX_COMMAND_LINE - warning.len()];
+        safe.truncate(prefix.rfind(' ').unwrap_or(0));
+    }
+    safe.push_str(warning);
+    let count = (safe.len() == MAX_COMMAND_LINE).then_some(MAX_COMMAND_LINE);
+    (safe, count)
+}
+
 pub fn is_secret_query(query: &CredentialQuery) -> bool {
-    matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX) || id.starts_with(LIST_PREFIX))
+    matches!(query, CredentialQuery::Id(id) if id.starts_with(PREFIX))
+        || is_list_query(query)
+        || is_read_query(query)
+}
+
+pub fn is_read_query(query: &CredentialQuery) -> bool {
+    matches!(query, CredentialQuery::Id(id) if id.starts_with(READ_PREFIX))
 }
 
 /// A `boopie secrets` listing, which releases nothing.
@@ -218,6 +334,7 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
             (names, env, None)
         }
     };
+    let (line, line_len) = reported_command(&query.line, query.line_len);
     let wire = Wire {
         v: release_version(&env, bundle.as_deref()),
         names,
@@ -226,14 +343,22 @@ pub fn encode(query: &SecretQuery) -> Result<String, &'static str> {
         cmd: query.cmd.clone(),
         nonce: query.nonce.clone(),
         id_hash: query.id_hash.clone(),
-        line: query.line.clone(),
-        line_len: query.line_len,
+        line,
+        line_len,
     };
     let bytes = serde_json::to_vec(&wire).map_err(|_| "encode")?;
     if bytes.len() > 2048 {
         return Err("encode");
     }
     Ok(format!("{PREFIX}{}", hex::encode(bytes)))
+}
+
+pub fn encode_read(query: &ReadQuery) -> Result<String, &'static str> {
+    if !query.valid() {
+        return Err("malformed secret read");
+    }
+    let bytes = serde_json::to_vec(query).map_err(|_| "encode")?;
+    Ok(format!("{READ_PREFIX}{}", hex::encode(bytes)))
 }
 
 pub fn encode_list(query: &ListQuery) -> Result<String, &'static str> {
@@ -287,7 +412,7 @@ pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
             )
         }
     };
-    let query = SecretQuery {
+    let mut query = SecretQuery {
         release,
         cmd: wire.cmd,
         nonce: wire.nonce,
@@ -296,6 +421,9 @@ pub fn decode(raw: &str) -> Result<SecretQuery, &'static str> {
         line_len: wire.line_len,
     };
     validate(&query)?;
+    // The sender need not be our CLI. Check the original wire length and
+    // controls first, then discard untrusted text before passing it on.
+    (query.line, query.line_len) = reported_command(&query.line, query.line_len);
     Ok(query)
 }
 
@@ -312,6 +440,15 @@ fn decode_list(raw: &str) -> Result<ListQuery, &'static str> {
 
 pub fn decode_request(query: &CredentialQuery) -> Result<Request, &'static str> {
     match query {
+        CredentialQuery::Id(id) if id.starts_with(READ_PREFIX) => {
+            let bytes = body(id, READ_PREFIX)?;
+            let read: ReadQuery =
+                serde_json::from_slice(&bytes).map_err(|_| "malformed secret read")?;
+            if !bytes.starts_with(b"{") || !read.valid() {
+                return Err("malformed secret read");
+            }
+            Ok(Request::Read(read))
+        }
         CredentialQuery::Id(id) if id.starts_with(LIST_PREFIX) => {
             decode_list(id).map(Request::List)
         }
@@ -323,8 +460,23 @@ pub fn decode_request(query: &CredentialQuery) -> Result<Request, &'static str> 
 /// Never let a released value redirect the proxy, replace the session or
 /// change how the approved program is found. Only targets are reserved.
 fn check_target(env: &str) -> Result<(), &'static str> {
-    if matches!(env, "HTTP_PROXY" | "http_proxy" | "BOOPIE_SESSION" | "PATH") {
-        return Err("HTTP_PROXY, http_proxy, BOOPIE_SESSION and PATH are reserved targets");
+    if matches!(
+        env,
+        "HTTP_PROXY"
+            | "http_proxy"
+            | "BOOPIE_SESSION"
+            | "PATH"
+            | "HTTPS_PROXY"
+            | "https_proxy"
+            | "NO_PROXY"
+            | "no_proxy"
+            | "SSL_CERT_FILE"
+            | "REQUESTS_CA_BUNDLE"
+            | "NODE_EXTRA_CA_CERTS"
+            | "CURL_CA_BUNDLE"
+            | "BOOPIE_PROXY_CA_FILE"
+    ) {
+        return Err("proxy, CA, BOOPIE_SESSION and PATH variables are reserved targets");
     }
     if !valid_env_name(env) {
         return Err("the target must be an environment variable name");
@@ -472,6 +624,36 @@ pub fn values_from_credential(
     Ok(out)
 }
 
+pub(crate) fn credential_from_read(
+    name: String,
+    nonce: String,
+    value: Zeroizing<String>,
+) -> Result<CredentialData, &'static str> {
+    if !acceptable(&value) {
+        return Err("bad secret value");
+    }
+    let json =
+        serde_json::to_string(&ReadReply { name, nonce, value }).map_err(|_| "bad secret value")?;
+    Ok(only_password(json, READ_CREDENTIAL_ID))
+}
+
+/// Validate the entire envelope before exposing any part of the value.
+pub fn read_from_credential(
+    data: &CredentialData,
+    query: &ReadQuery,
+) -> Result<Zeroizing<String>, &'static str> {
+    let json = only_password_of(data, READ_CREDENTIAL_ID)?;
+    let reply: ReadReply = serde_json::from_str(json).map_err(|_| "bad read reply")?;
+    if !json.starts_with('{')
+        || reply.name != query.name
+        || reply.nonce != query.nonce
+        || !acceptable(&reply.value)
+    {
+        return Err("bad read reply");
+    }
+    Ok(reply.value)
+}
+
 pub fn credential_from_listing(listing: &Listing) -> Result<CredentialData, &'static str> {
     check_listing(listing)?;
     let json = serde_json::to_string(listing).map_err(|_| "bad listing")?;
@@ -521,7 +703,7 @@ mod tests {
             cmd: "ab".repeat(32),
             nonce: "cd".repeat(16),
             id_hash: "ef".repeat(32),
-            line: "tool --once".into(),
+            line: "cargo --verbose".into(),
             line_len: None,
         }
     }
@@ -595,7 +777,21 @@ mod tests {
     fn reserved_targets_are_refused_even_for_forged_requests_and_bundle_replies() {
         let query = release(Release::Secrets(vec![Mapping::same("TOKEN")]));
         let plain = wire_of(&encode(&query).expect("encode"));
-        for key in ["HTTP_PROXY", "http_proxy", "BOOPIE_SESSION", "PATH"] {
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "BOOPIE_SESSION",
+            "PATH",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "BOOPIE_PROXY_CA_FILE",
+        ] {
             let mut wire = plain.clone();
             wire["v"] = 2.into();
             wire["env"] = serde_json::json!([key]);
@@ -678,6 +874,70 @@ mod tests {
     }
 
     #[test]
+    fn reads_never_mix_with_commands_listings_or_other_reads() {
+        let read = ReadQuery {
+            name: "KEY".into(),
+            nonce: "ab".repeat(16),
+            id_hash: "cd".repeat(32),
+        };
+        let encoded = encode_read(&read).expect("read");
+        assert!(decode(&encoded).is_err());
+        let request = CredentialQuery::Id(encoded.clone());
+        assert!(is_secret_query(&request) && !is_list_query(&request));
+        assert_eq!(decode_request(&request), Ok(Request::Read(read.clone())));
+        assert!(decode_request(&CredentialQuery::Id(encoded.replace(":v1:", ":v2:"))).is_err());
+        for (key, bad) in [
+            ("name", "A=B"),
+            ("nonce", "1"),
+            ("id_hash", "bad"),
+            ("bundle", "X"),
+            ("cmd", "x"),
+            ("names", "X"),
+            ("env", "X"),
+        ] {
+            let mut wire = serde_json::to_value(&read).expect("json");
+            wire[key] = bad.into();
+            let raw = format!("{READ_PREFIX}{}", hex::encode(wire.to_string()));
+            assert!(decode_request(&CredentialQuery::Id(raw)).is_err());
+        }
+        let marker = "value-canary\n\"";
+        let mut data = credential_from_read(
+            read.name.clone(),
+            read.nonce.clone(),
+            Zeroizing::new(marker.into()),
+        )
+        .expect("reply");
+        assert_eq!(
+            read_from_credential(&data, &read).expect("value").as_str(),
+            marker
+        );
+        assert!(listing_from_credential(&data).is_err());
+        assert!(values_from_credential(&data, None).is_err());
+        for id in [LIST_CREDENTIAL_ID, RELEASE_ID] {
+            data.credential_id = Some(id.into());
+            assert!(read_from_credential(&data, &read).is_err());
+        }
+        data.credential_id = Some(READ_CREDENTIAL_ID.into());
+        data.notes = Some("token-canary".into());
+        assert!(read_from_credential(&data, &read).is_err());
+        data.notes = None;
+        let json = data.password.expect("password");
+        for bad in [
+            json.replace("KEY", "OTHER"),
+            json.replace(&read.nonce, "wrong"),
+            json.replace('{', r#"{"extra":"token-canary","#),
+            json.replace('{', r#"{"value":"token-canary","#),
+            json.replace("value-canary", r#"\u0000"#),
+        ] {
+            let bad = only_password(bad, READ_CREDENTIAL_ID);
+            assert!(matches!(
+                read_from_credential(&bad, &read),
+                Err("bad read reply")
+            ));
+        }
+    }
+
+    #[test]
     fn a_listing_carries_names_and_permissions_and_no_value() {
         let list = ListQuery {
             id_hash: "ef".repeat(32),
@@ -727,13 +987,13 @@ mod tests {
     }
 
     #[test]
-    fn command_previews_escape_display_controls_and_reject_raw_ones() {
+    fn command_previews_hide_display_controls_and_reject_raw_ones() {
         for ch in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{ad}', '\u{feff}'] {
             let mut query = release(Release::Secrets(vec![Mapping::same("FOO")]));
             query.line = format!("a{ch}b");
             assert!(encode(&query).is_err());
             let (line, len) = command_line(&[&query.line]);
-            assert_eq!(line, format!("a{}b", ch.escape_unicode()));
+            assert_eq!(line, "[redacted]");
             assert_eq!(line.chars().count(), len);
             query.line = line;
             query.line_len = Some(len);
@@ -742,16 +1002,67 @@ mod tests {
     }
 
     #[test]
+    fn masked_commands_preserve_safe_paths_and_distinguish_known_make_targets() {
+        for (argv, expected) in [
+            (["make", "test"], "make test"),
+            (["make", "deploy"], "make deploy"),
+            (["make", "private-target"], "make [redacted]"),
+            (["/usr/local/bin/git", "push"], "/usr/local/bin/git push"),
+            (["git", "push"], "git push"),
+            (["/private/bin/git", "push"], "[redacted]"),
+        ] {
+            let (line, total) = command_line(&argv);
+            assert_eq!(line, expected);
+            assert_eq!(reported_command(&line, Some(total)).0, expected);
+        }
+    }
+
+    #[test]
+    fn the_wire_preview_omits_untrusted_values_before_truncation() {
+        for arg in [
+            "--token=canary",
+            "AUTH=canary",
+            "Authorization: Bearer canary",
+            "canary",
+            "https://user:canary@",
+            "-pcanary",
+            "--verbose canary",
+            "<script>canary",
+            "\u{202e}canary",
+        ] {
+            let args = ["/usr/bin/curl", "--silent", arg, "--verbose"];
+            let (preview, _) = command_line(&args);
+            assert_eq!(preview, "/usr/bin/curl --silent [redacted]");
+            let mut request = release(Release::Bundle("deploy".into()));
+            request.cmd = command_digest(&args).expect("digest");
+            request.line = preview;
+            let wire = wire_of(&encode(&request).expect("encode"));
+            assert!(!wire.to_string().contains("canary"));
+            assert_eq!(wire["cmd"], request.cmd);
+        }
+        let mut args = vec!["cargo", "publish"];
+        args.extend(["--verbose"; 19]);
+        args.push("canary-crosses-boundary");
+        let (line, total) = command_line(&args);
+        assert!(!line.contains("canary"));
+        let safe = reported_command(&line, Some(total));
+        assert!(safe.0.ends_with("[truncated]") && safe.0.len() <= MAX_COMMAND_LINE);
+        assert_eq!(reported_command(&safe.0, safe.1), safe);
+    }
+
+    #[test]
     fn command_digest_changes_with_the_argument() {
         let a = command_digest(&["tool", "one"]).expect("a");
         let b = command_digest(&["tool", "two"]).expect("b");
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
-        assert_eq!(command_line(&["tool", "one"]), ("tool one".into(), 8));
-        assert_eq!(command_line(&["a\nb"]), ("a\\nb".into(), 4));
-        let (line, len) = command_line(&["é".repeat(MAX_COMMAND_LINE + 40)]);
-        assert_eq!(line.chars().count(), MAX_COMMAND_LINE);
-        assert_eq!(len, MAX_COMMAND_LINE + 40);
+        assert_eq!(command_line(&["cargo", "test"]), ("cargo test".into(), 10));
+        assert_eq!(command_line(&["a\nb"]).0, "[redacted]");
+        let mut argv = vec!["cargo"];
+        argv.extend(["--verbose"; 24]);
+        let (line, len) = command_line(&argv);
+        assert_eq!(line.len(), MAX_COMMAND_LINE);
+        assert_eq!(len, 245);
         let mut query = release(Release::Secrets(vec![Mapping::same("FOO")]));
         query.line_len = Some(len);
         assert!(encode(&query).is_err(), "inconsistent preview length");

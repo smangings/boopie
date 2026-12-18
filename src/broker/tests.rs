@@ -714,7 +714,7 @@ async fn audit_log_and_pushes_hold_no_secret_and_no_hex_runs() {
     drop(ask(&f.broker, fp(0xab), "mac", &reason_id("again")));
     drop(ask(&f.broker, fp(0xab), "mac", "unknown::x"));
     approved_event(
-        &Hook(Arc::clone(&f.broker)),
+        &Hook::new(&f.broker),
         &fp(0xab),
         "req-x",
         &CredentialQuery::Id(ITEM.into()),
@@ -898,14 +898,18 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
     }
 
     let f = fixture();
-    let hook = Hook(Arc::clone(&f.broker));
+    let hook = Hook::new(&f.broker);
     let hash = "ab".repeat(32);
     let identity = Identity {
         name: "client".into(),
         hash: hash.clone(),
         grants: vec![IdentityGrant {
+            two_person: false,
             secret: "TOKEN".into(),
+            scope: None,
             permission: Permission::Always,
+            readable: false,
+            canary: None,
         }],
         bundles: vec![],
     };
@@ -915,6 +919,8 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         Arc::new(Store),
         f.push.clone(),
         ORIGIN,
+        f.broker.audit_log(),
+        Some(f.broker.canary_response(None)),
     )
     .expect("secret service");
     f.broker.set_identity_names(["client".into()]);
@@ -977,7 +983,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
 async fn only_matching_listing_events_are_throttled() {
     use crate::secret_protocol::{LIST_CREDENTIAL_ID, LIST_PREFIX, PREFIX};
     let f = fixture();
-    let hook = Hook(Arc::clone(&f.broker));
+    let hook = Hook::new(&f.broker);
     let listing = CredentialQuery::Id(format!("{LIST_PREFIX}query"));
     let release = CredentialQuery::Id(format!("{PREFIX}query"));
     for (id, query, credential_id) in [
@@ -1184,6 +1190,74 @@ fn deny_listed_on_disk(dir: &Path, fp: &IdentityFingerprint, wait: Duration) -> 
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[tokio::test]
+async fn kill_switch_fences_manual_and_window_replies_before_the_relay_poll() {
+    use crate::admin_api::SwitchAction;
+    use crate::console::{Console, OpenOpts, TrustConfig};
+    let shared = temp_dir("switch");
+    let mut opts = OpenOpts::new(ORIGIN, "proxy");
+    opts.control_directory = Some(shared.clone());
+    let console = Console::open(
+        TrustConfig::parse(br#"{"vaults":[]}"#).expect("config"),
+        &temp_dir("console"),
+        &temp_dir("credentials"),
+        opts,
+    )
+    .expect("console");
+    let mut settings = Settings::new(ORIGIN);
+    settings.control_directory = Some(shared);
+    let f = fixture_with(temp_dir("broker"), settings);
+    for window in [false, true] {
+        let b = &f.broker;
+        assert!(b.new_session());
+        let mut first = ask(b, fp(1), "agent", &reason_id("first"));
+        let id = waiting(b).pop().expect("request");
+        if window {
+            assert_eq!(b.approve(&id, EMAIL, Some(5)), Decision::Done);
+            assert_eq!(outcome(&mut first), Some(true));
+        }
+        let mut parked = ask(b, fp(2), "other", &reason_id("pending"));
+        let point = if window {
+            "window:before-send"
+        } else {
+            "approve:before-send"
+        };
+        let (here, go) = pause_at(b, point);
+        let sender = b.clone();
+        let task = std::thread::spawn(move || {
+            if window {
+                let mut second = ask(&sender, fp(1), "agent", &reason_id("again"));
+                assert_eq!(outcome(&mut second), Some(false));
+            } else {
+                assert_ne!(sender.approve(&id, EMAIL, Some(5)), Decision::Done);
+            }
+        });
+        here.wait();
+        console
+            .kill_switch(SwitchAction::On, None, EMAIL)
+            .await
+            .expect("pause");
+        console
+            .kill_switch(SwitchAction::Off, None, EMAIL)
+            .await
+            .expect("resume");
+        go.wait();
+        task.join().expect("join");
+        no_pause(b);
+        assert!(!b.relay_current());
+        assert_eq!(outcome(&mut parked), Some(false));
+        if !window {
+            assert_eq!(outcome(&mut first), Some(false));
+        }
+        assert!(b.overview().windows.is_empty());
+        assert!(waiting(b).is_empty());
+        assert!(lock(&b.inner).session_names.is_empty());
+    }
+    let log = std::fs::read_to_string(f.dir.join("audit.log")).expect("audit");
+    assert!(!log.contains(&f.secret));
+    assert!(!format!("{:?}", f.push.take()).contains(&f.secret));
 }
 
 /// An approval stopped between its deny-list check and the send. A revoke

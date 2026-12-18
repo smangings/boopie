@@ -176,23 +176,30 @@
                         //!    let config = ConsoleServiceConfig::builder().build();
                         //!    let app = ConsoleService::builder(config)
                         //!        .approve_proxy_request(approve_proxy_request)
+//!        .change_machine(change_machine)
 //!        .connect_oauth_app(connect_oauth_app)
+//!        .create_machine(create_machine)
 //!        .create_session(create_session)
+//!        .decide_connection(decide_connection)
 //!        .deny_proxy_request(deny_proxy_request)
 //!        .disconnect_oauth_app(disconnect_oauth_app)
 //!        .end_session(end_session)
 //!        .finish_oauth_consent(finish_oauth_consent)
+//!        .get_activity(get_activity)
 //!        .get_approval(get_approval)
+//!        .get_connection(get_connection)
 //!        .get_overview(get_overview)
 //!        .get_proxy_health(get_proxy_health)
 //!        .get_session(get_session)
 //!        .get_session_token(get_session_token)
 //!        .grant_session(grant_session)
+//!        .list_machines(list_machines)
 //!        .list_oauth_apps(list_oauth_apps)
 //!        .list_sessions(list_sessions)
 //!        .new_session(new_session)
 //!        .revoke_approval_window(revoke_approval_window)
 //!        .revoke_session_grant(revoke_session_grant)
+//!        .set_kill_switch(set_kill_switch)
 //!        .set_session_expiry(set_session_expiry)
 //!        .set_session_services(set_session_services)
                         //!        .build()
@@ -216,11 +223,23 @@
 //!     todo!()
 //! }
 //!
+//! async fn change_machine(input: input::ChangeMachineInput) -> Result<output::ChangeMachineOutput, error::ChangeMachineError> {
+//!     todo!()
+//! }
+//!
 //! async fn connect_oauth_app(input: input::ConnectOauthAppInput) -> Result<output::ConnectOauthAppOutput, error::ConnectOauthAppError> {
 //!     todo!()
 //! }
 //!
+//! async fn create_machine(input: input::CreateMachineInput) -> Result<output::CreateMachineOutput, error::CreateMachineError> {
+//!     todo!()
+//! }
+//!
 //! async fn create_session(input: input::CreateSessionInput) -> Result<output::CreateSessionOutput, error::CreateSessionError> {
+//!     todo!()
+//! }
+//!
+//! async fn decide_connection(input: input::DecideConnectionInput) -> Result<output::DecideConnectionOutput, error::DecideConnectionError> {
 //!     todo!()
 //! }
 //!
@@ -240,7 +259,15 @@
 //!     todo!()
 //! }
 //!
+//! async fn get_activity(input: input::GetActivityInput) -> Result<output::GetActivityOutput, error::GetActivityError> {
+//!     todo!()
+//! }
+//!
 //! async fn get_approval(input: input::GetApprovalInput) -> Result<output::GetApprovalOutput, error::GetApprovalError> {
+//!     todo!()
+//! }
+//!
+//! async fn get_connection(input: input::GetConnectionInput) -> Result<output::GetConnectionOutput, error::GetConnectionError> {
 //!     todo!()
 //! }
 //!
@@ -264,6 +291,10 @@
 //!     todo!()
 //! }
 //!
+//! async fn list_machines(input: input::ListMachinesInput) -> output::ListMachinesOutput {
+//!     todo!()
+//! }
+//!
 //! async fn list_oauth_apps(input: input::ListOauthAppsInput) -> output::ListOauthAppsOutput {
 //!     todo!()
 //! }
@@ -281,6 +312,10 @@
 //! }
 //!
 //! async fn revoke_session_grant(input: input::RevokeSessionGrantInput) -> Result<output::RevokeSessionGrantOutput, error::RevokeSessionGrantError> {
+//!     todo!()
+//! }
+//!
+//! async fn set_kill_switch(input: input::SetKillSwitchInput) -> Result<output::SetKillSwitchOutput, error::SetKillSwitchError> {
 //!     todo!()
 //! }
 //!

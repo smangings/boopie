@@ -308,6 +308,17 @@ fn approver_email(headers: &HeaderMap) -> Option<String> {
     Some(s.to_owned())
 }
 
+/// Stable key for a protected decision. Gate headers are already trimmed;
+/// reject ambiguous tokens and reserve the local admin socket's namespace.
+pub(crate) fn voter_key(identity: &str) -> Option<String> {
+    let key = identity.to_ascii_lowercase();
+    (!key.is_empty()
+        && key.len() <= MAX_EMAIL
+        && !key.starts_with("uid:")
+        && key.bytes().all(|b| b.is_ascii_graphic() && b != b','))
+    .then_some(key)
+}
+
 fn is_form_content_type(headers: &HeaderMap) -> bool {
     let Some(ct) = headers.get(header::CONTENT_TYPE) else {
         return false;

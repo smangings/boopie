@@ -28,6 +28,13 @@ service ConsoleService {
     version: "2026-12-15"
     operations: [
         GetOverview,
+        ListMachines,
+        CreateMachine,
+        ChangeMachine,
+        GetConnection,
+        DecideConnection,
+        GetActivity,
+        SetKillSwitch,
         ListSessions,
         CreateSession,
         NewSession,
@@ -133,6 +140,128 @@ structure GetOverviewInput {}
 
 @output
 structure GetOverviewOutput with [HtmlPageFields] {}
+
+/// Recorded proxy decisions, newest first. UTC range is [since, until).
+@readonly
+@http(method: "GET", uri: "/activity")
+operation GetActivity {
+    input: GetActivityInput
+    output: GetActivityOutput
+    errors: [BadRequest, InternalError]
+}
+
+@input
+structure GetActivityInput {
+    @httpQuery("session")
+    session: String
+
+    @httpQuery("service")
+    service: String
+
+    @httpQuery("outcome")
+    outcome: String
+
+    @httpQuery("since")
+    since: String
+
+    @httpQuery("until")
+    until: String
+}
+
+@output
+structure GetActivityOutput with [HtmlPageFields] {}
+
+@readonly
+@http(method: "GET", uri: "/machines")
+operation ListMachines {
+    input: ListMachinesInput
+    output: ListMachinesOutput
+}
+
+@input
+structure ListMachinesInput {}
+
+@output
+structure ListMachinesOutput with [HtmlPageFields] {}
+
+/// Only this response contains the machine key.
+@http(method: "POST", uri: "/machines")
+operation CreateMachine {
+    input: CreateMachineInput
+    output: CreateMachineOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure CreateMachineInput with [FormFields] {}
+
+@output
+structure CreateMachineOutput with [HtmlPageFields] {}
+
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/machines/{id}/{action}", code: 303)
+operation ChangeMachine {
+    input: ChangeMachineInput
+    output: ChangeMachineOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure ChangeMachineInput with [FormRequestFields] {
+    @required
+    @httpLabel
+    action: String
+}
+
+@output
+structure ChangeMachineOutput with [SeeOtherFields] {}
+
+@readonly
+@http(method: "GET", uri: "/connect/{id}")
+operation GetConnection {
+    input: GetConnectionInput
+    output: GetConnectionOutput
+    errors: [NotFound]
+}
+
+@input
+structure GetConnectionInput with [IdFields] {}
+
+@output
+structure GetConnectionOutput with [HtmlPageFields] {}
+
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/connect/{id}/{action}", code: 303)
+operation DecideConnection {
+    input: DecideConnectionInput
+    output: DecideConnectionOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure DecideConnectionInput with [FormRequestFields] {
+    @required
+    @httpLabel
+    action: String
+}
+
+@output
+structure DecideConnectionOutput with [SeeOtherFields] {}
+
+/// Pause at the overview's switch revision. Resume requires the operator socket.
+@suppress(["HttpResponseCodeSemantics"])
+@http(method: "POST", uri: "/kill-switch", code: 303)
+operation SetKillSwitch {
+    input: SetKillSwitchInput
+    output: SetKillSwitchOutput
+    errors: [Forbidden, BadRequest, InternalError]
+}
+
+@input
+structure SetKillSwitchInput with [FormFields] {}
+
+@output
+structure SetKillSwitchOutput with [SeeOtherFields] {}
 
 @readonly
 @http(method: "GET", uri: "/sessions")

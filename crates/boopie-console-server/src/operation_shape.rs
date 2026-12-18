@@ -36,6 +36,258 @@ impl ::aws_smithy_http_server::operation::SchemaOperationShape for GetOverview {
 
 
 #[allow(missing_docs)] // documentation missing in model
+pub struct ListMachines;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for ListMachines {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::ListMachinesInput;
+                type Output = crate::output::ListMachinesOutput;
+                type Error = std::convert::Infallible;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for ListMachines {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for ListMachines {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_LIST_MACHINES;
+                }
+
+
+/// Only this response contains the machine key.
+pub struct CreateMachine;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for CreateMachine {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::CreateMachineInput;
+                type Output = crate::output::CreateMachineOutput;
+                type Error = crate::error::CreateMachineError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for CreateMachine {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for CreateMachine {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_CREATE_MACHINE;
+                }
+
+
+#[allow(missing_docs)] // documentation missing in model
+pub struct ChangeMachine;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for ChangeMachine {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::ChangeMachineInput;
+                type Output = crate::output::ChangeMachineOutput;
+                type Error = crate::error::ChangeMachineError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for ChangeMachine {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for ChangeMachine {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_CHANGE_MACHINE;
+                }
+
+
+#[allow(missing_docs)] // documentation missing in model
+pub struct GetConnection;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for GetConnection {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::GetConnectionInput;
+                type Output = crate::output::GetConnectionOutput;
+                type Error = crate::error::GetConnectionError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for GetConnection {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for GetConnection {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_GET_CONNECTION;
+                }
+
+
+#[allow(missing_docs)] // documentation missing in model
+pub struct DecideConnection;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for DecideConnection {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::DecideConnectionInput;
+                type Output = crate::output::DecideConnectionOutput;
+                type Error = crate::error::DecideConnectionError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for DecideConnection {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for DecideConnection {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_DECIDE_CONNECTION;
+                }
+
+
+/// Recorded proxy decisions, newest first. UTC range is \[since, until).
+pub struct GetActivity;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for GetActivity {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::GetActivityInput;
+                type Output = crate::output::GetActivityOutput;
+                type Error = crate::error::GetActivityError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for GetActivity {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for GetActivity {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_GET_ACTIVITY;
+                }
+
+
+/// Pause at the overview's switch revision. Resume requires the operator socket.
+pub struct SetKillSwitch;
+
+            impl ::aws_smithy_http_server::operation::OperationShape for SetKillSwitch {
+                const ID: ::aws_smithy_http_server::shape_id::ShapeId = ::aws_smithy_http_server::shape_id::ShapeId::from_schema(
+                            <Self as ::aws_smithy_http_server::operation::SchemaOperationShape>::SCHEMA.shape_id()
+                        );
+
+                type Input = crate::input::SetKillSwitchInput;
+                type Output = crate::output::SetKillSwitchOutput;
+                type Error = crate::error::SetKillSwitchError;
+            }
+
+            impl ::aws_smithy_http_server::instrumentation::sensitivity::Sensitivity for SetKillSwitch {
+                type RequestFmt = ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt<
+                        ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                        ::aws_smithy_http_server::instrumentation::sensitivity::uri::MakeUri<
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity,
+                            ::aws_smithy_http_server::instrumentation::MakeIdentity
+                        >
+                    >;
+                type ResponseFmt = ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt<::aws_smithy_http_server::instrumentation::MakeIdentity, ::aws_smithy_http_server::instrumentation::MakeIdentity>;
+
+                fn request_fmt() -> Self::RequestFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::RequestFmt::new()
+                }
+
+                fn response_fmt() -> Self::ResponseFmt {
+                    ::aws_smithy_http_server::instrumentation::sensitivity::ResponseFmt::new()
+                }
+            }
+impl ::aws_smithy_http_server::operation::SchemaOperationShape for SetKillSwitch {
+                    const SCHEMA: &'static ::aws_smithy_http_server::schema::OperationSchema<'static> = &crate::schema::operations::OPERATION_SET_KILL_SWITCH;
+                }
+
+
+#[allow(missing_docs)] // documentation missing in model
 pub struct ListSessions;
 
             impl ::aws_smithy_http_server::operation::OperationShape for ListSessions {

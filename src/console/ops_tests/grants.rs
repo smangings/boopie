@@ -29,6 +29,80 @@ fn check(f: &Fix, method: &str, path: &str) -> crate::agent_api::CheckReport {
 }
 
 #[test]
+fn body_rules_survive_windows_grants_release_and_the_send_fence() {
+    let mut config: Value = serde_json::from_str(FULL).expect("config");
+    config["rules"] = json!([{"name":"guard", "path":"/v1/*", "action":"block",
+        "json_equals":{"pointer":"/action", "value":"remove"}}]);
+    config["vaults"][0]["rules"] = json!([{"name":"ask", "path":"/v1/*", "action":"approval",
+        "json_equals":{"pointer":"/action", "value":"edit"}}]);
+    let f = fixture(&config.to_string());
+    let path = "/v1/a";
+    let send = |action: &str| {
+        f.console.start_request(
+            &f.token,
+            "POST",
+            HOST,
+            path,
+            "",
+            json!({"action":action}).to_string().as_bytes(),
+        )
+    };
+    let first = held(send("read"));
+    f.console
+        .approve(
+            &first.approval_id,
+            EMAIL,
+            ApproveMode::Window { minutes: 1 },
+        )
+        .expect("window");
+    let permit = forwarded(send("read"));
+    assert!(f.console.fence(&permit, "POST", path));
+    denied(send("remove"));
+    denied(start(&f, "POST", path));
+    let report = check(&f, "POST", path);
+    assert_eq!(
+        (report.outcome, report.reason.as_str()),
+        (Outcome::Deny, "body_unavailable")
+    );
+    let mut edit = held(send("edit"));
+    assert!(
+        !f.console
+            .approval(&edit.approval_id)
+            .expect("held")
+            .standing
+    );
+    f.console
+        .approve(&edit.approval_id, EMAIL, ApproveMode::Once)
+        .expect("once");
+    let Ok(approved) = f
+        .console
+        .release_request(&edit.approval_id, edit.rx.try_recv().expect("decision").expect("proof"))
+    else {
+        panic!("release")
+    };
+    grant(&f, None, Permission::Always);
+    denied(send("remove"));
+    denied(start(&f, "POST", path));
+    let mut held = held(send("edit"));
+    f.console
+        .approve(&held.approval_id, EMAIL, ApproveMode::Once)
+        .expect("once");
+    reload(&f, &config.to_string());
+    assert!(f.console.fence(&approved, "POST", path));
+    // A changed rule of the same name cannot use the old non-match bit.
+    config["rules"][0]["json_equals"]["value"] = json!("edit");
+    reload(&f, &config.to_string());
+    assert!(!f.console.fence(&approved, "POST", path));
+    assert!(
+        f.console
+            .release_request(&held.approval_id, held.rx.try_recv().expect("decision").expect("proof"))
+            .is_err()
+    );
+    denied(send("edit"));
+    forwarded(send("remove"));
+}
+
+#[test]
 fn legacy_never_applies_to_every_tool_without_being_rebound() {
     let mut f = fixture(FULL);
     let mut file = session_file(&f);
@@ -68,25 +142,24 @@ fn current_whole_grants_cannot_open_unmatched_paths_but_restrict_allow_rules() {
     for permission in [Permission::Always, Permission::Approval] {
         grant(&f, None, permission);
         denied(start(&f, "GET", "/other"));
-        assert!(
-            f.console
-                .release_request(&f.id, "GET", HOST, "/other")
-                .is_err()
-        );
+        assert_denied_even_with_approval(&f, "GET", HOST, "/other");
         let report = check(&f, "GET", "/other");
         assert_eq!(
             (report.step, report.reason.as_str()),
             (8, "no_matching_tool")
         );
     }
-    let hold = held(start(&f, "GET", "/health"));
+    let mut hold = held(start(&f, "GET", "/health"));
     assert_eq!(check(&f, "GET", "/health").step, 5);
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Once)
         .expect("once");
     assert!(
         f.console
-            .release_request(&f.id, "GET", HOST, "/health")
+            .release_request(
+                &hold.approval_id,
+                hold.rx.try_recv().expect("decision").expect("approved")
+            )
             .is_ok()
     );
 }
@@ -106,11 +179,7 @@ fn adding_tools_keeps_the_approval_requirement_but_not_access_to_unmatched_paths
     let verify = |f: &Fix| {
         held(start_on(f, OTHER, "GET", "/read"));
         denied(start_on(f, OTHER, "GET", "/other"));
-        assert!(
-            f.console
-                .release_request(&f.id, "GET", OTHER, "/other")
-                .is_err()
-        );
+        assert_denied_even_with_approval(f, "GET", OTHER, "/other");
     };
     verify(&f);
     drop(f.console);
@@ -143,7 +212,7 @@ async fn renamed_tool_restrictions_are_visible_and_revocable_from_both_interface
             Request::SessionGet { id: f.id.clone() },
             Request::GrantsList { id: f.id.clone() },
         ] {
-            let reply = admin_socket::dispatch(&f.console, request.clone(), EMAIL);
+            let reply = admin_socket::dispatch(&f.console, request.clone(), EMAIL).await;
             for format in [Format::Json, Format::Table, Format::Tsv] {
                 let out = crate::admin_cli::render(&request, &reply, format).stdout;
                 assert!(out.contains("write") && out.contains("stale"), "{out}");
@@ -155,7 +224,7 @@ async fn renamed_tool_restrictions_are_visible_and_revocable_from_both_interface
                 id: f.id.clone(),
                 target: "up/write".into(),
             };
-            assert!(admin_socket::dispatch(&f.console, req, EMAIL).ok);
+            assert!(admin_socket::dispatch(&f.console, req, EMAIL).await.ok);
         } else {
             let action = format!("/sessions/{}/revoke", f.id);
             let token = csrf_for(&page, &action);
@@ -224,6 +293,7 @@ fn stale_grants_only_tighten_policy_before_and_after_approval() {
                             now: unix_now(),
                             approved,
                             standing: false,
+                            evidence: None,
                         };
                         let rank = |s: &Session| match policy::evaluate(
                             &inner.config,

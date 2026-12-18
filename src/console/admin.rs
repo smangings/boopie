@@ -6,6 +6,10 @@
 //! security headers. State changes still need a single-use CSRF token. There
 //! is no script.
 
+mod activity;
+
+mod issuance;
+
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -45,6 +49,8 @@ pub struct ConsoleHttp {
 
 pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let overview = Arc::clone(&console);
+    let activity = Arc::clone(&console);
+    let switch = Arc::clone(&console);
     let sessions = Arc::clone(&console);
     let create = Arc::clone(&console);
     let new_page = Arc::clone(&console);
@@ -64,9 +70,18 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
     let oauth_finish = Arc::clone(&console);
     let oauth_disconnect = Arc::clone(&console);
     let health = Arc::clone(&console);
+    let machines = console.clone();
+    let new_machine = console.clone();
+    let change_machine = console.clone();
+    let connection = console.clone();
+    let decision = console.clone();
 
     let service = ConsoleService::builder(ConsoleServiceConfig::builder().build())
         .get_overview(move |input, ext| overview_page(Arc::clone(&overview), input, ext))
+        .get_activity(move |input, ext, count| {
+            activity::show(Arc::clone(&activity), input, ext, count)
+        })
+        .set_kill_switch(move |input, ext| set_kill_switch(Arc::clone(&switch), input, ext))
         .list_sessions(move |input, ext| sessions_page(Arc::clone(&sessions), input, ext))
         .create_session(move |input, ext| create_session(Arc::clone(&create), input, ext))
         .new_session(move |input, ext| new_session(Arc::clone(&new_page), input, ext))
@@ -87,6 +102,11 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
         .disconnect_oauth_app(move |input, ext| {
             disconnect_oauth(Arc::clone(&oauth_disconnect), input, ext)
         })
+        .list_machines(move |input, ext| issuance::list(machines.clone(), input, ext))
+        .create_machine(move |input, ext| issuance::create(new_machine.clone(), input, ext))
+        .change_machine(move |input, ext| issuance::change(change_machine.clone(), input, ext))
+        .get_connection(move |input, ext| issuance::connection(connection.clone(), input, ext))
+        .decide_connection(move |input, ext| issuance::decide(decision.clone(), input, ext))
         .get_proxy_health(move |input| healthz(Arc::clone(&health), input))
         .build()
         .expect("all ConsoleService operations registered");
@@ -202,6 +222,38 @@ async fn overview_page(
     output::GetOverviewOutput {
         body: Blob::new(render_index(&console, &approver.email)),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchForm {
+    csrf: String,
+    action: String,
+    revision: u64,
+}
+
+async fn set_kill_switch(
+    console: Arc<Console>,
+    input: input::SetKillSwitchInput,
+    Extension(approver): Extension<Approver>,
+) -> Result<output::SetKillSwitchOutput, error::SetKillSwitchError> {
+    use crate::admin_api::SwitchAction;
+    let form: SwitchForm = parse_form(&approver, &input.form)?;
+    let action = match form.action.as_str() {
+        "on" => SwitchAction::On,
+        "off" => return Err(err_forbidden("Resume requires the operator socket.").into()),
+        _ => return Err(err_bad_request("Invalid switch action.").into()),
+    };
+    let binding = format!("kill-switch:{}:{}", form.action, form.revision);
+    if !console.take_csrf(&form.csrf, &binding, &approver.email) {
+        return Err(err_forbidden("Reload the overview and try again.").into());
+    }
+    console
+        .kill_switch(action, Some(form.revision), &approver.email)
+        .await
+        .map_err(fail::<error::SetKillSwitchError>)?;
+    let (location, body) = redirect("/");
+    Ok(output::SetKillSwitchOutput { location, body })
 }
 
 async fn sessions_page(
@@ -452,7 +504,12 @@ async fn approval_page(
     Extension(approver): Extension<Approver>,
 ) -> Result<output::GetApprovalOutput, error::GetApprovalError> {
     let Some(view) = valid_id(&input.id)
-        .then(|| console.approval(&input.id))
+        .then(|| {
+            console
+                .approvals_for(&approver.email)
+                .into_iter()
+                .find(|a| a.id == input.id)
+        })
         .flatten()
     else {
         return Err(err_not_found("Unknown approval.").into());
@@ -817,7 +874,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
-<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/oauth\">OAuth apps</a></p>{body}</body></html>",
+<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/machines\">Machines</a> · <a href=\"/oauth\">OAuth apps</a> · <a href=\"/activity\">Activity</a></p>{body}</body></html>",
         esc(title)
     )
 }
@@ -829,12 +886,62 @@ fn csrf_input(console: &Console, binding: &str, email: &str) -> String {
     )
 }
 
+/// Storage health is relevant to all operators, but never reveal the
+/// approval ID outside the audience allowed to see its history entry.
+fn render_cleanup_warning(body: &mut String, console: &Console, visible: &[ApprovalView]) {
+    let Some((id, failure)) = super::lock(&console.inner).sessions.cleanup_warning.clone() else {
+        return;
+    };
+    let _ = write!(
+        body,
+        "<p class=\"warn\" role=\"alert\"><strong>Session writes paused.</strong> A remembered grant took effect but cleanup failed (<code>{}</code>). Check storage and restart the console before changing sessions. Verify grants after restart.",
+        failure.reason()
+    );
+    if visible.iter().any(|view| view.id == id) {
+        let _ = write!(body, " Approval: <code>{}</code>.", esc(&id));
+    }
+    body.push_str("</p>");
+}
+
 fn render_index(console: &Console, email: &str) -> String {
     let proxy = if console.proxy_up() { "yes" } else { "no" };
     let mut body = format!(
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
+    let approvals = console.approvals_for(email);
+    render_cleanup_warning(&mut body, console, &approvals);
+    match console.switch_status() {
+        Ok(s) if s.paused => {
+            let _ = write!(
+                body,
+                "<section><h2>Kill switch</h2><p><strong>Releases paused</strong> · {} · revision {}</p><p>Only the operator socket can resume releases: <code>boopie admin kill-switch off</code>.</p></section>",
+                s.scope(),
+                s.revision
+            );
+        }
+        status => {
+            let (state, scope, revision, label) = match status {
+                Ok(s) => (
+                    "Releases enabled",
+                    s.scope(),
+                    s.revision,
+                    "End all sessions, close windows and pause releases",
+                ),
+                Err(_) => (
+                    "Pause incomplete",
+                    "Protection unconfirmed. Isolate the broker and check storage before retrying",
+                    super::lock(&console.inner).switch.revision,
+                    "Retry pause",
+                ),
+            };
+            let csrf = csrf_input(console, &format!("kill-switch:on:{revision}"), email);
+            let _ = write!(
+                body,
+                r#"<section><h2>Kill switch</h2><p><strong>{state}</strong> · {scope} · revision {revision}</p><form method="post" action="/kill-switch">{csrf}<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="action" value="on"><button class="warn" type="submit">{label}</button></form></section>"#
+            );
+        }
+    }
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");
@@ -849,8 +956,7 @@ fn render_index(console: &Console, email: &str) -> String {
         render_vault(&mut body, vault);
     }
     body.push_str("<h2>Waiting approvals</h2>");
-    let waiting: Vec<_> = console
-        .approvals()
+    let waiting: Vec<_> = approvals
         .into_iter()
         .filter(|approval| approval.state == ApprovalState::Waiting)
         .collect();
@@ -963,6 +1069,9 @@ fn render_vault(body: &mut String, vault: &VaultView) {
 
 fn render_service_row(body: &mut String, service: &ServiceView) {
     let mut extra = String::new();
+    if service.two_person {
+        extra.push_str("<strong>Two different approvers required</strong>");
+    }
     for tool in &service.tools {
         let _ = write!(
             extra,
@@ -1031,6 +1140,12 @@ fn render_new(console: &Console, email: &str) -> String {
     body.push_str(
         "<label>Hours until it ends <input name=\"hours\" value=\"24\" required></label>",
     );
+    service_picker(&mut body, console);
+    body.push_str("<button type=\"submit\">Create session</button></form>");
+    page("New agent session", &body)
+}
+
+fn service_picker(body: &mut String, console: &Console) {
     body.push_str("<fieldset><legend>Services</legend><p class=\"muted\">One session, one vault. A session lists services; it does not pick a looser rule than the vault's blocks.</p>");
     for vault in console.vaults() {
         let _ = write!(body, "<p><strong>{}</strong></p>", esc(&vault.name));
@@ -1045,8 +1160,7 @@ fn render_new(console: &Console, email: &str) -> String {
             );
         }
     }
-    body.push_str("</fieldset><button type=\"submit\">Create session</button></form>");
-    page("New agent session", &body)
+    body.push_str("</fieldset>");
 }
 
 fn render_session(console: &Console, view: &SessionView, email: &str) -> String {
@@ -1059,6 +1173,11 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         esc(&view.started_by),
         esc(&view.vault),
         esc(&rfc3339(view.ends_unix))
+    );
+    let _ = write!(
+        body,
+        "<p><a href=\"/activity?session={}\">Session activity</a></p>",
+        esc(&view.id)
     );
     if view.stopped {
         body.push_str("<p class=\"warn\">This session has ended. Its token no longer works.</p>");
@@ -1349,6 +1468,7 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
+    render_cleanup_warning(&mut body, console, std::slice::from_ref(view));
     let via = match &view.tool {
         Some(tool) => format!("{} (tool {tool})", view.service),
         None => view.service.clone(),
@@ -1368,11 +1488,24 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
     );
     match view.state {
         ApprovalState::Waiting => {
+            if let Some(preview) = &view.preview {
+                let _ = write!(
+                    body,
+                    "<p>Request preview (untrusted)</p><p><code>{}</code></p>",
+                    esc(preview)
+                );
+            }
             let _ = write!(
                 body,
                 "<p>About {}s left. If nobody answers, the request is not sent.</p>",
                 view.secs_left
             );
+            if let Some(votes) = view.quorum_votes {
+                let _ = write!(
+                    body,
+                    "<p>{votes} of 2 approvals. Two different approvers are required.</p>"
+                );
+            }
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
             let action = format!("/approvals/{}/approve", esc(&view.id));
             let _ = write!(
@@ -1387,7 +1520,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     esc(&via),
                     esc(&via)
                 );
-            } else {
+            } else if view.quorum_votes.is_none() {
                 body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
             }
             let _ = write!(
@@ -1414,6 +1547,12 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         ApprovalState::Denied => {
             let _ = write!(body, "<p class=\"warn\">Denied by {}.</p>", esc(&view.by));
         }
+        ApprovalState::Cancelled => {
+            return page(
+                "Approval",
+                "<h1>Approval cancelled</h1><p>The request was not sent.</p>",
+            );
+        }
         ApprovalState::TimedOut => {
             body.push_str("<p class=\"warn\">Timed out. The request was not sent.</p>");
         }
@@ -1423,6 +1562,8 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
 
 #[cfg(test)]
 mod tests {
+    mod activity;
+
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::Arc;
 

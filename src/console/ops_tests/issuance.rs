@@ -1,0 +1,517 @@
+use super::*;
+use crate::console::connections::Scope;
+use crate::console::issuance::{Limits, handle};
+use crate::session_client::{CREATE, POLL, START};
+use std::net::{IpAddr, Ipv4Addr};
+
+const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+#[tokio::test]
+async fn issuer_recovers_from_an_accept_error_on_the_same_listener() {
+    let f = fixture(FULL);
+    let cert =
+        rcgen::generate_simple_self_signed(vec![Ipv4Addr::LOCALHOST.to_string()]).expect("cert");
+    let listener = tokio::net::TcpListener::bind((PEER, 0))
+        .await
+        .expect("listen");
+    let addr = listener.local_addr().expect("address");
+    let issuer = Issuer::new(
+        listener,
+        cert.cert.pem().as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+    )
+    .expect("issuer");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_der(cert.cert.der()).expect("root"))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("client");
+    let mut failed_at = None;
+    let server = issuer.serve_with(f.console, async |listener| {
+        let Some(start): Option<Instant> = failed_at else {
+            failed_at = Some(Instant::now());
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        };
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "accept spun without backoff"
+        );
+        listener.accept().await
+    });
+    tokio::select! {
+        _ = server => panic!("issuer exited"),
+        reply = client.post(format!("https://{addr}{POLL}")).header("Content-Type", "application/json").body("{}").send() => {
+            assert_eq!(reply.expect("TLS response").status(), StatusCode::FORBIDDEN);
+        }
+    }
+}
+
+async fn request(f: &Fix, limits: &Arc<Mutex<Limits>>, peer: IpAddr, path: &str) -> StatusCode {
+    let body = match path {
+        CREATE => r#"{"key":"invalid","services":["up"],"hours":1}"#,
+        POLL => r#"{"id":"unknown","secret":"invalid"}"#,
+        _ => "{}",
+    };
+    issue(f, limits, peer, path, Bytes::from_static(body.as_bytes())).await
+}
+
+async fn issue(
+    f: &Fix,
+    limits: &Arc<Mutex<Limits>>,
+    peer: IpAddr,
+    path: &str,
+    body: Bytes,
+) -> StatusCode {
+    let req = HttpRequest::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Forwarded-For", random_hex(8))
+        .body(Full::new(body))
+        .expect("request");
+    handle(f.console.clone(), limits.clone(), peer, req)
+        .await
+        .expect("reply")
+        .status()
+}
+
+#[tokio::test(start_paused = true)]
+async fn bogus_polls_and_invalid_keys_leave_room_for_other_peers() {
+    let mut f = fixture(FULL);
+    capture(&mut f);
+    let limits = Arc::new(Mutex::new(Limits::default()));
+    let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let other = IpAddr::from([127, 0, 0, 2]);
+    for (path, quota) in [(POLL, 150), (CREATE, 30)] {
+        for _ in 0..quota {
+            assert_eq!(
+                request(&f, &limits, PEER, path).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        for _ in 0..600 {
+            assert_eq!(
+                request(&f, &limits, mapped, path).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+    }
+    let (_, key) = machine(&f.console);
+    let ticket = f.console.start_connection(other).expect("ticket");
+    f.console
+        .decide_connection(&ticket.id, EMAIL, scope())
+        .expect("approve");
+    let poll = json!({"id": ticket.id, "secret": ticket.secret.as_str()});
+    let create = json!({"key": key.as_str(), "services":["up"], "hours":1});
+    for (path, body) in [(POLL, poll), (CREATE, create)] {
+        assert_eq!(
+            issue(&f, &limits, other, path, Bytes::from(body.to_string())).await,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(request(&f, &limits, PEER, START).await, StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for path in [POLL, CREATE] {
+        assert_eq!(
+            request(&f, &limits, PEER, path).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_limits_charge_only_admitted_starts_and_bound_pending_pushes() {
+    let mut f = fixture(FULL);
+    let pushes = capture(&mut f);
+    let limits = Arc::new(Mutex::new(Limits::default()));
+    let start = |n| request(&f, &limits, IpAddr::from([127, 0, 0, n]), START);
+    let minute = Duration::from_secs(60);
+    for _ in 0..2 {
+        assert_eq!(start(1).await, StatusCode::OK);
+        assert_eq!(start(1).await, StatusCode::OK);
+        assert_eq!(start(1).await, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::advance(minute).await;
+    }
+    // Four pending for peer 1, but the minute budget has reset. Its rejected
+    // starts must not count against the four available to other peers.
+    for _ in 0..5 {
+        assert_eq!(start(1).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+    for pair in [[2, 3], [4, 5], [6, 7]] {
+        for peer in pair {
+            assert_eq!(start(peer).await, StatusCode::OK);
+            assert_eq!(start(peer).await, StatusCode::OK);
+        }
+        assert_eq!(start(8).await, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::advance(minute).await;
+    }
+    assert_eq!(lock(&pushes.0).len(), 16);
+    // The oldest two requests are now five minutes old.
+    assert_eq!(start(1).await, StatusCode::OK);
+    assert_eq!(start(1).await, StatusCode::OK);
+    assert_eq!(start(8).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(lock(&pushes.0).len(), 18);
+}
+
+fn restart(mut f: Fix) -> Fix {
+    drop(f.console);
+    f.console = open(&f.state, &f.creds, &f.config_path).expect("restart");
+    f
+}
+
+fn machine(c: &Console) -> (String, Zeroizing<String>) {
+    let key = c
+        .create_machine(EMAIL, "worker", "lab".into(), vec!["up".into()], 2, 365)
+        .expect("machine");
+    (c.machines()[0].id.clone(), key)
+}
+
+#[tokio::test]
+async fn emergency_pause_blocks_machine_issuance_and_retires_connection_tickets() {
+    use crate::admin_api::SwitchAction::{Off, On};
+    let mut f = fixture(FULL);
+    capture(&mut f);
+    let c = &f.console;
+    let (_, key) = machine(c);
+    let ticket = c.start_connection(PEER).expect("ticket");
+    c.kill_switch(On, None, EMAIL).await.expect("pause");
+    assert!(c.machine_session(&key, &["up".into()], 1).is_err());
+    assert!(c.start_connection(PEER).is_err());
+    c.kill_switch(Off, None, EMAIL).await.expect("resume");
+    assert!(c.connection_code(&ticket.id).is_none());
+    assert!(c.machine_session(&key, &["up".into()], 1).is_ok());
+}
+
+#[test]
+fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
+    let mut f = fixture(FULL);
+    let (id, key) = machine(&f.console);
+    let up = ["up".into()];
+    let other = ["other".into()];
+    for (services, hours) in [(&up[..], 0), (&up, 3), (&other, 1), (&[], 1)] {
+        assert!(f.console.machine_session(&key, services, hours).is_err());
+    }
+    assert!(f.console.machine_session(&f.token, &up, 1).is_err());
+    let token = f
+        .console
+        .machine_session(&key, &up, 2)
+        .expect("within ceiling");
+    let hold = held(
+        f.console
+            .start_request(&token, "GET", HOST, "/v1/a", "", b""),
+    );
+    let sid = &lock(&f.console.inner).pending[&hold.approval_id]
+        .session_id
+        .clone();
+    assert!(f.console.take_reveal(sid, EMAIL).is_none());
+    assert!(f.console.add_services(sid, EMAIL, &other).is_err());
+    assert!(
+        f.console
+            .grant(sid, EMAIL, "other", None, Permission::Always)
+            .is_err()
+    );
+    assert!(f.console.set_hours(sid, EMAIL, 3).is_err());
+    f.console
+        .change_machine(EMAIL, &id, "pause")
+        .expect("pause");
+    f = restart(f);
+    assert!(f.console.machine_session(&key, &up, 1).is_err());
+    assert!(f.console.session(sid).expect("session").open);
+    f.console
+        .change_machine(EMAIL, &id, "resume")
+        .expect("resume");
+    let second = f
+        .console
+        .machine_session(&key, &up, 1)
+        .expect("resume issued");
+    f.console
+        .change_machine(EMAIL, &id, "revoke")
+        .expect("revoke");
+    f = restart(f);
+    assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
+    assert!(f.console.machine_session(&key, &up, 1).is_err());
+    assert!(f.console.session(sid).is_none(), "revocation freed the row");
+    for token in [token, second] {
+        assert!(matches!(
+            f.console
+                .start_request(&token, "GET", HOST, "/v1/a", "", b""),
+            Start::Stop(_)
+        ));
+    }
+    assert!(f.console.session(&f.id).expect("unrelated").open);
+    let (new_id, _) = machine(&f.console);
+    assert_ne!(new_id, id);
+    assert!(f.console.machine_session(&key, &up, 1).is_err());
+    assert_eq!(events(&audit(&f), "machine_change").len(), 3);
+}
+
+#[test]
+fn machine_capacity_isolated_across_restart_recycles_closed_slots_and_reclaims_on_revoke() {
+    let mut f = fixture(FULL);
+    let (id, key) = machine(&f.console);
+    let up = ["up".to_string()];
+    for _ in 0..sessions::PER_MACHINE {
+        f.console.machine_session(&key, &up, 1).expect("issue");
+    }
+    f = restart(f);
+    let c = &f.console;
+    assert!(c.machine_session(&key, &up, 1).is_err());
+    let other = c
+        .create_machine(EMAIL, "other-worker", "lab".into(), up.to_vec(), 2, 90)
+        .expect("other");
+    c.machine_session(&other, &up, 1).expect("other machine");
+    c.create_session("interactive", EMAIL, "lab", &up, 1)
+        .expect("operator");
+    let children = || {
+        lock(&c.inner)
+            .sessions
+            .list()
+            .iter()
+            .filter(|s| s.machine_id.as_ref() == Some(&id))
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>()
+    };
+    c.stop_session(&children()[0], EMAIL).expect("end");
+    c.machine_session(&key, &up, 1).expect("reuse stopped row");
+    assert_eq!(children().len(), sessions::PER_MACHINE);
+    c.stop_session(&children()[0], EMAIL).expect("end");
+    c.change_machine(EMAIL, &id, "revoke").expect("revoke");
+    assert!(children().is_empty());
+    assert_eq!(c.sessions().0.len(), 3, "other sessions remained open");
+}
+
+#[test]
+fn machines_cannot_consume_the_interactive_reserve() {
+    let f = fixture(FULL);
+    let c = &f.console;
+    let (_, key) = machine(c);
+    let up = ["up".into()];
+    let config = c.config();
+    let sessions = (0..180)
+        .map(|_| {
+            sessions::new_session(&config, "active", EMAIL, "lab", &up, 1, unix_now())
+                .expect("row")
+                .0
+        })
+        .collect();
+    lock(&c.inner).sessions.replace_all(sessions).expect("fill");
+    assert!(c.machine_session(&key, &up, 1).is_err());
+    c.create_session("human", EMAIL, "lab", &up, 1)
+        .expect("interactive slot");
+}
+
+#[test]
+fn expiry_is_absolute_and_an_expired_key_cannot_resume() {
+    let mut f = fixture(FULL);
+    let up = vec!["up".into()];
+    for days in [0, 366] {
+        assert!(
+            f.console
+                .create_machine(EMAIL, "build", "lab".into(), up.clone(), 1, days)
+                .is_err()
+        );
+    }
+    let (id, key) = machine(&f.console);
+    let path = f.state.join("machines.json");
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("file")).expect("json");
+    for expires in [unix_now() + 300, unix_now() - 1] {
+        data["machines"][0]["created"] = json!(expires - 86400);
+        data["machines"][0]["expires"] = json!(expires);
+        data["machines"][0]["paused"] = json!(expires <= unix_now());
+        write_private(&path, &serde_json::to_vec(&data).expect("serialize"));
+        f = restart(f);
+        assert!(f.console.machine_session(&key, &up, 1).is_err());
+    }
+    assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
+}
+
+#[test]
+fn an_audit_failure_does_not_create_an_identity_or_session() {
+    let f = fixture(FULL);
+    f.console.audit.fail_next_append(0);
+    assert!(
+        f.console
+            .create_machine(EMAIL, "worker", "lab".into(), vec!["up".into()], 1, 90)
+            .is_err()
+    );
+    assert!(f.console.machines().is_empty());
+    let (id, key) = machine(&f.console);
+    f.console.audit.fail_next_append(0);
+    assert!(f.console.machine_session(&key, &["up".into()], 1).is_err());
+    assert_eq!(f.console.sessions().0.len(), 1);
+    f.console
+        .change_machine(EMAIL, &id, "pause")
+        .expect("pause");
+    f.console.audit.fail_next_append(0);
+    assert!(f.console.change_machine(EMAIL, &id, "resume").is_err());
+    assert!(f.console.machines()[0].paused);
+    f.console.audit.fail_next_append(0);
+    f.console
+        .change_machine(EMAIL, &id, "revoke")
+        .expect("revocation must remain possible");
+    assert!(f.console.machines().is_empty());
+}
+
+#[test]
+fn racing_revocation_leaves_no_live_machine_session() {
+    let f = fixture(FULL);
+    let (id, key) = machine(&f.console);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = f.console.machine_session(&key, &["up".into()], 1);
+        });
+        f.console
+            .change_machine(EMAIL, &id, "revoke")
+            .expect("revoke");
+    });
+    assert_eq!(f.console.sessions().0.len(), 1);
+}
+
+#[derive(Default)]
+struct Capture(Mutex<Vec<Push>>);
+impl Notifier for Capture {
+    fn send(&self, push: Push) {
+        lock(&self.0).push(push);
+    }
+}
+fn capture(f: &mut Fix) -> Arc<Capture> {
+    let notifier = Arc::new(Capture::default());
+    Arc::get_mut(&mut f.console).expect("exclusive").notifier = Some(notifier.clone());
+    notifier
+}
+fn scope() -> Option<Scope> {
+    Some(Scope {
+        vault: "lab".into(),
+        services: vec!["other".into()],
+        hours: 1,
+    })
+}
+
+#[tokio::test]
+async fn connect_needs_a_gated_decision_and_a_separate_one_use_secret() {
+    let mut f = fixture(FULL);
+    let notifier = capture(&mut f);
+    let ticket = f.console.start_connection(PEER).expect("ticket");
+    let id = &ticket.id;
+    let path = format!("/connect/{id}");
+    let approve = format!("{path}/approve");
+    let html = text(send(&f.console, get(&path)).await).await;
+    assert!(html.contains(&ticket.code));
+    let csrf = csrf_for(&html, &approve);
+    let body = format!("csrf={csrf}&service=lab/other&hours=1");
+    for req in [
+        post(&approve, false, true, &body),
+        post(&approve, true, false, &body),
+        post(&format!("{path}/deny"), true, true, &body),
+    ] {
+        assert_eq!(status(&f.console, req).await, StatusCode::FORBIDDEN);
+    }
+    assert!(
+        f.console
+            .poll_connection(id, &ticket.secret)
+            .expect("waiting")
+            .is_none()
+    );
+    f.console
+        .decide_connection(id, EMAIL, scope())
+        .expect("approval");
+    assert!(f.console.decide_connection(id, EMAIL, None).is_err());
+    assert!(f.console.poll_connection(id, &ticket.code).is_err());
+    assert!(f.console.poll_connection(id, id).is_err());
+    let token = f
+        .console
+        .poll_connection(id, &ticket.secret)
+        .expect("redeem")
+        .expect("token");
+    assert!(f.console.poll_connection(id, &ticket.secret).is_err());
+    assert_eq!(f.console.sessions().0.len(), 2);
+    let stored = session_file(&f);
+    assert_eq!(stored["sessions"][1]["services"], json!(["other"]));
+    let log = format!("{:?}{:?}{stored}{html}", audit(&f), lock(&notifier.0));
+    assert!(!log.contains(ticket.secret.as_str()) && !log.contains(token.as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_but_unclaimed_connection_expires_without_a_session() {
+    let mut f = fixture(FULL);
+    capture(&mut f);
+    let ticket = f.console.start_connection(PEER).expect("ticket");
+    f.console
+        .decide_connection(&ticket.id, EMAIL, scope())
+        .expect("approve");
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert!(
+        f.console
+            .poll_connection(&ticket.id, &ticket.secret)
+            .is_err()
+    );
+    assert_eq!(f.console.sessions().0.len(), 1);
+    assert_eq!(events(&audit(&f), "connect_expire").len(), 1);
+}
+
+#[tokio::test]
+async fn machine_forms_bind_each_action_and_approver_and_default_to_ninety_days() {
+    let f = fixture(FULL);
+    let html = text(send(&f.console, get("/machines")).await).await;
+    let csrf = csrf_for(&html, "/machines");
+    let body = format!("csrf={csrf}&name=worker&service=lab/up&hours=1");
+    assert_eq!(
+        status(&f.console, post("/machines", true, true, &body)).await,
+        StatusCode::OK
+    );
+    let machine = f.console.machines().remove(0);
+    assert!((90 * 86400 - 5..=90 * 86400).contains(&(machine.expires - unix_now())));
+    let base = format!("/machines/{}", machine.id);
+    let html = text(send(&f.console, get("/machines")).await).await;
+    let csrf = csrf_for(&html, &format!("{base}/pause"));
+    let wrong = post(
+        &format!("{base}/revoke"),
+        true,
+        true,
+        &format!("csrf={csrf}"),
+    );
+    assert_eq!(status(&f.console, wrong).await, StatusCode::FORBIDDEN);
+    for action in ["pause", "resume", "revoke"] {
+        let html = text(send(&f.console, get("/machines")).await).await;
+        let path = format!("{base}/{action}");
+        let csrf = csrf_for(&html, &path);
+        let req = || post(&path, true, true, &format!("csrf={csrf}"));
+        assert_eq!(status(&f.console, req()).await, StatusCode::SEE_OTHER);
+        assert_eq!(status(&f.console, req()).await, StatusCode::FORBIDDEN);
+    }
+    assert!(f.console.machines().is_empty());
+}
+
+#[test]
+fn trust_reload_and_restart_invalidate_pending_redemptions() {
+    let mut f = fixture(FULL);
+    capture(&mut f);
+    let key = f
+        .console
+        .create_machine(EMAIL, "build", "lab".into(), vec!["other".into()], 1, 90)
+        .expect("key");
+    let ticket = f.console.start_connection(PEER).expect("ticket");
+    f.console
+        .decide_connection(&ticket.id, EMAIL, scope())
+        .expect("approve");
+    std::fs::write(&f.config_path, REDUCED).expect("reduce");
+    f.console.reload(EMAIL).expect("reload");
+    assert!(
+        f.console
+            .poll_connection(&ticket.id, &ticket.secret)
+            .is_err()
+    );
+    assert!(
+        f.console
+            .machine_session(&key, &["other".into()], 1)
+            .is_err()
+    );
+    let ticket = f.console.start_connection(PEER).expect("ticket");
+    f = restart(f);
+    assert!(
+        f.console
+            .poll_connection(&ticket.id, &ticket.secret)
+            .is_err()
+    );
+    assert_eq!(f.console.sessions().0.len(), 1);
+}
