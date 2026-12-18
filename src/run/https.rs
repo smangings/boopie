@@ -272,6 +272,7 @@ mod tests {
             return;
         }
         let mut env = ChildEnv {
+            profile: None,
             proxy: None,
             session: None,
             secrets: vec![("RELEASED".into(), Zeroizing::new("dummy".into()))],

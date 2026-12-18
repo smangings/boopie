@@ -1252,6 +1252,7 @@ esac
             writeln!(file, "{}_{}", ci.to_hex(), util::fp_hex(&broker_fp)).expect("write");
         }
         let pairing = run::read_pairing(&token_path).expect("pairing");
+        let pairing_secret = ci.to_hex();
 
         // boopie secrets: names and permissions, no value, nothing fetched.
         let listing = run::list_secrets(Box::new(hub.client()), &pairing)
@@ -1383,7 +1384,18 @@ esac
         let pushes = push.take();
         assert!(!pushes.is_empty());
         assert_clean(&format!("{pushes:?}"));
-        assert_clean(&std::fs::read_to_string(dir.join("audit.log")).expect("audit log"));
+        let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit log");
+        for value in [NPM_VALUE, DEPLOY_VALUE, &pairing_secret] {
+            assert!(!html.contains(value), "the page holds a value");
+            assert!(
+                pushes.iter().all(|p| !p.body.contains(value)
+                    && !p.title.contains(value)
+                    && !p.click.as_deref().unwrap_or_default().contains(value)),
+                "a push holds a value"
+            );
+            assert!(!audit.contains(value), "the audit log holds a value");
+        }
+        assert_clean(&audit);
         // The listing is not audited as a release; the two releases are.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
@@ -1395,7 +1407,7 @@ esac
 // ---- boopie: the agent commands, as the real binary, against a running proxy ----
 
 mod agent_commands {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     use std::process::{Output, Stdio};
     use std::sync::Arc;
@@ -1435,6 +1447,8 @@ mod agent_commands {
                 "BOOPIE_SESSION",
                 "BOOPIE_IDENTITY_FILE",
                 "BOOPIE_RELAY_URL",
+                "BOOPIE_PROFILE",
+                "HOME",
             ] {
                 cmd.env_remove(key);
             }
@@ -1462,7 +1476,10 @@ mod agent_commands {
         let marker = "token-canary";
         let path = temp_dir("invalid-pairing").join("pairing");
         write_private(&path, marker);
-        let env = [("BOOPIE_IDENTITY_FILE", path.to_str().expect("path"))];
+        let env = [
+            ("BOOPIE_IDENTITY_FILE", path.to_str().expect("path")),
+            ("BOOPIE_RELAY_URL", "wss://relay.example.com"),
+        ];
         for (args, code) in [
             (&["secret", "read"][..], 2),
             (&["secret", "read", "A=B"], 2),
@@ -1538,6 +1555,117 @@ mod agent_commands {
         ];
         let target = |path: &str| format!("http://127.0.0.1:{port}{path}");
         let mut outputs = Vec::new();
+
+        // A profile chosen on the command line must also work inside a
+        // nested client, even when the default points elsewhere.
+        let config_dir = session_dir.join(".config/boopie");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private config dir");
+        let wrong = std::net::TcpListener::bind("127.0.0.1:0").expect("other proxy");
+        let other_url = format!("http://{}", wrong.local_addr().expect("other addr"));
+        let other_path = session_dir.join("other");
+        let other_token = "ab".repeat(32);
+        write_private(&other_path, &other_token);
+        write_private(
+            &config_dir.join("config.toml"),
+            &format!(
+                r#"default_profile = "other"
+            [profiles.other]
+            proxy_url = "{other_url}"
+            session_file = "{}"
+            [profiles.active]
+            proxy_url = "{proxy_url}"
+            session_file = "{session_path}"
+            identity_file = "/not-used""#,
+                other_path.display()
+            ),
+        );
+        let home = session_dir.to_str().expect("home");
+        let selected = [("HOME", home), ("BOOPIE_PROFILE", "active")];
+        for args in [
+            vec!["services"],
+            vec!["check", "GET", &target("/v1/items")],
+            vec!["status"],
+        ] {
+            let out = boopie(&args, &selected).await;
+            assert!(out.status.success());
+            outputs.push(out);
+        }
+        for command in ["run", "exec"] {
+            let clean = command == "exec";
+            let mut args = vec!["--profile", "active", command];
+            if clean {
+                args.push("--no-inherit-env");
+            }
+            args.extend(["--", env!("CARGO_BIN_EXE_boopie"), "status"]);
+            let out = boopie(&args, &[("HOME", home), ("BOOPIE_PROFILE", "other")]).await;
+            assert!(out.status.success());
+            assert_eq!(json(&out)["session"]["id"], id.as_str());
+            assert_eq!(json(&out)["token_source"], "BOOPIE_SESSION");
+            outputs.push(out);
+        }
+        // Neither form of inherited session may borrow the default or
+        // explicitly selected profile's proxy. Reject before starting a child.
+        let file = ("BOOPIE_SESSION_FILE", session_path.as_str());
+        let raw = ("BOOPIE_SESSION", token.as_str());
+        let marker = session_dir.join("child-started");
+        for inherited in [
+            vec![("HOME", home), raw],
+            vec![("HOME", home), file],
+            vec![("HOME", home), file, raw, ("BOOPIE_PROXY_URL", "")],
+        ] {
+            for args in [
+                vec!["status"],
+                vec!["--profile", "other", "services"],
+                vec![
+                    "run",
+                    "--profile",
+                    "other",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    ": > \"$HOME/child-started\"",
+                ],
+                vec!["exec", "--", "/bin/sh", "-c", ": > \"$HOME/child-started\""],
+            ] {
+                let out = boopie(&args, &inherited).await;
+                assert_eq!(out.status.code(), Some(2));
+                assert!(String::from_utf8_lossy(&out.stderr).contains("BOOPIE_PROXY_URL"));
+                assert!(!marker.exists());
+                outputs.push(out);
+            }
+        }
+        // An explicit pair still wins, and the file outranks a stale token.
+        let paired = boopie(
+            &["status", "--profile", "other"],
+            &[
+                ("HOME", home),
+                env[0],
+                file,
+                ("BOOPIE_SESSION", &other_token),
+            ],
+        )
+        .await;
+        assert!(paired.status.success());
+        assert_eq!(json(&paired)["session"]["id"], id.as_str());
+        assert_eq!(json(&paired)["token_source"], "BOOPIE_SESSION_FILE");
+        outputs.push(paired);
+        let mismatch = boopie(
+            &["status", "--profile", "active"],
+            &[("HOME", home), ("BOOPIE_PROXY_URL", &other_url)],
+        )
+        .await;
+        assert!(!mismatch.status.success());
+        outputs.push(mismatch);
+        wrong.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(
+            wrong
+                .accept()
+                .expect_err("wrong proxy was contacted")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
 
         // Piped, so JSON without -o.
         let status = boopie(&["status"], &env).await;
@@ -1646,7 +1774,16 @@ mod agent_commands {
             .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_owned()))
             .collect();
         keys.sort();
-        assert_eq!(keys, ["BOOPIE_SESSION", "HTTP_PROXY", "PATH", "http_proxy"]);
+        assert_eq!(
+            keys,
+            [
+                "BOOPIE_PROXY_URL",
+                "BOOPIE_SESSION",
+                "HTTP_PROXY",
+                "PATH",
+                "http_proxy"
+            ]
+        );
 
         // --shell runs one string through the shell.
         let shelled = boopie(
@@ -1700,12 +1837,17 @@ mod agent_commands {
             for stream in [&out.stdout, &out.stderr] {
                 let text = String::from_utf8_lossy(stream);
                 assert!(!text.contains(&token), "the session token was printed");
+                assert!(!text.contains(&other_token), "the other token was printed");
                 assert!(!text.contains(CREDENTIAL), "the credential was printed");
                 assert!(!text.contains("up.token"), "the credential file was named");
             }
         }
         let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
         assert!(!audit.contains(&token), "the audit log holds the token");
+        assert!(
+            !audit.contains(&other_token),
+            "the audit log holds the other token"
+        );
         assert!(
             !audit.contains(CREDENTIAL),
             "the audit log holds the credential"
