@@ -834,12 +834,31 @@ fn csrf_input(console: &Console, binding: &str, email: &str) -> String {
     )
 }
 
+/// Storage health is relevant to all operators, but never reveal the
+/// approval ID outside the audience allowed to see its history entry.
+fn render_cleanup_warning(body: &mut String, console: &Console, visible: &[ApprovalView]) {
+    let Some((id, failure)) = super::lock(&console.inner).sessions.cleanup_warning.clone() else {
+        return;
+    };
+    let _ = write!(
+        body,
+        "<p class=\"warn\" role=\"alert\"><strong>Session writes paused.</strong> A remembered grant took effect but cleanup failed (<code>{}</code>). Check storage and restart the console before changing sessions. Verify grants after restart.",
+        failure.reason()
+    );
+    if visible.iter().any(|view| view.id == id) {
+        let _ = write!(body, " Approval: <code>{}</code>.", esc(&id));
+    }
+    body.push_str("</p>");
+}
+
 fn render_index(console: &Console, email: &str) -> String {
     let proxy = if console.proxy_up() { "yes" } else { "no" };
     let mut body = format!(
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
+    let approvals = console.approvals_for(email);
+    render_cleanup_warning(&mut body, console, &approvals);
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");
@@ -854,8 +873,7 @@ fn render_index(console: &Console, email: &str) -> String {
         render_vault(&mut body, vault);
     }
     body.push_str("<h2>Waiting approvals</h2>");
-    let waiting: Vec<_> = console
-        .approvals_for(email)
+    let waiting: Vec<_> = approvals
         .into_iter()
         .filter(|approval| approval.state == ApprovalState::Waiting)
         .collect();
@@ -1357,6 +1375,7 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
+    render_cleanup_warning(&mut body, console, std::slice::from_ref(view));
     let via = match &view.tool {
         Some(tool) => format!("{} (tool {tool})", view.service),
         None => view.service.clone(),

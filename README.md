@@ -1625,12 +1625,25 @@ approved once.
 **Remember and recovery.** In `STATE_DIRECTORY`, the console stages a private
 `sessions.tmp` and syncs it before the decision. It keeps the previous
 `sessions.json` as `sessions.rollback` while installing and checking the new
-file. The rollback file is retired after commit. If interrupted, startup
-restores that previous file before reading sessions, or refuses to start if
-recovery fails. A just-approved grant may therefore need to be approved
-again. An abandoned temporary file is never loaded. Do not delete the
-rollback file. State export and import refuse provisional state; retry
-after the update or restart the console to recover an interrupted update.
+file. After commit, other session writers wait until the console has removed
+the rollback file, synced the directory and released the directory lock.
+An abandoned temporary file is never loaded. State export and import refuse
+provisional state; retry after the update.
+
+If cleanup fails, **the grant already took effect**. The overview and
+approval page warn that session writes are paused. The audit event
+`remember_cleanup_failed` links the approval ID to `rollback_unlink_failed`
+or `rollback_sync_failed`. Do not repeat the approval or delete the rollback
+file. Check storage, restart the console, verify the grants and retry any
+failed revocations. Until recovery, existing access continues but session
+changes, including revocations, cannot be saved.
+
+Startup restores `sessions.rollback` if present. If the unlink succeeded
+but the directory sync failed, the file may be absent; in that case the
+console keeps `sessions.json`. It must sync the directory before resuming
+writes or it refuses to start. An interrupted cleanup may therefore lose a
+just-approved grant, but never loads a provisional grant in place of a
+remaining recovery file.
 
 One session belongs to one vault and lists services from that vault. Creating
 one requires at least one service. The token is 32 random bytes, shown once

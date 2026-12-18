@@ -338,6 +338,158 @@ fn interrupted_remember_is_never_exported_or_loaded_as_a_grant() {
 }
 
 #[test]
+fn remember_retirement_serializes_other_session_writers() {
+    use std::sync::{TryLockError, mpsc};
+
+    let mut f = fixture(FULL);
+    let revoke_id = f
+        .console
+        .create_session("other agent", EMAIL, "lab", &["up".into()], 2)
+        .expect("second session");
+    f.console
+        .grant(&revoke_id, EMAIL, "up", None, Permission::Always)
+        .expect("grant to revoke");
+    let mut first = held(start(&f, "GET", "/v1/a"));
+    let mut second = held(start_on(&f, OTHER, "GET", "/"));
+    let (entered, retiring) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    lock(&f.console.inner).sessions.before_retire = Some(Box::new(move || {
+        entered.send(()).expect("retiring");
+        paused.recv_timeout(timeout).expect("resume cleanup");
+        None
+    }));
+    let console = &f.console;
+    let (started, queued) = mpsc::channel();
+    let signal_contention = || {
+        assert!(matches!(
+            console.inner.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+        started.send(()).expect("writer ready");
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| console.approve(&first.approval_id, EMAIL, ApproveMode::Remember));
+        retiring
+            .recv_timeout(timeout)
+            .expect("paused before retirement");
+        assert!(first.rx.try_recv().expect("first decision").is_some());
+        assert!(f.state.join("sessions.rollback").exists());
+        let b = scope.spawn(|| {
+            signal_contention();
+            console.revoke_grant(&revoke_id, EMAIL, "up", None)
+        });
+        let c = scope.spawn(|| {
+            signal_contention();
+            console.approve(&second.approval_id, SECOND, ApproveMode::Remember)
+        });
+        for _ in 0..2 {
+            queued.recv_timeout(timeout).expect("writer waiting");
+        }
+        assert!(!b.is_finished() && !c.is_finished());
+        resume.send(()).expect("resume");
+        a.join().expect("first writer").expect("first remember");
+        b.join().expect("revocation writer").expect("revocation");
+        c.join().expect("second writer").expect("second remember");
+    });
+    assert!(second.rx.try_recv().expect("second decision").is_some());
+    let log = audit(&f);
+    assert_eq!(events(&log, "approve").len(), 2);
+    assert_eq!(events(&log, "grant_revoke").len(), 1);
+    assert!(events(&log, "approval_cancelled").is_empty());
+    assert!(events(&log, "remember_cleanup_failed").is_empty());
+    assert!(!f.state.join("sessions.rollback").exists());
+    drop(f.console);
+    f.console = open(&f.state, &f.creds, &f.config_path).expect("restart");
+    assert!(
+        f.console
+            .session(&revoke_id)
+            .expect("revoked session")
+            .grants
+            .is_empty()
+    );
+    forwarded(start(&f, "GET", "/v1/a"));
+    forwarded(start_on(&f, OTHER, "GET", "/"));
+}
+
+#[tokio::test]
+async fn retirement_failure_warns_without_rejecting_or_duplicate_decisions() {
+    use sessions::CleanupFailure::{Sync, Unlink};
+    for failure in [Unlink, Sync] {
+        let mut f = restricted_fixture(&protected().to_string());
+        let before = session_file(&f);
+        let mut hold = held(start_on(&f, OTHER, "GET", "/"));
+        let id = &hold.approval_id;
+        lock(&f.console.inner).sessions.before_retire = Some(Box::new(move || Some(failure)));
+        f.console
+            .approve(id, EMAIL, ApproveMode::Remember)
+            .expect("already committed");
+        let proof = hold.rx.try_recv().expect("decision").expect("approved");
+        assert!(f.console.release_request(id, proof).is_ok());
+        assert!(f.console.approve(id, EMAIL, ApproveMode::Remember).is_err());
+        assert_eq!(approval(&f, id, EMAIL).state, ApprovalState::Approved);
+        assert_eq!(f.console.metrics.approved.get(), 1);
+        assert_eq!(f.console.metrics.denied.get(), 0);
+        let rollback = f.state.join("sessions.rollback");
+        assert_eq!(rollback.exists(), failure == Unlink);
+        let committed = session_file(&f);
+        assert_ne!(committed, before);
+        // A missing marker after a failed sync is not evidence of durability.
+        let err = f
+            .console
+            .stop_session(&f.id, EMAIL)
+            .expect_err("writes paused");
+        assert_eq!(err.message(), "session recovery required");
+        assert_eq!(session_file(&f), committed);
+        assert_eq!(rollback.exists(), failure == Unlink);
+        forwarded(start_on(&f, OTHER, "GET", "/"));
+        let home = text(send(&f.console, get("/")).await).await;
+        let detail = text(send(&f.console, get(&format!("/approvals/{id}"))).await).await;
+        for page in [&home, &detail] {
+            assert!(page.contains("Session writes paused") && page.contains(failure.reason()));
+            assert!(page.contains(id) && page.contains("restart the console"));
+        }
+        let outside = text(send(&f.console, as_actor(get("/"), OUTSIDE)).await).await;
+        assert!(!outside.contains(id));
+        let log = audit(&f);
+        let warnings = events(&log, "remember_cleanup_failed");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["id"], *id);
+        assert_eq!(warnings[0]["reason"], failure.reason());
+        assert_eq!(events(&log, "approve").len(), 1);
+        assert_eq!(events(&log, "approval_vote").len(), 1);
+        assert!(events(&log, "approval_cancelled").is_empty());
+        let shown = format!("{home}{detail}{outside}{log:?}{}", err.message());
+        for sensitive in [
+            &f.token,
+            "up-value",
+            "other-value",
+            "sessions.rollback",
+            &f.state.to_string_lossy(),
+        ] {
+            assert!(!shown.contains(sensitive));
+        }
+        drop(f.console);
+        f.console = open(&f.state, &f.creds, &f.config_path).expect("restart");
+        assert!(!rollback.exists());
+        assert_eq!(
+            session_file(&f),
+            if failure == Unlink { before } else { committed }
+        );
+        assert!(
+            !text(send(&f.console, get("/")).await)
+                .await
+                .contains("Session writes paused")
+        );
+        assert!(matches!(start(&f, "POST", "/v1/a"), Start::Stop(_)));
+        f.console
+            .stop_session(&f.id, EMAIL)
+            .expect("writes restored");
+        assert!(f.console.session(&f.id).expect("session").stopped);
+    }
+}
+
+#[test]
 fn a_failed_remember_save_rolls_back_and_never_logs_success() {
     let f = fixture(FULL);
     let before = session_file(&f);

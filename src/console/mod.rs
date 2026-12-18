@@ -1071,7 +1071,11 @@ impl Console {
             }
             self.count_outcome(&pending, "approved");
             record(inner, &pending, ApprovalState::Approved, Some(mode), by);
-            (session, opened, remember, closed)
+            // The decision has committed. Serialize the unlink, directory
+            // sync and directory-lock release with every later session writer.
+            let remembered = remember
+                .map(|(target, candidate)| (target, candidate.retire(&mut inner.sessions, id)));
+            (session, opened, remembered, closed)
         };
         if let Some((target, until, minutes)) = opened {
             self.audit(
@@ -1087,9 +1091,17 @@ impl Console {
                 }),
             );
         }
-        if let Some((target, candidate)) = remembered {
-            // Retiring the recovery point must not block proof redemption.
-            candidate.retire();
+        if let Some((target, cleanup)) = remembered {
+            if let Err(failure) = cleanup {
+                let reason = failure.reason();
+                eprintln!(
+                    "boopie: session writes paused after approval {id} ({reason}); check storage and restart the console"
+                );
+                self.audit(
+                    "remember_cleanup_failed",
+                    json!({"id": id, "reason": reason}),
+                );
+            }
             self.audit(
                 "grant",
                 json!({

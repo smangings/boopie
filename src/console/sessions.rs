@@ -145,6 +145,9 @@ impl SessionFile {
         use serde_json::json;
         self.validate_backup(Some(config))?;
         let mut current = Self::snapshot(dir)?;
+        // An offline import, like startup, must not write over a rollback
+        // whose removal was never durably recorded by the previous process.
+        rustix::fs::fsync(dir).map_err(|_| "cannot sync session directory")?;
         let now = crate::util::unix_now();
         let previous = current.sessions.len();
         let open_before = current.sessions.iter().filter(|s| s.is_open(now)).count();
@@ -174,9 +177,29 @@ impl SessionFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupFailure {
+    Unlink,
+    Sync,
+}
+
+impl CleanupFailure {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Unlink => "rollback_unlink_failed",
+            Self::Sync => "rollback_sync_failed",
+        }
+    }
+}
+
 pub struct SessionStore {
     path: PathBuf,
     sessions: Vec<Session>,
+    // A failed sync can leave no visible marker. Keep writes disabled until
+    // startup has recovered and synced the directory, even in that case.
+    pub(super) cleanup_warning: Option<(String, CleanupFailure)>,
+    #[cfg(test)]
+    pub(super) before_retire: Option<Box<dyn FnOnce() -> Option<CleanupFailure> + Send>>,
 }
 
 /// A synced, private candidate. It is never an input to startup or export.
@@ -185,8 +208,7 @@ struct Staged(Option<PathBuf>);
 impl Staged {
     fn publish(&mut self, live: &Path) -> std::io::Result<()> {
         fs::rename(self.0.as_ref().expect("unpublished candidate"), live)?;
-        // Retirement may run concurrently with the next writer. Never
-        // unlink another writer's candidate after this rename succeeded.
+        // The temporary name no longer belongs to this candidate.
         self.0 = None;
         Ok(())
     }
@@ -231,13 +253,22 @@ impl Remember {
 
     /// Post-commit cleanup only. Until retirement completes, a restart may
     /// lose the new grant but can never acquire an unapproved one.
-    pub(super) fn retire(self) {
-        if fs::remove_file(&self.rollback)
-            .and_then(|()| self.dir.sync_all())
-            .is_err()
-        {
-            eprintln!("boopie: could not retire session rollback; check state storage");
-        }
+    pub(super) fn retire(self, store: &mut SessionStore, id: &str) -> Result<(), CleanupFailure> {
+        #[cfg(test)]
+        let fault = store.before_retire.take().and_then(|hook| hook());
+        let cleanup = || {
+            #[cfg(test)]
+            if fault == Some(CleanupFailure::Unlink) {
+                return Err(CleanupFailure::Unlink);
+            }
+            fs::remove_file(&self.rollback).map_err(|_| CleanupFailure::Unlink)?;
+            #[cfg(test)]
+            if fault == Some(CleanupFailure::Sync) {
+                return Err(CleanupFailure::Sync);
+            }
+            self.dir.sync_all().map_err(|_| CleanupFailure::Sync)
+        };
+        cleanup().inspect_err(|&failure| store.cleanup_warning = Some((id.to_owned(), failure)))
     }
 }
 
@@ -259,15 +290,19 @@ impl SessionStore {
         // An interrupted publication must be undone *before* loading the
         // file. Refuse to start rather than guess at an unsafe journal.
         let rollback = dir.join(ROLLBACK);
+        let directory = File::open(dir).map_err(|_| "cannot open session directory")?;
         match crate::safe_file::read_path(&rollback, MAX_BYTES)? {
-            crate::safe_file::ReadFile::Missing => {}
+            // A previous process may have unlinked the recovery file but
+            // failed to sync that unlink. Establish a durable baseline first.
+            crate::safe_file::ReadFile::Missing => directory
+                .sync_all()
+                .map_err(|_| "cannot sync session directory")?,
             crate::safe_file::ReadFile::Skip(_) => return Err("unsafe session rollback".into()),
             crate::safe_file::ReadFile::Bytes(_) => {
-                let guard = File::open(dir).map_err(|_| "cannot open session directory")?;
-                flock(&guard, FlockOperation::NonBlockingLockExclusive)
+                flock(&directory, FlockOperation::NonBlockingLockExclusive)
                     .map_err(|_| "cannot lock session directory")?;
                 fs::rename(rollback, &path)
-                    .and_then(|()| guard.sync_all())
+                    .and_then(|()| directory.sync_all())
                     .map_err(|_| "cannot recover previous sessions")?;
             }
         }
@@ -296,7 +331,13 @@ impl SessionStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{SESSION_FILE}: cannot read ({})", e.kind())),
         };
-        Ok(Self { path, sessions })
+        Ok(Self {
+            path,
+            sessions,
+            cleanup_warning: None,
+            #[cfg(test)]
+            before_retire: None,
+        })
     }
 
     /// Startup reports every limit. Reload reports only newly stale grants.
@@ -349,11 +390,12 @@ impl SessionStore {
     fn stage(&self, sessions: &[Session]) -> Result<Staged, String> {
         // Never overwrite a previous recovery point or let it resurrect
         // state after a subsequent revocation.
-        if self
-            .path
-            .with_file_name(ROLLBACK)
-            .try_exists()
-            .unwrap_or(true)
+        if self.cleanup_warning.is_some()
+            || self
+                .path
+                .with_file_name(ROLLBACK)
+                .try_exists()
+                .unwrap_or(true)
         {
             return Err("session recovery required".into());
         }
