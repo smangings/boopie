@@ -1,8 +1,9 @@
 # Self-hosting
 
-This repository today is the approval broker, `aac-broker`. The image runs
-that broker. Pulling secrets to run commands, and hosting MCP servers, are
-not in this image yet.
+This walkthrough runs the approval broker, `aac-broker`. The image also
+contains `boopie`, but Compose does not start the console or include the
+secret-store CLI. See the [handbook](README.md) for the console, secret
+releases and other deployment options.
 
 `compose.yaml` starts three services:
 

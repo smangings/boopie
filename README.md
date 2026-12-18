@@ -1,5 +1,7 @@
 # boopie
 
+[Handbook](docs/README.md) · [Try a first request](docs/first-request.md)
+
 boopie is a one-stop host for homelab services that let agents do work
 without holding credentials.
 
@@ -1246,12 +1248,17 @@ one where the command never holds the secret.
 ```sh
 BOOPIE_PROXY_URL=http://127.0.0.1:10255 \
 BOOPIE_SESSION_FILE=/run/boopie/session \
-  boopie run -- curl -fsS http://example.internal/health
+  boopie run --no-inherit-env --shell /bin/sh -- '
+    printf "Proxy-Authorization: Bearer %s\n" "$BOOPIE_SESSION" |
+      curl -q -fsS --proxy "$http_proxy" --proxy-header @- http://api.example.com/v1/items
+  '
 ```
 
 `BOOPIE_PROXY_URL` is `http://host:port` with no user, path, or query.
 `BOOPIE_SESSION_FILE` is 64 lowercase hex characters, mode 0600, owned by the
-reader. The session is placed in `BOOPIE_SESSION`.
+reader. The session is placed in `BOOPIE_SESSION`. Proxy environment
+variables alone do not authenticate a call; the example passes the header
+on stdin.
 
 Instead of `BOOPIE_SESSION_FILE`, the token may be in `BOOPIE_SESSION`, the
 variable `boopie run` sets on its command, so a nested `boopie run` or
@@ -2195,8 +2202,8 @@ laptop and in CI.
 that each `value_file` exists, has the right permissions, can be unsealed
 if sealed, and contains 1–4096 bytes of visible ASCII after trimming a
 trailing newline. Neither checks that the secret store is configured or
-that `sessions.json` still matches. Removing a vault, service or tool that a
-stored session references can stop the console from starting.
+that `sessions.json` is valid. Startup and [reload](#reload-the-trust-config)
+reconcile removed services and changed grants.
 
 Use synthetic inputs, never real tokens in URLs or case names. Reports can
 include these inputs, hosts, credential file names and secret names. Protect
@@ -2448,8 +2455,9 @@ and written its audit entry.
    id changed, loses its stored refresh token, as at startup
    (`oauth_disconnect`, `by: reload`). The reload also clears its cached access
    token and pending consents. A refresh or consent already in progress cannot
-   restore that connection. Unchanged apps keep their tokens, and new apps
-   can be connected at once.
+   restore that connection. Unchanged apps keep their tokens. Restart when
+   enabling OAuth for the first time: the console opens the OAuth store at
+   startup.
 
 Grants and windows bind to a SHA-256 fingerprint of the resolved service:
 name, host, scheme, credential source and placement, permissions, tools and
@@ -2593,8 +2601,8 @@ WantedBy=multi-user.target
 ```
 
 `boopie healthcheck` sends `GET /healthz` to `BOOPIE_SOCKET` and exits 0 on
-HTTP 200, 1 otherwise, and 2 when `BOOPIE_SOCKET` is not set. The Helm chart
-uses it as the console's probe.
+HTTP 200 with `audit writable: yes`, 1 on probe failure, and 2 when
+`BOOPIE_SOCKET` is not set. The Helm chart uses it as the console's probe.
 
 `BOOPIE_PROXY_BIND=127.0.0.1:10255` is documentation. The binary has no
 default bind address. Serve the unix socket at `BOOPIE_ORIGIN` behind a login
