@@ -96,7 +96,7 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                         name: service.name.clone(),
                         host: service.host.clone(),
                         scheme: service.scheme.clone(),
-                        permission: service.permission,
+                        permission: service.effective_permission(service.permission),
                         tools: service.tools.len(),
                         rules: service.rules.len(),
                         credential: CredentialName {

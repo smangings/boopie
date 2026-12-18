@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Semaphore, oneshot};
 use zeroize::Zeroizing;
 
+use crate::audit::AuditFile;
 use crate::broker::Decision;
 use crate::bws::SecretSource;
 use crate::identities::{self, Identity};
@@ -54,6 +55,7 @@ pub struct GrantView {
     pub status: String,
     pub secs_left: u64,
     pub by: String,
+    pub quorum_votes: Option<u8>,
 }
 
 impl GrantView {
@@ -130,6 +132,9 @@ struct Waiter {
     // Keep the entire original, including the identity used at the release
     // gate, the expiry and the preview shown to the approver.
     original: Stored,
+    // Never persisted: neither a restarted broker nor an edited file can vote.
+    two_person: bool,
+    first: Option<String>,
 }
 
 struct NonceRec {
@@ -156,6 +161,7 @@ pub(crate) struct SecretMetrics {
 pub struct SecretService {
     pub(crate) metrics: Arc<SecretMetrics>,
     grants: OwnedFd,
+    audit: Arc<AuditFile>,
     nonce_path: PathBuf,
     identities: Vec<Identity>,
     source: Arc<dyn SecretSource>,
@@ -174,6 +180,7 @@ impl SecretService {
         source: Arc<dyn SecretSource>,
         notifier: Arc<dyn Notifier>,
         origin: &str,
+        audit: Arc<AuditFile>,
     ) -> Result<Arc<Self>, String> {
         if identities.is_empty() {
             return Err("no identities".into());
@@ -190,6 +197,7 @@ impl SecretService {
         Ok(Arc::new(Self {
             metrics: Arc::default(),
             grants,
+            audit,
             nonce_path,
             identities,
             source,
@@ -299,7 +307,7 @@ impl SecretService {
         self.expire_locked(&mut st);
         let now = now_of(&st);
         let grant = self.read_grant(id)?;
-        Some(to_view(&grant, now))
+        to_view(&grant, now, st.waiters.get(id))
     }
 
     pub fn list_pending(&self) -> Vec<GrantView> {
@@ -310,8 +318,9 @@ impl SecretService {
         for id in self.ids() {
             if let Some(grant) = self.read_grant(&id)
                 && grant.status == "pending"
+                && let Some(view) = to_view(&grant, now, st.waiters.get(&id))
             {
-                out.push(to_view(&grant, now));
+                out.push(view);
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -393,6 +402,8 @@ impl SecretService {
             Waiter {
                 reply,
                 original: grant,
+                two_person: identity.requires_two(&secrets),
+                first: None,
             },
         );
         self.notifier.send(Push {
@@ -443,12 +454,13 @@ impl SecretService {
                     Decision::AlreadyDecided
                 };
             }
-            let Some(waiter) = st.waiters.remove(id) else {
+            let Some(waiter) = st.waiters.get_mut(id) else {
                 grant.status = "expired".into();
                 let _ = self.write_grant(&grant);
                 return Decision::Failed;
             };
             if waiter.original != grant {
+                let waiter = st.waiters.remove(id).expect("checked under lock");
                 self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = "binding".into();
@@ -456,7 +468,33 @@ impl SecretService {
                 let _ = waiter.reply.send(denied());
                 return Decision::Failed;
             }
-            if !allow || self.release_denied(&grant.identity) {
+            let allow = allow && !self.release_denied(&grant.identity);
+            let key = if waiter.two_person {
+                let Some(key) = crate::gate::voter_key(by) else {
+                    return Decision::NotFound;
+                };
+                if allow && waiter.first.as_ref() == Some(&key) {
+                    return Decision::AlreadyDecided;
+                }
+                Some(key)
+            } else {
+                None
+            };
+            let count = u8::from(waiter.first.is_some()) + u8::from(allow);
+            let logged = self
+                .audit
+                .write(
+                    if allow { "secret_vote" } else { "secret_deny" },
+                    serde_json::json!({"id": id, "by": by, "count": count,
+                    "required": if waiter.two_person { 2 } else { 1 }}),
+                )
+                .is_ok();
+            if logged && allow && waiter.two_person && count == 1 {
+                waiter.first = key;
+                return Decision::Done;
+            }
+            let waiter = st.waiters.remove(id).expect("checked under lock");
+            if !logged || !allow || now_of(&st) >= grant.expires_unix {
                 self.metrics.denied.inc();
                 grant.status = "denied".into();
                 grant.by = by.to_owned();
@@ -465,7 +503,11 @@ impl SecretService {
                     return Decision::Failed;
                 }
                 let _ = waiter.reply.send(denied());
-                return Decision::Done;
+                return if logged {
+                    Decision::Done
+                } else {
+                    Decision::Failed
+                };
             }
             grant.status = "used".into();
             grant.by = by.to_owned();
@@ -560,7 +602,9 @@ impl SecretService {
             let Some(mut grant) = self.read_grant(&id) else {
                 continue;
             };
-            if grant.status == "pending" && now >= grant.expires_unix {
+            if grant.status == "pending"
+                && (now >= grant.expires_unix || !st.waiters.contains_key(&id))
+            {
                 grant.status = "expired".into();
                 if self.write_grant(&grant).is_ok()
                     && let Some(waiter) = st.waiters.remove(&id)
@@ -706,9 +750,15 @@ fn denied() -> CredentialRequestReply {
     }
 }
 
-fn to_view(grant: &Stored, now: u64) -> GrantView {
+fn to_view(grant: &Stored, now: u64, waiter: Option<&Waiter>) -> Option<GrantView> {
+    if grant.status == "pending" && !waiter.is_some_and(|w| w.original == *grant) {
+        return None;
+    }
     let secs_left = grant.expires_unix.saturating_sub(now);
-    GrantView {
+    Some(GrantView {
+        quorum_votes: waiter
+            .filter(|w| w.two_person)
+            .map(|w| u8::from(w.first.is_some())),
         id: grant.id.clone(),
         identity: grant.identity.clone(),
         bundle: grant.bundle.clone(),
@@ -719,7 +769,7 @@ fn to_view(grant: &Stored, now: u64) -> GrantView {
         status: grant.status.clone(),
         secs_left,
         by: grant.by.clone(),
-    }
+    })
 }
 
 fn file_name(id: &str) -> String {
@@ -907,6 +957,7 @@ mod tests {
             grants: grants
                 .iter()
                 .map(|(secret, permission)| crate::identities::IdentityGrant {
+                    two_person: false,
                     secret: (*secret).into(),
                     permission: *permission,
                 })
@@ -930,6 +981,10 @@ mod tests {
     }
 
     fn world() -> World {
+        world_with_quorum(false)
+    }
+
+    fn world_with_quorum(protect_foo: bool) -> World {
         let dir = temp_dir("grants");
         let hash_a = "aa".repeat(32);
         let hash_b = "bb".repeat(32);
@@ -957,6 +1012,7 @@ mod tests {
                 ("NOPE", Permission::Never),
             ],
         );
+        a.grants[0].two_person = protect_foo;
         a.bundles = vec![
             bundle("fast", &[("FOO", "FOO")]),
             bundle("deploy", &[("FOO", "FOO"), ("KEY", "BAR")]),
@@ -971,6 +1027,7 @@ mod tests {
             Arc::clone(&source) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            Arc::new(AuditFile::open(&dir).expect("audit")),
         )
         .expect("open");
         svc.set_now(1_700_000_000);
@@ -1181,6 +1238,116 @@ mod tests {
         let view = w.svc.view(&id).expect("view");
         assert_eq!(view.bundle, None);
         assert_eq!(view.summary(), "TOKEN=BAR");
+    }
+
+    #[test]
+    fn protected_direct_mapped_and_mixed_requests_need_distinct_audited_votes() {
+        for release in [
+            Release::Secrets(vec![Mapping::same("FOO")]),
+            Release::Secrets(vec![Mapping {
+                secret: "FOO".into(),
+                env: "RENAMED".into(),
+            }]),
+            Release::Bundle("deploy".into()),
+        ] {
+            let w = world_with_quorum(true);
+            let expected = if matches!(release, Release::Bundle(_)) {
+                2
+            } else {
+                1
+            };
+            let (submit, mut rx) = ask_release(&w, release, CMD_B, &"81".repeat(16));
+            let Submit::Pending(id) = submit else {
+                panic!()
+            };
+            assert_eq!(w.svc.approve(&id, "one"), Decision::Done);
+            assert_eq!(w.svc.approve(&id, "ONE"), Decision::AlreadyDecided);
+            assert_eq!(w.svc.approve(&id, "uid:0"), Decision::NotFound);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let view = w.svc.view(&id).expect("grant");
+            assert_eq!(view.quorum_votes, Some(1));
+            assert!(w.source.calls.lock().expect("calls").is_empty());
+            let pushes = w.push.take();
+            assert_eq!(pushes.len(), 1);
+            assert_eq!(w.svc.approve(&id, "two"), Decision::Done);
+            assert!(rx.blocking_recv().expect("released").approved);
+            assert_ne!(w.svc.approve(&id, "three"), Decision::Done);
+            assert_eq!(w.source.calls.lock().expect("calls").len(), expected);
+            let audit = std::fs::read_to_string(w.dir.join("audit.log")).expect("audit");
+            let lines: Vec<_> = audit
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("audit line"))
+                .filter(|line| line["event"] == "secret_vote")
+                .collect();
+            assert_eq!(lines.len(), 2);
+            for (i, by) in ["one", "two"].iter().enumerate() {
+                let row = &lines[i];
+                assert_eq!(row["id"], id);
+                assert_eq!(row["by"], *by);
+                assert_eq!(row["count"], i + 1);
+            }
+            let shown = format!("{audit}{pushes:?}{view:?}");
+            for value in [&w.hash_a, "value-foo", "value-bar"] {
+                assert!(!shown.contains(value));
+            }
+        }
+    }
+
+    #[test]
+    fn partial_secret_votes_do_not_survive_failure_expiry_tampering_or_restart() {
+        for reason in ["deny", "expire", "edit", "audit", "restart"] {
+            let w = world_with_quorum(true);
+            let (submit, rx) = ask(
+                &w,
+                "identity-a",
+                &w.hash_a,
+                &["FOO"],
+                CMD_A,
+                &"82".repeat(16),
+            );
+            let Submit::Pending(id) = submit else {
+                panic!()
+            };
+            assert_eq!(w.svc.approve(&id, "one"), Decision::Done);
+            match reason {
+                "deny" => assert_eq!(w.svc.deny(&id, "one"), Decision::Done),
+                "expire" => w.svc.set_now(1_700_000_000 + EXPIRY_SECS),
+                "audit" => w.svc.audit.fail_next_append(5),
+                "edit" => {
+                    let mut file = w.svc.read_grant(&id).expect("grant");
+                    file.names[0] = "BAR".into();
+                    w.svc.write_grant(&file).expect("edit");
+                }
+                "restart" => {
+                    let _enter = w.rt.enter();
+                    let ids = w.svc.identities.clone();
+                    let audit = Arc::clone(&w.svc.audit);
+                    drop(w.svc);
+                    assert!(rx.blocking_recv().is_err());
+                    let svc = SecretService::open(
+                        &w.dir,
+                        ids,
+                        w.source.clone(),
+                        w.push.clone(),
+                        "",
+                        audit,
+                    )
+                    .expect("restart");
+                    svc.set_now(1_700_000_001);
+                    assert!(svc.list_pending().is_empty());
+                    assert_ne!(svc.approve(&id, "two"), Decision::Done);
+                    assert!(w.source.calls.lock().expect("calls").is_empty());
+                    continue;
+                }
+                _ => unreachable!(),
+            }
+            assert_ne!(w.svc.approve(&id, "two"), Decision::Done);
+            assert!(!rx.blocking_recv().expect("refused").approved);
+            assert!(w.source.calls.lock().expect("calls").is_empty());
+        }
     }
 
     #[test]
@@ -1591,12 +1758,14 @@ mod tests {
             &"aa".repeat(32),
             &[("FOO", Permission::Always)],
         )];
+        let audit = Arc::new(AuditFile::open(&dir).expect("audit"));
         let svc = SecretService::open(
             &dir,
             identities.clone(),
             Arc::clone(&source) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            Arc::clone(&audit),
         )
         .expect("oversized nonce file still starts");
         assert_eq!(svc.nonce_count(), 0);
@@ -1611,8 +1780,15 @@ mod tests {
             .expect("nonce file");
         file.write_all(b"{").expect("bad");
         drop(file);
-        let svc = SecretService::open(&dir, identities, source, push, "https://aac.example.com")
-            .expect("malformed nonce file still starts");
+        let svc = SecretService::open(
+            &dir,
+            identities,
+            source,
+            push,
+            "https://aac.example.com",
+            audit,
+        )
+        .expect("malformed nonce file still starts");
         assert_eq!(svc.nonce_count(), 0);
     }
 
@@ -1687,6 +1863,7 @@ mod tests {
             slow,
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            w.svc.audit.clone(),
         )
         .expect("open");
         let (tx, mut rx) = oneshot::channel();
@@ -1866,6 +2043,7 @@ mod tests {
             slow,
             Arc::clone(&w.push) as Arc<dyn Notifier>,
             "https://aac.example.com",
+            w.svc.audit.clone(),
         )
         .expect("open");
         let f = crate::broker::tests::fixture();

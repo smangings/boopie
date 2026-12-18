@@ -591,10 +591,15 @@ mod secret_release {
 
     /// The approval page, as the approver's browser sees it. A body makes
     /// it a same-origin form post.
-    async fn page(broker: &Arc<Broker>, uri: &str, form: Option<String>) -> (StatusCode, String) {
+    async fn page(
+        broker: &Arc<Broker>,
+        actor: &str,
+        uri: &str,
+        form: Option<String>,
+    ) -> (StatusCode, String) {
         let req = Request::builder()
             .uri(uri)
-            .header(web::APPROVER_HEADER, EMAIL);
+            .header(web::APPROVER_HEADER, actor);
         let req = match form {
             Some(form) => req
                 .method("POST")
@@ -614,8 +619,26 @@ mod secret_release {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    fn vote_form<'a>(html: &'a str, action: &str) -> &'a str {
+        let at = html
+            .find(&format!("action=\"{action}\""))
+            .expect("approve form");
+        let rest = &html[at..];
+        let v = rest.find("name=\"csrf\" value=\"").expect("token") + 19;
+        &rest[v..v + rest[v..].find('"').expect("quote")]
+    }
+
     #[tokio::test]
     async fn listing_a_mapping_and_an_approved_bundle_over_the_relay() {
+        bundle_flow(false).await;
+    }
+
+    #[tokio::test]
+    async fn two_gate_identities_release_one_bundle_over_the_relay() {
+        bundle_flow(true).await;
+    }
+
+    async fn bundle_flow(two_person: bool) {
         let dir = temp_dir("e2e-secrets");
         let item = secrets::parse_items(
             format!(r#"{{"{ITEM}": {{"label": "example item (e2e)", "fields": {{"password": "unused"}}}}}}"#)
@@ -642,6 +665,7 @@ mod secret_release {
         .expect("broker");
         broker.set_identity_names(["ci".into()]);
         let grant = |secret: &str, permission| IdentityGrant {
+            two_person: two_person && secret == "DEPLOY_KEY",
             secret: secret.into(),
             permission,
         };
@@ -679,6 +703,7 @@ mod secret_release {
             Arc::clone(&store) as Arc<dyn SecretSource>,
             Arc::clone(&push) as Arc<dyn Notifier>,
             ORIGIN,
+            broker.audit_log(),
         )
         .expect("secret service");
         broker.set_secret_service(Arc::clone(&svc));
@@ -749,7 +774,7 @@ mod secret_release {
         assert_eq!(store.calls.lock().expect("calls").len(), calls);
 
         // --bundle deploy: one member needs approval, so the whole bundle
-        // waits for one approval on the page, which shows the mapping.
+        // waits for the required votes on the page, which shows the mapping.
         let script = format!("deploy.sh --prod #{}", "x".repeat(1006));
         assert_eq!(script.len(), 1024);
         let argv = run::parse_run_args(
@@ -773,7 +798,9 @@ mod secret_release {
         let s = Arc::clone(&svc);
         wait_for("a pending grant", move || !s.list_pending().is_empty()).await;
         let id = svc.list_pending().remove(0).id;
-        let (status, html) = page(&broker, &format!("/g/{id}"), None).await;
+        let path = format!("/g/{id}");
+        let action = format!("{path}/approve");
+        let (status, html) = page(&broker, EMAIL, &path, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("<strong>deploy</strong>"), "{html}");
         assert!(html.contains("<code>NPM_CONFIG_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
@@ -781,19 +808,36 @@ mod secret_release {
         assert!(html.contains("Command truncated: showing 200 of 1035 characters"));
         assert!(!html.contains(&script));
         assert!(!html.contains(NPM_VALUE) && !html.contains(DEPLOY_VALUE));
-        let at = html
-            .find(&format!("action=\"/g/{id}/approve\""))
-            .expect("approve form");
-        let rest = &html[at..];
-        let v = rest.find("name=\"csrf\" value=\"").expect("token") + 19;
-        let csrf = &rest[v..v + rest[v..].find('"').expect("quote")];
-        let (status, _) = page(
-            &broker,
-            &format!("/g/{id}/approve"),
-            Some(format!("csrf={csrf}")),
-        )
-        .await;
+        let csrf = vote_form(&html, &action);
+        let (status, _) = page(&broker, EMAIL, &action, Some(format!("csrf={csrf}"))).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
+        if two_person {
+            let other = "second@example.com";
+            let (_, partial) = page(&broker, other, &path, None).await;
+            assert!(partial.contains("1 of 2"));
+            let csrf = vote_form(&partial, &action);
+            let (status, error) = page(
+                &broker,
+                other,
+                &action,
+                Some(format!("csrf={csrf}&mode=remember")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let (status, _) = page(&broker, EMAIL, &action, Some(format!("csrf={csrf}"))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(!waiting.is_finished());
+            assert_eq!(store.calls.lock().expect("calls").len(), calls);
+            for shown in [partial, error] {
+                for secret in [NPM_VALUE, DEPLOY_VALUE, &ci.to_hex()] {
+                    assert!(!shown.contains(secret));
+                }
+            }
+            let (_, fresh) = page(&broker, other, &path, None).await;
+            let csrf = vote_form(&fresh, &action);
+            let (status, _) = page(&broker, other, &action, Some(format!("csrf={csrf}"))).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+        }
         let mut values = waiting.await.expect("join").expect("bundle released");
         values.sort_by(|a, b| a.0.cmp(&b.0));
         let got: Vec<_> = values
@@ -807,19 +851,16 @@ mod secret_release {
                 ("NPM_CONFIG_TOKEN", NPM_VALUE)
             ]
         );
-        assert!(
-            push.take()
-                .iter()
-                .all(|p| !p.body.contains(NPM_VALUE) && !p.body.contains(DEPLOY_VALUE))
-        );
-
-        let audit = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
-        for value in [NPM_VALUE, DEPLOY_VALUE] {
-            assert!(!audit.contains(value), "the audit log holds a value");
+        assert_eq!(store.calls.lock().expect("calls").len(), calls + 2);
+        let pushes = format!("{:?}", push.take());
+        let audit = std::fs::read_to_string(dir.join("audit.log")).expect("audit");
+        for value in [NPM_VALUE, DEPLOY_VALUE, &ci.to_hex()] {
+            assert!(!audit.contains(value) && !pushes.contains(value) && !html.contains(value));
         }
         // The listing is not audited as a release; the two releases are.
         let events = super::audit_events(&dir);
         let count = |name: &str| events.iter().filter(|e| *e == name).count();
+        assert_eq!(count("secret_vote"), if two_person { 2 } else { 1 });
         assert_eq!(count("secret_list"), 1, "{events:?}");
         assert_eq!(count("release"), 2, "{events:?}");
     }

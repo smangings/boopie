@@ -68,25 +68,24 @@ fn current_whole_grants_cannot_open_unmatched_paths_but_restrict_allow_rules() {
     for permission in [Permission::Always, Permission::Approval] {
         grant(&f, None, permission);
         denied(start(&f, "GET", "/other"));
-        assert!(
-            f.console
-                .release_request(&f.id, "GET", HOST, "/other")
-                .is_err()
-        );
+        assert_denied_even_with_approval(&f, "GET", HOST, "/other");
         let report = check(&f, "GET", "/other");
         assert_eq!(
             (report.step, report.reason.as_str()),
             (8, "no_matching_tool")
         );
     }
-    let hold = held(start(&f, "GET", "/health"));
+    let mut hold = held(start(&f, "GET", "/health"));
     assert_eq!(check(&f, "GET", "/health").step, 5);
     f.console
         .approve(&hold.approval_id, EMAIL, ApproveMode::Once)
         .expect("once");
     assert!(
         f.console
-            .release_request(&f.id, "GET", HOST, "/health")
+            .release_request(
+                &hold.approval_id,
+                hold.rx.try_recv().expect("decision").expect("approved")
+            )
             .is_ok()
     );
 }
@@ -106,11 +105,7 @@ fn adding_tools_keeps_the_approval_requirement_but_not_access_to_unmatched_paths
     let verify = |f: &Fix| {
         held(start_on(f, OTHER, "GET", "/read"));
         denied(start_on(f, OTHER, "GET", "/other"));
-        assert!(
-            f.console
-                .release_request(&f.id, "GET", OTHER, "/other")
-                .is_err()
-        );
+        assert_denied_even_with_approval(f, "GET", OTHER, "/other");
     };
     verify(&f);
     drop(f.console);

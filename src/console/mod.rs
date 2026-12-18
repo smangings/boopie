@@ -20,6 +20,7 @@ mod placement;
 mod policy;
 pub mod policy_cases;
 pub(crate) mod proxy;
+mod quorum;
 mod reload;
 mod scrub;
 pub(crate) mod sessions;
@@ -136,6 +137,9 @@ struct Reveal {
 }
 
 struct Pending {
+    vault: String,
+    two_person: bool,
+    first: Option<String>,
     id: String,
     session_id: String,
     session_label: String,
@@ -151,29 +155,24 @@ struct Pending {
     /// Present only for a permission hold that supports standing approval.
     basis: Option<String>,
     deadline: Instant,
-    tx: oneshot::Sender<bool>,
+    #[cfg(test)]
+    expire_during_vote: bool,
+    tx: Option<oneshot::Sender<Option<quorum::Proof>>>,
 }
 
 struct Decided {
-    id: String,
-    session_id: String,
-    session_label: String,
-    service: String,
-    method: String,
-    host: String,
-    path: String,
-    query: String,
-    body_len: usize,
-    body_sha256: String,
-    target: Option<Target>,
-    outcome: &'static str,
-    mode: Option<ApproveMode>,
-    by: String,
+    vault: String,
+    two_person: bool,
+    // A membership change strips the details. Only a cancellation may
+    // still be shown, and only to members of both audiences.
+    previous_approvers: Option<config::Approvers>,
+    view: ApprovalView,
 }
 
 struct Inner {
     /// Swapped together with grants and windows under this lock.
     config: Arc<TrustConfig>,
+    trust_revision: u64,
     /// Changed under the request lock whenever access can be withdrawn.
     generation: u64,
     sessions: SessionStore,
@@ -183,6 +182,8 @@ struct Inner {
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
+    #[cfg(test)]
+    commit_hook: Option<quorum::CommitHook>,
     history: Vec<Decided>,
     rates: policy::Rates,
     deny_log: HashMap<String, u64>,
@@ -237,6 +238,7 @@ pub struct ToolView {
 
 pub struct ServiceView {
     pub name: String,
+    pub two_person: bool,
     pub host: String,
     pub scheme: String,
     pub permission: Permission,
@@ -279,8 +281,10 @@ pub enum ApprovalState {
     Approved,
     Denied,
     TimedOut,
+    Cancelled,
 }
 
+#[derive(Clone)]
 pub struct ApprovalView {
     pub id: String,
     pub session_id: String,
@@ -296,6 +300,7 @@ pub struct ApprovalView {
     pub tool: Option<String>,
     /// Approve for N minutes and Approve and remember are offered.
     pub standing: bool,
+    pub quorum_votes: Option<u8>,
     pub state: ApprovalState,
     /// How it was approved, once it was.
     pub mode: Option<ApproveMode>,
@@ -335,14 +340,13 @@ pub(crate) struct ForwardNow {
     pub injection: Injection,
     pub session_id: String,
     generation: u64,
-    approved: bool,
+    approval: Option<quorum::Authorization>,
     via_window: bool,
 }
 
 pub(crate) struct HoldNow {
     pub approval_id: String,
-    pub rx: oneshot::Receiver<bool>,
-    pub session_id: String,
+    rx: oneshot::Receiver<Option<quorum::Proof>>,
 }
 
 pub(crate) enum Start {
@@ -390,6 +394,7 @@ impl Console {
         let console = Self {
             inner: Mutex::new(Inner {
                 generation: 0,
+                trust_revision: 0,
                 sessions,
                 machines,
                 connections: Default::default(),
@@ -398,6 +403,8 @@ impl Console {
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
+                #[cfg(test)]
+                commit_hook: None,
                 history: Vec::new(),
                 rates: policy::Rates::default(),
                 deny_log: HashMap::new(),
@@ -527,15 +534,30 @@ impl Console {
             .map(|s| session_view(s, &inner.config, now))
     }
 
+    /// Without a gate identity only unrestricted requests are visible.
     pub fn approvals(&self) -> Vec<ApprovalView> {
+        self.approvals_for("")
+    }
+
+    fn approvals_for(&self, by: &str) -> Vec<ApprovalView> {
         let inner = lock(&self.inner);
         let mut views: Vec<ApprovalView> = inner
             .pending
             .values()
+            .filter(|pending| pending.visible(&inner.config, by))
             .map(|pending| pending_view(&inner, pending))
             .collect();
         for item in &inner.history {
-            views.push(decided_view(item));
+            if inner
+                .config
+                .vault(&item.vault)
+                .is_some_and(|v| v.approvers.allows(by, item.two_person))
+                && item.previous_approvers.as_ref().is_none_or(|old| {
+                    item.view.state == ApprovalState::Cancelled && old.allows(by, item.two_person)
+                })
+            {
+                views.push(item.view.clone());
+            }
         }
         views.sort_by(|a, b| a.id.cmp(&b.id));
         views
@@ -694,12 +716,14 @@ impl Console {
         let closed = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            quorum::authorize_change(inner, id, by)?;
             let config = Arc::clone(&inner.config);
             inner
                 .sessions
                 .update(id, |session| sessions::apply_grant(&config, session, grant))
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            self.cancel_partial(inner, id, "grant_changed", |name| name == service);
             close_for_grant(&mut inner.windows, id, service, tool.as_deref())
         };
         self.audit(
@@ -726,11 +750,13 @@ impl Console {
         let closed = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            quorum::authorize_change(inner, id, by)?;
             inner
                 .sessions
                 .update(id, |session| sessions::revoke_grant(session, service, tool))
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            self.cancel_partial(inner, id, "grant_revoked", |name| name == service);
             close_for_grant(&mut inner.windows, id, service, tool)
         };
         self.audit(
@@ -777,6 +803,7 @@ impl Console {
         let (listed, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
+            quorum::authorize_change(inner, id, by)?;
             let config = Arc::clone(&inner.config);
             let mut listed = Vec::new();
             inner
@@ -789,6 +816,9 @@ impl Console {
                 })
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            self.cancel_partial(inner, id, "service_removed", |name| {
+                !listed.iter().any(|s| s == name)
+            });
             let closed = inner
                 .windows
                 .close(|session, target, _| session == id && !listed.contains(&target.service));
@@ -915,20 +945,15 @@ impl Console {
     }
 
     pub fn deny(&self, id: &str, by: &str) -> Result<(), OpError> {
-        let fields = {
-            let mut inner = lock(&self.inner);
-            check_live(&self.metrics, self.approval_wait, &mut inner, id, by)?;
-            let Some(pending) = inner.pending.remove(id) else {
-                return Err(OpError::invalid("unknown approval"));
-            };
-            self.count_outcome(&pending, "denied");
-            record(&mut inner, &pending, "denied", None, by);
-            let fields = decision_fields(id, by, &pending);
-            let _ = pending.tx.send(false);
-            fields
-        };
-        self.audit("deny", fields);
-        Ok(())
+        let mut inner = lock(&self.inner);
+        self.check_live(&mut inner, id, by)?;
+        let pending = inner.pending.remove(id).expect("checked under lock");
+        let logged = self.audit_required("deny", decision_fields(id, by, &pending));
+        // Even an audit failure must not leave a denied call approvable.
+        self.count_outcome(&pending, "denied");
+        record(&mut inner, &pending, ApprovalState::Denied, None, by);
+        let _ = pending.tx.expect("live waiter").send(None);
+        logged
     }
 
     /// Release a held call. A window or a remembered grant also covers
@@ -943,15 +968,16 @@ impl Console {
                 windows::MAX_MINUTES
             )));
         }
-        let now_unix = unix_now();
-        let (mut fields, opened, remembered, closed) = {
+        let (session, opened, remembered, closed) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
-            let mut opened = None;
-            let mut remembered = None;
+            let mut window = None;
+            let mut remember = None;
             let mut closed = Vec::new();
-            check_live(&self.metrics, self.approval_wait, inner, id, by)?;
-            if mode != ApproveMode::Once {
+            self.check_live(inner, id, by)?;
+            let standing = if mode == ApproveMode::Once {
+                None
+            } else {
                 let Some(pending) = inner.pending.get(id) else {
                     return Err(OpError::invalid("unknown approval"));
                 };
@@ -964,7 +990,6 @@ impl Console {
                         ));
                     }
                 };
-                let config = Arc::clone(&inner.config);
                 // Recheck the session too: a later grant of never must not
                 // be overwritten by remembering an older prompt.
                 let fits = inner.sessions.get(&session_id).is_some_and(|session| {
@@ -985,18 +1010,24 @@ impl Console {
                         "the trust config changed since this call arrived; approve it once",
                     ));
                 }
+                Some((session_id, target, basis))
+            };
+            let Some(fields) = self.vote(inner, id, by, mode)? else {
+                return Ok(());
+            };
+            if let Some((session_id, target, basis)) = standing {
                 match mode {
                     ApproveMode::Window { minutes } => {
+                        let now_unix = unix_now();
                         let secs = u64::from(minutes) * 60;
-                        let window = Window {
+                        let candidate = Window {
                             basis,
                             until: Instant::now() + Duration::from_secs(secs),
                             until_unix: now_unix.saturating_add(secs),
                             opened_unix: now_unix,
                             by: by.to_string(),
                         };
-                        opened = Some((target.clone(), window.until_unix, minutes));
-                        inner.windows.open(&session_id, target, window);
+                        window = Some((target, candidate, minutes));
                     }
                     ApproveMode::Remember => {
                         let grant = Grant {
@@ -1005,39 +1036,81 @@ impl Console {
                             permission: Permission::Always,
                             basis: None,
                         };
-                        inner
-                            .sessions
-                            .update(&session_id, |session| {
-                                sessions::apply_grant(&config, session, grant)
-                            })
-                            .map_err(OpError::invalid)?;
-                        inner.generation += 1;
-                        closed = close_for_grant(
-                            &mut inner.windows,
-                            &session_id,
-                            &target.service,
-                            target.tool.as_deref(),
-                        );
-                        remembered = Some(target);
+                        let Ok(candidate) =
+                            inner
+                                .sessions
+                                .prepare_remember(&inner.config, &session_id, grant)
+                        else {
+                            self.cancel_pending(inner, "remember_save_failed", |p| p.id == id);
+                            return Err(OpError::failed("could not save the remembered grant"));
+                        };
+                        remember = Some((target, candidate));
                     }
                     ApproveMode::Once => {}
                 }
             }
-            let Some(pending) = inner.pending.remove(id) else {
-                return Err(OpError::invalid("unknown approval"));
+            self.check_commit(inner, id, quorum::Stage::Prepared)?;
+            if let Err(err) = self.audit_required("approve", fields) {
+                self.cancel_pending(inner, "completion_audit_failed", |p| p.id == id);
+                return Err(err);
+            }
+            self.check_commit(inner, id, quorum::Stage::Audited)?;
+            if let Some((_, candidate)) = &mut remember {
+                if candidate.install().is_err() {
+                    self.cancel_pending(inner, "remember_publish_failed", |p| p.id == id);
+                    return Err(OpError::failed("could not publish the remembered grant"));
+                }
+                self.check_commit(inner, id, quorum::Stage::Installed)?;
+            }
+
+            // Commit under the same lock the proxy needs to redeem the proof.
+            // No blocking I/O between the final check and publication. A lost
+            // waiter leaves the staged grant uncommitted and rolls it back.
+            let pending = inner.pending.get_mut(id).expect("checked under lock");
+            let proof = quorum::Proof {
+                id: pending.id.clone(),
+                session_id: pending.session_id.clone(),
+                method: pending.method.clone(),
+                host: pending.host.clone(),
+                path: pending.path.clone(),
+                revision: inner.trust_revision,
+                deadline: pending.deadline,
             };
+            if pending
+                .tx
+                .take()
+                .expect("live waiter")
+                .send(Some(proof))
+                .is_err()
+            {
+                self.cancel_pending(inner, "request_ended", |p| p.id == id);
+                return Err(OpError::invalid("approval no longer live"));
+            }
+            let pending = inner.pending.remove(id).expect("checked under lock");
+            let session = pending.session_id.clone();
+            let opened = window.map(|(target, window, minutes)| {
+                let until = window.until_unix;
+                inner.windows.open(&session, target.clone(), window);
+                (target, until, minutes)
+            });
+            if let Some((target, candidate)) = &mut remember {
+                candidate.commit(&mut inner.sessions);
+                inner.generation += 1;
+                closed = close_for_grant(
+                    &mut inner.windows,
+                    &session,
+                    &target.service,
+                    target.tool.as_deref(),
+                );
+            }
             self.count_outcome(&pending, "approved");
-            record(inner, &pending, "approved", Some(mode), by);
-            let fields = decision_fields(id, by, &pending);
-            let _ = pending.tx.send(true);
-            (fields, opened, remembered, closed)
+            record(inner, &pending, ApprovalState::Approved, Some(mode), by);
+            // The decision has committed. Serialize the unlink, directory
+            // sync and directory-lock release with every later session writer.
+            let remembered = remember
+                .map(|(target, candidate)| (target, candidate.retire(&mut inner.sessions, id)));
+            (session, opened, remembered, closed)
         };
-        fields["mode"] = json!(mode.name());
-        if let ApproveMode::Window { minutes } = mode {
-            fields["minutes"] = json!(minutes);
-        }
-        let session = fields["session"].clone();
-        self.audit("approve", fields);
         if let Some((target, until, minutes)) = opened {
             self.audit(
                 "window_open",
@@ -1052,7 +1125,17 @@ impl Console {
                 }),
             );
         }
-        if let Some(target) = remembered {
+        if let Some((target, cleanup)) = remembered {
+            if let Err(failure) = cleanup {
+                let reason = failure.reason();
+                eprintln!(
+                    "boopie: session writes paused after approval {id} ({reason}); check storage and restart the console"
+                );
+                self.audit(
+                    "remember_cleanup_failed",
+                    json!({"id": id, "reason": reason}),
+                );
+            }
             self.audit(
                 "grant",
                 json!({
@@ -1070,24 +1153,31 @@ impl Console {
     }
 
     pub(crate) fn note_timeout(&self, id: &str) {
-        let fields = {
-            let mut inner = lock(&self.inner);
-            let Some(pending) = inner.pending.remove(id) else {
-                return;
-            };
-            let fields = json!({
-                "id": id,
-                "session": pending.session_id,
-                "service": pending.service,
-                "method": pending.method,
-                "host": pending.host,
-                "path": pending.path,
-            });
-            self.count_outcome(&pending, "timed out");
-            record(&mut inner, &pending, "timed out", None, "");
-            fields
+        self.timeout_locked(&mut lock(&self.inner), id);
+    }
+
+    fn timeout_locked(&self, inner: &mut Inner, id: &str) {
+        let Some(pending) = inner.pending.remove(id) else {
+            return;
         };
-        self.audit("approval_timeout", fields);
+        self.count_outcome(&pending, "timed out");
+        record(inner, &pending, ApprovalState::TimedOut, None, "");
+        self.audit("approval_timeout", decision_fields(id, "", &pending));
+    }
+
+    fn check_live(&self, inner: &mut Inner, id: &str, by: &str) -> Result<(), OpError> {
+        let Some(pending) = inner
+            .pending
+            .get(id)
+            .filter(|p| p.visible(&inner.config, by))
+        else {
+            return Err(OpError::invalid("unknown approval"));
+        };
+        if pending.deadline <= Instant::now() {
+            self.timeout_locked(inner, id);
+            return Err(OpError::invalid("approval expired"));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1178,6 +1268,7 @@ impl Console {
                 &session.id,
                 query,
                 None,
+                None,
                 deny_stop(403, "service configuration changed".into()),
             ));
         }
@@ -1197,6 +1288,7 @@ impl Console {
                         &session.id,
                         query,
                         Some(&why),
+                        None,
                         rate_stop(limit),
                     ));
                 }
@@ -1219,7 +1311,7 @@ impl Console {
                     injection,
                     session_id,
                     generation,
-                    approved: false,
+                    approval: None,
                     via_window: window_until.is_some(),
                 })
             }
@@ -1253,6 +1345,12 @@ impl Console {
                 let query = placement::client_query(&injection.credential.placement, client_query);
                 let query = query.as_ref();
                 let pending = Pending {
+                    vault: session.vault.clone(),
+                    two_person: config
+                        .service(&session.vault, &injection.service)
+                        .expect("matched service")
+                        .two_person,
+                    first: None,
                     id: id.clone(),
                     session_id: session.id.clone(),
                     session_label: session.label.clone(),
@@ -1266,25 +1364,34 @@ impl Console {
                     target,
                     basis,
                     deadline: Instant::now() + self.approval_wait,
-                    tx,
+                    #[cfg(test)]
+                    expire_during_vote: false,
+                    tx: Some(tx),
                 };
                 let session_id = session.id.clone();
+                let protected = pending.protected(&config);
                 inner.pending.insert(id.clone(), pending);
                 self.metrics.requested.inc();
                 drop(inner);
                 if let Some(notifier) = &self.notifier {
-                    // Keep the full target on the gated approval page, not in the push.
-                    let mut shown = redact_url_text(path);
-                    if !query.is_empty() {
-                        shown.push('?');
-                        shown.push_str(&redact_url_text(query));
-                    }
-                    notifier.send(Push {
-                        title: "boopie: approval needed".into(),
-                        body: format!(
+                    // The notifier may be shared across vaults. Keep protected
+                    // request details on the gate-authorized page only.
+                    let body = if protected {
+                        "Open the approval page to review the request.".into()
+                    } else {
+                        let mut shown = redact_url_text(path);
+                        if !query.is_empty() {
+                            shown.push('?');
+                            shown.push_str(&redact_url_text(query));
+                        }
+                        format!(
                             "{} wants {method} {host}{shown} ({}), body {body_len} bytes, sha256 {body_sha256}",
                             session.label, injection.service
-                        ),
+                        )
+                    };
+                    notifier.send(Push {
+                        title: "boopie: approval needed".into(),
+                        body,
                         priority: Priority::High,
                         click: Some(format!("{}/approvals/{id}", self.origin)),
                     });
@@ -1303,7 +1410,6 @@ impl Console {
                 Start::Hold(HoldNow {
                     approval_id: id,
                     rx,
-                    session_id,
                 })
             }
             Verdict::Deny { status, message } => {
@@ -1312,37 +1418,33 @@ impl Console {
                     &session.id,
                     query,
                     Some(&why),
+                    None,
                     deny_stop(status, message),
                 ))
             }
             Verdict::RateLimited(limit) => {
                 drop(inner);
-                Start::Stop(self.refusal(&session.id, query, Some(&why), rate_stop(limit)))
+                Start::Stop(self.refusal(&session.id, query, Some(&why), None, rate_stop(limit)))
             }
         }
     }
 
     #[cfg(test)]
-    fn release_request(
-        &self,
-        session_id: &str,
-        method: &str,
-        host: &str,
-        path: &str,
-    ) -> Result<ForwardNow, Stop> {
-        self.release_bound(session_id, method, host, path, None)
+    fn release_request(&self, id: &str, proof: quorum::Proof) -> Result<ForwardNow, Stop> {
+        self.release_bound(id, proof, None)
     }
 
-    /// A person already approved this call. Block, never, and the rate limit
-    /// are checked again; the approval permission is not.
+    /// Consume the unique result of this call's approval, then recheck all denials.
     fn release_bound(
         &self,
-        session_id: &str,
-        method: &str,
-        host: &str,
-        path: &str,
+        id: &str,
+        proof: quorum::Proof,
         binding: Option<&Arc<TrustConfig>>,
     ) -> Result<ForwardNow, Stop> {
+        let session_id = proof.session_id.as_str();
+        let method = proof.method.as_str();
+        let host = proof.host.as_str();
+        let path = proof.path.as_str();
         let query = policy::Query {
             method,
             host,
@@ -1352,12 +1454,35 @@ impl Console {
             standing: false,
         };
         let mut inner = lock(&self.inner);
+        let invalid = if proof.id != id {
+            Some("approval_mismatch")
+        } else if proof.revision != inner.trust_revision {
+            Some("approval_superseded")
+        } else if Instant::now() >= proof.deadline {
+            Some("approval_expired")
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            // The approval itself was counted once. Its proof was consumed
+            // without a forward; update that row, never the caller's other ID.
+            inner.cancel_history(&proof.id);
+            drop(inner);
+            return Err(self.refusal(
+                session_id,
+                query,
+                None,
+                Some((&proof.id, reason)),
+                deny_stop(403, "approval no longer valid".into()),
+            ));
+        }
         let Some(session) = inner.sessions.get(session_id).cloned() else {
             drop(inner);
             return Err(self.refusal(
                 session_id,
                 query,
                 None,
+                Some((id, "session_ended")),
                 deny_stop(403, "session ended".into()),
             ));
         };
@@ -1367,6 +1492,7 @@ impl Console {
                 session_id,
                 query,
                 None,
+                Some((id, "service_changed")),
                 deny_stop(403, "service configuration changed".into()),
             ));
         }
@@ -1386,27 +1512,40 @@ impl Console {
                         "host": host,
                         "path": path,
                         "approved": true,
+                        "id": id,
                     }),
                 );
                 Ok(ForwardNow {
                     injection,
                     session_id: session_id.to_string(),
                     generation,
-                    approved: true,
+                    approval: Some(quorum::Authorization {
+                        id: proof.id,
+                        revision: proof.revision,
+                    }),
                     via_window: false,
                 })
             }
-            Verdict::Deny { status, message } => {
-                Err(self.refusal(session_id, query, Some(&why), deny_stop(status, message)))
-            }
-            Verdict::RateLimited(limit) => {
-                Err(self.refusal(session_id, query, Some(&why), rate_stop(limit)))
-            }
+            Verdict::Deny { status, message } => Err(self.refusal(
+                session_id,
+                query,
+                Some(&why),
+                Some((id, why.reason)),
+                deny_stop(status, message),
+            )),
+            Verdict::RateLimited(limit) => Err(self.refusal(
+                session_id,
+                query,
+                Some(&why),
+                Some((id, why.reason)),
+                rate_stop(limit),
+            )),
             // An approved call should never be held again. Do not forward if it is.
             Verdict::Hold(_) => Err(self.refusal(
                 session_id,
                 query,
                 Some(&why),
+                Some((id, "approval_required")),
                 deny_stop(403, "approval required".into()),
             )),
         }
@@ -1416,13 +1555,18 @@ impl Console {
     /// Windows can expire even if housekeeping hasn't changed the generation.
     fn fence(&self, forward: &ForwardNow, method: &str, path: &str) -> bool {
         let allowed = {
-            let inner = lock(&self.inner);
+            let mut inner = lock(&self.inner);
             let now = unix_now();
-            inner
+            let allowed = inner
                 .sessions
                 .get(&forward.session_id)
                 .is_some_and(|session| {
-                    if !session.is_open(now) {
+                    if !session.is_open(now)
+                        || forward
+                            .approval
+                            .as_ref()
+                            .is_some_and(|approval| approval.revision != inner.trust_revision)
+                    {
                         return false;
                     }
                     if !forward.via_window && inner.generation == forward.generation {
@@ -1433,22 +1577,33 @@ impl Console {
                         host: &forward.injection.host,
                         path,
                         now,
-                        approved: forward.approved,
+                        approved: forward.approval.is_some(),
                         standing: false,
                     };
                     let (verdict, _, _) = decide_with_windows(&inner, session, query, None);
                     matches!(verdict, Verdict::Forward(current) if current == forward.injection)
-                })
+                });
+            if !allowed && let Some(approval) = &forward.approval {
+                inner.cancel_history(&approval.id);
+            }
+            allowed
         };
         if !allowed {
-            self.audit_throttled(
-                "proxy_deny",
-                &format!("{}\tchanged_before_send", forward.session_id),
-                json!({
-                    "session": forward.session_id, "service": forward.injection.service,
-                    "method": method, "path": path, "reason": "changed_before_send",
-                }),
-            );
+            let mut fields = json!({
+                "session": forward.session_id, "service": forward.injection.service,
+                "method": method, "path": path, "reason": "changed_before_send",
+            });
+            if let Some(approval) = &forward.approval {
+                fields["id"] = json!(approval.id);
+                fields["approved"] = json!(true);
+                self.audit("proxy_deny", fields);
+            } else {
+                self.audit_throttled(
+                    "proxy_deny",
+                    &format!("{}\tchanged_before_send", forward.session_id),
+                    fields,
+                );
+            }
         }
         allowed
     }
@@ -1578,7 +1733,11 @@ impl Console {
         self.retry_oauth_save();
     }
 
-    fn audit(&self, event: &str, mut fields: Value) {
+    fn audit(&self, event: &str, fields: Value) {
+        let _ = self.audit_required(event, fields);
+    }
+
+    fn audit_required(&self, event: &str, mut fields: Value) -> Result<(), OpError> {
         // All console events pass this boundary, including anonymous refusals.
         if let Some(path) = fields.get("path").and_then(Value::as_str) {
             let safe = redact_url_text(path);
@@ -1587,8 +1746,12 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        // A failed append is retried and reported by the writer itself.
-        let _ = self.audit.write(event, fields);
+        if matches!(event, "approve" | "approval_vote") {
+            self.audit.write_synced(event, fields)
+        } else {
+            self.audit.write(event, fields)
+        }
+        .map_err(|_| OpError::failed("could not record decision"))
     }
 
     fn refusal(
@@ -1596,6 +1759,7 @@ impl Console {
         session: &str,
         query: policy::Query<'_>,
         why: Option<&policy::Why>,
+        approval: Option<(&str, &'static str)>,
         stop: Stop,
     ) -> Stop {
         let event = if stop.decision == Decision::RateLimited {
@@ -1629,8 +1793,10 @@ impl Console {
         } else {
             format!("{session}\t{}", stop.message)
         };
-        if query.approved {
+        if let Some((id, reason)) = approval {
             // Never hide the outcome of a human approval behind a recent denial.
+            fields["id"] = json!(id);
+            fields["reason"] = json!(reason);
             fields["approved"] = Value::Bool(true);
             self.audit(event, fields);
         } else {
@@ -1797,27 +1963,6 @@ fn check_credentials(config: &TrustConfig, creds: &Path, has_store: bool) -> Res
     Ok(())
 }
 
-/// The approval is still waiting. A late one is recorded as timed out.
-fn check_live(
-    metrics: &metrics::Metrics,
-    wait: Duration,
-    inner: &mut Inner,
-    id: &str,
-    by: &str,
-) -> Result<(), OpError> {
-    let Some(pending) = inner.pending.get(id) else {
-        return Err(OpError::invalid("unknown approval"));
-    };
-    if pending.deadline > Instant::now() {
-        return Ok(());
-    }
-    if let Some(pending) = inner.pending.remove(id) {
-        metrics.settled(&pending.deadline, wait, "timed out");
-        record(inner, &pending, "timed out", None, by);
-    }
-    Err(OpError::invalid("approval expired"))
-}
-
 /// `metrics_token` is the scrape credential. It cannot also be sent upstream.
 fn check_metrics_token(config: &TrustConfig, metrics_on: bool) -> Result<(), String> {
     let named = |source: &Source| matches!(source, Source::File(name) if name == "metrics_token");
@@ -1856,6 +2001,7 @@ fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
     json!({
         "id": id,
         "by": by,
+        "vault": pending.vault,
         "session": pending.session_id,
         "service": pending.service,
         "tool": pending.target.as_ref().and_then(|t| t.tool.clone()),
@@ -1868,35 +2014,32 @@ fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
 fn record(
     inner: &mut Inner,
     pending: &Pending,
-    outcome: &'static str,
+    state: ApprovalState,
     mode: Option<ApproveMode>,
     by: &str,
 ) {
+    let mut view = if state == ApprovalState::Cancelled {
+        ApprovalView::status_only(&pending.id, state)
+    } else {
+        request_view(pending)
+    };
+    view.state = state;
+    view.mode = mode;
+    view.by = by.to_owned();
     inner.history.insert(
         0,
         Decided {
-            id: pending.id.clone(),
-            session_id: pending.session_id.clone(),
-            session_label: pending.session_label.clone(),
-            service: pending.service.clone(),
-            method: pending.method.clone(),
-            host: pending.host.clone(),
-            path: pending.path.clone(),
-            query: pending.query.clone(),
-            body_len: pending.body_len,
-            body_sha256: pending.body_sha256.clone(),
-            target: pending.target.clone(),
-            outcome,
-            mode,
-            by: by.to_string(),
+            vault: pending.vault.clone(),
+            two_person: pending.two_person,
+            previous_approvers: None,
+            view,
         },
     );
     inner.history.truncate(64);
 }
 
-fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
+fn request_view(pending: &Pending) -> ApprovalView {
     ApprovalView {
-        id: pending.id.clone(),
         session_id: pending.session_id.clone(),
         session_label: pending.session_label.clone(),
         service: pending.service.clone(),
@@ -1907,48 +2050,52 @@ fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
         body_len: pending.body_len,
         body_sha256: pending.body_sha256.clone(),
         tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
-        standing: pending.basis.as_ref().is_some_and(|basis| {
-            inner
-                .sessions
-                .get(&pending.session_id)
-                .filter(|session| session.is_open(unix_now()))
-                .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
-                .as_ref()
-                == Some(basis)
-        }),
-        state: ApprovalState::Waiting,
-        mode: None,
-        by: String::new(),
-        secs_left: pending
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs(),
+        ..ApprovalView::status_only(&pending.id, ApprovalState::Waiting)
     }
 }
 
-fn decided_view(item: &Decided) -> ApprovalView {
-    let state = match item.outcome {
-        "approved" => ApprovalState::Approved,
-        "denied" => ApprovalState::Denied,
-        _ => ApprovalState::TimedOut,
-    };
-    ApprovalView {
-        id: item.id.clone(),
-        session_id: item.session_id.clone(),
-        session_label: item.session_label.clone(),
-        service: item.service.clone(),
-        method: item.method.clone(),
-        host: item.host.clone(),
-        path: item.path.clone(),
-        query: item.query.clone(),
-        body_len: item.body_len,
-        body_sha256: item.body_sha256.clone(),
-        tool: item.target.as_ref().and_then(|t| t.tool.clone()),
-        standing: false,
-        state,
-        mode: item.mode,
-        by: item.by.clone(),
-        secs_left: 0,
+fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
+    let mut view = request_view(pending);
+    view.standing = pending.basis.as_ref().is_some_and(|basis| {
+        inner
+            .sessions
+            .get(&pending.session_id)
+            .filter(|session| session.is_open(unix_now()))
+            .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
+            .as_ref()
+            == Some(basis)
+    });
+    view.quorum_votes = pending
+        .two_person
+        .then_some(u8::from(pending.first.is_some()));
+    view.secs_left = pending
+        .deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    view
+}
+
+impl ApprovalView {
+    fn status_only(id: &str, state: ApprovalState) -> Self {
+        Self {
+            id: id.to_owned(),
+            state,
+            session_id: String::new(),
+            session_label: String::new(),
+            service: String::new(),
+            method: String::new(),
+            host: String::new(),
+            path: String::new(),
+            query: String::new(),
+            body_len: 0,
+            body_sha256: String::new(),
+            tool: None,
+            standing: false,
+            quorum_votes: None,
+            mode: None,
+            by: String::new(),
+            secs_left: 0,
+        }
     }
 }
 
@@ -1990,13 +2137,14 @@ fn service_view(service: &config::Service) -> ServiceView {
         name: service.name.clone(),
         host: service.host.clone(),
         scheme: service.scheme.clone(),
-        permission: service.permission,
+        two_person: service.two_person,
+        permission: service.effective_permission(service.permission),
         tools: service
             .tools
             .iter()
             .map(|tool| ToolView {
                 name: tool.name.clone(),
-                permission: tool.permission,
+                permission: service.effective_permission(tool.permission),
             })
             .collect(),
         rules: service.rules.iter().map(rule_label).collect(),

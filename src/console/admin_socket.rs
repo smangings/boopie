@@ -355,6 +355,7 @@ fn approval_info(view: &ApprovalView) -> ApprovalInfo {
         ApprovalState::Approved => "approved",
         ApprovalState::Denied => "denied",
         ApprovalState::TimedOut => "timed_out",
+        ApprovalState::Cancelled => "cancelled",
     };
     let offers = match (view.state, view.standing) {
         (ApprovalState::Waiting, true) => vec!["once", "window", "remember"],

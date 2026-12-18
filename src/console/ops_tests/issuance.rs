@@ -183,7 +183,9 @@ fn ceiling_survives_edits_policy_checks_and_revocation_across_restarts() {
         f.console
             .start_request(&token, "GET", HOST, "/v1/a", "", b""),
     );
-    let sid = &hold.session_id;
+    let sid = &lock(&f.console.inner).pending[&hold.approval_id]
+        .session_id
+        .clone();
     assert!(f.console.take_reveal(sid, EMAIL).is_none());
     assert!(f.console.add_services(sid, EMAIL, &other).is_err());
     assert!(

@@ -470,7 +470,12 @@ async fn approval_page(
     Extension(approver): Extension<Approver>,
 ) -> Result<output::GetApprovalOutput, error::GetApprovalError> {
     let Some(view) = valid_id(&input.id)
-        .then(|| console.approval(&input.id))
+        .then(|| {
+            console
+                .approvals_for(&approver.email)
+                .into_iter()
+                .find(|a| a.id == input.id)
+        })
         .flatten()
     else {
         return Err(err_not_found("Unknown approval.").into());
@@ -847,12 +852,31 @@ fn csrf_input(console: &Console, binding: &str, email: &str) -> String {
     )
 }
 
+/// Storage health is relevant to all operators, but never reveal the
+/// approval ID outside the audience allowed to see its history entry.
+fn render_cleanup_warning(body: &mut String, console: &Console, visible: &[ApprovalView]) {
+    let Some((id, failure)) = super::lock(&console.inner).sessions.cleanup_warning.clone() else {
+        return;
+    };
+    let _ = write!(
+        body,
+        "<p class=\"warn\" role=\"alert\"><strong>Session writes paused.</strong> A remembered grant took effect but cleanup failed (<code>{}</code>). Check storage and restart the console before changing sessions. Verify grants after restart.",
+        failure.reason()
+    );
+    if visible.iter().any(|view| view.id == id) {
+        let _ = write!(body, " Approval: <code>{}</code>.", esc(&id));
+    }
+    body.push_str("</p>");
+}
+
 fn render_index(console: &Console, email: &str) -> String {
     let proxy = if console.proxy_up() { "yes" } else { "no" };
     let mut body = format!(
         "<h1>boopie</h1><p>Proxy <code>{}</code> · listening: {proxy}</p>",
         esc(console.proxy_label())
     );
+    let approvals = console.approvals_for(email);
+    render_cleanup_warning(&mut body, console, &approvals);
     let global = console.global_rules();
     if !global.is_empty() {
         body.push_str("<h2>Rules for every vault</h2>");
@@ -867,8 +891,7 @@ fn render_index(console: &Console, email: &str) -> String {
         render_vault(&mut body, vault);
     }
     body.push_str("<h2>Waiting approvals</h2>");
-    let waiting: Vec<_> = console
-        .approvals()
+    let waiting: Vec<_> = approvals
         .into_iter()
         .filter(|approval| approval.state == ApprovalState::Waiting)
         .collect();
@@ -981,6 +1004,9 @@ fn render_vault(body: &mut String, vault: &VaultView) {
 
 fn render_service_row(body: &mut String, service: &ServiceView) {
     let mut extra = String::new();
+    if service.two_person {
+        extra.push_str("<strong>Two different approvers required</strong>");
+    }
     for tool in &service.tools {
         let _ = write!(
             extra,
@@ -1377,6 +1403,7 @@ fn request_target(host: &str, path: &str, query: &str) -> String {
 
 fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> String {
     let mut body = String::new();
+    render_cleanup_warning(&mut body, console, std::slice::from_ref(view));
     let via = match &view.tool {
         Some(tool) => format!("{} (tool {tool})", view.service),
         None => view.service.clone(),
@@ -1401,6 +1428,12 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                 "<p>About {}s left. If nobody answers, the request is not sent.</p>",
                 view.secs_left
             );
+            if let Some(votes) = view.quorum_votes {
+                let _ = write!(
+                    body,
+                    "<p>{votes} of 2 approvals. Two different approvers are required.</p>"
+                );
+            }
             let csrf = csrf_input(console, &format!("approval:{}", view.id), email);
             let action = format!("/approvals/{}/approve", esc(&view.id));
             let _ = write!(
@@ -1415,7 +1448,7 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     esc(&via),
                     esc(&via)
                 );
-            } else {
+            } else if view.quorum_votes.is_none() {
                 body.push_str("<p class=\"muted\">This call can only be approved once: an approval rule holds it, or it does not map to one tool.</p>");
             }
             let _ = write!(
@@ -1441,6 +1474,12 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         }
         ApprovalState::Denied => {
             let _ = write!(body, "<p class=\"warn\">Denied by {}.</p>", esc(&view.by));
+        }
+        ApprovalState::Cancelled => {
+            return page(
+                "Approval",
+                "<h1>Approval cancelled</h1><p>The request was not sent.</p>",
+            );
         }
         ApprovalState::TimedOut => {
             body.push_str("<p class=\"warn\">Timed out. The request was not sent.</p>");

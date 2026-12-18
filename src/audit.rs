@@ -133,10 +133,30 @@ impl AuditFile {
     }
 
     pub fn write(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_local(event, fields, false)
+    }
+
+    /// A decision that can grant persistent access must survive a restart
+    /// before that access does. Hold the writer lock across rotation and sync.
+    pub(crate) fn write_synced(&self, event: &str, fields: Value) -> Result<(), String> {
+        self.write_local(event, fields, true)
+    }
+
+    fn write_local(&self, event: &str, fields: Value, sync: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().map_err(|_| "audit: lock poisoned")?;
         let was_writable = inner.failed == 0;
         let previous = inner.head.seq;
-        let result = inner.recover().and_then(|()| inner.append(event, fields));
+        let result = inner.recover().and_then(|()| {
+            inner.append(event, fields)?;
+            if sync {
+                let file = inner.file.as_ref().ok_or("audit: log not open")?;
+                let dir = inner.path.parent().ok_or("audit: missing directory")?;
+                file.sync_all()
+                    .and_then(|()| File::open(dir)?.sync_all())
+                    .map_err(|_| "audit: cannot sync decision")?;
+            }
+            Ok(())
+        });
         if result.is_err() {
             inner.file = None;
             inner.failed = inner.failed.saturating_add(1);

@@ -904,6 +904,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         name: "client".into(),
         hash: hash.clone(),
         grants: vec![IdentityGrant {
+            two_person: false,
             secret: "TOKEN".into(),
             permission: Permission::Always,
         }],
@@ -915,6 +916,7 @@ async fn listing_flood_is_summarised_without_hiding_releases() {
         Arc::new(Store),
         f.push.clone(),
         ORIGIN,
+        f.broker.audit_log(),
     )
     .expect("secret service");
     f.broker.set_identity_names(["client".into()]);

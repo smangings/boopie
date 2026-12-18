@@ -368,7 +368,7 @@ async fn dispatch<'a>(
         binding,
         via,
         method,
-        host,
+        host: _,
         path,
         query,
         headers,
@@ -379,15 +379,11 @@ async fn dispatch<'a>(
         Start::Stop(stop) => return write_stop(sock, &stop, via).await,
         Start::Forward(permit) => permit,
         Start::Hold(hold) => {
-            let HoldNow {
-                approval_id,
-                rx,
-                session_id,
-            } = hold;
+            let HoldNow { approval_id, rx } = hold;
             let decision = tokio::time::timeout(console.approval_wait(), rx).await;
-            match decision {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
+            let proof = match decision {
+                Ok(Ok(Some(proof))) => proof,
+                Ok(Ok(None)) => {
                     return write_text(sock, 403, "denied", None, Decision::ApprovalDenied).await;
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -401,8 +397,8 @@ async fn dispatch<'a>(
                     )
                     .await;
                 }
-            }
-            match console.release_bound(&session_id, &method, &host, &path, binding.as_ref()) {
+            };
+            match console.release_bound(&approval_id, proof, binding.as_ref()) {
                 Ok(permit) => permit,
                 Err(stop) => return write_stop(sock, &stop, via).await,
             }
@@ -2505,6 +2501,149 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     }
 
     #[tokio::test]
+    async fn quorum_gates_the_fetch_and_a_changed_voter_list_stops_dispatch() {
+        use tokio::sync::oneshot;
+        for change in [false, true] {
+            let run = placements().await;
+            let c = &run.console;
+            let configure = |second: &str| {
+                let config = serde_json::json!({"vaults":[{"name":"lab", "approvers":["a@example.com", second],
+                    "services":[{"name":"hdr", "host":format!("{}:{}", std::net::Ipv4Addr::LOCALHOST, run.ports["hdr"]),
+                        "scheme":"http", "credential":{"header":"x-api-key","secret":"HDR_KEY"},
+                        "two_person":true, "permission":"always"}]}]});
+                std::fs::write(run.state.join("trust.json"), config.to_string()).expect("config");
+                c.reload("test").expect("reload");
+            };
+            let mut voter = "b@example.com";
+            configure(voter);
+            let mut ids = Vec::new();
+            for round in 0..if change { 2 } else { 1 } {
+                let next = if !change {
+                    voter
+                } else if round == 0 {
+                    "c@example.com"
+                } else {
+                    "d@example.com"
+                };
+                let (started, fetching) = oneshot::channel();
+                let (resume, paused) = oneshot::channel();
+                *run.store.pause.lock().expect("pause") = Some(FetchPause {
+                    started,
+                    resume: paused,
+                });
+                let approve = async {
+                    let approval = waiting_approval(c).await;
+                    c.decide_approval(&approval.id, "a@example.com", true)
+                        .expect("first vote");
+                    let page = admin_page(c, &format!("/approvals/{}", approval.id)).await;
+                    assert!(page.contains("1 of 2"));
+                    assert_eq!(run.store.calls.lock().expect("calls").len(), round);
+                    assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+                    c.decide_approval(&approval.id, voter, true)
+                        .expect("second vote");
+                    tokio::time::timeout(Duration::from_secs(5), fetching)
+                        .await
+                        .expect("fetch timeout")
+                        .expect("fetch started");
+                    configure(next);
+                    resume.send(()).expect("resume");
+                    (approval.id, page)
+                };
+                let (reply, (id, page)) =
+                    tokio::join!(call_to(&run, "hdr", "GET", "/", ""), approve);
+                assert_eq!(
+                    run.store.calls.lock().expect("calls").as_slice(),
+                    vec!["HDR_KEY"; round + 1]
+                );
+                if change {
+                    let views = c.approvals_for("a@example.com");
+                    let cancelled = views.iter().find(|v| v.id == id).expect("cancellation");
+                    assert_eq!(cancelled.state, crate::console::ApprovalState::Cancelled);
+                    assert!(
+                        cancelled.path.is_empty()
+                            && cancelled.host.is_empty()
+                            && cancelled.by.is_empty()
+                    );
+                    for actor in [voter, next] {
+                        assert!(!c.approvals_for(actor).iter().any(|v| v.id == id));
+                    }
+                }
+                ids.push(id);
+                voter = next;
+                assert_eq!(run.hits.load(Ordering::SeqCst), usize::from(!change));
+                assert!(reply.starts_with(if change {
+                    "HTTP/1.1 403 "
+                } else {
+                    "HTTP/1.1 200 "
+                }));
+                let pushes = run.push.take();
+                assert_eq!(pushes.len(), 1);
+                assert!(!pushes[0].body.contains("hdr") && !pushes[0].body.contains("agent"));
+                for output in [
+                    reply,
+                    page,
+                    audit_text(&run),
+                    format!("{pushes:?}"),
+                    c.render_metrics(0),
+                ] {
+                    assert!(!output.contains(HEADER_VALUE) && !output.contains(&run.token));
+                }
+            }
+            let rows: Vec<serde_json::Value> = audit_text(&run)
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("audit"))
+                .collect();
+            assert_eq!(c.metrics.approved.get(), ids.len() as u64);
+            assert_eq!(c.metrics.denied.get(), 0);
+            assert_eq!(c.metrics.timed_out.get(), 0);
+            for id in ids {
+                let linked: Vec<_> = rows.iter().filter(|row| row["id"] == id).collect();
+                let denials = linked.iter().filter(|r| r["event"] == "proxy_deny").count();
+                assert_eq!(denials, usize::from(change));
+                let last = linked.last().expect("outcome");
+                if change {
+                    assert_eq!(last["event"], "proxy_deny");
+                    assert_eq!(last["reason"], "changed_before_send");
+                    assert_eq!(last["approved"], true);
+                } else {
+                    assert_eq!(last["event"], "proxy_forward");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_audit_failure_stops_the_proxy_before_credential_io() {
+        use crate::console::quorum::Stage;
+        let run = placements().await;
+        let c = &run.console;
+        crate::console::lock(&c.inner).commit_hook = Some(Box::new(|stage, _, writer| {
+            if stage == Stage::Prepared {
+                writer.fail_next_append(0);
+            }
+        }));
+        let approve = async {
+            let pending = waiting_approval(c).await;
+            c.decide_approval(&pending.id, "a@example.com", true)
+                .expect_err("completion failed")
+        };
+        let (response, error) = tokio::join!(
+            call_to(&run, "qry", "POST", "/", "Content-Length: 0\r\n"),
+            approve
+        );
+        assert_eq!(decision(&response).as_deref(), Some("approval_denied"));
+        assert!(run.store.calls.lock().expect("calls").is_empty());
+        assert_eq!(run.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(c.metrics.approved.get(), 0);
+        let audit = audit_text(&run);
+        assert!(audit.contains("approval_vote") && audit.contains("completion_audit_failed"));
+        assert!(!audit.contains("proxy_forward"));
+        for output in [&response[..], error.message(), &audit] {
+            assert!(!output.contains(QUERY_VALUE) && !output.contains(&run.token));
+        }
+    }
+
+    #[tokio::test]
     async fn a_slow_credential_fetch_cannot_outlive_access() {
         use crate::console::{ApproveMode, Target};
         use crate::permission::Permission;
@@ -2613,7 +2752,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
     pub(super) async fn waiting_approval(console: &Console) -> crate::console::ApprovalView {
         for _ in 0..100 {
             if let Some(approval) = console
-                .approvals()
+                .approvals_for("a@example.com")
                 .into_iter()
                 .find(|a| a.state == crate::console::ApprovalState::Waiting)
             {
@@ -3521,6 +3660,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
                 "approval_request",
                 "approval_request",
                 "approval_timeout",
+                "approval_vote",
                 "approve",
                 "deny",
                 "proxy_deny",

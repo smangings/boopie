@@ -724,6 +724,7 @@ fn the_grant_page_shows_the_command_and_the_full_digest() {
         id: "0123456789abcdef0123456789abcdef".into(),
         identity: "identity-a".into(),
         bundle: None,
+        quorum_votes: None,
         secrets: vec![crate::secret_protocol::Mapping::same("FOO")],
         command_sha256: digest.clone(),
         command_line: "tool --flag <in>".into(),
@@ -754,6 +755,7 @@ fn the_grant_page_shows_the_bundle_and_each_variable() {
         id: "0123456789abcdef0123456789abcdef".into(),
         identity: "identity-a".into(),
         bundle: Some("deploy".into()),
+        quorum_votes: Some(1),
         secrets: vec![
             Mapping::same("NPM_TOKEN"),
             Mapping {
@@ -769,6 +771,7 @@ fn the_grant_page_shows_the_bundle_and_each_variable() {
         by: String::new(),
     };
     let html = super::render_grant(&f.broker, &view, EMAIL);
+    assert!(html.contains("1 of 2 approvals"));
     assert!(html.contains("<th>Bundle</th><td><strong>deploy</strong></td>"));
     assert!(html.contains("<code>NPM_TOKEN</code> from secret <code>NPM_TOKEN</code>"));
     assert!(html.contains("<code>KEY</code> from secret <code>DEPLOY_KEY</code>"));

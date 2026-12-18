@@ -437,6 +437,11 @@ impl Broker {
         sinks.start(&self.audit)
     }
 
+    /// Share the single local writer (including its chain and sinks) with secret grants.
+    pub fn audit_log(&self) -> Arc<AuditFile> {
+        Arc::clone(&self.audit)
+    }
+
     pub fn audit(&self, event: &str, fields: serde_json::Value) -> Result<(), String> {
         self.audit.write(event, fields)
     }
