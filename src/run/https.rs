@@ -31,13 +31,20 @@ struct Adapter {
 
 /// The runtime and all its sockets live only until the child exits. There
 /// is no unauthenticated fallback when the bundle or listener is unavailable.
-pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtime>, &'static str> {
+pub(super) fn prepare(
+    cmd: &mut Command,
+    env: &ChildEnv,
+    git_host: Option<&str>,
+) -> Result<Option<Runtime>, &'static str> {
     // A secrets-only run has no proxy hop, even if the parent has a CA set.
-    if env.proxy.is_none() && env.session.is_none() {
-        return Ok(None);
-    }
-    let Some(path) = std::env::var_os(CA_FILE) else {
-        return Ok(None);
+    let Some(path) =
+        std::env::var_os(CA_FILE).filter(|_| env.proxy.is_some() || env.session.is_some())
+    else {
+        return if git_host.is_some() {
+            Err("--git-host requires a proxy, session and BOOPIE_PROXY_CA_FILE")
+        } else {
+            Ok(None)
+        };
     };
     let (Some(proxy), Some(token)) = (&env.proxy, &env.session) else {
         return Err("BOOPIE_PROXY_CA_FILE requires a proxy and session");
@@ -45,6 +52,9 @@ pub(super) fn prepare(cmd: &mut Command, env: &ChildEnv) -> Result<Option<Runtim
     let path = Path::new(&path);
     if !valid_bundle(path) {
         return Err("BOOPIE_PROXY_CA_FILE must be an absolute path to a public PEM bundle");
+    }
+    if let Some(host) = git_host {
+        super::git::prepare(cmd, env, host, path)?;
     }
     let console = proxy
         .strip_prefix("http://")
@@ -252,7 +262,7 @@ mod tests {
 
     #[test]
     fn missing_ca_only_blocks_a_proxied_child() {
-        use crate::run::run_child;
+        use crate::run::{parse_run_args, run_child};
         use std::process::ExitCode;
 
         // Isolate the environment from other tests without mutating it in-process.
@@ -279,11 +289,15 @@ mod tests {
             inherit_env: true,
         };
         let check = r#"test "$RELEASED" = dummy && test -z "${HTTPS_PROXY+x}${https_proxy+x}${SSL_CERT_FILE+x}${CURL_CA_BUNDLE+x}${NODE_EXTRA_CA_CERTS+x}${REQUESTS_CA_BUNDLE+x}""#;
-        assert_eq!(
-            run_child(&["/bin/sh".into(), "-c".into(), check.into()], &env),
-            ExitCode::SUCCESS
-        );
-        let forbidden = ["/bin/sh".into(), "-c".into(), "exit 99".into()];
+        let command = |script: &str| {
+            parse_run_args(
+                &["--".into(), "/bin/sh".into(), "-c".into(), script.into()],
+                true,
+            )
+            .expect("command")
+        };
+        assert_eq!(run_child(&command(check), &env), ExitCode::SUCCESS);
+        let forbidden = command("exit 99");
         env.proxy = Some("http://127.0.0.1:9".into());
         assert_eq!(run_child(&forbidden, &env), ExitCode::from(2));
         env.session = Some(Zeroizing::new(random_hex(32)));

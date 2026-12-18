@@ -27,7 +27,7 @@ mod authority;
 mod connect;
 
 pub(crate) use authority::Authority;
-pub(crate) use connect::{AdapterError, adapter_request};
+pub(crate) use connect::{AdapterError, adapter_request, valid_connect_name};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -3346,7 +3346,7 @@ Forwarded: for={SPOOF}\r\nX-Real-IP: {SPOOF}\r\nTrue-Client-IP: {SPOOF}\r\n"
         panic!("no approval is waiting");
     }
 
-    async fn admin_page(console: &Arc<Console>, path: &str) -> String {
+    pub(super) async fn admin_page(console: &Arc<Console>, path: &str) -> String {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
         let req = http::Request::builder()

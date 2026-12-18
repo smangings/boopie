@@ -33,9 +33,9 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie secrets [-o FORMAT]
        boopie secret read NAME
-       boopie exec [--no-inherit-env] [--shell SH] -- <command> [args]
+       boopie exec [--git-host HOST] [--no-inherit-env] [--shell SH] -- <command> [args]
        boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
-                  [--shell SH] -- <command> [args]
+                  [--git-host HOST] [--shell SH] -- <command> [args]
        boopie state export [--to FILE]
        boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
@@ -76,6 +76,9 @@ the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
 a bundle from this identity's grants: one approval covers all of it. The
 values are not written to disk.
 
+--git-host HOST rewrites Git SSH remotes for one lowercase DNS name to
+HTTPS and sets a placeholder GH_TOKEN for gh. Requires a proxy, session
+and BOOPIE_PROXY_CA_FILE. Enable HTTPS interception on the console.
 --no-inherit-env gives the command only PATH and the variables boopie sets.
 --shell SH runs the one string after -- as SH -c STRING. The approval is
 bound to that full command.
@@ -609,7 +612,7 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
             eprintln!("boopie: {err}");
             return ExitCode::from(2);
         }
-        (None, _) if parsed.release.is_some() && env.session_file.is_none() => {}
+        (None, _) if parsed.allows_secret_only() && env.session_file.is_none() => {}
         _ => {
             eprintln!(
                 "boopie: set {} and {} (or {})",
@@ -644,7 +647,7 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         drop(pairing);
         child.secrets = values;
     }
-    run::run_child(argv, &child)
+    run::run_child(&parsed, &child)
 }
 
 fn serve() -> ExitCode {

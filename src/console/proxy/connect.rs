@@ -84,6 +84,15 @@ fn dns_name(host: &str) -> &str {
     host.strip_suffix(":443").unwrap_or(host)
 }
 
+/// Share the exact CONNECT boundary with child URL rewrites: require a
+/// canonical DNS name for SNI, with no port, IP literal or URL-parser alias.
+pub(crate) fn valid_connect_name(name: &str) -> bool {
+    !name.contains(':')
+        && canonical_host(name).is_ok()
+        && reqwest::Url::parse(&format!("https://{name}/"))
+            .is_ok_and(|url| url.domain() == Some(name))
+}
+
 enum Hop {
     Adapter,
     Console,
@@ -113,12 +122,7 @@ fn parse_connect(bytes: &[u8], hop: Hop) -> Result<(String, Option<&str>), &'sta
         .and_then(|s| s.strip_suffix(":443"))
         .ok_or(BAD)?
         .to_ascii_lowercase();
-    // DNS names only: require SNI, with no IP literal or URL-parser alias.
-    if name.contains(':')
-        || canonical_host(&name).is_err()
-        || !reqwest::Url::parse(&format!("https://{name}/"))
-            .is_ok_and(|url| url.domain() == Some(&name))
-    {
+    if !valid_connect_name(&name) {
         return Err(BAD);
     }
     let mut auth = None;

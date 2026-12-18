@@ -142,6 +142,38 @@ fn default_selection_overrides_and_literal_child_arguments() {
 }
 
 #[test]
+fn git_mode_is_opt_in_and_never_falls_back_to_running_unproxied() {
+    let home = Home::new();
+    let token = "ab".repeat(32);
+    let proxy = ("BOOPIE_PROXY_URL", "http://127.0.0.1:1");
+    let session = ("BOOPIE_SESSION", token.as_str());
+    let ca = ("BOOPIE_PROXY_CA_FILE", CANARY);
+    let args = [
+        "exec",
+        "--git-host",
+        "example.com",
+        "--",
+        "sh",
+        "-c",
+        "exit 99",
+    ];
+    for env in [&[proxy, session][..], &[proxy, ca], &[proxy, session, ca]] {
+        assert_eq!(home.run(&args, env).status.code(), Some(2));
+    }
+    let plain = home.run(
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            r#"test "$GH_TOKEN" = private-input-canary && test -z "${GIT_CONFIG_COUNT+x}""#,
+        ],
+        &[proxy, session, ("GH_TOKEN", CANARY)],
+    );
+    assert!(plain.status.success());
+}
+
+#[test]
 fn relay_only_commands_choose_the_identity_without_reading_a_session() {
     let home = Home::new();
     let malformed = home.file("malformed", CANARY);

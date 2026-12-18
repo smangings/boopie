@@ -7,6 +7,7 @@
 //! file. The identity credential and the secret-store token are not given to
 //! the command.
 
+mod git;
 mod https;
 
 use std::ffi::OsString;
@@ -47,9 +48,16 @@ pub struct ChildEnv {
 pub struct RunArgs {
     pub release: Option<Release>,
     pub inherit_env: bool,
+    git_host: Option<String>,
     /// What runs: the command as given, or `[shell, "-c", string]` with
     /// `--shell`. The command digest is taken over this.
     pub argv: Vec<OsString>,
+}
+
+impl RunArgs {
+    pub fn allows_secret_only(&self) -> bool {
+        self.release.is_some() && self.git_host.is_none()
+    }
 }
 
 /// Parse the words after `run` or `exec`. `exec` (`allow_secrets` false)
@@ -58,6 +66,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let mut secrets: Vec<Mapping> = Vec::new();
     let mut bundle: Option<String> = None;
     let mut inherit_env = true;
+    let mut git_host = None;
     let mut shell: Option<OsString> = None;
     let mut i = 0;
     let mut saw_dd = false;
@@ -107,6 +116,18 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
                 }
                 bundle = Some(name.to_owned());
             }
+            "--git-host" => {
+                if git_host.is_some() {
+                    return Err("give --git-host once".into());
+                }
+                let host = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .filter(|name| crate::console::proxy::valid_connect_name(name))
+                    .ok_or("--git-host needs a lowercase DNS name without a port")?;
+                git_host = Some(host.to_owned());
+                i += 1;
+            }
             "--no-inherit-env" => {
                 if !inherit_env {
                     return Err("give --no-inherit-env once".into());
@@ -125,6 +146,9 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
                     return Err("--shell needs a shell, such as /bin/sh".into());
                 }
                 shell = Some(sh.clone());
+            }
+            other if other.starts_with("--git-host=") => {
+                return Err("give --git-host HOST as two arguments".into());
             }
             other => return Err(format!("unknown option {}", clean_text(other, 64))),
         }
@@ -152,6 +176,9 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
             secret_protocol::check_mapping(&secrets).map_err(|err| format!("--secret: {err}"))?;
             for mapping in &secrets {
                 check_client_target(&mapping.env)?;
+                if git_host.is_some() {
+                    git::check_target(&mapping.env)?;
+                }
             }
             Some(Release::Secrets(secrets))
         }
@@ -159,6 +186,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     Ok(RunArgs {
         release,
         inherit_env,
+        git_host,
         argv,
     })
 }
@@ -533,7 +561,8 @@ pub fn prepare(cmd: &mut Command, env: &ChildEnv) {
     }
 }
 
-pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
+pub fn run_child(args: &RunArgs, env: &ChildEnv) -> ExitCode {
+    let argv = &args.argv;
     let Some(program) = argv.first() else {
         eprintln!("boopie: missing command");
         return ExitCode::from(2);
@@ -541,7 +570,7 @@ pub fn run_child(argv: &[OsString], env: &ChildEnv) -> ExitCode {
     let mut cmd = Command::new(program);
     cmd.args(&argv[1..]);
     prepare(&mut cmd, env);
-    let _https = match https::prepare(&mut cmd, env) {
+    let _https = match https::prepare(&mut cmd, env, args.git_host.as_deref()) {
         Ok(runtime) => runtime,
         Err(message) => {
             eprintln!("boopie: {message}");
