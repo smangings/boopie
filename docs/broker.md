@@ -77,7 +77,7 @@ push. Check the [wrapper options](commands.md#item-wrapper) if no request arrive
 
 Only needed for named releases or a console credential that references a
 `secret` (including an OAuth client secret). Configure each process that
-needs the store independently. The current adapter uses Bitwarden Secrets
+needs the store independently. For other providers, see [reader configuration](../README.md#choosing-secret-store-readers). The default adapter uses Bitwarden Secrets
 Manager through `bws`; the stock container doesn't include it. Use a trusted
 native executable or an image that adds it.
 
@@ -239,10 +239,11 @@ a child or custom client printing values it already gets through `run`.
 
 ## Suspend or revoke a pairing
 
-Use **Deny-list** on the broker's pairing row for an immediate stop by
+Use **Revoke** on the broker's pairing row for an immediate stop by
 fingerprint and proved name. Check that windows are closed and a retry is
-refused. The list survives restart. **Allow again** reverses a suspension;
-a name can also be removed separately. The page retains only 256 recent
+refused. The list survives restart. **Allow again** unblocks the fingerprint
+and the currently displayed name for all devices sharing it. A former name
+stays blocked. A name can also be unblocked separately. The page retains only 256 recent
 pairings, not the complete set of valid keys.
 
 To revoke, remove or replace the **old key** in `psks.json` for an item, or

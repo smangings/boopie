@@ -45,6 +45,9 @@ implemented.
 | Requests | [Private profiles](proxy.md#select-a-client-profile) · [HTTPS interception](proxy.md#use-an-https-client) · [Agent discovery and checks](proxy.md#inspect-your-access) · [Forward proxy and reverse route](proxy.md#send-a-call) · [Response scrubbing](proxy.md#what-comes-back) · [HTTP failures](proxy.md#diagnose-a-failure) |
 | Detection and response | [Activity filters](operations.md#review-activity) · [Unusual activity alerts](operations.md#watch-for-unusual-activity) · [Canaries](operations.md#set-a-canary) · [Kill switch and recovery](operations.md#pause-and-recover) · [Revocation](operations.md#revoke-access) |
 | Operations | [Health and troubleshooting](operations.md) · [Metrics](operations.md#scrape-metrics) · [Verify and ship audit logs](operations.md#verify-and-ship-audit-logs) · [Backup and recovery](operations.md#back-up-and-restore) |
+| Command setup | [Run-scoped sessions](../README.md#a-session-for-one-command) · [Agent configuration](../README.md#attach-a-coding-agent) · [Git and gh](../README.md#git-and-gh-through-the-proxy) |
+| Approval safeguards | [Passkeys](../README.md#passkey-step-up) · [Scheduling](../README.md#approval-scheduling) · [Emergency codes](../README.md#terminal-break-glass-approval) · [Device revocation](broker.md#suspend-or-revoke-a-pairing) |
+| Operator controls | [Read-only stores](../README.md#choosing-secret-store-readers) · [Secret changes](../README.md#write-only-secret-changes) · [Model API budgets](../README.md#spend-caps-for-model-apis) |
 | Automation | [CLI and flags](commands.md) · [Python and TypeScript page clients](clients.md) · [Trust example](../examples/trust.json) · [Policy cases](../examples/policy-tests.json) |
 
 This handbook follows the code in this checkout. Use the matching revision

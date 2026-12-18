@@ -14,7 +14,7 @@ unverified package with the same name from a registry.
 | Page | Python module | TypeScript import | Operations |
 | --- | --- | --- | --- |
 | Broker | `boopie_client.approval` | `boopie-client/approval` | `ApprovalServiceClient`: health, index, item request and decision, revoke window, manage deny-list. [Approval model](../model/approval.smithy) |
-| Console | `boopie_client.console` | `boopie-client/console` | `ConsoleServiceClient`: health, overview, sessions, token page, grants, services, expiry, approvals, windows, OAuth, Activity, machines, connect decisions and emergency pause. [Console model](../model/console.smithy) |
+| Console | `boopie_client.console` | `boopie-client/console` | `ConsoleServiceClient`: health, overview, sessions, token page, grants, services, expiry, approvals, windows, OAuth, Activity, machines, connect decisions, secret changes and emergency pause. [Console model](../model/console.smithy) |
 
 There is one method per modeled operation. Broker secret-grant pages (`/g/`)
 aren't in the generated SDK. Use the protected page for those.

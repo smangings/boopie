@@ -78,7 +78,12 @@ Send e.g. `{"method":"GET","url":"http://api.example.com/v1/items"}`
 
 ## Send a call
 
-`boopie exec` and `boopie run` without secret options set `HTTP_PROXY`,
+The examples below **reuse an existing session**. For a machine job without
+a session file, [start a session for one command](../README.md#a-session-for-one-command).
+In that mode the parent holds the token, and the child uses an authenticated
+loopback proxy instead of a session header. Keep its URL private.
+
+With an existing session, `boopie exec` and `boopie run` set `HTTP_PROXY`,
 `http_proxy` and `BOOPIE_SESSION` for the child. They **don't add the HTTP
 authentication header** for an arbitrary program. `exec` refuses secret
 options. Neither command prevents other network access. Use a trusted

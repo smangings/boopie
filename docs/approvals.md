@@ -14,6 +14,10 @@ the caller's credential.
 | Broker `/g/{id}` | Identity, destination, bundle if any, every variable and secret name, masked command and digest for a run. **Stdout** sends a value to the requester directly. | 100 seconds, single use |
 | Console `/approvals/{id}` | Session, service, method, host, full normalized path and query, body length and SHA-256. A digest alone doesn't tell you what a body does. | Up to 3 minutes |
 
+These are default waits. [Approval scheduling](../README.md#approval-scheduling)
+can shorten them. Queued requests are not actionable during quiet hours;
+the deadline still runs. A backup notification does not grant voting rights.
+
 The broker home page shows relay state, recent item requests, windows,
 pairings, deny-list and pending secret grants. The console overview shows
 vaults, rules, waiting calls and windows; **Agent sessions** and **OAuth apps**
@@ -67,6 +71,11 @@ Comparison ignores ASCII case.
   edits. Protected pushes leave details on the page.
 - **Broker:** [protect secret names across identities](broker.md#grant-named-secrets).
   Console lists don't apply.
+
+[Passkey step-up](../README.md#passkey-step-up) requires a fresh verified
+assertion for each approval. If paired voting also applies, both people
+verify, even when separate members of a bundle trigger the two requirements.
+An operator code is never a substitute for a passkey or a second voter.
 
 Two-person pushes carry only the approval link, not a command or request
 contents. Every two-person request requires fresh votes even with `always`,

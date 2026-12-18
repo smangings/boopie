@@ -16,10 +16,11 @@ boopie connect
 boopie status [-o FORMAT]
 boopie services [NAME] [-o FORMAT]
 boopie check METHOD URL [-o FORMAT]
-boopie exec [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
+boopie attach <claude|codex|generic> [--dry-run]
+boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie secrets [-o FORMAT]
 boopie secret read NAME
-boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
+boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--services NAME[,NAME...]] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie config check [--config PATH] [-o FORMAT]
 boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
 ```
@@ -42,9 +43,13 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   bundle, never both. [Secret read](broker.md#read-one-value) takes one name,
   requires fresh approval and writes sensitive bytes without a newline or
   format option. Supply `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE` or equivalents.
-  Plain `run` is like `exec`. Both require `--`; `--shell` takes a shell and
+  With an existing session, plain `run` is like `exec`. Without one, see
+  [command-scoped sessions](../README.md#a-session-for-one-command).
+  Both require `--`; `--shell` takes a shell and
   makes the command one string. `--no-inherit-env` keeps PATH and injected
   variables only.
+- [Attach a coding agent](../README.md#attach-a-coding-agent) installs settings, not a token.
+  Use [Git and gh](../README.md#git-and-gh-through-the-proxy) with an exact host and trusted proxy CA.
 - [Offline validation](console.md#test-before-deploying): `config check`
   validates the trust model; `config test` compares synthetic calls to
   expectations. `--config` overrides `BOOPIE_CONFIG`; coverage is optional.
@@ -80,12 +85,19 @@ grants set ID SERVICE[/TOOL] always|approval|never
 grants revoke ID SERVICE[/TOOL]
 approvals list
 approvals approve ID [--minutes N | --remember]
+approvals break-glass ID
 approvals deny ID
+secret set|rotate|delete NAME [--scope ALIAS]
 windows list
 windows revoke SESSION SERVICE[/TOOL]
 kill-switch on|off|status
 reload
 ```
+
+[Secret writes](../README.md#write-only-secret-changes) require separate operator
+permissions. Pipe set and rotate values on stdin, never as arguments. When
+[break-glass](../README.md#terminal-break-glass-approval) is enabled, only
+one-time socket approvals with a terminal code are available.
 
 Use **session IDs** for sessions, services, grants and windows. Creation
 prints the token once; never log stdout. Hours default to 24 on creation;

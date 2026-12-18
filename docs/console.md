@@ -119,8 +119,8 @@ rule action, global precedes vault, then service, in file order.
 2. Missing required body evidence or a matching `block` denies.
 3. An applicable `never` grant denies.
 4. A spent `rate_limit` denies with `Retry-After`.
-5. [Two-person services](approvals.md#who-can-vote) hold every otherwise
-   eligible call for fresh votes. An `approval` grant can also hold a call.
+5. [Passkey and two-person services](approvals.md#who-can-vote) hold every otherwise
+   eligible call for fresh verification or votes, or both. An `approval` grant can also hold a call.
 6. An `approval` rule holds even with an `always` grant or open window.
 7. An `allow` rule (service scope only) can open **even a path with no
    matching tool**. Treat it as an explicit exception.
@@ -334,7 +334,9 @@ exit status first**: failure can leave the old token intact. If delivery or
 writing fails, check for and end any stranded session. On success set
 `BOOPIE_PROXY_URL` explicitly and [verify access](proxy.md#inspect-your-access).
 Machine **Pause** prevents issuance only; resume before key expiry. **Revoke**
-permanently removes the key and all its session rows. Verify both old access
+permanently removes the key and all its session rows. An incomplete drain
+means registered calls may still be in flight, not that the key works again.
+Verify both old access
 and new issuance fail. To disable the listener unset its settings and restart;
 revoke unwanted keys and end outstanding sessions separately.
 
