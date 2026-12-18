@@ -140,7 +140,7 @@ async fn failed_backup_is_one_attempt_and_never_logs_the_link_or_actor() {
     let mut prompt = schedule.start().expect("open");
     tokio::time::advance(Duration::from_secs(2)).await;
     for _ in 0..2 {
-        schedule.dispatch(&mut prompt, None, "private-link".into(), |_| true);
+        schedule.dispatch(&mut prompt, None, "private-link".into(), |_| true, |_| true);
     }
     assert_eq!(
         rx.recv().await.expect("failure logged"),

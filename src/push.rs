@@ -7,7 +7,7 @@
 //! console hold: it queues each push for every configured implementation, so
 //! a slow or failing one never blocks another, or the request path.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
@@ -20,6 +20,8 @@ mod slack;
 mod test_server;
 
 pub use fanout::FanOut;
+#[cfg(test)]
+pub(crate) use fanout::test_lane;
 pub use settings::{NotifierSettings, SlackOptions, Vars};
 pub use slack::Slack;
 
@@ -41,9 +43,55 @@ pub struct Push {
     pub click: Option<String>,
 }
 
+/// Private queue metadata, never part of the provider payload. A scheduled
+/// push must be checked after dequeue and again before every retry.
+#[derive(Clone)]
+pub struct ScheduledPush {
+    push: Push,
+    live: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ScheduledPush {
+    pub(crate) fn new(push: Push, live: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            push,
+            live: Arc::new(live),
+        }
+    }
+
+    pub fn current(&self) -> Option<&Push> {
+        (self.live)().then_some(&self.push)
+    }
+}
+
+#[derive(Clone)]
+enum QueuedPush {
+    Ordinary(Push),
+    Scheduled(ScheduledPush),
+}
+
+impl From<Push> for QueuedPush {
+    fn from(push: Push) -> Self {
+        Self::Ordinary(push)
+    }
+}
+
+impl QueuedPush {
+    fn current(&self) -> Option<&Push> {
+        match self {
+            Self::Ordinary(push) => Some(push),
+            Self::Scheduled(prompt) => prompt.current(),
+        }
+    }
+}
+
 pub trait Notifier: Send + Sync {
     /// Queue a push. Never blocks and never fails the caller.
     fn send(&self, push: Push);
+
+    /// Enqueue only. The caller holds the request lock: never call `current`
+    /// inline. Notifiers without guarded delivery must drop these prompts.
+    fn send_scheduled(&self, _prompt: ScheduledPush) {}
 }
 
 /// Why one delivery failed. Shown in logs, so it never holds a URL, a token
@@ -298,21 +346,33 @@ impl Deliver for Ntfy {
 
 /// Keeps pushes in memory, for tests.
 #[derive(Default)]
-pub struct Recorder(Mutex<Vec<Push>>);
+pub struct Recorder(Mutex<Vec<QueuedPush>>);
 
 impl Recorder {
     pub fn take(&self) -> Vec<Push> {
-        self.0
+        let items = self
+            .0
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        items
+            .iter()
+            .filter_map(QueuedPush::current)
+            .cloned()
+            .collect()
     }
 }
 
 impl Notifier for Recorder {
     fn send(&self, push: Push) {
         if let Ok(mut v) = self.0.lock() {
-            v.push(push);
+            v.push(push.into());
+        }
+    }
+
+    fn send_scheduled(&self, prompt: ScheduledPush) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(QueuedPush::Scheduled(prompt));
         }
     }
 }

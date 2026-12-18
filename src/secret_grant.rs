@@ -26,7 +26,7 @@ use crate::metrics::Counter;
 use crate::permission::Permission;
 use crate::push::{Notifier, Priority, Push};
 use crate::safe_file::{self, ReadFile};
-use crate::schedule::{Outcome as DecisionOutcome, Prompt, Schedule};
+use crate::schedule::{Audience, Outcome as DecisionOutcome, Prompt, Schedule, recheck};
 use crate::secret_protocol::{self, Mapping, Release, Request, SecretQuery};
 use crate::util::{random_hex, scrub_hex_runs, unix_now};
 
@@ -708,9 +708,23 @@ impl SecretService {
         Outcome::Parked(id)
     }
 
+    fn grant_prompt_live(&self, id: &str, deadline: Instant, audience: Audience) -> bool {
+        let st = lock(&self.state);
+        let Some(w) = st.waiters.get(id) else { return false };
+        // Read only: delivery must never settle or rewrite a grant. As in
+        // settle(), validate the binding before taking the broker gate.
+        w.deadline == deadline
+            && !w.prompt.queued()
+            && self.read_grant(id).as_ref() == Some(&w.original)
+            && !self.release_denied(w.revision, &w.original.identity)
+            && st.schedule.permits(audience, |actor| w.first.as_deref() != Some(actor))
+            && !w.reply.is_closed()
+            && !w.expired(now_of(&st))
+    }
+
     // A deferred grant has no file and no page until its first prompt. The
     // nonce is still consumed. Never hold the broker lock over disk I/O.
-    pub(crate) fn schedule_tick(&self) {
+    pub(crate) fn schedule_tick(self: &Arc<Self>) {
         let mut st = lock(&self.state);
         let schedule = st.schedule.clone();
         let gate = Arc::clone(&lock(&self.gate));
@@ -748,6 +762,7 @@ impl SecretService {
                         Some(self.notifier.as_ref()),
                         self.page_url(&id),
                         |actor| w.first.as_deref() != Some(actor),
+                        recheck(self, &id, w.deadline, Self::grant_prompt_live),
                     );
                 }
             });

@@ -1,4 +1,91 @@
 use super::*;
+use crate::push::test_lane::{
+    Stop::{Backoff, Blocked},
+    TestLane,
+};
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_grant_rechecks_binding_gate_clocks_and_quorum_at_delivery() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for stop in [Blocked, Backoff] {
+        for action in [
+            "deny",
+            "revoke",
+            "wall",
+            "monotonic",
+            "tamper",
+            "backup voted",
+            "other voted",
+        ] {
+            let lane = TestLane::new(stop).await;
+            let dir = temp_dir("grant-guard");
+            let hash = "aa".repeat(32);
+            let mut requester = identity("identity-a", &hash, &[("BAR", Permission::Approval)]);
+            requester.grants[0].two_person = true;
+            let source = Arc::new(MapSource {
+                values: HashMap::new(),
+                calls: StdMutex::default(),
+            });
+            let svc = SecretService::open(
+                &dir,
+                vec![requester],
+                source.clone(),
+                Arc::new(Recorder::default()),
+                "",
+                Arc::new(AuditFile::open(&dir).expect("audit")),
+                None,
+            )
+            .expect("service");
+            let allowed = Arc::new(AtomicBool::new(true));
+            let gate = allowed.clone();
+            svc.set_release_gate(Arc::new(move |_, _, release| {
+                if !gate.load(Ordering::SeqCst) {
+                    return false;
+                }
+                release();
+                true
+            }));
+            svc.set_schedule(Schedule::test(
+                r#"{"auto_deny_seconds":8,"backup":{"notifier":"webhook","approver":"backup","after_seconds":3}}"#,
+                0, lane.notifier.clone(),
+            ));
+            svc.set_now(100);
+            let (tx, _rx) = oneshot::channel();
+            let request = query(&hash, &["BAR"], CMD_A, &"24".repeat(16));
+            let Submit::Pending(id) = svc.handle("identity-a", &request, tx) else {
+                panic!("pending")
+            };
+            tokio::time::advance(Duration::from_secs(3)).await;
+            svc.schedule_tick();
+            lane.enqueued().await;
+            match action {
+                "deny" => assert_eq!(svc.deny(&id, "approver"), Decision::Done),
+                "revoke" => allowed.store(false, Ordering::SeqCst),
+                "wall" => svc.set_now(108),
+                "monotonic" => tokio::time::advance(Duration::from_secs(5)).await,
+                "tamper" => {
+                    let mut grant = svc.read_grant(&id).expect("original");
+                    grant.command_line = "edited".into();
+                    svc.write_grant(&grant).expect("tamper");
+                }
+                _ => {
+                    let actor = if action == "backup voted" {
+                        "BACKUP"
+                    } else {
+                        "first"
+                    };
+                    assert_eq!(svc.approve(&id, actor), Decision::Done);
+                }
+            }
+            lane.drain(
+                action == "other voted",
+                &[&hash, CMD_A, "BAR", "identity-a", "cargo test"],
+            )
+            .await;
+            assert!(source.calls.lock().expect("calls").is_empty());
+        }
+    }
+}
 
 #[tokio::test(start_paused = true)]
 async fn approval_deadline_fences_a_slow_fetch_at_release() {

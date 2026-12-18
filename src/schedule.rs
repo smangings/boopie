@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use crate::push::{Notifier, NotifierSettings, Priority, Push, Vars};
+use crate::push::{Notifier, NotifierSettings, Priority, Push, ScheduledPush, Vars};
 
 const DAY: u64 = 86400;
 const INVALID: &str = "invalid approval schedule";
@@ -104,6 +104,34 @@ pub(crate) enum Prompt {
 impl Prompt {
     pub fn queued(self) -> bool {
         matches!(self, Self::Queued)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Audience {
+    Primary,
+    Backup,
+}
+
+/// Capture just a lookup key and the original deadline, never the waiting
+/// request, notifier, credentials or a strong reference to the owner. Use the
+/// owner's clock type so the guard compares the same instants as settlement.
+pub(crate) fn recheck<T, D>(
+    owner: &Arc<T>,
+    id: &str,
+    deadline: D,
+    check: fn(&T, &str, D, Audience) -> bool,
+) -> impl Fn(Audience) -> bool + Send + Sync + 'static
+where
+    T: Send + Sync + 'static,
+    D: Copy + Send + Sync + 'static,
+{
+    let owner = Arc::downgrade(owner);
+    let id = id.to_owned();
+    move |audience| {
+        owner
+            .upgrade()
+            .is_some_and(|owner| check(&owner, &id, deadline, audience))
     }
 }
 
@@ -276,35 +304,50 @@ impl Schedule {
         }
     }
 
+    pub(crate) fn permits(&self, audience: Audience, eligible: impl FnOnce(&str) -> bool) -> bool {
+        !self.quiet()
+            && match audience {
+                Audience::Primary => true,
+                Audience::Backup => self.backup.as_ref().is_some_and(|b| eligible(&b.approver)),
+            }
+    }
+
     /// Caller holds the owning lock and has revalidated policy and deadline.
+    /// The worker must independently verify these facts at delivery time.
     pub(crate) fn dispatch(
         &self,
         prompt: &mut Prompt,
         primary: Option<&dyn Notifier>,
         link: String,
         eligible: impl FnOnce(&str) -> bool,
+        live: impl Fn(Audience) -> bool + Send + Sync + 'static,
     ) {
         if !self.due(*prompt) || self.quiet() {
             return;
         }
-        let (notifier, title) = if prompt.queued() {
+        let (notifier, title, audience) = if prompt.queued() {
             *prompt = Prompt::Sent(Instant::now());
-            (primary, "Approval needed")
+            (primary, "Approval needed", Audience::Primary)
         } else {
             let Some(backup) = &self.backup else { return };
             *prompt = Prompt::Escalated;
             if !eligible(&backup.approver) {
                 return;
             }
-            (Some(backup.notifier.as_ref()), "Backup approval needed")
+            (
+                Some(backup.notifier.as_ref()),
+                "Backup approval needed",
+                Audience::Backup,
+            )
         };
         if let Some(notifier) = notifier {
-            notifier.send(Push {
+            let push = Push {
                 title: title.into(),
                 body: "Open the approval page to review the request.".into(),
                 priority: Priority::High,
                 click: Some(link),
-            });
+            };
+            notifier.send_scheduled(ScheduledPush::new(push, move || live(audience)));
         }
     }
 

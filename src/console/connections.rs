@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{Console, OpError, TrustConfig, issuance::Budget, lock, sessions};
 use crate::push::{Priority, Push};
-use crate::schedule::{Outcome, Prompt};
+use crate::schedule::{Audience, Outcome, Prompt, recheck};
 use crate::util::{ct_eq, random_hex, unix_now};
 
 #[derive(Debug)]
@@ -69,7 +69,21 @@ impl Console {
         });
     }
 
-    pub(super) fn prompt_connections(&self, inner: &mut super::Inner) {
+    fn connection_prompt_live(&self, id: &str, deadline: Instant, audience: Audience) -> bool {
+        let inner = lock(&self.inner);
+        let Some(req) = inner.connections.pending.get(id) else {
+            return false;
+        };
+        // Approval retains a ticket until redemption, but ends notification.
+        req.decision.is_none()
+            && req.deadline == deadline
+            && req.config.ptr_eq(&Arc::downgrade(&inner.config))
+            && self.require_running(&inner).is_ok()
+            && self.schedule.permits(audience, |_| true)
+            && Instant::now() < deadline
+    }
+
+    pub(super) fn prompt_connections(self: &Arc<Self>, inner: &mut super::Inner) {
         inner.connections.pending.retain(|id, req| {
             if !req.config.ptr_eq(&Arc::downgrade(&inner.config)) {
                 if req.decision.is_none() {
@@ -87,6 +101,7 @@ impl Console {
                     self.notifier.as_deref(),
                     format!("{}/connect/{id}", self.origin()),
                     |_| true,
+                    recheck(self, id, req.deadline, Self::connection_prompt_live),
                 );
             }
             true

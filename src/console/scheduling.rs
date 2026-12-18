@@ -1,7 +1,24 @@
 use super::{Console, Instant, Pending, lock, policy, unix_now};
+use crate::schedule::{Audience, recheck};
+use std::sync::Arc;
 
 impl Console {
-    pub fn schedule_tick(&self) {
+    fn hold_prompt_live(&self, id: &str, deadline: Instant, audience: Audience) -> bool {
+        let inner = lock(&self.inner);
+        let Some(p) = inner.pending.get(id) else {
+            return false;
+        };
+        p.deadline == deadline
+            && self.require_running(&inner).is_ok()
+            && eligible(&inner.config, &inner.sessions, &inner.rates, p)
+            && self
+                .schedule
+                .permits(audience, |actor| p.can_notify(&inner.config, actor))
+            && p.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && Instant::now() < deadline
+    }
+
+    pub fn schedule_tick(self: &Arc<Self>) {
         if !self.schedule.enabled() {
             return;
         }
@@ -33,20 +50,23 @@ impl Console {
             if p.deadline <= Instant::now() || p.tx.as_ref().is_none_or(|tx| tx.is_closed()) {
                 continue;
             }
+            let mut prompt = p.prompt;
             self.schedule.dispatch(
-                &mut p.prompt,
+                &mut prompt,
                 self.notifier.as_deref(),
                 format!("{}/approvals/{}", self.origin, p.id),
-                |actor| {
-                    p.first.as_deref() != Some(actor)
-                        && inner
-                            .config
-                            .vault(&p.vault)
-                            .is_some_and(|v| v.approvers.allows(actor, p.two_person))
-                },
+                |actor| p.can_notify(&inner.config, actor),
+                recheck(self, &p.id, p.deadline, Self::hold_prompt_live),
             );
+            p.prompt = prompt;
         }
         self.cancel_pending(inner, "policy_changed", |p| cancelled.contains(&p.id));
+    }
+}
+
+impl Pending {
+    fn can_notify(&self, config: &super::TrustConfig, actor: &str) -> bool {
+        self.first.as_deref() != Some(actor) && self.visible(config, actor)
     }
 }
 

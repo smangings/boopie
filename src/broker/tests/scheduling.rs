@@ -1,5 +1,51 @@
 use super::*;
+use crate::push::test_lane::{
+    Stop::{Backoff, Blocked},
+    TestLane,
+};
 use crate::schedule::Schedule;
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_item_checks_live_state_before_delivery_and_retry() {
+    for stop in [Blocked, Backoff] {
+        for action in [
+            "approve",
+            "revoke",
+            "disconnect",
+            "expire",
+            "drop owner",
+            "live",
+        ] {
+            let lane = TestLane::new(stop).await;
+            let mut settings = Settings::new(ORIGIN);
+            settings.schedule = Schedule::test(
+                r#"{"auto_deny_seconds":8,"backup":{"notifier":"webhook","approver":"backup","after_seconds":3}}"#,
+                0,
+                lane.notifier.clone(),
+            );
+            let f = fixture_with(temp_dir("item-guard"), settings);
+            let rx = ask(&f.broker, fp(1), "mac", &reason_id("private reason"));
+            let id = waiting(&f.broker).pop().expect("pending");
+            advance(Duration::from_secs(3)).await;
+            f.broker.schedule_tick();
+            lane.enqueued().await;
+            match action {
+                "approve" => assert_eq!(f.broker.approve(&id, EMAIL, None), Decision::Done),
+                "revoke" => assert!(f.broker.deny_list_add(&fp(1), EMAIL).expect("revoke")),
+                "disconnect" => drop(rx),
+                "expire" => advance(Duration::from_secs(5)).await,
+                "drop owner" => {
+                    let weak = Arc::downgrade(&f.broker);
+                    drop(f.broker);
+                    assert!(weak.upgrade().is_none());
+                }
+                _ => {}
+            }
+            lane.drain(action == "live", &[&f.secret, "private reason", EMAIL])
+                .await;
+        }
+    }
+}
 
 fn scheduled() -> (Fixture, Arc<Recorder>) {
     let backup = Arc::new(Recorder::default());

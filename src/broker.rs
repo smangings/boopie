@@ -45,7 +45,7 @@ use crate::audit::{AuditFile, Throttle, Verdict};
 use crate::config::Settings;
 use crate::persist::{DenyEntry, DenyList, DenyName, Observed, Pairings, ReplayCheck, ReplaySet};
 use crate::push::{Notifier, Priority, Push};
-use crate::schedule::{Outcome, Prompt};
+use crate::schedule::{Audience, Outcome, Prompt, recheck};
 use crate::secret_protocol;
 use crate::secrets::Item;
 use crate::util::{clean_text, fp_grouped, fp_hex, fp_short, hhmm_utc, random_hex, unix_now};
@@ -1129,7 +1129,24 @@ impl Broker {
         inner.requests.insert(req.id.clone(), Arc::new(req));
     }
 
-    pub fn schedule_tick(&self) {
+    fn item_prompt_live(&self, id: &str, deadline: Instant, audience: Audience) -> bool {
+        // Same lock order as approval: broker, switch permit, request state.
+        let inner = lock(&self.inner);
+        let Some(req) = inner.requests.get(id) else {
+            return false;
+        };
+        let Ok(_permit) = self.permit(&inner) else {
+            return false;
+        };
+        let state = lock(&req.state);
+        matches!(&*state, State::Waiting(reply, _) if !reply.is_closed())
+            && inner.denied(&req.fp, req.psk.as_deref()).is_none()
+            && self.settings.schedule.permits(audience, |_| true)
+            && req.deadline == deadline
+            && Instant::now() < deadline
+    }
+
+    pub fn schedule_tick(self: &Arc<Self>) {
         let schedule = &self.settings.schedule;
         if !schedule.enabled() {
             return;
@@ -1166,6 +1183,7 @@ impl Broker {
                             Some(self.push.as_ref()),
                             self.page_url(&req.id),
                             |_| true,
+                            recheck(self, &req.id, req.deadline, Self::item_prompt_live),
                         );
                     }
                 }

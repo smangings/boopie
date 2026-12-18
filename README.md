@@ -1200,10 +1200,18 @@ the backup:
 Backup and digest require a primary notifier. Invalid settings or missing
 selected credentials stop startup. Restart to change the schedule. The
 scheduler checks about once per second. Quiet hours defer the digest and
-backup, not decisions on already presented requests. They do not recall
-messages already handed to a notifier, silence unrelated alerts (including
-canaries and pairing notices), or change automatic permissions and open
-windows. Delivery is best effort: a dropped push never authorizes a request.
+backup, not decisions on already presented requests. Before each delivery
+attempt, including a retry after a 429, each notifier drops a queued deferred
+or backup prompt if the request is no longer live, the recipient is no longer
+eligible or quiet hours have begun. A message already handed to the provider
+cannot be recalled. Unrelated alerts (including canaries and pairing notices),
+automatic permissions and open windows are not scheduled. A dropped push
+never authorizes a request.
+
+With `quiet` or `backup` configured, **any change to the console trust config
+cancels all held calls** on reload, even if only an unrelated service changed.
+The caller receives a denial and must retry under the new policy. A reload
+with identical trust settings does not cancel held calls.
 
 ### State and audit log
 
@@ -1953,6 +1961,8 @@ on the console, 100 seconds for broker secrets). One eligible denial ends the re
 Only the second distinct approval can release it. Block, never and rate limits
 are checked again at release. Partial votes do not survive a restart, a
 change to a session grant on that service, or removal of the service.
+With [quiet hours or backup prompts](#approval-scheduling), a changed trust
+config also cancels ordinary holds, including those on unchanged services.
 
 Each vote must reach the local audit log before it counts: `approval_vote`
 on the console or `secret_vote` on the broker, with `id`, `by`, `count` and

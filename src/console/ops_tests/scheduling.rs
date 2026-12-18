@@ -1,5 +1,9 @@
 use super::*;
 use crate::push::Recorder;
+use crate::push::test_lane::{
+    Stop::{Backoff, Blocked},
+    TestLane,
+};
 use crate::schedule::Schedule;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -102,6 +106,135 @@ async fn no_escalation_for_an_ineligible_backup_or_after_cancellation() {
     f.console.schedule_tick();
     assert!(lock(&f.console.inner).pending.is_empty());
     assert!(primary.take().is_empty() && backup.take().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_hold_rechecks_the_waiter_and_voter_before_each_attempt() {
+    for stop in [Blocked, Backoff] {
+        for action in [
+            "disconnect",
+            "settle",
+            "backup voted",
+            "other voted",
+            "quiet",
+        ] {
+            let lane = TestLane::new(stop).await;
+            let mut config: Value = serde_json::from_str(FULL).expect("config");
+            config["vaults"][0]["services"][0]["two_person"] = json!(true);
+            let mut f = fixture(&config.to_string());
+            let c = Arc::get_mut(&mut f.console).expect("exclusive");
+            c.notifier = Some(Arc::new(Recorder::default()));
+            c.schedule = Schedule::test(RULES, 60, lane.notifier.clone());
+            let hold = held(start(&f, "GET", "/v1/private"));
+            let c = &f.console;
+            tokio::time::advance(Duration::from_secs(3)).await;
+            c.schedule_tick();
+            lane.enqueued().await;
+            match action {
+                "disconnect" => drop(hold),
+                "settle" => c.deny(&hold.approval_id, EMAIL).expect("deny"),
+                "quiet" => c.schedule.set_time(0),
+                _ => {
+                    let first = if action == "backup voted" {
+                        "BACKUP"
+                    } else {
+                        EMAIL
+                    };
+                    c.approve(&hold.approval_id, first, ApproveMode::Once)
+                        .expect("first vote");
+                }
+            }
+            // No scheduler tick after the state change.
+            lane.drain(
+                action == "other voted",
+                &[&f.token, "up-value", "/v1/private", EMAIL],
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unrelated_trust_change_cancels_ordinary_holds_and_queued_prompts() {
+    for deferred in [false, true] {
+        let lane = TestLane::new(Blocked).await;
+        let mut f = fixture(FULL);
+        let c = Arc::get_mut(&mut f.console).expect("exclusive");
+        if deferred {
+            c.notifier = Some(lane.notifier.clone());
+            c.schedule = Schedule::test(
+                r#"{"quiet":{"start":"23:00","end":"00:01","action":"queue"}}"#,
+                59,
+                Arc::new(Recorder::default()),
+            );
+        } else {
+            c.notifier = Some(Arc::new(Recorder::default()));
+            c.schedule = Schedule::test(
+                r#"{"backup":{"notifier":"webhook","approver":"backup","after_seconds":3}}"#,
+                60,
+                lane.notifier.clone(),
+            );
+        }
+        let mut hold = held(start(&f, "GET", "/v1/private"));
+        f.console.schedule.set_time(60);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        f.console.schedule_tick();
+        lane.enqueued().await;
+        f.console.reload("test").expect("unchanged");
+        assert!(f.console.approval(&hold.approval_id).is_some());
+        let mut config: Value = serde_json::from_str(FULL).expect("config");
+        let mut extra = config["vaults"][0]["services"][1].clone();
+        extra["name"] = json!("extra");
+        extra["host"] = json!(format!("extra.{OTHER}"));
+        config["vaults"][0]["services"]
+            .as_array_mut()
+            .expect("services")
+            .push(extra);
+        std::fs::write(&f.config_path, config.to_string()).expect("trust");
+        f.console.reload("test").expect("unrelated change");
+        assert!(hold.rx.try_recv().expect("cancelled").is_none());
+        lane.drain(false, &[&f.token, "up-value"]).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_connection_checks_approval_before_redemption_and_retry() {
+    use crate::console::connections::Scope;
+    for stop in [Blocked, Backoff] {
+        for action in ["approve", "expire", "live"] {
+            let lane = TestLane::new(stop).await;
+            let (mut f, _, _) = scheduled(
+                FULL,
+                r#"{"quiet":{"start":"23:00","end":"00:01","action":"queue"},"auto_deny_seconds":5}"#,
+            );
+            Arc::get_mut(&mut f.console).expect("exclusive").notifier = Some(lane.notifier.clone());
+            let c = &f.console;
+            let ticket = c.start_connection(PEER).expect("ticket");
+            c.schedule.set_time(60);
+            c.schedule_tick();
+            lane.enqueued().await;
+            match action {
+                "approve" => c
+                    .decide_connection(
+                        &ticket.id,
+                        EMAIL,
+                        Some(Scope {
+                            vault: "lab".into(),
+                            services: vec!["up".into()],
+                            hours: 1,
+                        }),
+                    )
+                    .expect("approved but not redeemed"),
+                "expire" => tokio::time::advance(Duration::from_secs(5)).await,
+                _ => {}
+            }
+            lane.drain(
+                action == "live",
+                &[&ticket.secret, &ticket.code, &f.token, "up-value"],
+            )
+            .await;
+        }
+    }
 }
 
 #[test]
