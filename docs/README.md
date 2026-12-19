@@ -48,7 +48,7 @@ implemented.
 | Command setup | [Run-scoped sessions](../README.md#a-session-for-one-command) · [Agent configuration](../README.md#attach-a-coding-agent) · [Git and gh](../README.md#git-and-gh-through-the-proxy) |
 | Approval safeguards | [Passkeys](../README.md#passkey-step-up) · [Scheduling](../README.md#approval-scheduling) · [Emergency codes](../README.md#terminal-break-glass-approval) · [Device revocation](broker.md#suspend-or-revoke-a-pairing) |
 | Operator controls | [Read-only stores](../README.md#choosing-secret-store-readers) · [Secret changes](../README.md#write-only-secret-changes) · [Model API budgets](../README.md#spend-caps-for-model-apis) |
-| Automation | [CLI and flags](commands.md) · [Python and TypeScript page clients](clients.md) · [Trust example](../examples/trust.json) · [Policy cases](../examples/policy-tests.json) |
+| Automation | [CLI and flags](commands.md) · [Shell completions](commands.md#shell-completions) · [Python and TypeScript page clients](clients.md) · [Trust example](../examples/trust.json) · [Policy cases](../examples/policy-tests.json) |
 
 This handbook follows the code in this checkout. Use the matching revision
 for older binaries. [Keeping the handbook current](maintaining.md) is part

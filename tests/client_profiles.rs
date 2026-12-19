@@ -9,6 +9,8 @@ use std::process::{Command, Output};
 
 #[path = "client_profiles/attach.rs"]
 mod attach;
+#[path = "client_profiles/completions.rs"]
+mod completions;
 
 const CANARY: &str = "private-input-canary";
 

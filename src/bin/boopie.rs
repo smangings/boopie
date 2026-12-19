@@ -23,8 +23,12 @@ use aac_broker::{session_client, socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
+#[path = "boopie/completions.rs"]
+mod completions;
+
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
+       boopie completions bash|zsh|fish  print an offline shell completion script
        boopie audit-verify [DIR|-]  verify retained audit files or stdin
        boopie sessions create --service NAME [--service NAME ...] [--hours N]
        boopie connect
@@ -149,6 +153,7 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Some("completions") => completions::command(args),
         Some("state") => {
             let words: Vec<_> = args.collect();
             let Some(args) = words

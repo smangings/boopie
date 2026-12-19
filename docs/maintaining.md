@@ -20,6 +20,9 @@ second snapshot or document an open pull request as available.
   (usage on stderr, exit 2) and the wrapper/parser source. Run the [policy
   checks](console.md#test-before-deploying) and exercise changed examples with
   disposable fixtures. Use [SDK tests](../README.md#client-sdks) for page changes.
+- [ ] When `boopie` commands or flags change, update the [completion inventory](../src/bin/boopie/completions.rs)
+  and [shell examples](commands.md#shell-completions). With Bash, Zsh and Fish on
+  `PATH`, run `cargo test --locked completions -- --nocapture` and check for skips.
 - [ ] Check relative paths and rendered heading anchors, including cross-links
   to existing references. Review the public diff, branch, commit and PR text
   for secrets, deployment details and private identifiers. Report the revision,
