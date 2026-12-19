@@ -1,6 +1,7 @@
 //! Streamable HTTP, JSON responses only. Terminate both protocols here:
 //! discovery is local, and a connection approval is never a tool permit.
 
+pub(super) mod tools;
 mod upstream;
 
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,7 @@ use crate::console::{
 };
 use crate::util::{random_hex, unix_now};
 
+pub(super) const ROOT: &str = "/mcp";
 pub(super) const PREFIX: &str = "/mcp/";
 const VERSION: &str = "2025-06-18";
 const SESSION: &str = "mcp-session-id";
@@ -24,9 +26,24 @@ const PROTOCOL: &str = "mcp-protocol-version";
 const TTL: Duration = Duration::from_secs(3600);
 const MAX_JSON: usize = 256 * 1024;
 
+#[derive(Clone)]
+enum Scope {
+    Hosted(String),
+    Http(Vec<String>),
+}
+
+impl Scope {
+    fn matches(&self, endpoint: Option<&str>) -> bool {
+        match self {
+            Self::Hosted(name) => endpoint == Some(name),
+            Self::Http(_) => endpoint.is_none(),
+        }
+    }
+}
+
 struct Connection {
     session: String,
-    service: String,
+    scope: Scope,
     expires: Instant,
     initialized: bool,
 }
@@ -42,18 +59,53 @@ impl Sessions {
         self.0.retain(|_, c| now < c.expires);
     }
 
-    pub(in crate::console) fn retain_services(&mut self, session: &str, services: &[String]) {
+    pub(in crate::console) fn retain_services(
+        &mut self,
+        session: &str,
+        services: &[String],
+    ) -> HashSet<String> {
         self.0
-            .retain(|_, c| c.session != session || services.contains(&c.service));
+            .extract_if(|_, c| {
+                c.session == session
+                    && match &c.scope {
+                        Scope::Hosted(name) => !services.contains(name),
+                        Scope::Http(names) => names.iter().any(|name| !services.contains(name)),
+                    }
+            })
+            .map(|(key, _)| key)
+            .collect()
     }
 
-    pub(in crate::console) fn active(&self, key: &str, session: &str, service: &str) -> bool {
+    /// Checked before prompting, on release, before lookup and at dispatch.
+    pub(in crate::console) fn permits(&self, op: &Operation, session: &str, service: &str) -> bool {
+        let key = match op {
+            Operation::Call { connection, .. } | Operation::Http { connection } => connection,
+            Operation::Connect | Operation::HttpConnect(_) => return true,
+        };
         self.0.get(key).is_some_and(|c| {
             c.session == session
-                && c.service == service
                 && c.initialized
                 && Instant::now() < c.expires
+                && match (&c.scope, op) {
+                    (Scope::Hosted(name), Operation::Call { .. }) => name == service,
+                    (Scope::Http(names), Operation::Http { .. }) => {
+                        names.iter().any(|n| n == service)
+                    }
+                    _ => false,
+                }
         })
+    }
+
+    /// A held request must time out no later than its connection, including
+    /// during quiet hours or while waiting for another vote.
+    pub(in crate::console) fn deadline(&self, op: &Operation, wait: Instant) -> Instant {
+        match op {
+            Operation::Call { connection, .. } | Operation::Http { connection } => self
+                .0
+                .get(connection)
+                .map_or_else(Instant::now, |c| wait.min(c.expires)),
+            Operation::Connect | Operation::HttpConnect(_) => wait,
+        }
     }
 
     fn capacity(&mut self, session: &str) -> Result<(), Stop> {
@@ -64,14 +116,14 @@ impl Sessions {
         Ok(())
     }
 
-    fn open(&mut self, session: &str, service: &str) -> Result<String, Stop> {
+    fn open(&mut self, session: &str, scope: Scope) -> Result<String, Stop> {
         self.capacity(session)?;
         let id = random_hex(32);
         self.0.insert(
             hash_token(&id),
             Connection {
                 session: session.into(),
-                service: service.into(),
+                scope,
                 expires: Instant::now() + TTL,
                 initialized: false,
             },
@@ -83,18 +135,25 @@ impl Sessions {
 #[test]
 fn connections_are_bounded_and_expire_without_housekeeping() {
     let mut sessions = Sessions::default();
+    let hosted = || Scope::Hosted("service".into());
     for _ in 0..8 {
-        assert!(sessions.open("session", "service").is_ok());
+        assert!(sessions.open("session", hosted()).is_ok());
     }
-    assert!(sessions.open("session", "service").is_err());
-    let other = sessions.open("other", "service").ok().expect("other ID");
+    assert!(sessions.open("session", hosted()).is_err());
+    let other = sessions.open("other", hosted()).ok().expect("other ID");
     let key = hash_token(&other);
     let connection = sessions.0.get_mut(&key).expect("digest");
     connection.initialized = true;
-    assert!(sessions.active(&key, "other", "service"));
-    assert!(!sessions.active(&key, "other", "different"));
-    sessions.0.get_mut(&key).expect("connection").expires = Instant::now();
-    assert!(!sessions.active(&key, "other", "service"));
+    let op = Operation::Call {
+        connection: key.clone(),
+        tool: "read".into(),
+    };
+    assert!(sessions.permits(&op, "other", "service"));
+    assert!(!sessions.permits(&op, "other", "different"));
+    let end = Instant::now();
+    sessions.0.get_mut(&key).expect("connection").expires = end;
+    assert_eq!(sessions.deadline(&op, end + TTL), end);
+    assert!(!sessions.permits(&op, "other", "service"));
     sessions.retain_services("session", &[]);
     sessions.prune();
     assert!(sessions.0.is_empty());
@@ -103,13 +162,16 @@ fn connections_are_bounded_and_expire_without_housekeeping() {
 #[derive(Clone)]
 pub(in crate::console) enum Operation {
     Connect,
+    HttpConnect(Vec<String>),
     Call { tool: String, connection: String },
+    Http { connection: String },
 }
 
 pub(in crate::console) struct Exchange {
     pub(in crate::console) operation: Operation,
     pub(in crate::console) preview: String,
-    id: Value,
+    pub(super) id: Value,
+    pub(super) client: Option<crate::console::scrub::Scrubber>,
 }
 
 pub(super) fn check_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
@@ -160,7 +222,7 @@ fn reply(id: &Value, result: Value) -> Value {
 pub(super) async fn handle<'a>(
     console: &'a Console,
     mut sock: Client<'a>,
-    name: &str,
+    name: Option<&str>,
     head: &Head,
     bytes: &[u8],
 ) -> Result<(), String> {
@@ -173,7 +235,7 @@ pub(super) async fn handle<'a>(
     }
 }
 
-fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan, Stop> {
+fn plan(console: &Console, name: Option<&str>, head: &Head, bytes: &[u8]) -> Result<Plan, Stop> {
     // This listener is for native clients only. No browser or CORS origins.
     let header = |field: &str| {
         head.headers
@@ -192,13 +254,17 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
             .find_token(&head.token)
             .filter(|s| s.is_open(unix_now()))
             .ok_or_else(|| fail(401, Decision::Unauthenticated, "session refused"))?;
-        if !session.services.iter().any(|s| s == name) {
+        if name.is_some_and(|name| !session.services.iter().any(|s| s == name)) {
             return Err(denied());
         }
         (inner.config.clone(), session.clone(), inner.generation)
     };
-    let service = config.service(&session.vault, name).ok_or_else(denied)?;
-    let endpoint = service.mcp_path.as_deref().ok_or_else(denied)?;
+    let hosted = name
+        .map(|name| {
+            let service = config.service(&session.vault, name).ok_or_else(denied)?;
+            Ok((service, service.mcp_path.as_deref().ok_or_else(denied)?))
+        })
+        .transpose()?;
     if head.method != "POST" {
         return Err(fail(405, Decision::BadRequest, "MCP requires POST"));
     }
@@ -239,7 +305,7 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
         return Err(invalid());
     }
     let headers = vec![("content-type".into(), "application/json".into())];
-    let (operation, preview, body) = if method == "initialize" {
+    let (operation, preview, body, host, path) = if method == "initialize" {
         if session_id.is_some()
             || !params.get("protocolVersion").is_some_and(Value::is_string)
             || !params.get("capabilities").is_some_and(Value::is_object)
@@ -249,15 +315,30 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
         }
         // Don't ring a phone for an already full connection table. Check
         // again under the lock at publication after the wait.
-        lock(&console.inner).mcp.capacity(&session.id)?;
-        (
-            Operation::Connect,
-            "MCP connection only; tool permissions still apply".into(),
-            Vec::new(),
-        )
+        let mut inner = lock(&console.inner);
+        inner.mcp.capacity(&session.id)?;
+        let (op, host, preview) = if let Some((service, _)) = hosted {
+            (
+                Operation::Connect,
+                &*service.host,
+                "MCP connection only; tool permissions still apply".into(),
+            )
+        } else {
+            if inner.generation != generation {
+                return Err(denied());
+            }
+            let (host, names) = policy::connection_scope(&config, &session, &inner.rates)?;
+            let preview = format!(
+                "MCP connection only; HTTP services: {}. Each call still requires policy checks.",
+                names.join(", ")
+            );
+            (Operation::HttpConnect(names), host, preview)
+        };
+        (op, preview, Vec::new(), host, "/initialize")
     } else {
-        let key = hash_token(session_id.ok_or_else(invalid)?);
-        {
+        let sid = session_id.ok_or_else(invalid)?;
+        let key = hash_token(sid);
+        let scope = {
             let mut inner = lock(&console.inner);
             if inner.generation != generation || !session.is_open(unix_now()) {
                 return Err(denied());
@@ -267,7 +348,7 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
                 .0
                 .get_mut(&key)
                 .filter(|c| {
-                    c.session == session.id && c.service == name && Instant::now() < c.expires
+                    c.session == session.id && c.scope.matches(name) && Instant::now() < c.expires
                 })
                 .ok_or_else(missing)?;
             if method == "notifications/initialized" {
@@ -277,10 +358,14 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
             if !c.initialized {
                 return Err(invalid());
             }
-        }
+            c.scope.clone()
+        };
         match method {
             "ping" => return Ok(Plan::Local(reply(id, json!({})))),
             "tools/list" if !params.contains_key("cursor") => {
+                let Some((service, _)) = hosted else {
+                    return Ok(Plan::Local(reply(id, json!({"tools": tools::schemas()}))));
+                };
                 let tools: Vec<_> = service
                     .tools
                     .iter()
@@ -306,6 +391,10 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
         {
             return Err(invalid());
         }
+        if let Scope::Http(names) = scope {
+            return tools::plan(console, &names, head, sid, id, tool, args);
+        }
+        let (service, endpoint) = hosted.ok_or_else(denied)?;
         if !service.tools.iter().any(|t| t.name == tool) {
             return Err(denied());
         }
@@ -332,15 +421,17 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
             },
             preview,
             body,
+            &*service.host,
+            endpoint,
         )
     };
-    let connect = matches!(operation, Operation::Connect);
+    let connect = matches!(operation, Operation::Connect | Operation::HttpConnect(_));
     Ok(Plan::Authorize(Box::new(Request {
         binding: Some(config.clone()),
         via: Via::Reverse,
         method: if connect { "MCP" } else { "POST" }.into(),
-        path: if connect { "/initialize" } else { endpoint }.into(),
-        host: service.host.clone(),
+        path: path.into(),
+        host: host.into(),
         query: String::new(),
         headers,
         body,
@@ -349,6 +440,7 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
             operation,
             preview,
             id: id.clone(),
+            client: None,
         }),
     })))
 }
@@ -362,7 +454,13 @@ pub(super) async fn finish(
     path: &str,
     body: Vec<u8>,
 ) -> Result<(), String> {
-    if matches!(rpc.operation, Operation::Connect) {
+    let scope = match rpc.operation {
+        Operation::Connect => Some(Scope::Hosted(permit.injection.service.clone())),
+        Operation::HttpConnect(names) => Some(Scope::Http(names)),
+        Operation::Call { .. } => None,
+        Operation::Http { .. } => return write_stop(sock, &denied(), Via::Reverse).await,
+    };
+    if let Some(scope) = scope {
         let result = {
             let mut inner = lock(&console.inner);
             if permit
@@ -378,9 +476,7 @@ pub(super) async fn finish(
             {
                 Err(denied())
             } else {
-                inner
-                    .mcp
-                    .open(&permit.session_id, &permit.injection.service)
+                inner.mcp.open(&permit.session_id, scope)
             }
         };
         let sid = match result {

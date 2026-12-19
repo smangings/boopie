@@ -28,6 +28,7 @@ use super::config::{
     Action, Credential, Permission, Rule, RuleScope, Service, Tool, TrustConfig, Vault, method_ok,
     path_matches,
 };
+use super::proxy::mcp::Operation;
 use super::sessions::{Grant, Session};
 
 /// Hash the resolved definition, not the input JSON or the credential value.
@@ -251,6 +252,19 @@ pub(crate) struct Why {
 }
 
 impl Why {
+    fn initial() -> Self {
+        Self {
+            canary: None,
+            step: 1,
+            reason: "session_ended",
+            service: None,
+            rule: None,
+            scope: None,
+            tools: Vec::new(),
+            permission: None,
+        }
+    }
+
     /// This decision, as refused by `limit` when the call was counted.
     pub(crate) fn rate_limited(self, limit: &RateDeny) -> Self {
         self.at(4, "rate_limit").rule(limit.scope, &limit.rule)
@@ -296,13 +310,44 @@ fn decide_inner<'a>(
     rates: Option<&Rates>,
     rate_rules: &mut Vec<MatchedRate<'a>>,
 ) -> (Verdict, Why) {
-    evaluate_with(config, session, query, rates, rate_rules, |service| {
+    // The first credential-backed service anchors the existing approval
+    // machinery. Consent and connection counters cover the *whole* set.
+    let mut anchor_rules = Vec::new();
+    let connecting = if let Some(Operation::HttpConnect(expected)) =
+        query.evidence.and_then(|e| e.mcp.as_ref())
+    {
+        let scope = http_scope(config, session, query, rates, rate_rules);
+        if scope.names != *expected || scope.host != Some(query.host) {
+            let why = Why::initial().at(1, "scope_changed");
+            if let Some(limit) = scope.limit {
+                return (
+                    Verdict::RateLimited(limit.clone()),
+                    why.rate_limited(&limit),
+                );
+            }
+            return (deny(403, "MCP service scope changed"), why);
+        }
+        true
+    } else {
+        false
+    };
+    let rules = if connecting {
+        &mut anchor_rules
+    } else {
+        rate_rules
+    };
+    evaluate_with(config, session, query, rates, rules, |service| {
         let credential = match &service.auth {
             super::config::ServiceAuth::Credential(credential) => credential,
             super::config::ServiceAuth::Canary(action) => return Err(*action),
         };
         Ok(Injection {
-            spend: service.spend.map(Box::new),
+            // A local handshake does not spend or require a request budget.
+            spend: if connecting {
+                None
+            } else {
+                service.spend.map(Box::new)
+            },
             service: service.name.clone(),
             scheme: service.scheme.clone(),
             host: service.host.clone(),
@@ -310,6 +355,88 @@ fn decide_inner<'a>(
             scrub_patterns: service.scrub_patterns,
         })
     })
+}
+
+struct HttpScope<'a> {
+    names: Vec<String>,
+    host: Option<&'a str>,
+    limit: Option<RateDeny>,
+}
+
+/// Evaluate each service as a local handshake, never as an HTTP call. As
+/// with agent discovery, don't trip or identify decoys; require at least
+/// one real HTTP service. A shared scope counter is charged only once.
+fn http_scope<'a>(
+    config: &'a TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: Option<&Rates>,
+    rules: &mut Vec<MatchedRate<'a>>,
+) -> HttpScope<'a> {
+    let mut scope = HttpScope {
+        names: Vec::new(),
+        host: None,
+        limit: None,
+    };
+    let Some(vault) = config.vault(&session.vault) else {
+        return scope;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for service in &vault.services {
+        if service.mcp_path.is_some() || !session.services.contains(&service.name) {
+            continue;
+        }
+        let mut matched = Vec::new();
+        let (verdict, _) = evaluate_with(
+            config,
+            session,
+            Query {
+                host: &service.host,
+                ..query
+            },
+            rates,
+            &mut matched,
+            |_| Ok(()),
+        );
+        match verdict {
+            Verdict::Forward(()) | Verdict::Hold(()) => {
+                if service.credential().is_some() && scope.host.is_none() {
+                    scope.host = Some(&service.host);
+                }
+                scope.names.push(service.name.clone());
+                rules.extend(matched.into_iter().filter(|r| seen.insert(r.key.clone())));
+            }
+            Verdict::RateLimited(limit) => scope.limit = Some(limit),
+            Verdict::Deny { .. } => {}
+        }
+    }
+    scope
+}
+
+pub(super) fn connection_scope<'a>(
+    config: &'a TrustConfig,
+    session: &Session,
+    rates: &Rates,
+) -> Result<(&'a str, Vec<String>), super::Stop> {
+    let mut evidence = Evidence::default();
+    evidence.mcp = Some(Operation::HttpConnect(Vec::new()));
+    let query = Query {
+        method: "MCP",
+        host: "",
+        path: "/initialize",
+        now: crate::util::unix_now(),
+        evidence: Some(&evidence),
+        approved: false,
+        standing: false,
+    };
+    let scope = http_scope(config, session, query, Some(rates), &mut Vec::new());
+    match scope.host {
+        Some(host) => Ok((host, scope.names)),
+        None => Err(scope
+            .limit
+            .map(super::rate_stop)
+            .unwrap_or_else(|| super::deny_stop(403, "no available HTTP services".into()))),
+    }
 }
 
 /// Only the agent's dry run sees the policy a decoy advertises. The unit
@@ -343,16 +470,7 @@ fn evaluate_with<'a, T>(
         approved,
         standing,
     } = query;
-    let why = Why {
-        canary: None,
-        step: 1,
-        reason: "session_ended",
-        service: None,
-        rule: None,
-        scope: None,
-        tools: Vec::new(),
-        permission: None,
-    };
+    let why = Why::initial();
     if !session.is_open(now) {
         return (deny(403, "session ended"), why);
     }
@@ -401,11 +519,14 @@ fn evaluate_with<'a, T>(
 
     // MCP has one real HTTP endpoint. Only the gateway can supply a
     // validated operation, carried unchanged through approval and dispatch.
-    use super::proxy::mcp::Operation;
     let tools = match (&service.mcp_path, evidence.and_then(|e| e.mcp.as_ref())) {
-        (None, None) => Some(matching_tools(service, method, path)),
+        (None, None | Some(Operation::Http { .. })) => Some(matching_tools(service, method, path)),
         // None is a local connection, distinct from a request matching no tools.
-        (Some(_), Some(Operation::Connect)) if method == "MCP" && path == "/initialize" => None,
+        (Some(_), Some(Operation::Connect)) | (None, Some(Operation::HttpConnect(_)))
+            if method == "MCP" && path == "/initialize" =>
+        {
+            None
+        }
         (Some(endpoint), Some(Operation::Call { tool, .. }))
             if method == "POST" && endpoint == path =>
         {
@@ -454,11 +575,15 @@ fn evaluate_with<'a, T>(
     } else {
         // The MCP service default is `never`. Check the effective permissions
         // of its tools instead: at least one must be available.
-        if !service
-            .tools
-            .iter()
-            .any(|t| listed_permission(session, service, Some(t)) != Permission::Never)
-        {
+        let available = if service.tools.is_empty() {
+            listed_permission(session, service, None) != Permission::Never
+        } else {
+            service
+                .tools
+                .iter()
+                .any(|t| listed_permission(session, service, Some(t)) != Permission::Never)
+        };
+        if !available {
             return (deny(403, "no available tools"), why.at(3, "grant_never"));
         }
         None
