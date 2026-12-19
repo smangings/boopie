@@ -6,6 +6,7 @@ broker independently. Neither needs an account on the other.
 | Job | Requester needs | Who gets the value? |
 | --- | --- | --- |
 | [Call an HTTP API](proxy.md) | A console session and a protected route to the proxy | The proxy adds the credential on the upstream hop. The requester holds only a session token. |
+| [Bind access to one process](process-runs.md) | A local Linux machine key and a Unix-socket client | The console holds the session credential. Only the direct child can open new proxy connections. |
 | [Use one copied item](broker.md#request-an-item) | `aac`, the wrapper, a requester pairing token and the relay URL | The paired requester gets the item. The command receives the selected fields. |
 | [Run with named secrets](broker.md#run-with-secrets) | `boopie`, an identity pairing token and the relay URL | The requester gets the approved values and sets them on the child process. |
 | [Read one value](broker.md#read-one-value) | The same identity setup, an explicitly readable grant and fresh approval | The requester gets the exact bytes on stdout. Protect the entire output path. |

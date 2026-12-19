@@ -13,6 +13,11 @@ use super::{ChildEnv, PreparedChild, Release, child_exit_code, git, https, start
 use crate::session_client::{Client, Error, RunScope};
 use Error::{Failed, Usage};
 
+#[cfg(target_os = "linux")]
+mod bound;
+#[cfg(target_os = "linux")]
+pub use bound::run_bound;
+
 const RESERVED: &[&str] = &[
     "BOOPIE_PROXY_URL",
     "BOOPIE_PROFILE",
@@ -81,17 +86,7 @@ pub fn run_temporary(
     }
     // Clear both inherited settings and the direct proxy set by prepare().
     // A clean environment still gets the authenticated local URL below.
-    if env.inherit_env {
-        // Some clients lowercase variable names before looking up proxies.
-        for (name, _) in std::env::vars_os() {
-            if proxy_setting(name.as_encoded_bytes()) {
-                cmd.env_remove(name);
-            }
-        }
-    }
-    for name in RESERVED {
-        cmd.env_remove(name);
-    }
+    clear_proxy(&mut cmd, env.inherit_env);
     let tls = https::configure_ca(&mut cmd).map_err(Usage)?;
     if guard.is_some() && !tls {
         return Err(Usage("--git-host requires BOOPIE_PROXY_CA_FILE"));
@@ -112,7 +107,7 @@ pub fn run_temporary(
             sig = signals.before_spawn() => Ok(signal_exit(sig)),
             bound = https::bind(&mut cmd, proxy, &token, true, tls) => match bound {
                 Ok((listener, adapter)) => {
-                    supervise(cmd, signals.termination(), https::serve(listener, adapter)).await
+                    supervise(cmd, signals.termination(), |_| https::serve(listener, adapter)).await
                 }
                 Err(message) => Err(Failed(message)),
             },
@@ -128,6 +123,20 @@ pub fn run_temporary(
         }
         result
     })
+}
+
+fn clear_proxy(cmd: &mut Command, inherit: bool) {
+    if inherit {
+        // Some clients lowercase variable names before looking up proxies.
+        for (name, _) in std::env::vars_os() {
+            if proxy_setting(name.as_encoded_bytes()) {
+                cmd.env_remove(name);
+            }
+        }
+    }
+    for name in RESERVED {
+        cmd.env_remove(name);
+    }
 }
 
 struct Signals {
@@ -170,10 +179,10 @@ fn signal_exit(sig: Signal) -> ExitCode {
     ExitCode::from(128 + sig.as_raw() as u8)
 }
 
-async fn supervise(
+async fn supervise<F: Future<Output = ()>>(
     cmd: Command,
     stop: impl Future<Output = Signal>,
-    relay: impl Future<Output = ()>,
+    relay: impl FnOnce(Option<Pid>) -> F,
 ) -> Result<ExitCode, Error> {
     let mut child = match tokio::process::Command::from(cmd)
         .kill_on_drop(true)
@@ -206,7 +215,7 @@ async fn supervise(
         status = child.wait() => return status.map(|s| ExitCode::from(child_exit_code(s)))
             .map_err(|_| Failed("cannot wait for the command")),
         sig = deadline => Ok(signal_exit(sig)),
-        _ = relay => Err(Failed("local proxy stopped")),
+        _ = relay(pid) => Err(Failed("local proxy stopped")),
     };
     // Deadline or relay failure: stop serving, force termination and reap
     // before the caller asks the issuer to end the session.

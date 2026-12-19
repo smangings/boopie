@@ -21,6 +21,8 @@ pub mod metrics;
 mod passkey;
 pub mod permission;
 pub mod persist;
+#[cfg(target_os = "linux")]
+mod process_peer;
 pub mod push;
 pub mod relay;
 pub mod run;

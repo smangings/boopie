@@ -1,5 +1,5 @@
-//! Session bootstrap client. The machine key and poll secret only go in
-//! HTTPS bodies. Errors are static: never print a response, URL or key.
+//! TLS session bootstrap client. The local process-bound issuer also reuses
+//! the machine key reader. Never print a response, URL or key.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -268,7 +268,7 @@ impl Client {
         Ok(())
     }
 
-    fn machine_key(file: &Path) -> Result<Zeroizing<String>, Error> {
+    pub(crate) fn machine_key(file: &Path) -> Result<Zeroizing<String>, Error> {
         let invalid = Failed("expected a private machine key file");
         let Ok(ReadFile::Bytes(bytes)) = safe_file::read_path(file, 70) else {
             return Err(invalid);

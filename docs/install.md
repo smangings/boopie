@@ -80,7 +80,11 @@ for emergency resume**. Decide whether to [share pause control with the
 broker](operations.md#pause-and-recover) before initializing state.
 [Full console inputs](../README.md#files-and-environment).
 
-Two separate opt-ins need a restart: [session issuance](console.md#obtain-a-session-over-https)
+For [process-bound runs](process-runs.md#operator-setup), configure a
+separate `BOOPIE_RUN_SOCKET` on Linux and restart. Keep its directory
+separate from both admin sockets. It's off by default.
+
+Two other opt-ins need a restart: [session issuance](console.md#obtain-a-session-over-https)
 adds a private HTTPS listener; [HTTPS interception](proxy.md#use-an-https-client)
 adds authenticated CONNECT on the proxy. Don't reuse their keys or assume
 one protects the other.
