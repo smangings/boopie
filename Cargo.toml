@@ -65,6 +65,11 @@ webauthn-rs = { version = "0.6.3", default-features = false }
 x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["serde"] }
 
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+nix = { version = "0.32", features = ["sched", "socket"] }
+rustix = { version = "1.1.6", features = ["net", "stdio", "termios", "thread"] }
+seccompiler = "0.5"
+
 [dev-dependencies]
 webauthn-authenticator-rs = { version = "0.6.3", features = ["softpasskey"] }
 ap-noise = "=0.11.0"
