@@ -72,7 +72,7 @@ pub(crate) fn prepare_with_ca(
         .enable_all()
         .build()
         .map_err(|_| failed)?;
-    let (listener, adapter) = runtime.block_on(bind(cmd, proxy, token, false, true))?;
+    let (listener, adapter) = runtime.block_on(bind(cmd, proxy, token, false, true, None))?;
     runtime.spawn(serve(listener, adapter));
     Ok(runtime)
 }
@@ -83,13 +83,18 @@ pub(super) async fn bind(
     token: &Zeroizing<String>,
     http: bool,
     https: bool,
+    isolated: Option<TcpListener>,
 ) -> Result<(TcpListener, Arc<Adapter>), &'static str> {
     let console = proxy
         .strip_prefix("http://")
         .ok_or("invalid proxy URL")?
         .to_owned();
     let failed = "cannot start the local proxy";
-    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|_| failed)?;
+    let listener = match isolated {
+        Some(listener) => Ok(listener),
+        None => TcpListener::bind("127.0.0.1:0").await,
+    }
+    .map_err(|_| failed)?;
     let addr = listener.local_addr().map_err(|_| failed)?;
     let password = Zeroizing::new(random_hex(32));
     let credentials = Zeroizing::new(format!("boopie:{}", password.as_str()));

@@ -8,12 +8,14 @@
 //! the command.
 
 pub mod attach;
+mod enforce;
 mod git;
 mod https;
 mod temporary;
 
 pub use temporary::{preflight_temporary, run_temporary};
 
+pub use enforce::network_launcher;
 pub use git::git_remote_https;
 #[cfg(test)]
 pub(crate) use https::prepare_with_ca;
@@ -55,6 +57,7 @@ pub struct ChildEnv {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunArgs {
     pub services: Option<Vec<String>>,
+    pub enforce: bool,
     pub attachment: Option<attach::Target>,
     pub release: Option<Release>,
     pub inherit_env: bool,
@@ -76,6 +79,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let mut secrets: Vec<Mapping> = Vec::new();
     let mut bundle: Option<String> = None;
     let mut services = None;
+    let mut enforce = false;
     let mut attachment = None;
     let mut inherit_env = true;
     let mut git_host = None;
@@ -91,6 +95,12 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
             "--" => {
                 saw_dd = true;
                 break;
+            }
+            "--enforce" => {
+                if !allow_secrets || enforce {
+                    return Err("give --enforce once, with run only".into());
+                }
+                enforce = true;
             }
             "--services" if allow_secrets => {
                 let value = args
@@ -218,6 +228,7 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     };
     Ok(RunArgs {
         services,
+        enforce,
         attachment,
         release,
         inherit_env,
@@ -604,9 +615,13 @@ pub struct PreparedChild {
     cmd: Command,
     _https: Option<tokio::runtime::Runtime>,
     git: Option<git::Guard>,
+    isolation: Option<enforce::Isolation>,
 }
 
 pub fn prepare_child(args: &RunArgs, env: &ChildEnv) -> Result<PreparedChild, String> {
+    if args.enforce && (env.proxy.is_none() || env.session.is_some()) {
+        return Err("--enforce requires a new command-scoped proxy session".into());
+    }
     let (program, rest) = args.argv.split_first().ok_or("missing command")?;
     let mut cmd = Command::new(program);
     cmd.args(rest);
@@ -642,11 +657,15 @@ pub fn prepare_child(args: &RunArgs, env: &ChildEnv) -> Result<PreparedChild, St
         cmd,
         _https: https,
         git,
+        isolation: args.enforce.then(enforce::prepare).transpose()?,
     })
 }
 
 impl PreparedChild {
     pub fn run(mut self, secrets: &[(String, Zeroizing<String>)]) -> ExitCode {
+        if self.isolation.is_some() {
+            return ExitCode::from(2);
+        }
         if self.git.is_some()
             && let Err(message) = git::check_release(secrets)
         {
@@ -872,6 +891,18 @@ mod tests {
 
     fn os(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn enforce_is_a_run_option_not_part_of_the_approved_command() {
+        let args = os(&["--enforce", "--shell", "sh", "--", "true"]);
+        let parsed = parse_run_args(&args, true).expect("enforced run");
+        assert!(parsed.enforce);
+        assert_eq!(parsed.argv, os(&["sh", "-c", "true"]));
+        assert!(parse_run_args(&args, false).is_err());
+        assert!(parse_run_args(&os(&["--enforce", "--enforce", "--", "true"]), true).is_err());
+        let plain = parse_run_args(&os(&["--", "true", "--enforce"]), true).expect("plain");
+        assert!(!plain.enforce);
     }
 
     #[test]

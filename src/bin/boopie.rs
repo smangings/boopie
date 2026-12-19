@@ -35,7 +35,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie secret read NAME
        boopie attach <claude|codex|generic> [--dry-run]
        boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- <command> [args]
-       boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
+       boopie run [--enforce] [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
                   [--services NAME[,NAME...]] [--git-host HOST] [--shell SH] -- <command> [args]
        boopie state export [--to FILE]
        boopie state import FILE [--dry-run] [--sha256 HEX]
@@ -78,6 +78,9 @@ service credential. run with an existing session uses the same proxy mode.
 Without a session, set BOOPIE_MACHINE_KEY_FILE, BOOPIE_ISSUER_URL and
 BOOPIE_PROXY_URL for a command-scoped run. --services selects the services
 (default: the vault's run_services). Only the local proxy holds the token.
+--enforce restricts that command and descendants to the local proxy on
+supported Linux systems. Requires a new session; fails closed if unavailable.
+It does not isolate files, processes or all IPC.
 
 --secret NAME asks central boopie for that value, set as variable NAME on
 the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
@@ -137,6 +140,7 @@ fn main() -> ExitCode {
         return serve();
     };
     match first.to_str() {
+        Some("--internal-network-launcher") => run::network_launcher(),
         Some("--version") => {
             if args.next().is_some() {
                 eprintln!("{USAGE}");
