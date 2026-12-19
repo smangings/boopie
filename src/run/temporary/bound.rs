@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use super::{Signals, clear_proxy, machine_file, signal_exit, supervise};
-use crate::process_peer::{HELLO, MAX_RUN, Peer, SOCKET, TIMEOUT, trusted};
+use crate::process_peer::{Accepted, HELLO, Incoming, MAX_RUN, Peer, SOCKET, TIMEOUT, trusted};
 use crate::run::{ChildEnv, RunArgs, https, prepare};
 use crate::session_client::{Client, Error, Run, RunScope};
 use crate::util::random_hex;
@@ -79,7 +79,9 @@ pub fn run_bound(args: RunArgs, env: &ChildEnv) -> Result<ExitCode, Error> {
             biased;
             sig = signals.before_spawn() => Ok(signal_exit(sig)),
             _ = std::future::ready(()) => {
-                supervise(cmd, signals.termination(), |pid| session.serve(listener, pid, tls)).await
+                supervise(cmd, signals.termination(), |pid| {
+                    session.serve(listener, pid, tls, UnixListener::accept)
+                }).await
             }
         };
         // EOF ends the lease even on spawn error. Wait only for confirmation.
@@ -98,6 +100,59 @@ pub fn run_bound(args: RunArgs, env: &ChildEnv) -> Result<ExitCode, Error> {
         }
         result
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn child_accept_failure_keeps_the_same_command_and_relay() {
+    use crate::process_peer::fail_once;
+    let dir = crate::testutil::temp_dir("child");
+    let path = dir.join("proxy");
+    let listener = UnixListener::bind(&path).expect("child socket");
+    let data = dir.join("data");
+    let console = UnixListener::bind(&data).expect("console socket");
+    let (control, _server) = UnixStream::pair().expect("control");
+    let mut session = Session {
+        peer: Arc::new(Peer::pin(&control).expect("console peer")),
+        control,
+        ended: false,
+        data,
+    };
+    let mut cmd = Command::new("python3");
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("PATH"));
+    cmd.args([
+        "-c",
+        r#"
+import socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(5)
+    s.connect(sys.argv[1])
+    s.sendall(b'GET http://api.example.com/items HTTP/1.1\r\nHost: api.example.com\r\n\r\n')
+    assert s.makefile('rb').readline().startswith(b'HTTP/1.1 204 ')
+"#,
+    ])
+    .arg(path);
+    let run = supervise(cmd, std::future::pending(), |pid| {
+        session.serve(listener, pid, false, fail_once())
+    });
+    let reply = async {
+        let (mut stream, _) = console.accept().await.expect("relay");
+        let expected =
+            b"GET http://api.example.com/items HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        let mut head = vec![0; expected.len()];
+        stream.read_exact(&mut head).await.expect("request");
+        assert!(head == expected);
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .expect("response");
+    };
+    let (status, ()) = timeout(TIMEOUT, async { tokio::join!(run, reply) })
+        .await
+        .expect("bounded relay");
+    assert_eq!(status.expect("child exit"), ExitCode::SUCCESS);
+    assert!(!session.ended);
 }
 
 struct Session {
@@ -154,10 +209,17 @@ async fn start(path: &Path, uid: u32, key: &Path, scope: RunScope) -> Result<Ses
 }
 
 impl Session {
-    async fn serve(&mut self, listener: UnixListener, child: Option<Pid>, tls: bool) {
+    async fn serve(
+        &mut self,
+        listener: UnixListener,
+        child: Option<Pid>,
+        tls: bool,
+        accept: impl AsyncFnMut(&UnixListener) -> Accepted,
+    ) {
         let Some(child) = child else { return };
         let uid = geteuid().as_raw();
         let mut active = JoinSet::new();
+        let mut incoming = Incoming::new("child proxy", accept);
         // supervise owns the unreaped child. Its biased wait and this loop
         // share one task: no accept after wait returns and frees the PID.
         loop {
@@ -168,8 +230,7 @@ impl Session {
                     return;
                 }
                 _ = active.join_next(), if !active.is_empty() => (),
-                accepted = listener.accept() => {
-                    let Ok((client, _)) = accepted else { return };
+                client = incoming.next(&listener) => {
                     if active.len() >= 32 || !Peer::is_child(&client, child.as_raw_pid(), uid) {
                         continue;
                     }

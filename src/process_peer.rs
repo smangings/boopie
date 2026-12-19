@@ -1,5 +1,5 @@
 //! Kernel identity and the local run protocol shared by both Unix hops.
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
@@ -7,12 +7,67 @@ use std::time::Duration;
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::socket::{getsockopt, sockopt::PeerPidfd};
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream, unix::SocketAddr};
+use tokio::time::{Instant, sleep_until};
 
 pub const SOCKET: &str = "BOOPIE_RUN_SOCKET";
 pub const HELLO: &[u8] = b"boopie-run-1\n";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_RUN: usize = 8192;
+
+pub type Accepted = io::Result<(UnixStream, SocketAddr)>;
+
+/// A failed accept must not end the listener's owner. Store the deadline
+/// outside the select branch: other work can cancel the sleep, but cannot
+/// shorten or restart the backoff. Never log the socket path or error text.
+pub struct Incoming<F> {
+    label: &'static str,
+    accept: F,
+    retry_at: Option<Instant>,
+}
+
+impl<F: AsyncFnMut(&UnixListener) -> Accepted> Incoming<F> {
+    pub fn new(label: &'static str, accept: F) -> Self {
+        Self {
+            label,
+            accept,
+            retry_at: None,
+        }
+    }
+
+    pub async fn next(&mut self, listener: &UnixListener) -> UnixStream {
+        loop {
+            if let Some(until) = self.retry_at {
+                sleep_until(until).await;
+                self.retry_at = None;
+            }
+            match (self.accept)(listener).await {
+                Ok((stream, _)) => return stream,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "{}", accept_error(self.label, &err));
+                    self.retry_at = Some(Instant::now() + Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
+fn accept_error(label: &'static str, err: &io::Error) -> String {
+    format!("boopie {label}: accept ({})", err.kind())
+}
+
+#[cfg(test)]
+pub fn fail_once() -> impl AsyncFnMut(&UnixListener) -> Accepted {
+    let mut failed_at = None;
+    async move |listener| {
+        let Some(start): Option<Instant> = failed_at else {
+            failed_at = Some(Instant::now());
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        };
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        listener.accept().await
+    }
+}
 
 // Only the console account (and root) may replace the socket or a path
 // component. A sticky ancestor like /tmp can contain a private directory.
@@ -95,6 +150,36 @@ impl Peer {
 mod tests {
     use super::*;
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_failures_keep_the_deadline_across_select_cancellation() {
+        use std::cell::Cell;
+        use tokio::time::advance;
+
+        let path = crate::testutil::temp_dir("retry").join("private-socket");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let attempts = Cell::new(0);
+        let mut incoming = Incoming::new("child proxy", async |_| {
+            attempts.set(attempts.get() + 1);
+            let err = io::Error::other("/private-socket key-canary");
+            assert_eq!(
+                accept_error("child proxy", &err),
+                format!("boopie child proxy: accept ({})", err.kind())
+            );
+            Err(err)
+        });
+        // Simulate unrelated ready branches continually dropping the accept
+        // future. Retry neither early nor 50 ms after the last cancellation.
+        for tick in 0..=20 {
+            tokio::select! {
+                biased;
+                _ = incoming.next(&listener) => panic!("unexpected stream"),
+                _ = std::future::ready(()) => (),
+            }
+            assert_eq!(attempts.get(), 1 + tick / 5);
+            advance(Duration::from_millis(10)).await;
+        }
+    }
 
     #[tokio::test]
     async fn connected_socket_does_not_outlive_its_pinned_peer() {

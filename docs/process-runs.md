@@ -107,6 +107,11 @@ socket and UID variables are reserved secret mapping targets.
   (valid and invalid keys counted separately). Each run allows 32 concurrent
   connections for up to five minutes each, subject to shared proxy limits.
   Check machine scope, capacity and key expiry on exit 5 before launch.
+- If a Unix listener can't accept a connection, Boopie logs the listener
+  role and error kind and retries after 50 ms. It keeps the session and
+  child running unless the normal shutdown conditions apply. If errors
+  persist, check file descriptor limits and resource pressure. Don't
+  remove live sockets. Boopie doesn't replay requests or authentication.
 - Stop the session in the console to cut access; revoke the machine if the key
   may be compromised. A lost control connection, expiry or revocation stops
   the adapter and can terminate the child. Already sent calls can't be undone.

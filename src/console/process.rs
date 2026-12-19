@@ -14,9 +14,12 @@ use tokio::time::{interval, timeout};
 use zeroize::Zeroizing;
 
 use super::{Console, issuance::Budget, lock, proxy};
-use crate::process_peer::{HELLO, MAX_RUN, Peer, TIMEOUT, trusted};
+use crate::process_peer::{Accepted, HELLO, Incoming, MAX_RUN, Peer, TIMEOUT, trusted};
 use crate::session_client::Run;
 use crate::util::{random_hex, unix_now};
+
+#[cfg(test)]
+mod tests;
 
 pub struct ProcessIssuer {
     listener: UnixListener,
@@ -56,16 +59,26 @@ impl ProcessIssuer {
     }
 
     pub async fn serve(self, console: Arc<Console>) {
+        self.serve_with(console, UnixListener::accept).await;
+    }
+
+    async fn serve_with(
+        self,
+        console: Arc<Console>,
+        accept: impl AsyncFnMut(&UnixListener) -> Accepted,
+    ) {
+        let mut incoming = Incoming::new("process issuer", accept);
         let mut runs = JoinSet::new();
         let limits = Arc::new(Mutex::new(Limits::default()));
         let dir = self.path.parent().expect("checked directory");
         loop {
             tokio::select! {
                 _ = runs.join_next(), if !runs.is_empty() => (),
-                accepted = self.listener.accept() => {
-                    let Ok((control, _)) = accepted else { return };
+                control = incoming.next(&self.listener) => {
                     if runs.len() < 64 {
-                        runs.spawn(control_run(console.clone(), control, dir.to_owned(), limits.clone()));
+                        runs.spawn(control_run(
+                            console.clone(), control, dir.to_owned(), limits.clone(), UnixListener::accept,
+                        ));
                     }
                 }
             }
@@ -97,6 +110,7 @@ async fn control_run(
     mut control: UnixStream,
     dir: PathBuf,
     limits: Arc<Mutex<Limits>>,
+    accept: impl AsyncFnMut(&UnixListener) -> Accepted,
 ) {
     let Ok(peer) = Peer::pin(&control) else {
         return;
@@ -151,6 +165,7 @@ async fn control_run(
     let token = Arc::new(token);
     let mut active = JoinSet::new();
     let mut check = interval(Duration::from_secs(1));
+    let mut incoming = Incoming::new("process data", accept);
     let serve = async {
         control.write_u8(1).await?;
         control.write_all(name.as_bytes()).await?;
@@ -165,8 +180,7 @@ async fn control_run(
                     }
                 }
                 _ = active.join_next(), if !active.is_empty() => (),
-                accepted = data.listener.accept() => {
-                    let (stream, _) = accepted?;
+                stream = incoming.next(&data.listener) => {
                     if active.len() >= 32 || !peer.matches(&stream) {
                         continue;
                     }
