@@ -15,6 +15,7 @@ mod body;
 mod break_glass;
 mod config;
 mod connections;
+mod elevation;
 mod issuance;
 mod issuer;
 mod kill_switch;
@@ -25,7 +26,11 @@ mod placement;
 mod policy;
 pub mod policy_cases;
 mod preview;
+#[cfg(target_os = "linux")]
+mod process;
 pub(crate) mod proxy;
+#[cfg(target_os = "linux")]
+pub use process::ProcessIssuer;
 mod quorum;
 mod reload;
 mod scheduling;
@@ -42,6 +47,7 @@ mod ops_tests;
 pub use admin::router;
 pub use admin_socket::{bind as bind_admin_socket, serve as serve_admin_socket};
 pub use config::TrustConfig;
+pub(crate) use elevation::safe_request_text;
 pub use issuance::Issuer;
 pub use oauth::{ConnectionView, OAuthAppView};
 pub use policy::Target;
@@ -170,6 +176,24 @@ struct Pending {
     session_id: String,
     session_label: String,
     service: String,
+    request: PendingRequest,
+    /// The one service and tool this call maps to, if it maps to one.
+    target: Option<Target>,
+    /// Present only for a permission hold that supports standing approval.
+    basis: Option<String>,
+    wait: Duration,
+    deadline: Instant,
+    #[cfg(test)]
+    expire_during_vote: bool,
+}
+
+// Share the approval queue and its lifecycle, never the release capability.
+enum PendingRequest {
+    Call(HeldCall),
+    Elevation(elevation::Request),
+}
+
+struct HeldCall {
     method: String,
     host: String,
     path: String,
@@ -177,16 +201,32 @@ struct Pending {
     body_len: usize,
     body_sha256: String,
     preview: Option<String>,
-    // Only configured rules and match bits, for the standing-approval recheck.
     evidence: Arc<body::Evidence>,
-    /// The one service and tool this call maps to, if it maps to one.
-    target: Option<Target>,
-    /// Present only for a permission hold that supports standing approval.
-    basis: Option<String>,
-    deadline: Instant,
-    #[cfg(test)]
-    expire_during_vote: bool,
     tx: Option<oneshot::Sender<Option<quorum::Proof>>>,
+}
+
+impl PendingRequest {
+    fn disconnected(&self) -> bool {
+        match self {
+            Self::Call(call) => call.tx.as_ref().is_none_or(|tx| tx.is_closed()),
+            Self::Elevation(request) => request.tx.as_ref().is_none_or(|tx| tx.is_closed()),
+        }
+    }
+
+    fn deny(self) {
+        match self {
+            Self::Call(call) => {
+                if let Some(tx) = call.tx {
+                    let _ = tx.send(None);
+                }
+            }
+            Self::Elevation(request) => {
+                if let Some(tx) = request.tx {
+                    let _ = tx.send(None);
+                }
+            }
+        }
+    }
 }
 
 struct Decided {
@@ -236,6 +276,7 @@ struct Inner {
     /// Changed under the request lock whenever access can be withdrawn.
     generation: u64,
     sessions: SessionStore,
+    mcp: proxy::mcp::Sessions,
     machines: machines::Machines,
     connections: connections::Connections,
     windows: Windows,
@@ -376,6 +417,7 @@ pub struct ApprovalView {
     pub body_sha256: String,
     // Display only on the gated waiting page, never on the admin socket.
     preview: Option<String>,
+    requested_minutes: Option<u32>,
     /// The tool this call maps to, when it maps to exactly one.
     pub tool: Option<String>,
     /// Approve for N minutes and Approve and remember are offered.
@@ -527,6 +569,7 @@ impl Console {
                 generation: 0,
                 trust_revision: 0,
                 sessions,
+                mcp: Default::default(),
                 machines,
                 connections: Default::default(),
                 config: Arc::new(config),
@@ -675,9 +718,13 @@ impl Console {
             .map(|s| session_view(s, &inner.config, now))
     }
 
-    /// Without a gate identity only unrestricted requests are visible.
+    /// Without a gate identity only unrestricted held calls are visible.
+    /// Requested windows can only be decided on the gated page.
     pub fn approvals(&self) -> Vec<ApprovalView> {
         self.approvals_for("")
+            .into_iter()
+            .filter(|view| view.requested_minutes.is_none())
+            .collect()
     }
 
     fn approvals_for(&self, by: &str) -> Vec<ApprovalView> {
@@ -773,6 +820,35 @@ impl Console {
         let mut inner = lock(&self.inner);
         let (id, token) =
             self.new_session(&mut inner, label, by, vault, services, hours, limits)?;
+        Ok(Self::save_reveal(&mut inner, by, id, token))
+    }
+
+    fn create_template_session(
+        &self,
+        by: &str,
+        vault: &str,
+        name: &str,
+        revision: u64,
+    ) -> Result<String, OpError> {
+        let mut inner = lock(&self.inner);
+        let config = Arc::clone(&inner.config);
+        let template = config
+            .vault(vault)
+            .filter(|v| revision == inner.trust_revision && v.approvers.allows(by, false))
+            .and_then(|v| v.session_templates.iter().find(|t| t.name == name))
+            .ok_or_else(|| OpError::invalid("Session template unavailable. Reload the page."))?;
+        if self.break_glass.is_some() && template.has_standing_allow() {
+            return Err(OpError::invalid(
+                "Standing allow grants disabled during break-glass mode.",
+            ));
+        }
+        let (session, token) =
+            sessions::from_template(&config, vault, template, by).map_err(OpError::invalid)?;
+        let (id, token) = self.insert_session(&mut inner, session, token, Some(template))?;
+        Ok(Self::save_reveal(&mut inner, by, id, token))
+    }
+
+    fn save_reveal(inner: &mut Inner, by: &str, id: String, token: Zeroizing<String>) -> String {
         inner.reveals.insert(
             id.clone(),
             Reveal {
@@ -781,7 +857,7 @@ impl Console {
                 issued: Instant::now(),
             },
         );
-        Ok(id)
+        id
     }
 
     /// A new session from the admin CLI. The token is returned once, here,
@@ -827,7 +903,7 @@ impl Console {
                 .tighten(inner.config.vault(vault).and_then(|v| v.session_spend))
                 .map_err(OpError::invalid)?;
         }
-        self.insert_session(inner, session, token)
+        self.insert_session(inner, session, token, None)
     }
 
     /// All issuers hold the same lock from authorization through insertion.
@@ -837,6 +913,7 @@ impl Console {
         inner: &mut Inner,
         mut session: Session,
         token: String,
+        template: Option<&config::SessionTemplate>,
     ) -> Result<(String, Zeroizing<String>), OpError> {
         self.require_running(inner)?;
         if session.spend.is_none() {
@@ -848,11 +925,15 @@ impl Console {
         }
         let id = session.id.clone();
         let token = Zeroizing::new(token);
-        let fields = json!({
+        let mut fields = json!({
             "id": id, "label": session.label, "by": session.started_by,
             "machine": session.machine_id, "vault": session.vault,
             "services": session.services, "ends_unix": session.ends_unix,
         });
+        if let Some(template) = template {
+            fields["template"] = json!(template.name);
+            fields["grants"] = json!(template.grants);
+        }
         // Record authorization before changing state. An unwritable audit log
         // must not leave a new active session or disclose a token.
         self.audit
@@ -1003,6 +1084,14 @@ impl Console {
                 })
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
+            let removed = inner.mcp.retain_services(id, &listed);
+            // A removal invalidates calls to *other* members of that same
+            // approved set, but not calls on unaffected connections.
+            if !removed.is_empty() {
+                self.cancel_pending(inner, "service_removed", |p| {
+                    matches!(p.mcp(), Some(proxy::mcp::Operation::Http { connection }) if removed.contains(connection))
+                });
+            }
             self.cancel_partial(inner, id, "service_removed", |name| {
                 !listed.iter().any(|s| s == name)
             });
@@ -1030,10 +1119,18 @@ impl Console {
                 .sessions
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
+            self.cancel_pending(&mut inner, "session_edited", |p| {
+                p.session_id == id && p.is_elevation()
+            });
             if expired {
+                inner.mcp.retain_services(id, &[]);
                 self.cancel_pending(&mut inner, "session_ended", |p| {
-                    p.session_id == id && p.step_up.is_some()
+                    p.session_id == id && (p.step_up.is_some() || p.mcp().is_some())
                 });
+                // Reopening an expired session before housekeeping must not
+                // revive a window after the session was shortened.
+                let closed = inner.windows.close(|session, _, _| session == id);
+                self.audit_closed(&closed, "window_end", by, "session_expired");
                 inner.anomalies.remove(id);
             }
             inner.generation += 1;
@@ -1083,6 +1180,7 @@ impl Console {
 
     fn close_session_access(&self, inner: &mut Inner, id: &str) -> Vec<Closed> {
         inner.generation += 1;
+        inner.mcp.retain_services(id, &[]);
         inner.anomalies.remove(id);
         inner.windows.close(|session, _, _| session == id)
     }
@@ -1091,11 +1189,12 @@ impl Console {
     pub fn windows(&self) -> Vec<WindowView> {
         let inner = lock(&self.inner);
         let now = Instant::now();
+        let unix = unix_now();
         inner
             .windows
             .list()
             .into_iter()
-            .filter(|(_, _, window)| window.until > now)
+            .filter(|(_, _, window)| window.until > now && window.until_unix > unix)
             .map(|(session_id, target, window)| WindowView {
                 session_label: inner
                     .sessions
@@ -1144,6 +1243,7 @@ impl Console {
                     "service": item.target.service,
                     "tool": item.target.tool,
                     "until": item.window.until_unix,
+                    "approval": item.window.approval,
                     "by": by,
                     "why": why,
                 }),
@@ -1172,7 +1272,7 @@ impl Console {
             pending.public_label.then_some(&pending.service),
         );
         self.metrics
-            .settled(&pending.deadline, self.approval_wait, outcome);
+            .settled(&pending.deadline, pending.wait, outcome);
     }
 
     pub fn deny(&self, id: &str, by: &str) -> Result<(), OpError> {
@@ -1183,7 +1283,7 @@ impl Console {
         // Even an audit failure must not leave a denied call approvable.
         self.count_outcome(&pending, "denied");
         record(&mut inner, &pending, ApprovalState::Denied, None, by);
-        let _ = pending.tx.expect("live waiter").send(None);
+        pending.request.deny();
         logged
     }
 
@@ -1217,6 +1317,11 @@ impl Console {
             let mut remember = None;
             let mut closed = Vec::new();
             self.check_live(inner, id, by)?;
+            let PendingRequest::Call(call) = &inner.pending[id].request else {
+                return Err(OpError::invalid(
+                    "use the requested duration on the approval page",
+                ));
+            };
             let standing = if mode == ApproveMode::Once {
                 None
             } else {
@@ -1238,10 +1343,10 @@ impl Console {
                     let (_, _, held) = decide_now(
                         inner,
                         session,
-                        &pending.method,
-                        &pending.host,
-                        &pending.path,
-                        Some(&pending.evidence),
+                        &call.method,
+                        &call.host,
+                        &call.path,
+                        Some(&call.evidence),
                         unix_now(),
                     );
                     held.is_some_and(|h| {
@@ -1264,6 +1369,7 @@ impl Console {
                         let now_unix = unix_now();
                         let secs = u64::from(minutes) * 60;
                         let candidate = Window {
+                            approval: id.to_owned(),
                             basis,
                             until: Instant::now() + Duration::from_secs(secs),
                             until_unix: now_unix.saturating_add(secs),
@@ -1310,18 +1416,21 @@ impl Console {
             // No blocking I/O between the final check and publication. A lost
             // waiter leaves the staged grant uncommitted and rolls it back.
             let pending = inner.pending.get_mut(id).expect("checked under lock");
+            let PendingRequest::Call(call) = &mut pending.request else {
+                unreachable!("checked under lock")
+            };
             let proof = quorum::Proof {
                 vault: pending.vault.clone(),
-                evidence: Arc::clone(&pending.evidence),
+                evidence: Arc::clone(&call.evidence),
                 id: pending.id.clone(),
                 session_id: pending.session_id.clone(),
-                method: pending.method.clone(),
-                host: pending.host.clone(),
-                path: pending.path.clone(),
+                method: call.method.clone(),
+                host: call.host.clone(),
+                path: call.path.clone(),
                 revision: inner.trust_revision,
                 deadline: pending.deadline,
             };
-            if pending
+            if call
                 .tx
                 .take()
                 .expect("live waiter")
@@ -1335,12 +1444,14 @@ impl Console {
             let session = pending.session_id.clone();
             let opened = window.map(|(target, window, minutes)| {
                 let until = window.until_unix;
-                inner.windows.open(&session, target.clone(), window);
+                self.cancel_elevations(inner, &session, &target);
+                closed.extend(inner.windows.open(&session, target.clone(), window));
                 (target, until, minutes)
             });
             if let Some((target, candidate)) = &mut remember {
                 candidate.commit(&mut inner.sessions);
                 inner.generation += 1;
+                self.cancel_elevations(inner, &session, target);
                 closed = close_for_grant(
                     &mut inner.windows,
                     &session,
@@ -1393,7 +1504,16 @@ impl Console {
                 }),
             );
         }
-        self.audit_closed(&closed, "window_revoke", by, "grant");
+        self.audit_closed(
+            &closed,
+            "window_revoke",
+            by,
+            if matches!(mode, ApproveMode::Window { .. }) {
+                "replaced"
+            } else {
+                "grant"
+            },
+        );
         Ok(())
     }
 
@@ -1442,11 +1562,13 @@ impl Console {
         };
         self.start_inner(
             token,
+            false,
             method,
             host,
             path,
             client_query,
             body,
+            None,
             None,
             &mut matched,
         )
@@ -1458,6 +1580,7 @@ impl Console {
         let mut matched = None;
         let start = self.start_inner(
             &call.token,
+            call.process_bound,
             &call.method,
             &call.host,
             &call.path,
@@ -1467,6 +1590,7 @@ impl Console {
                 headers: &call.headers,
             },
             call.binding.as_ref(),
+            call.mcp.as_ref(),
             &mut matched,
         );
         let series = match &matched {
@@ -1480,12 +1604,14 @@ impl Console {
     fn start_inner(
         &self,
         token: &str,
+        process_bound: bool,
         method: &str,
         host: &str,
         path: &str,
         client_query: &str,
         body: preview::Body<'_>,
         binding: Option<&Arc<TrustConfig>>,
+        mcp: Option<&proxy::mcp::Exchange>,
         matched: &mut Option<(String, Option<String>)>,
     ) -> Start {
         let input = body::Input {
@@ -1506,7 +1632,7 @@ impl Console {
             let inner = lock(&self.inner);
             inner
                 .sessions
-                .find_token(token)
+                .find_proxy(token, process_bound)
                 .map(|s| (Arc::clone(&inner.config), s.clone()))
         } else {
             None
@@ -1518,17 +1644,17 @@ impl Console {
                     .any(|s| s.host == host && s.spend.is_some())
             }) && spend::supported(method, client_query, &body)
         });
-        let evidence = Arc::new(
-            snapshot.map_or_else(body::Evidence::default, |(config, session)| {
-                policy::inspect(&config, &session, call, input)
-            }),
-        );
+        let mut evidence = snapshot.map_or_else(body::Evidence::default, |(config, session)| {
+            policy::inspect(&config, &session, call, input)
+        });
+        evidence.mcp = mcp.map(|rpc| rpc.operation.clone());
+        let evidence = Arc::new(evidence);
         // Reauthenticate and use current policy after unlocked inspection.
         let mut inner = lock(&self.inner);
         if self.require_running(&inner).is_err() {
             return Start::Stop(deny_stop(403, "releases paused".into()));
         }
-        let Some(session) = inner.sessions.find_token(token).cloned() else {
+        let Some(session) = inner.sessions.find_proxy(token, process_bound).cloned() else {
             drop(inner);
             self.audit_throttled(
                 "proxy_deny",
@@ -1563,6 +1689,11 @@ impl Console {
         let config = Arc::clone(&inner.config);
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         *matched = Some((session.vault.clone(), why.service.clone()));
+        if let (Some(op), Some(service)) = (&evidence.mcp, &why.service)
+            && !inner.mcp.permits(op, &session.id, service)
+        {
+            return Start::Stop(deny_stop(403, "MCP session unavailable".into()));
+        }
         if let Verdict::Hold(injection) | Verdict::Forward(injection) = &verdict
             && injection.spend.is_some()
             && !metered_request
@@ -1614,6 +1745,9 @@ impl Console {
                 if let Some(until) = window_until {
                     fields["window_until"] = json!(until);
                 }
+                if let Some(proxy::mcp::Operation::Call { tool, .. }) = &evidence.mcp {
+                    fields["tool"] = json!(tool);
+                }
                 self.audit("proxy_forward", fields);
                 Start::Forward(ForwardNow {
                     vault: session.vault,
@@ -1634,40 +1768,18 @@ impl Console {
                         json!({"session":session.id, "vault":session.vault, "message":"quiet hours"}));
                     return Start::Stop(deny_stop(403, "quiet hours".into()));
                 };
-                let now = Instant::now();
-                inner.abandoned.retain(|(_, deadline)| *deadline > now);
-                let session_waiting = inner
-                    .abandoned
-                    .iter()
-                    .filter(|(id, _)| *id == session.id)
-                    .count()
-                    + inner
-                        .pending
-                        .values()
-                        .filter(|pending| pending.session_id == session.id)
-                        .count();
-                if session_waiting >= MAX_PENDING_PER_SESSION {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting for this session".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
-                }
-                if inner.pending.len() + inner.abandoned.len() >= MAX_PENDING {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
+                if let Err(stop) = inner.check_capacity(&session.id) {
+                    return Start::Stop(stop);
                 }
                 let (target, basis) = held.map_or((None, None), |h| (h.target, h.basis));
                 let (tx, rx) = oneshot::channel();
                 let id = random_hex(16);
                 let body_len = body.bytes.len();
                 let body_sha256 = body_sha256(body.bytes);
-                let preview = body.preview();
+                let preview = match mcp {
+                    Some(rpc) => Some(rpc.preview.clone()),
+                    None => body.preview(),
+                };
                 let summary = preview
                     .as_deref()
                     .map(|s| format!("\n{}", preview::shorten(s, 200)))
@@ -1677,32 +1789,50 @@ impl Console {
                 let service = config
                     .service(&session.vault, &injection.service)
                     .expect("matched service");
-                let deadline = Instant::now() + self.approval_wait;
+                // A single connection prompt must meet every included
+                // service's requirements, not just the displayed anchor's.
+                let mut two_person = service.two_person;
+                let mut step_up = service.step_up;
+                if let Some(proxy::mcp::Operation::HttpConnect(names)) = &evidence.mcp {
+                    for name in names {
+                        let member = config.service(&session.vault, name).expect("checked scope");
+                        two_person |= member.two_person;
+                        step_up |= member.step_up;
+                    }
+                }
+                let wait = Instant::now() + self.approval_wait;
+                let deadline = evidence
+                    .mcp
+                    .as_ref()
+                    .map_or(wait, |op| inner.mcp.deadline(op, wait));
                 let mut pending = Pending {
                     prompt,
                     public_label: false,
                     vault: session.vault.clone(),
-                    two_person: service.two_person,
-                    step_up: service.step_up.then(crate::passkey::StepUp::default),
+                    two_person,
+                    step_up: step_up.then(crate::passkey::StepUp::default),
                     first: None,
                     id: id.clone(),
                     session_id: session.id.clone(),
                     session_label: session.label.clone(),
                     service: injection.service.clone(),
-                    method: method.to_string(),
-                    host: host.to_string(),
-                    path: path.to_string(),
-                    query: query.to_string(),
-                    body_len,
-                    body_sha256: body_sha256.clone(),
-                    preview,
-                    evidence: Arc::clone(&evidence),
+                    request: PendingRequest::Call(HeldCall {
+                        method: method.to_string(),
+                        host: host.to_string(),
+                        path: path.to_string(),
+                        query: query.to_string(),
+                        body_len,
+                        body_sha256: body_sha256.clone(),
+                        preview,
+                        evidence: Arc::clone(&evidence),
+                        tx: Some(tx),
+                    }),
                     target,
                     basis,
+                    wait: self.approval_wait,
                     deadline,
                     #[cfg(test)]
                     expire_during_vote: false,
-                    tx: Some(tx),
                 };
                 let session_id = session.id.clone();
                 let protected = pending.protected(&config);
@@ -1867,6 +1997,12 @@ impl Console {
                 deny_stop(403, "service configuration changed".into()),
             ));
         }
+        if let Some(op) = &evidence.mcp
+            && original.is_none_or(|i| !inner.mcp.permits(op, session_id, &i.service))
+        {
+            inner.cancel_history(id);
+            return Err(deny_stop(403, "MCP session unavailable".into()));
+        }
         let config = Arc::clone(&inner.config);
         let (verdict, why) = policy::decide_and_count(&config, &session, query, &mut inner.rates);
         let generation = inner.generation;
@@ -1892,18 +2028,19 @@ impl Console {
             }
             Verdict::Forward(injection) => {
                 let service = injection.service.clone();
-                self.audit(
-                    "proxy_forward",
-                    json!({
-                        "session": session_id, "vault": session.vault,
-                        "service": service,
-                        "method": method,
-                        "host": host,
-                        "path": path,
-                        "approved": true,
-                        "id": id,
-                    }),
-                );
+                let mut fields = json!({
+                    "session": session_id, "vault": session.vault,
+                    "service": service,
+                    "method": method,
+                    "host": host,
+                    "path": path,
+                    "approved": true,
+                    "id": id,
+                });
+                if let Some(proxy::mcp::Operation::Call { tool, .. }) = &evidence.mcp {
+                    fields["tool"] = json!(tool);
+                }
+                self.audit("proxy_forward", fields);
                 Ok(ForwardNow {
                     vault: session.vault,
                     injection,
@@ -1991,6 +2128,13 @@ impl Console {
                         approval.revision != inner.trust_revision
                             || Instant::now() >= approval.deadline
                     })
+                {
+                    return false;
+                }
+                if let Some(op) = &forward.evidence.mcp
+                    && !inner
+                        .mcp
+                        .permits(op, &session.id, &forward.injection.service)
                 {
                     return false;
                 }
@@ -2177,12 +2321,15 @@ impl Console {
             inner
                 .deny_log
                 .retain(|_, last| now.saturating_sub(*last) < 60);
+            inner.mcp.prune();
             let _ = inner.sessions.purge(now);
             inner.anomalies.prune(&inner.sessions, now);
             let at = Instant::now();
             let sessions = &inner.sessions;
             let closed = inner.windows.close(|id, _, window| {
-                window.until <= at || !sessions.get(id).is_some_and(|s| s.is_open(now))
+                window.until <= at
+                    || window.until_unix <= now
+                    || !sessions.get(id).is_some_and(|s| s.is_open(now))
             });
             if !closed.is_empty() {
                 inner.generation += 1;
@@ -2197,11 +2344,13 @@ impl Console {
                     "service": item.target.service,
                     "tool": item.target.tool,
                     "until": item.window.until_unix,
+                    "approval": item.window.approval,
                 }),
             );
         }
         self.oauth.housekeeping();
         self.retry_oauth_save();
+        self.remind_secret_ages(now);
     }
 
     fn audit(&self, event: &str, fields: Value) {
@@ -2256,6 +2405,11 @@ impl Console {
             "path": query.path,
             "message": stop.message,
         });
+        if let Some(proxy::mcp::Operation::Call { tool, .. }) =
+            query.evidence.and_then(|e| e.mcp.as_ref())
+        {
+            fields["tool"] = json!(tool);
+        }
         if let Some(service) = why.and_then(|why| why.service.as_deref()) {
             fields["service"] = json!(service);
         }
@@ -2401,6 +2555,10 @@ fn decide_with_windows(
     };
     let target = policy::hold_target(config, session, &why);
     let basis = target.as_ref().and_then(|target| {
+        // Consent for a connection or an exact RPC is always one-shot.
+        if query.evidence.is_some_and(|e| e.mcp.is_some()) {
+            return None;
+        }
         let standing = policy::Query {
             standing: true,
             ..query
@@ -2418,6 +2576,7 @@ fn decide_with_windows(
                 .windows
                 .covering(&session.id, target, basis, Instant::now())
         })
+        .filter(|window| window.until_unix > query.now)
         .map(|window| window.until_unix);
     let held = Held {
         target,
@@ -2535,17 +2694,29 @@ fn close_for_grant(
 }
 
 fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
-    json!({
+    let mut fields = json!({
         "id": id,
         "by": by,
         "vault": pending.vault,
         "session": pending.session_id,
         "service": pending.service,
         "tool": pending.target.as_ref().and_then(|t| t.tool.clone()),
-        "method": pending.method,
-        "host": pending.host,
-        "path": pending.path,
-    })
+    });
+    match &pending.request {
+        PendingRequest::Call(call) => {
+            fields["method"] = json!(call.method);
+            fields["host"] = json!(call.host);
+            fields["path"] = json!(call.path);
+            if let Some(proxy::mcp::Operation::HttpConnect(names)) = &call.evidence.mcp {
+                fields["services"] = json!(names);
+            }
+        }
+        PendingRequest::Elevation(request) => {
+            fields["mode"] = json!("request");
+            fields["minutes"] = json!(request.minutes);
+        }
+    }
+    fields
 }
 
 fn record(
@@ -2577,33 +2748,51 @@ fn record(
 }
 
 fn request_view(pending: &Pending) -> ApprovalView {
-    ApprovalView {
+    let mut view = ApprovalView {
         session_id: pending.session_id.clone(),
         session_label: pending.session_label.clone(),
-        service: pending.service.clone(),
-        method: pending.method.clone(),
-        host: pending.host.clone(),
-        path: pending.path.clone(),
-        query: pending.query.clone(),
-        body_len: pending.body_len,
-        body_sha256: pending.body_sha256.clone(),
-        preview: pending.preview.clone(),
+        // The admin socket does not carry the page preview. Show every
+        // service covered by connection consent on both approval surfaces.
+        service: match pending.mcp() {
+            Some(proxy::mcp::Operation::HttpConnect(names)) => names.join(", "),
+            _ => pending.service.clone(),
+        },
         tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
         ..ApprovalView::status_only(&pending.id, ApprovalState::Waiting)
+    };
+    match &pending.request {
+        PendingRequest::Call(call) => {
+            view.method = call.method.clone();
+            view.host = call.host.clone();
+            view.path = call.path.clone();
+            view.query = call.query.clone();
+            view.body_len = call.body_len;
+            view.body_sha256 = call.body_sha256.clone();
+            view.preview = call.preview.clone();
+        }
+        PendingRequest::Elevation(request) => {
+            view.requested_minutes = Some(request.minutes);
+            view.method = "Approval window".into();
+        }
     }
+    view
 }
 
 fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
     let mut view = request_view(pending);
-    view.standing = pending.basis.as_ref().is_some_and(|basis| {
-        inner
-            .sessions
-            .get(&pending.session_id)
-            .filter(|session| session.is_open(unix_now()))
-            .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
-            .as_ref()
-            == Some(basis)
-    });
+    if let PendingRequest::Elevation(request) = &pending.request {
+        view.preview = Some(request.reason.clone());
+    }
+    view.standing = !pending.is_elevation()
+        && pending.basis.as_ref().is_some_and(|basis| {
+            inner
+                .sessions
+                .get(&pending.session_id)
+                .filter(|session| session.is_open(unix_now()))
+                .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
+                .as_ref()
+                == Some(basis)
+        });
     view.step_up = pending.step_up.is_some();
     view.quorum_votes = pending
         .two_person
@@ -2630,6 +2819,7 @@ impl ApprovalView {
             body_len: 0,
             body_sha256: String::new(),
             preview: None,
+            requested_minutes: None,
             tool: None,
             standing: false,
             step_up: false,

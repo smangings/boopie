@@ -23,20 +23,26 @@ use aac_broker::{session_client, socket, update};
 use ap_client::ProxyClient;
 use boopie_console_server::server::routing::IntoMakeService;
 
+#[path = "boopie/completions.rs"]
+mod completions;
+
 const USAGE: &str = "\
 usage: boopie                 serve the console and proxy (socket from systemd, or BOOPIE_SOCKET)
+       boopie completions bash|zsh|fish  print an offline shell completion script
        boopie audit-verify [DIR|-]  verify retained audit files or stdin
        boopie sessions create --service NAME [--service NAME ...] [--hours N]
        boopie connect
        boopie status [-o FORMAT]
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
+       boopie request --service NAME [--tool NAME] --for 30m --reason TEXT [-o FORMAT]
        boopie secrets [-o FORMAT]
        boopie secret read NAME
        boopie attach <claude|codex|generic> [--dry-run]
        boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- <command> [args]
-       boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
+       boopie run [--enforce] [--secret [VAR=]NAME]... [--bundle NAME] [--no-inherit-env]
                   [--services NAME[,NAME...]] [--git-host HOST] [--shell SH] -- <command> [args]
+       boopie run --bind-process [--services NAME[,NAME...]] [--no-inherit-env] -- <command> [args]
        boopie state export [--to FILE]
        boopie state import FILE [--dry-run] [--sha256 HEX]
        boopie seal-key | seal-pub | seal | reseal
@@ -50,7 +56,7 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
 sessions create uses BOOPIE_MACHINE_KEY_FILE; connect asks an approver.
 Both require BOOPIE_ISSUER_URL and write only to BOOPIE_SESSION_FILE.
 
-Client options for status, services, check, secrets, secret read, exec and run:
+Client options for status, services, check, request, secrets, secret read, exec and run:
   --profile NAME        select a profile in ~/.config/boopie/config.toml
   --identity-file PATH  use this private pairing file for relay requests
 Give them before or after the command name, before --. Options override
@@ -61,6 +67,10 @@ its services and their permissions, and what the policy would do with one
 call. check sends nothing and asks nobody. They never print the session
 token or a credential. FORMAT is json, table, tsv, or none: a table at a
 terminal, JSON when piped.
+
+request asks for an approval window on this session (1–120 whole minutes).
+Name one tool if the service has tools. Keep secrets out of the reason:
+arguments can appear in shell history and process listings.
 
 secrets asks central boopie which secrets and bundles this identity may
 request, with each one's permission (always or approval). It never shows a
@@ -78,6 +88,14 @@ service credential. run with an existing session uses the same proxy mode.
 Without a session, set BOOPIE_MACHINE_KEY_FILE, BOOPIE_ISSUER_URL and
 BOOPIE_PROXY_URL for a command-scoped run. --services selects the services
 (default: the vault's run_services). Only the local proxy holds the token.
+--enforce restricts that command and descendants to the local proxy on
+supported Linux systems. Requires a new session; fails closed if unavailable.
+It does not isolate files, processes or all IPC.
+
+--bind-process cannot be combined with --enforce.
+It starts a fresh Linux session with BOOPIE_MACHINE_KEY_FILE and
+BOOPIE_RUN_SOCKET instead. Only the direct child can open BOOPIE_PROXY_SOCKET.
+Set BOOPIE_RUN_UID to the console's numeric UID if different from your own.
 
 --secret NAME asks central boopie for that value, set as variable NAME on
 the command. --secret VAR=NAME sets it as VAR instead. --bundle NAME asks for
@@ -137,6 +155,7 @@ fn main() -> ExitCode {
         return serve();
     };
     match first.to_str() {
+        Some("--internal-network-launcher") => run::network_launcher(),
         Some("--version") => {
             if args.next().is_some() {
                 eprintln!("{USAGE}");
@@ -149,6 +168,7 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Some("completions") => completions::command(args),
         Some("state") => {
             let words: Vec<_> = args.collect();
             let Some(args) = words
@@ -244,7 +264,7 @@ fn admin_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
 fn is_client(name: &str) -> bool {
     matches!(
         name,
-        "run" | "exec" | "secrets" | "secret" | "status" | "services" | "check"
+        "run" | "exec" | "secrets" | "secret" | "status" | "services" | "check" | "request"
     )
 }
 
@@ -619,6 +639,19 @@ fn run_cmd(args: Vec<OsString>, allow_secrets: bool, profile: &ClientConfig) -> 
         secrets: Vec::new(),
         inherit_env: parsed.inherit_env,
     };
+    #[cfg(target_os = "linux")]
+    if parsed.bind_process {
+        if env.session_file.is_some()
+            || env.session.is_some()
+            || std::env::var_os(run::session_file_var()).is_some()
+            || std::env::var_os(agent_cli::SESSION_VAR).is_some()
+        {
+            return session_error(aac_broker::session_client::Error::Usage(
+                "--bind-process requires no existing session",
+            ));
+        }
+        return run::run_bound(parsed, &child).unwrap_or_else(session_error);
+    }
     match (&env.proxy_url, agent_cli::read_token(&env)) {
         (Some(url), Ok(session)) if session.is_some() || allow_secrets => {
             if session.is_some() && parsed.services.is_some() {
@@ -819,6 +852,15 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let creds = env_dir("CREDENTIALS_DIRECTORY")?;
     let config = TrustConfig::load(&config_path)?;
     let issuer = aac_broker::console::Issuer::from_env().await?;
+    let run_socket = std::env::var_os("BOOPIE_RUN_SOCKET");
+    #[cfg(not(target_os = "linux"))]
+    if run_socket.is_some() {
+        return Err("BOOPIE_RUN_SOCKET requires Linux".into());
+    }
+    #[cfg(target_os = "linux")]
+    let process_issuer = run_socket
+        .map(|path| aac_broker::console::ProcessIssuer::bind(std::path::Path::new(&path)))
+        .transpose()?;
     let metrics = aac_broker::metrics::Endpoint::from_env("BOOPIE_METRICS_BIND", &creds).await?;
     let mut opts = OpenOpts::new(origin, bind.to_string());
     opts.config_path = Some(config_path.clone());
@@ -926,7 +968,15 @@ async fn run(listener: UnixListener) -> Result<(), String> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|err| format!("cannot watch SIGTERM ({})", err.kind()))?;
     let metrics_console = console.clone();
+    let local_runs = async {
+        #[cfg(target_os = "linux")]
+        if let Some(issuer) = process_issuer {
+            return issuer.serve(console.clone()).await;
+        }
+        std::future::pending::<()>().await
+    };
     let result = tokio::select! {
+        _ = local_runs => Err("process issuer stopped".to_string()),
         _ = issuer.serve(console.clone()) => Err("session issuer stopped".to_string()),
         _ = metrics.serve(move |refused| metrics_console.render_metrics(refused)) => Err("metrics stopped".to_string()),
         web = &mut web_task => match web {

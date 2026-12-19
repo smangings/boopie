@@ -13,8 +13,10 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 mod break_glass;
+mod elevation;
 mod grants;
 mod scheduling;
+mod session_templates;
 mod issuance;
 mod voters;
 mod kill_switch;
@@ -396,6 +398,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
         id: "a".repeat(32),
         token_hash: "b".repeat(64),
         machine_id: None,
+        process_bound: false,
         spend: None,
         label: "agent".into(),
         started_by: EMAIL.into(),
@@ -1197,6 +1200,7 @@ async fn the_operator_socket_answers_each_request() {
     // Body context is confined to the waiting page, not the operator socket.
     let start_call = f.console.start_inner(
         &f.token,
+        false,
         "GET",
         HOST,
         "/v1/a",
@@ -1205,6 +1209,7 @@ async fn the_operator_socket_answers_each_request() {
             bytes: br#"{"action":"deploy","token":"canary-approval"}"#,
             headers: &[("content-type".into(), "application/json".into())],
         },
+        None,
         None,
         &mut None,
     );

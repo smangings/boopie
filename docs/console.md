@@ -36,6 +36,8 @@ shared ceiling. Test it before issuing sessions.
   `never`. Use a `block` rule to prohibit a call. With no
   tools the permission applies to the entire service. With tools, the
   **tool permissions** apply, not a fallback to the service permission.
+- For an [MCP-only service](mcp.md), set `mcp_path` and map exact tool names.
+  This mode has separate connection consent and disallows `allow` rules.
 - A built-in `template` can supply host, HTTPS scheme, placement and tools.
   Available: `anthropic`, `github`, `gitlab`, `home-assistant`, `openai`,
   `proxmox`, `telegram`. Set a host for `home-assistant` and `proxmox`.
@@ -141,7 +143,9 @@ Rate rules require `max_requests` (1–1,000,000) and `window_secs` (60,
 3600 or 86400). Each rule counts authorized forwards in fixed time windows
 across **all** covered sessions; a global budget spans vaults. A held
 request hasn't spent budget yet. A failed credential fetch after authorization
-can still cost a slot. Counters are in memory, not durable quotas.
+can still cost a slot. An [MCP connection](mcp.md) matching the same rule
+uses a separate counter with the same scope and window. Counters are in
+memory, not durable quotas.
 
 ## Test before deploying
 
@@ -260,7 +264,8 @@ not identity checks. The offline decoy result differs from agent `check`.
 
 1. Sign in to the [protected console](install.md#protect-the-pages). Check
    the overview for the intended vault and rules. Open **Agent sessions** → new
-   session (`/session/new`). Give it a non-sensitive label, select at least
+   session (`/session/new`). Choose a [session template](#session-templates)
+   or fill in the manual form: give it a non-sensitive label, select at least
    one service in a single vault and set hours (1–2160, default 24).
 2. Save the token immediately. The creator has five minutes to view the
    token page **once**; only its hash persists. Use a private channel to
@@ -278,6 +283,102 @@ not identity checks. The offline decoy result differs from agent `check`.
    Check that `status` no longer shows open. The console retains up to 200
    sessions; closed rows age out after seven days or sooner for machines.
    Don't delete `sessions.json` to make space.
+
+## Session templates
+
+An operator can offer a one-click starting point for a common task. This
+creates an **ordinary, editable session**, not an access ceiling. It doesn't
+change manual creation, machine keys, `connect` or `run`. A service's built-in
+`template` defines an API; a vault's `session_templates` select existing APIs.
+
+For a one-hour item review, add the following `session_templates` member
+alongside `services` in the `agents` vault in [the sample trust file](#describe-a-vault).
+Don't replace the vault. The `read` tool there covers only GET and HEAD on
+`/v1/items`. Verify that those operations really are read-only upstream.
+
+```json
+{
+  "session_templates": [{
+    "name": "item-review", "services": ["example-api"], "hours": 1,
+    "grants": [
+      {"service": "example-api", "permission": "never"},
+      {"service": "example-api", "tool": "read", "permission": "always"}
+    ]
+  }]
+}
+```
+
+The whole-service `never` grant closes other tools and unmatched paths,
+even with a service `allow` rule. The explicit tool grant makes an exception
+for `read`. **A read grant alone leaves other access inherited.** Review
+[overlaps and rule order](#predict-the-decision). A template doesn't bypass
+blocks, approval rules, two-person or passkey checks, spend caps or a pause.
+Templates with an `always` grant are unavailable in break-glass mode.
+
+- Omit `session_templates` for none. Limit: 64 across the trust file. Each
+  `name` is unique in its vault and becomes the session label (1–64 ASCII
+  letters, digits, `.`, `_`, `-`; start with a letter or digit). Use only
+  non-sensitive names: they appear on pages, in notifications and in audit.
+- List 1–32 distinct `services` in this vault and set integer `hours` from
+  1 to 2160. Optional `grants` defaults to none, at most 64. Each needs a
+  listed `service` and `permission` (`always`, `approval` or `never`). Omit
+  `tool` for the whole service or name a tool on that service. Don't repeat
+  a target or include credentials, tokens, policy fingerprints or extra fields.
+
+1. Run `boopie config check --config trust.json` and [reload](#change-a-running-policy)
+   the checked file. Unknown names or invalid templates prevent startup or
+   leave the old configuration active on reload. Fix the file before restarting.
+2. Sign in as a vault approver. On `GET /session/new`, verify vault, services,
+   inherited access, grants and duration, then choose **Create agents/item-review**.
+   Each template has its own `POST /sessions` form: only `template` (`vault/name`)
+   and a single-use `csrf` bound to the approver, choice and trust revision.
+   A stale or rejected form? Refresh and review again. Check the session list
+   before retrying a lost response. An audit or storage error requires checking
+   writability and capacity, not deleting state.
+3. Follow the [one-time token instructions](#issue-a-session). Check the new ID,
+   expiry and grants on the session page. `session_authorized` records intent;
+   `session_create` records success. Both include `template` and the initial
+   `grants`, never the token. After [configuring the requester](proxy.md#inspect-your-access),
+   preview without sending a call:
+
+   ```sh
+   boopie check GET http://api.example.com/v1/items
+   boopie check POST http://api.example.com/v1/items
+   boopie check GET http://api.example.com/v1/other
+   ```
+
+   Expect `allow`, `deny`, `deny` with the sample and fresh counters. Denials
+   exit 5. End the test session, or end it immediately if the scope is wrong.
+
+To withdraw the preset, remove it and reload. Remove `session_templates`
+before rolling back to an older binary. **Editing or removing a template
+does not update or revoke issued sessions.** End those separately. Changes
+to the underlying policy still trigger [grant reconciliation](#change-a-running-policy).
+
+## Operate requested windows
+
+Upgrade the console before the CLI; no new configuration, issuer, key or
+state file is required. Keep the proxy private, protect the console with a
+[login gate](install.md#protect-the-pages) and configure a notifier for phone
+links. A [window request](proxy.md#request-an-approval-window) shares the
+held-call queue (16 total, four per session). A disconnected request loses
+its authority but still occupies capacity until its original deadline.
+Use the gated `/approvals/{id}` page, not the operator approval commands.
+The existing `POST /approvals/{id}/approve` form uses `mode=requested` with
+no duration override; denial uses `POST /approvals/{id}/deny`. Both require
+the usual origin and CSRF checks and vault access.
+
+Check `approval_request` (`mode=request`) and its `id` against `approve`,
+`deny`, `approval_timeout` or `approval_cancelled`. A failed decision audit
+cannot authorize a window. Confirm `window_open` and the current window list;
+`window_open`, `window_revoke` and `window_end` use `approval` for the same
+ID. Expiry is enforced on use, even before housekeeping records the end.
+Body checks, block and approval rules, rates and spend limits still apply.
+A changed trust configuration, an affected grant edit, service removal or
+session end can cancel a pending decision. A window never changes persisted
+grants. Check `boopie admin windows list` and use `boopie admin windows revoke
+SESSION SERVICE[/TOOL]` to end one early. Restart or rollback loses pending
+requests and windows; it doesn't undo calls already sent.
 
 ## Obtain a session over HTTPS
 
@@ -362,6 +463,90 @@ approvals, windows and reload. Mutations are audited as `uid:<number>`.
 If refused, check the caller and parent ownership, don't broaden modes.
 Keep this socket available for [emergency resume](operations.md#pause-and-recover).
 Unsetting it and restarting disables CLI access, including resume.
+
+## Track secret rotation
+
+With the [secret writer](commands.md#console-operator) enabled, open the
+console overview (`GET /`) as a gate operator. **Manage secrets** lists the
+allowed names in your writable scopes, their age in whole days and any
+rotation limits. Being a reviewer or having socket access alone doesn't
+make the table visible. The table doesn't fetch values or check existence.
+
+- A confirmed **Set** or **Rotate** on the page (`POST /secret-changes`) or
+  via `boopie admin secret set` or `rotate` starts the clock, even if the
+  same value was supplied. A confirmed **Delete** clears it. Denied,
+  cancelled or uncertain changes don't reset it. Verify uncertain outcomes
+  in the store **before** retrying.
+- **Unknown** means there's no usable date, not that the secret is new.
+  Existing secrets start unknown. External changes are invisible, so ages
+  can be stale. There is no version history, automatic rotation, access
+  cutoff or revocation at the issuer. Check the issuer and consumers too.
+
+### Enable reminders
+
+Edit an existing scope in `BOOPIE_SECRET_WRITER_DIR/writer.json`. Keep the
+file private (console owner, `0600`, no links, at most 64 KiB). For example,
+this is **one entry** in `scopes`, not the whole file:
+
+```json
+{
+  "scope": "build",
+  "names": ["BUILD_KEY", "TEST_KEY"],
+  "operators": ["operator@example.com"],
+  "approvers": ["review@example.com"],
+  "max_age_days": {"BUILD_KEY": 90}
+}
+```
+
+Add only `max_age_days`; preserve your actual names, operators, UIDs and
+approval requirements. Adding names grants write access. Each key must be
+an exact name in that scope's `names`, once, with an integer from 1 to 3650.
+Invalid settings stop startup. Omitted names (here `TEST_KEY`) still track
+age but have no limit. Configure a private [console notifier](install.md#send-notifications)
+and restart the console; trust reload isn't enough.
+
+At **90 × 24 hours** in this example, the row becomes **Overdue**. Every
+15 seconds the console checks for newly overdue entries and sends one
+combined reminder to the configured primary destinations, independent of
+approval quiet hours. It links to `/` without names, scopes or values.
+Unknown ages don't trigger reminders. With no notifier, overdue rows stay
+eligible. With one, the console records one attempt per confirmed change,
+even across restarts. Changing a limit doesn't clear a previous attempt.
+Delivery is best effort; a full queue or delivery failure can lose a push.
+Check the page even if no push arrived.
+
+**Verify safely:** in an isolated test scope, set a one-day limit on a
+new disposable name. Use the masked form to set a synthetic value, complete
+any approval, then refresh. Expect age `0` and **Not due**. Check that a
+non-operator can't see the table. After 24 hours check the overdue row and
+notification, then rotate and verify the reset. Don't advance a live host's
+clock. Delete the test secret, verify **Unknown**, remove the test entry
+and restart. To disable reminders or roll back to an older binary, remove
+`max_age_days` and restart; that doesn't delete a secret or its age record.
+
+### Recover missing ages
+
+The console stores only hashed target/name identifiers, Unix timestamps
+and reminder flags in `STATE_DIRECTORY/secret-ages.json` (`0600`, private
+regular file, 2 MiB maximum). The store endpoint, organization and project
+identify the target, not the alias or token. Remapping to another target
+won't reuse the old date. Removed names can lose their history on the
+next save. [State export and import](operations.md#back-up-and-restore)
+don't transfer this file.
+
+If ages look wrong, check the clock, target mapping and console stderr.
+Missing, unreadable or malformed state starts unknown; zero or future
+dates are ignored. If loading fails, the console preserves the file and
+tracks subsequent changes only in memory until you repair it and restart.
+After a successful load, a failed save leaves updates in memory and retries
+**metadata only** on housekeeping. Check disk space, ownership and modes;
+look for `secret-ages.json saved` after repair. **Don't repeat a store
+write to fix a save error.** A crash or stale backup can lose changes or
+repeat or suppress reminders. Before further writes, stop the console and
+preserve suspect files privately. Restore only a verified current copy
+for the same targets, or move the file aside and restart with unknown ages.
+Reconcile against the store and audit outcomes, then establish dates with
+planned rotations through the console.
 
 ## Change a running policy
 

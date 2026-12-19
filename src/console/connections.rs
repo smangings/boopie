@@ -284,7 +284,7 @@ impl Console {
         )
         .map_err(|_| refused())?;
         session.ends_unix = approval.ends.min(session.ends_unix);
-        let (sid, token) = self.insert_session(&mut inner, session, token)?;
+        let (sid, token) = self.insert_session(&mut inner, session, token, None)?;
         self.audit("connect_redeem", json!({"id":id,"session":sid}));
         Ok(Some(token))
     }

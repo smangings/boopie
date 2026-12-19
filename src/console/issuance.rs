@@ -122,11 +122,18 @@ impl Issuer {
 }
 
 // Count peers in the bounded global queue, not an attacker-sized map.
-#[derive(Default)]
-pub(super) struct Budget<const TOTAL: usize, const PER_PEER: usize>(VecDeque<(Instant, IpAddr)>);
+pub(super) struct Budget<const TOTAL: usize, const PER_PEER: usize, P = IpAddr>(
+    VecDeque<(Instant, P)>,
+);
 
-impl<const TOTAL: usize, const PER_PEER: usize> Budget<TOTAL, PER_PEER> {
-    pub(super) fn admit(&mut self, peer: IpAddr) -> bool {
+impl<const TOTAL: usize, const PER_PEER: usize, P> Default for Budget<TOTAL, PER_PEER, P> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<const TOTAL: usize, const PER_PEER: usize, P: PartialEq> Budget<TOTAL, PER_PEER, P> {
+    pub(super) fn admit(&mut self, peer: P) -> bool {
         let now = Instant::now();
         while self
             .0

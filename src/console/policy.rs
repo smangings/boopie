@@ -17,9 +17,9 @@
 //! service's, and name the first that matches. Only a service rule can
 //! allow, so step 7 has one scope.
 //!
-//! Each rate rule has one counter, shared by every session it covers: a
-//! global rule's spans every vault, a vault rule's is that vault's, and a
-//! service rule's is that service's.
+//! Rate rules share counts across the sessions they cover: global across
+//! vaults, vault within one vault, service within one service. MCP connections
+//! use the same scopes but never draw from the request counter.
 
 use std::collections::HashMap;
 
@@ -28,6 +28,7 @@ use super::config::{
     Action, Credential, Permission, Rule, RuleScope, Service, Tool, TrustConfig, Vault, method_ok,
     path_matches,
 };
+use super::proxy::mcp::Operation;
 use super::sessions::{Grant, Session};
 
 /// Hash the resolved definition, not the input JSON or the credential value.
@@ -73,7 +74,13 @@ pub enum Verdict<T = Injection> {
 
 #[derive(Default)]
 pub struct Rates {
-    hits: HashMap<String, Hit>,
+    hits: HashMap<RateKey, Hit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RateKey {
+    Request(String),
+    Connection(String),
 }
 
 struct Hit {
@@ -86,7 +93,7 @@ struct MatchedRate<'a> {
     name: &'a str,
     scope: RuleScope,
     /// Which counter: the rule's scope and where it is written.
-    key: String,
+    key: RateKey,
     max_requests: u64,
     window_secs: u64,
 }
@@ -245,6 +252,19 @@ pub(crate) struct Why {
 }
 
 impl Why {
+    fn initial() -> Self {
+        Self {
+            canary: None,
+            step: 1,
+            reason: "session_ended",
+            service: None,
+            rule: None,
+            scope: None,
+            tools: Vec::new(),
+            permission: None,
+        }
+    }
+
     /// This decision, as refused by `limit` when the call was counted.
     pub(crate) fn rate_limited(self, limit: &RateDeny) -> Self {
         self.at(4, "rate_limit").rule(limit.scope, &limit.rule)
@@ -290,13 +310,44 @@ fn decide_inner<'a>(
     rates: Option<&Rates>,
     rate_rules: &mut Vec<MatchedRate<'a>>,
 ) -> (Verdict, Why) {
-    evaluate_with(config, session, query, rates, rate_rules, |service| {
+    // The first credential-backed service anchors the existing approval
+    // machinery. Consent and connection counters cover the *whole* set.
+    let mut anchor_rules = Vec::new();
+    let connecting = if let Some(Operation::HttpConnect(expected)) =
+        query.evidence.and_then(|e| e.mcp.as_ref())
+    {
+        let scope = http_scope(config, session, query, rates, rate_rules);
+        if scope.names != *expected || scope.host != Some(query.host) {
+            let why = Why::initial().at(1, "scope_changed");
+            if let Some(limit) = scope.limit {
+                return (
+                    Verdict::RateLimited(limit.clone()),
+                    why.rate_limited(&limit),
+                );
+            }
+            return (deny(403, "MCP service scope changed"), why);
+        }
+        true
+    } else {
+        false
+    };
+    let rules = if connecting {
+        &mut anchor_rules
+    } else {
+        rate_rules
+    };
+    evaluate_with(config, session, query, rates, rules, |service| {
         let credential = match &service.auth {
             super::config::ServiceAuth::Credential(credential) => credential,
             super::config::ServiceAuth::Canary(action) => return Err(*action),
         };
         Ok(Injection {
-            spend: service.spend.map(Box::new),
+            // A local handshake does not spend or require a request budget.
+            spend: if connecting {
+                None
+            } else {
+                service.spend.map(Box::new)
+            },
             service: service.name.clone(),
             scheme: service.scheme.clone(),
             host: service.host.clone(),
@@ -304,6 +355,88 @@ fn decide_inner<'a>(
             scrub_patterns: service.scrub_patterns,
         })
     })
+}
+
+struct HttpScope<'a> {
+    names: Vec<String>,
+    host: Option<&'a str>,
+    limit: Option<RateDeny>,
+}
+
+/// Evaluate each service as a local handshake, never as an HTTP call. As
+/// with agent discovery, don't trip or identify decoys; require at least
+/// one real HTTP service. A shared scope counter is charged only once.
+fn http_scope<'a>(
+    config: &'a TrustConfig,
+    session: &Session,
+    query: Query<'_>,
+    rates: Option<&Rates>,
+    rules: &mut Vec<MatchedRate<'a>>,
+) -> HttpScope<'a> {
+    let mut scope = HttpScope {
+        names: Vec::new(),
+        host: None,
+        limit: None,
+    };
+    let Some(vault) = config.vault(&session.vault) else {
+        return scope;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for service in &vault.services {
+        if service.mcp_path.is_some() || !session.services.contains(&service.name) {
+            continue;
+        }
+        let mut matched = Vec::new();
+        let (verdict, _) = evaluate_with(
+            config,
+            session,
+            Query {
+                host: &service.host,
+                ..query
+            },
+            rates,
+            &mut matched,
+            |_| Ok(()),
+        );
+        match verdict {
+            Verdict::Forward(()) | Verdict::Hold(()) => {
+                if service.credential().is_some() && scope.host.is_none() {
+                    scope.host = Some(&service.host);
+                }
+                scope.names.push(service.name.clone());
+                rules.extend(matched.into_iter().filter(|r| seen.insert(r.key.clone())));
+            }
+            Verdict::RateLimited(limit) => scope.limit = Some(limit),
+            Verdict::Deny { .. } => {}
+        }
+    }
+    scope
+}
+
+pub(super) fn connection_scope<'a>(
+    config: &'a TrustConfig,
+    session: &Session,
+    rates: &Rates,
+) -> Result<(&'a str, Vec<String>), super::Stop> {
+    let mut evidence = Evidence::default();
+    evidence.mcp = Some(Operation::HttpConnect(Vec::new()));
+    let query = Query {
+        method: "MCP",
+        host: "",
+        path: "/initialize",
+        now: crate::util::unix_now(),
+        evidence: Some(&evidence),
+        approved: false,
+        standing: false,
+    };
+    let scope = http_scope(config, session, query, Some(rates), &mut Vec::new());
+    match scope.host {
+        Some(host) => Ok((host, scope.names)),
+        None => Err(scope
+            .limit
+            .map(super::rate_stop)
+            .unwrap_or_else(|| super::deny_stop(403, "no available HTTP services".into()))),
+    }
 }
 
 /// Only the agent's dry run sees the policy a decoy advertises. The unit
@@ -337,16 +470,7 @@ fn evaluate_with<'a, T>(
         approved,
         standing,
     } = query;
-    let why = Why {
-        canary: None,
-        step: 1,
-        reason: "session_ended",
-        service: None,
-        rule: None,
-        scope: None,
-        tools: Vec::new(),
-        permission: None,
-    };
+    let why = Why::initial();
     if !session.is_open(now) {
         return (deny(403, "session ended"), why);
     }
@@ -393,6 +517,31 @@ fn evaluate_with<'a, T>(
         }
     };
 
+    // MCP has one real HTTP endpoint. Only the gateway can supply a
+    // validated operation, carried unchanged through approval and dispatch.
+    let tools = match (&service.mcp_path, evidence.and_then(|e| e.mcp.as_ref())) {
+        (None, None | Some(Operation::Http { .. })) => Some(matching_tools(service, method, path)),
+        // None is a local connection, distinct from a request matching no tools.
+        (Some(_), Some(Operation::Connect)) | (None, Some(Operation::HttpConnect(_)))
+            if method == "MCP" && path == "/initialize" =>
+        {
+            None
+        }
+        (Some(endpoint), Some(Operation::Call { tool, .. }))
+            if method == "POST" && endpoint == path =>
+        {
+            let Some(tool) = service.tools.iter().find(|t| t.name == *tool) else {
+                return (deny(403, "unknown tool"), why.at(1, "no_matching_tool"));
+            };
+            Some(vec![tool])
+        }
+        _ => {
+            return (
+                deny(403, "MCP gateway required"),
+                why.at(1, "unsupported_operation"),
+            );
+        }
+    };
     if let Some(super::Source::Mint(issuer)) = service.credential().map(|c| &c.source)
         && !issuer.allows(method, path)
     {
@@ -420,10 +569,25 @@ fn evaluate_with<'a, T>(
         );
     }
 
-    let tools = matching_tools(service, method, path);
-    why.tools = tools.iter().map(|tool| tool.name.clone()).collect();
-    let configured = configured_permission(service, &tools);
-    let granted = grant_permission(session, service, &tools);
+    let granted = if let Some(tools) = &tools {
+        why.tools = tools.iter().map(|tool| tool.name.clone()).collect();
+        grant_permission(session, service, tools)
+    } else {
+        // The MCP service default is `never`. Check the effective permissions
+        // of its tools instead: at least one must be available.
+        let available = if service.tools.is_empty() {
+            listed_permission(session, service, None) != Permission::Never
+        } else {
+            service
+                .tools
+                .iter()
+                .any(|t| listed_permission(session, service, Some(t)) != Permission::Never)
+        };
+        if !available {
+            return (deny(403, "no available tools"), why.at(3, "grant_never"));
+        }
+        None
+    };
     let floor = stale_floor(session, service);
     if granted == Some(Permission::Never) || floor == Some(Permission::Never) {
         return (
@@ -432,7 +596,12 @@ fn evaluate_with<'a, T>(
         );
     }
 
-    *rate_rules = matched_rates(&vault.name, &service.name, &matched);
+    let namespace = if tools.is_none() {
+        RateKey::Connection
+    } else {
+        RateKey::Request
+    };
+    *rate_rules = matched_rates(&vault.name, &service.name, &matched, namespace);
     if let Some(rates) = rates
         && let Some(limit) = rates.over_limit(rate_rules, now)
     {
@@ -440,12 +609,32 @@ fn evaluate_with<'a, T>(
         return (Verdict::RateLimited(limit), why);
     }
 
+    // Return only after collecting the same counters on arrival and on
+    // locked release. Neither a standing approval nor a grant skips consent.
+    let Some(tools) = tools else {
+        let verdict = if approved {
+            Verdict::Forward(injection)
+        } else {
+            Verdict::Hold(injection)
+        };
+        return (
+            verdict,
+            why.at(5, "mcp_connect").permission(Permission::Approval),
+        );
+    };
+    let configured = configured_permission(service, &tools);
     // A whole-service grant can restrict an allow rule, but cannot open
     // paths outside the configured tools. A stale floor never substitutes
     // for the configured permission, even after a person approves the call.
     let unmatched = tools.is_empty() && !service.tools.is_empty();
     let replacement = granted.filter(|_| !unmatched);
     let perm = replacement.unwrap_or(configured);
+    if service.mcp_path.is_some() && perm == Permission::Never {
+        return (
+            deny(403, "permission is never"),
+            why.at(8, "tool_permission").permission(perm),
+        );
+    }
     // The parser keeps allow out of global and vault rules; the scope check
     // here means a hand-built config cannot loosen every service either.
     let allow = matched
@@ -659,7 +848,12 @@ fn matched_rules<'a>(
     Some(matched)
 }
 
-fn matched_rates<'a>(vault: &str, service: &str, matched: &[Matched<'a>]) -> Vec<MatchedRate<'a>> {
+fn matched_rates<'a>(
+    vault: &str,
+    service: &str,
+    matched: &[Matched<'a>],
+    namespace: fn(String) -> RateKey,
+) -> Vec<MatchedRate<'a>> {
     matched
         .iter()
         .filter_map(|hit| match hit.rule.action {
@@ -669,7 +863,13 @@ fn matched_rates<'a>(vault: &str, service: &str, matched: &[Matched<'a>]) -> Vec
             } => Some(MatchedRate {
                 name: &hit.rule.name,
                 scope: hit.scope,
-                key: rate_key(hit.scope, vault, service, &hit.rule.name, window_secs),
+                key: namespace(rate_key(
+                    hit.scope,
+                    vault,
+                    service,
+                    &hit.rule.name,
+                    window_secs,
+                )),
                 max_requests,
                 window_secs,
             }),
@@ -802,6 +1002,7 @@ mod tests {
             id: "a".repeat(32),
             token_hash: "b".repeat(64),
             machine_id: None,
+            process_bound: false,
             spend: None,
             label: "agent".into(),
             started_by: "a@example.com".into(),
