@@ -143,7 +143,9 @@ Rate rules require `max_requests` (1–1,000,000) and `window_secs` (60,
 3600 or 86400). Each rule counts authorized forwards in fixed time windows
 across **all** covered sessions; a global budget spans vaults. A held
 request hasn't spent budget yet. A failed credential fetch after authorization
-can still cost a slot. Counters are in memory, not durable quotas.
+can still cost a slot. An [MCP connection](mcp.md) matching the same rule
+uses a separate counter with the same scope and window. Counters are in
+memory, not durable quotas.
 
 ## Test before deploying
 

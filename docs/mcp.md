@@ -65,9 +65,18 @@ and [issue a session](console.md#issue-a-session) including only `up`.
 - A tool is selected **by name**, not by the common endpoint. Unmapped
   calls are refused. The [usual grants and restrictions](console.md#predict-the-decision)
   apply, including session overrides of configured permissions. Use a
-  `block` rule for a prohibition that grants cannot lift. Rules and rate
-  counters see one POST to `/rpc` per tool request, not the local connection
-  or private handshake. [Body rules](console.md#match-a-request-body) see
+  `block` rule for a prohibition that grants cannot lift.
+- Boopie checks global, vault and service rules against **`MCP /initialize`**
+  locally before prompting and again at approval. Omit `methods` or use
+  `["*"]` to match connections. A matching block, a rule requiring body
+  evidence (unavailable here), or an exhausted limit prevents the connection.
+  An approved connection spends one slot in a separate connection counter
+  with the same scope. For example, a one-request `*` limit allows one
+  connection **and** one tool call in the window, not one call per connection.
+  Existing connections can still list tools when the connection limit is full.
+- Tool rules see one `POST /rpc` in this example. A `POST` rule doesn't
+  match the local handshake. The private upstream handshake doesn't spend
+  either budget. [Body rules](console.md#match-a-request-body) see
   the rebuilt JSON-RPC call: `/params/name` and `/params/arguments/...`,
   with an internal ID and no caller metadata. Quorum, step-up and scheduling
   still apply. Connection and tool prompts offer one-shot consent only.
@@ -81,6 +90,12 @@ its secure header provider with **one** `Authorization: Bearer <session>`
 on every request. Never put tokens in URLs, command arguments, transcripts
 or checked-in client settings. Disable redirects and HTTP tracing. A Boopie
 session permits other operations too; use a dedicated, short-lived one.
+
+Set the client timeout longer than the approval wait plus upstream time.
+The gateway doesn't support `notifications/cancelled`. A client timeout
+or cancellation can leave a request waiting for approval, and it can still
+run. **Before retrying**, check for a pending prompt with the approver and
+verify the outcome upstream.
 
 1. POST `initialize` with client information, capabilities and protocol
    version `2025-06-18`. Allow enough time for phone approval. Save the
@@ -108,8 +123,10 @@ loopback MCP service, and verify approvals, refusals and credential isolation.
 
 Verify the session and service. `MCP /initialize` opens a connection only.
 A tool prompt shows the **exact tool**, endpoint, rebuilt body size and
-SHA-256, plus argument size and SHA-256 over compact JSON and, when
-available, a [masked preview](approvals.md#what-the-preview-leaves-out).
+SHA-256, plus argument size and SHA-256 over **compact JSON with object
+keys sorted**, as forwarded upstream. The caller's key order isn't preserved.
+The page includes a [masked preview](approvals.md#what-the-preview-leaves-out)
+when available.
 A preview is untrusted and doesn't establish what the server will do.
 Deny unexpected connections or calls. The `proxy_forward` audit event
 records the approved local handshake or the configured tool name for a
@@ -140,6 +157,8 @@ the gated page. Use the same page to [end the session](operations.md#revoke-acce
   secrets. Treat returned text as untrusted.
 - 400/405: check framing, version, method and session headers. 401/403:
   verify the bearer, service scope, policy, approval outcome and pause state.
+  Late approval can still result in 403: the original approval deadline
+  applies through the final send, including the private handshake.
   404: reinitialize. IDs expire after one hour or sooner on session end,
   service removal, pause, successful reload or restart. 429/503: wait for
   rate or capacity limits (8 IDs per session, 256 total) or end unused

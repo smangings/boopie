@@ -1,7 +1,7 @@
 //! Exercise the handbook configuration through the real proxy listener.
 
 use super::*;
-use crate::console::config::Permission;
+use crate::console::config::{Permission, RuleScope};
 use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time::timeout};
 
@@ -50,6 +50,10 @@ fn tool(name: &str) -> String {
 
 impl Gateway {
     async fn new(wait: Duration, rules: Value) -> Self {
+        Self::scoped(wait, RuleScope::Service, rules).await
+    }
+
+    async fn scoped(wait: Duration, scope: RuleScope, rules: Value) -> Self {
         let mut run = running(wait).await;
         let upstream = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -60,7 +64,11 @@ impl Gateway {
         let service = &mut trust["vaults"][0]["services"][0];
         service["host"] = json!(addr.to_string());
         service["scheme"] = json!("http");
-        service["rules"] = rules;
+        match scope {
+            RuleScope::Global => trust["rules"] = rules,
+            RuleScope::Vault => trust["vaults"][0]["rules"] = rules,
+            RuleScope::Service => service["rules"] = rules,
+        }
         std::fs::write(run.state.join("trust.json"), trust.to_string()).expect("write trust");
         run.console.reload(APPROVER).expect("reload");
         Self {
@@ -123,6 +131,22 @@ impl Gateway {
             .to_owned();
         self.exchange(LIST, 400).await;
         self.exchange(READY, 202).await;
+    }
+
+    async fn refused_init(&self, token: &str, status: u16) {
+        let before = self.run.console.approvals().len();
+        let reply = raw(self.run.proxy, &rpc(token, "", INIT)).await;
+        self.clean(&reply);
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(!reply.contains("mcp-session-id") && !reply.contains(token));
+        if status == 429 {
+            assert_retry_after(&reply);
+        }
+        assert!(self.run.push.take().is_empty());
+        assert_eq!(self.run.console.approvals().len(), before);
+        let discovery = raw(self.run.proxy, &rpc(token, &"0".repeat(64), LIST)).await;
+        assert!(discovery.starts_with("HTTP/1.1 404 ") && !discovery.contains("lookup"));
+        self.quiet().await;
     }
 
     async fn quiet(&self) {
@@ -365,9 +389,177 @@ async fn grants_revocation_and_timeout_prevent_dispatch() {
     g.quiet().await;
 }
 
+fn assert_retry_after(reply: &str) {
+    assert!(reply.lines().any(|line| {
+        line.strip_prefix("retry-after: ")
+            .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > 0))
+    }));
+}
+
+fn one_slot() -> Value {
+    json!([{"name":"once","methods":["*"],"path":"*","action":"rate_limit","max_requests":1,"window_secs":86400}])
+}
+
+#[tokio::test]
+async fn connection_checks_scoped_blocks_and_missing_body_before_prompting() {
+    for scope in [RuleScope::Global, RuleScope::Vault, RuleScope::Service] {
+        let rules = json!([{"name":"freeze","path":"*","action":"block"}]);
+        let g = Gateway::scoped(Duration::from_secs(2), scope, rules).await;
+        g.refused_init(&g.run.token, 403).await;
+    }
+    let rules = json!([{"name":"guard","path":"/initialize","action":"approval",
+        "json_equals":{"pointer":"/params/name","value":"publish"}}]);
+    let g = Gateway::new(Duration::from_secs(2), rules).await;
+    g.refused_init(&g.run.token, 403).await;
+}
+
+#[tokio::test]
+async fn wildcard_limits_share_connections_across_sessions_but_not_with_tools() {
+    for scope in [RuleScope::Global, RuleScope::Vault, RuleScope::Service] {
+        let mut g = Gateway::scoped(Duration::from_secs(5), scope, one_slot()).await;
+        g.connect().await;
+        let (_, token) = g
+            .run
+            .console
+            .create_session_with_token("second", APPROVER, "lab", &["up".into()], 1)
+            .expect("session");
+        g.refused_init(&token, 429).await;
+        assert!(g.exchange(LIST, 200).await.contains("lookup"));
+        let read = g.send(&tool("lookup"));
+        g.serve_call("lookup", success("ok")).await;
+        g.reply(read, 200).await;
+        assert_retry_after(&g.exchange(&tool("lookup"), 429).await);
+        g.quiet().await;
+    }
+}
+
+#[tokio::test]
+async fn only_one_pending_connection_can_spend_the_last_slot() {
+    let g = Gateway::new(Duration::from_secs(5), one_slot()).await;
+    // A denial does not spend the slot, nor does either waiting prompt.
+    let denied = g.send(INIT);
+    let first = waiting_approval(&g.run.console).await;
+    g.run.console.deny(&first.id, APPROVER).expect("deny");
+    g.reply(denied, 403).await;
+    let left = g.send(INIT);
+    let right = g.send(INIT);
+    let waiting = timeout(Duration::from_secs(2), async {
+        loop {
+            let prompts: Vec<_> = g
+                .run
+                .console
+                .approvals()
+                .into_iter()
+                .filter(|a| a.state == crate::console::ApprovalState::Waiting)
+                .collect();
+            if prompts.len() == 2 {
+                break prompts;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both connections held");
+    for prompt in waiting {
+        g.run
+            .console
+            .decide_approval(&prompt.id, APPROVER, true)
+            .expect("approve");
+    }
+    let mut replies = [left.await.expect("left"), right.await.expect("right")];
+    replies.sort();
+    assert!(replies[0].starts_with("HTTP/1.1 200 ") && replies[0].contains("mcp-session-id: "));
+    assert!(replies[1].starts_with("HTTP/1.1 429 ") && !replies[1].contains("mcp-session-id"));
+    assert_retry_after(&replies[1]);
+    g.quiet().await;
+}
+
+#[tokio::test]
+async fn reload_and_pause_cancel_connection_consent_and_revoke_discovery() {
+    use crate::admin_api::SwitchAction::{Off, On};
+    let mut g = Gateway::new(Duration::from_secs(5), json!([])).await;
+    let init = g.send(INIT);
+    let pending = waiting_approval(&g.run.console).await;
+    g.run.console.reload(APPROVER).expect("reload");
+    assert!(!g.reply(init, 403).await.contains("mcp-session-id"));
+    assert!(
+        g.run
+            .console
+            .decide_approval(&pending.id, APPROVER, true)
+            .is_err()
+    );
+    g.connect().await;
+    let old = std::mem::take(&mut g.sid);
+    let init = g.send(INIT);
+    let pending = waiting_approval(&g.run.console).await;
+    g.run
+        .console
+        .kill_switch(On, None, APPROVER)
+        .await
+        .expect("pause");
+    assert!(!g.reply(init, 403).await.contains("mcp-session-id"));
+    assert!(
+        g.run
+            .console
+            .decide_approval(&pending.id, APPROVER, true)
+            .is_err()
+    );
+    g.run
+        .console
+        .kill_switch(Off, None, APPROVER)
+        .await
+        .expect("resume");
+    g.sid = old;
+    // Pause ends the underlying console session too.
+    g.exchange(LIST, 401).await;
+    g.quiet().await;
+}
+
+#[tokio::test]
+async fn restoring_service_access_does_not_revive_a_held_call_or_connection() {
+    let mut g = Gateway::new(Duration::from_secs(5), json!([])).await;
+    g.connect().await;
+    let held = g.send(&tool("publish"));
+    let prompt = waiting_approval(&g.run.console).await;
+    let run = &g.run;
+    run.console
+        .remove_services(&run.id, APPROVER, &["up".into()])
+        .expect("remove");
+    run.console
+        .add_services(&run.id, APPROVER, &["up".into()])
+        .expect("restore");
+    g.reply(held, 403).await;
+    assert!(
+        run.console
+            .decide_approval(&prompt.id, APPROVER, true)
+            .is_err()
+    );
+    g.exchange(LIST, 404).await;
+    g.quiet().await;
+}
+
+#[tokio::test]
+async fn extending_an_expired_session_does_not_restore_connection_consent() {
+    let mut g = Gateway::new(Duration::from_secs(5), json!([])).await;
+    g.connect().await;
+    let run = &g.run;
+    crate::console::lock(&run.console.inner)
+        .sessions
+        .update(&run.id, |s| {
+            s.ends_unix = 1;
+            Ok(())
+        })
+        .expect("expire session");
+    g.exchange(LIST, 401).await;
+    run.console.set_hours(&run.id, APPROVER, 1).expect("extend");
+    g.exchange(LIST, 404).await;
+    g.quiet().await;
+}
+
 #[tokio::test]
 async fn endpoint_body_rules_and_rate_budget_apply_to_the_exact_call() {
     let rules = json!([
+        {"name":"post-only","methods":["POST"],"path":"*","action":"block","json_equals":{"pointer":"/params/name","value":"erase"}},
         {"name":"blocked","path":"/rpc","action":"block","json_equals":{"pointer":"/params/name","value":"publish"}},
         {"name":"once","path":"/rpc","action":"rate_limit","max_requests":1,"window_secs":60}
     ]);
