@@ -12,7 +12,7 @@
 //! the approval, the push, and the audit log. The token header is not
 //! forwarded, and a redirect is kept on this route or dropped.
 //!
-//! `/mcp/<service>` terminates Streamable HTTP here. Only validated tool
+//! `/mcp` and `/mcp/<service>` terminate Streamable HTTP here. Only validated tool
 //! calls can authorize a credential-bearing request to an MCP service.
 //!
 //! An origin-form request under `/.boopie/` is answered by the proxy
@@ -189,7 +189,7 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
             let deadline = console.approval_wait() + Duration::from_secs(45);
             return tokio::time::timeout(
                 deadline,
-                mcp::handle(console, sock, service, &parsed, &body),
+                mcp::handle(console, sock, service.as_deref(), &parsed, &body),
             )
             .await
             .map_err(|_| "MCP response timed out".to_owned())?;
@@ -310,7 +310,9 @@ impl Via {
             .next()
             .and_then(|line| line.split(' ').nth(1));
         if target.is_some_and(|target| {
-            target.starts_with(REVERSE_PREFIX) || target.starts_with(mcp::PREFIX)
+            target.starts_with(REVERSE_PREFIX)
+                || target == mcp::ROOT
+                || target.starts_with(mcp::PREFIX)
         }) {
             Self::Reverse
         } else {
@@ -356,7 +358,7 @@ enum Target {
         path: String,
     },
     Mcp {
-        service: String,
+        service: Option<String>,
     },
 }
 
@@ -395,26 +397,10 @@ pub(super) fn json_representation(headers: &[(String, String)]) -> bool {
     let Some((_, value)) = types.next() else {
         return false;
     };
-    let mut parts = value.split(';').map(str::trim);
     if types.next().is_some()
-        || !parts
-            .next()
-            .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
+        || !utf8_media_type(value).is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
     {
         return false;
-    }
-    if let Some(param) = parts.next() {
-        let Some((key, charset)) = param.split_once('=') else {
-            return false;
-        };
-        if !key.trim().eq_ignore_ascii_case("charset")
-            || !["utf-8", "\"utf-8\""]
-                .iter()
-                .any(|v| charset.trim().eq_ignore_ascii_case(v))
-            || parts.next().is_some()
-        {
-            return false;
-        }
     }
     let mut encodings = headers
         .iter()
@@ -423,6 +409,23 @@ pub(super) fn json_representation(headers: &[(String, String)]) -> bool {
         .next()
         .is_none_or(|(_, v)| v.eq_ignore_ascii_case("identity"))
         && encodings.next().is_none()
+}
+
+fn utf8_media_type(value: &str) -> Option<&str> {
+    let mut parts = value.split(';').map(str::trim);
+    let media = parts.next()?;
+    if let Some(param) = parts.next() {
+        let (key, charset) = param.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("charset")
+            || !["utf-8", "\"utf-8\""]
+                .iter()
+                .any(|v| charset.trim().eq_ignore_ascii_case(v))
+            || parts.next().is_some()
+        {
+            return None;
+        }
+    }
+    Some(media)
 }
 
 async fn dispatch<'a>(
@@ -487,13 +490,18 @@ async fn dispatch<'a>(
             }
         }
     };
-    if let Some(rpc) = mcp {
-        return mcp::finish(console, sock, rpc, &permit, &path, body).await;
-    }
+    let output = match mcp {
+        Some(rpc) if matches!(rpc.operation, mcp::Operation::Http { .. }) => {
+            Some((rpc.id, rpc.client.expect("client scrubber for HTTP tool")))
+        }
+        Some(rpc) => return mcp::finish(console, sock, rpc, &permit, &path, body).await,
+        None => None,
+    };
     forward(
         console,
         &mut sock,
         Upstream {
+            output,
             via,
             permit: &permit,
             method: &method,
@@ -507,6 +515,7 @@ async fn dispatch<'a>(
 }
 
 struct Upstream<'a> {
+    output: Option<(serde_json::Value, scrub::Scrubber)>,
     via: Via,
     permit: &'a ForwardNow,
     method: &'a str,
@@ -537,6 +546,13 @@ async fn authenticate(
         .scalar_value(credential, &permit.session_id)
         .await
         .map_err(CredentialError::Unavailable)?;
+    if permit.evidence.mcp.is_some()
+        && (value.len() < scrub::MIN_VALUE_LEN || **value != value.trim())
+    {
+        return Err(CredentialError::Unavailable(
+            "credential unsuitable for MCP".into(),
+        ));
+    }
     let placed = placement::place(&credential.placement, &value, path, query)
         .map_err(|reason| CredentialError::Unavailable(reason.into()))?;
     let url = zeroize::Zeroizing::new(upstream_url(
@@ -572,6 +588,7 @@ async fn forward(
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
     let Upstream {
+        output,
         via,
         permit,
         method,
@@ -664,6 +681,10 @@ async fn forward(
     };
     let (scrubber, expires, revoke) = match issued {
         Issued::Certificate { public, expires } => {
+            if output.is_some() {
+                return write_text_ref(sock, 403, "not an HTTP service", None, Decision::Denied)
+                    .await;
+            }
             let Some(super::Dispatch {
                 guard: _dispatch,
                 alerts,
@@ -795,7 +816,7 @@ async fn forward(
         .await;
     }
     let mut out_headers = zeroize::Zeroizing::new(Vec::new());
-    for (name, value) in response.headers() {
+    for (name, value) in response.headers().iter().filter(|_| output.is_none()) {
         let name = name.as_str();
         if !forward_response_header(name) {
             continue;
@@ -862,7 +883,6 @@ async fn forward(
         )
         .await;
     }
-    drop(response);
     // Only the original, fully buffered upstream response is evidence. The
     // client may have disconnected; settle before attempting any delivery.
     if reservation.is_some_and(|r| !r.finish(&bytes)) {
@@ -875,6 +895,19 @@ async fn forward(
         )
         .await;
     }
+    if let Some(output) = output {
+        return mcp::tools::respond(
+            console,
+            sock,
+            note,
+            response.headers(),
+            bytes,
+            output,
+            scrubber,
+        )
+        .await;
+    }
+    drop(response);
     let permit = SCRUB_SLOTS
         .acquire()
         .await
@@ -1169,13 +1202,14 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
             path: target.to_string(),
         };
         (target, Via::Proxy)
-    } else if let Some(service) = target.strip_prefix(mcp::PREFIX) {
-        if !crate::secrets::valid_name(service) || version != "HTTP/1.1" {
+    } else if target == mcp::ROOT || target.starts_with(mcp::PREFIX) {
+        let service = target.strip_prefix(mcp::PREFIX);
+        if service.is_some_and(|s| !crate::secrets::valid_name(s)) || version != "HTTP/1.1" {
             return Err("invalid MCP target");
         }
         (
             Target::Mcp {
-                service: service.into(),
+                service: service.map(str::to_owned),
             },
             Via::Reverse,
         )

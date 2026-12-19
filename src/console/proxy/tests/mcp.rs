@@ -5,6 +5,8 @@ use crate::console::config::{Permission, RuleScope};
 use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time::timeout};
 
+mod tools;
+
 const APPROVER: &str = "a@example.com";
 const PRIVATE: &str = "private-upstream-session";
 const ARG: &str = "private-argument-marker";
@@ -29,6 +31,7 @@ fn config() -> Value {
 struct Gateway {
     run: Running,
     upstream: TcpListener,
+    route: &'static str,
     sid: String,
 }
 
@@ -74,12 +77,13 @@ impl Gateway {
         Self {
             run,
             upstream,
+            route: "/mcp/up",
             sid: String::new(),
         }
     }
 
     fn send(&self, payload: &str) -> JoinHandle<String> {
-        let request = rpc(&self.run.token, &self.sid, payload);
+        let request = rpc(&self.run.token, &self.sid, payload).replacen("/mcp/up", self.route, 1);
         let proxy = self.run.proxy;
         tokio::spawn(async move { raw(proxy, &request).await })
     }
@@ -115,6 +119,11 @@ impl Gateway {
         let prompt = waiting_approval(&self.run.console).await;
         assert_eq!(prompt.method, "MCP");
         assert!(prompt.tool.is_none() && !prompt.standing);
+        if self.route == "/mcp" {
+            let page = admin_page(&self.run.console, &format!("/approvals/{}", prompt.id)).await;
+            self.clean(&page);
+            assert!(page.contains("HTTP services: up"));
+        }
         assert!(!init.is_finished());
         let push = self.run.push.take().pop().expect("connection prompt");
         assert!(push.body.contains("MCP connection only"));

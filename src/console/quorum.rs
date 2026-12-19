@@ -104,7 +104,13 @@ impl Console {
         self.cancel_pending(inner, reason, |p| {
             p.session_id == session
                 && (p.first.is_some() || p.step_up.is_some() || p.evidence.mcp.is_some())
-                && affected(&p.service)
+                && (affected(&p.service)
+                    || match &p.evidence.mcp {
+                        Some(super::proxy::mcp::Operation::HttpConnect(names)) => {
+                            names.iter().any(|n| affected(n))
+                        }
+                        _ => false,
+                    })
         });
     }
 
