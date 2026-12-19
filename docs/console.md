@@ -264,7 +264,8 @@ not identity checks. The offline decoy result differs from agent `check`.
 
 1. Sign in to the [protected console](install.md#protect-the-pages). Check
    the overview for the intended vault and rules. Open **Agent sessions** → new
-   session (`/session/new`). Give it a non-sensitive label, select at least
+   session (`/session/new`). Choose a [session template](#session-templates)
+   or fill in the manual form: give it a non-sensitive label, select at least
    one service in a single vault and set hours (1–2160, default 24).
 2. Save the token immediately. The creator has five minutes to view the
    token page **once**; only its hash persists. Use a private channel to
@@ -282,6 +283,77 @@ not identity checks. The offline decoy result differs from agent `check`.
    Check that `status` no longer shows open. The console retains up to 200
    sessions; closed rows age out after seven days or sooner for machines.
    Don't delete `sessions.json` to make space.
+
+## Session templates
+
+An operator can offer a one-click starting point for a common task. This
+creates an **ordinary, editable session**, not an access ceiling. It doesn't
+change manual creation, machine keys, `connect` or `run`. A service's built-in
+`template` defines an API; a vault's `session_templates` select existing APIs.
+
+For a one-hour item review, add the following `session_templates` member
+alongside `services` in the `agents` vault in [the sample trust file](#describe-a-vault).
+Don't replace the vault. The `read` tool there covers only GET and HEAD on
+`/v1/items`. Verify that those operations really are read-only upstream.
+
+```json
+{
+  "session_templates": [{
+    "name": "item-review", "services": ["example-api"], "hours": 1,
+    "grants": [
+      {"service": "example-api", "permission": "never"},
+      {"service": "example-api", "tool": "read", "permission": "always"}
+    ]
+  }]
+}
+```
+
+The whole-service `never` grant closes other tools and unmatched paths,
+even with a service `allow` rule. The explicit tool grant makes an exception
+for `read`. **A read grant alone leaves other access inherited.** Review
+[overlaps and rule order](#predict-the-decision). A template doesn't bypass
+blocks, approval rules, two-person or passkey checks, spend caps or a pause.
+Templates with an `always` grant are unavailable in break-glass mode.
+
+- Omit `session_templates` for none. Limit: 64 across the trust file. Each
+  `name` is unique in its vault and becomes the session label (1–64 ASCII
+  letters, digits, `.`, `_`, `-`; start with a letter or digit). Use only
+  non-sensitive names: they appear on pages, in notifications and in audit.
+- List 1–32 distinct `services` in this vault and set integer `hours` from
+  1 to 2160. Optional `grants` defaults to none, at most 64. Each needs a
+  listed `service` and `permission` (`always`, `approval` or `never`). Omit
+  `tool` for the whole service or name a tool on that service. Don't repeat
+  a target or include credentials, tokens, policy fingerprints or extra fields.
+
+1. Run `boopie config check --config trust.json` and [reload](#change-a-running-policy)
+   the checked file. Unknown names or invalid templates prevent startup or
+   leave the old configuration active on reload. Fix the file before restarting.
+2. Sign in as a vault approver. On `GET /session/new`, verify vault, services,
+   inherited access, grants and duration, then choose **Create agents/item-review**.
+   Each template has its own `POST /sessions` form: only `template` (`vault/name`)
+   and a single-use `csrf` bound to the approver, choice and trust revision.
+   A stale or rejected form? Refresh and review again. Check the session list
+   before retrying a lost response. An audit or storage error requires checking
+   writability and capacity, not deleting state.
+3. Follow the [one-time token instructions](#issue-a-session). Check the new ID,
+   expiry and grants on the session page. `session_authorized` records intent;
+   `session_create` records success. Both include `template` and the initial
+   `grants`, never the token. After [configuring the requester](proxy.md#inspect-your-access),
+   preview without sending a call:
+
+   ```sh
+   boopie check GET http://api.example.com/v1/items
+   boopie check POST http://api.example.com/v1/items
+   boopie check GET http://api.example.com/v1/other
+   ```
+
+   Expect `allow`, `deny`, `deny` with the sample and fresh counters. Denials
+   exit 5. End the test session, or end it immediately if the scope is wrong.
+
+To withdraw the preset, remove it and reload. Remove `session_templates`
+before rolling back to an older binary. **Editing or removing a template
+does not update or revoke issued sessions.** End those separately. Changes
+to the underlying policy still trigger [grant reconciliation](#change-a-running-policy).
 
 ## Obtain a session over HTTPS
 

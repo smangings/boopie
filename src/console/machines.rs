@@ -463,6 +463,6 @@ impl Console {
             }
         );
         session.ends_unix = session.ends_unix.min(m.expires);
-        self.insert_session(&mut inner, session, token)
+        self.insert_session(&mut inner, session, token, None)
     }
 }

@@ -27,7 +27,7 @@ fn restart(mut f: Fix, now: fn() -> u64) -> Fix {
     f
 }
 
-fn enabled(config: &str) -> Fix {
+pub(super) fn enabled(config: &str) -> Fix {
     let f = fixture(config);
     write_private(&f.creds.join("break_glass_seed"), SEED.as_bytes());
     write_private(&f.state.join(FILE), INITIAL);

@@ -25,7 +25,7 @@ const MAX_SESSIONS: usize = 200;
 pub(super) const PER_MACHINE: usize = 16;
 // Do not let unattended issuers take the last slots from interactive callers.
 const INTERACTIVE_RESERVE: usize = 20;
-const MAX_HOURS: u64 = 2160;
+pub(super) const MAX_HOURS: u64 = 2160;
 const MAX_BYTES: u64 = 1024 * 1024;
 const KEEP_CLOSED_SECS: u64 = 7 * 24 * 3600;
 
@@ -798,6 +798,41 @@ pub fn new_session(
         closed_unix: None,
         created_unix: now,
     };
+    Ok((session, token))
+}
+
+/// Build the complete grant set before the session is visible or saved.
+pub(super) fn from_template(
+    config: &TrustConfig,
+    vault: &str,
+    template: &super::config::SessionTemplate,
+    by: &str,
+) -> Result<(Session, String), String> {
+    let (mut session, token) = new_session(
+        config,
+        &template.name,
+        by,
+        vault,
+        &template.services,
+        template.hours,
+        crate::util::unix_now(),
+    )?;
+    for grant in &template.grants {
+        // Interactive grant edits can add services; a template must not.
+        if !session.services.contains(&grant.service) {
+            return Err("template grant outside selected services".into());
+        }
+        apply_grant(
+            config,
+            &mut session,
+            Grant {
+                service: grant.service.clone(),
+                tool: grant.tool.clone(),
+                permission: grant.permission,
+                basis: None,
+            },
+        )?;
+    }
     Ok((session, token))
 }
 

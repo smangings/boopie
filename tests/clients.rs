@@ -339,7 +339,8 @@ async fn pages() -> Pages {
     let creds = temp_dir("clients-creds");
     write_private(&creds.join("up.token"), "clients-credential-canary");
     let config = TrustConfig::parse(
-        br#"{"vaults":[{"name":"lab","services":[{"name":"up","host":"api.example.com","scheme":"https",
+        br#"{"vaults":[{"name":"lab","session_templates":[{"name":"review","services":["up"],"hours":1}],
+            "services":[{"name":"up","host":"api.example.com","scheme":"https",
             "credential":{"header":"authorization","prefix":"Bearer ","value_file":"up.token"},
             "permission":"always"}]}]}"#,
     )

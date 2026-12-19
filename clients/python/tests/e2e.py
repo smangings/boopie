@@ -70,6 +70,9 @@ assert "<h1>boopie</h1>" in overview.body.text()
 new_page = admin.new_session()
 create_fields = form_fields(new_page.body, "/sessions")
 assert create_fields.get("csrf"), "the new-session form has a csrf field"
+assert "template" not in create_fields
+preset = form_fields(new_page.body, "/sessions", {"template": "lab/review"})
+assert set(preset) == {"template", "csrf"} and preset["csrf"] != create_fields["csrf"]
 created = admin.create_session(
     form={**create_fields, "label": "client e2e", "hours": "1", "service": [SERVICE]}
 )
