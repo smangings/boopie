@@ -1,5 +1,8 @@
 # Call an API through the proxy
 
+For Streamable HTTP tool clients, use the [MCP gateway](mcp.md) instead
+of the forward or reverse routes below.
+
 [Handbook](README.md) · [Local exercise](first-request.md) · [Policy reference](console.md#predict-the-decision)
 
 The agent needs a [console session](console.md#issue-a-session), not the

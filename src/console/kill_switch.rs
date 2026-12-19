@@ -170,6 +170,7 @@ impl Console {
         inner.switch_failed = true;
         let durable = self.control.begin_pause(&mut inner.switch).is_ok();
         inner.generation += 1;
+        inner.mcp = Default::default();
         inner.reveals.clear();
         inner.csrf.clear();
         inner.invalidate_secret_changes();

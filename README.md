@@ -10,12 +10,10 @@ without holding credentials.
 - **Run commands with secrets.** Pull a named secret from the secret store
   and run a command with it after approval. Bitwarden Secrets Manager
   (`bws`) is the default. [Other readers](#choosing-secret-store-readers) can be selected per scope.
-- **Host MCP servers.** Create and host MCP servers that inject credentials
-  themselves. An agent connecting still raises a phone notification, so
-  access stays fine-grained and the secret stays on the host.
+- **[Host MCP tools](docs/mcp.md).** Approve connections, control each
+  tool and inject credentials on the upstream hop.
 
-MCP hosting is still the direction, not in this repository yet. What is
-here: the approval broker for
+This repository includes the approval broker for
 [Bitwarden Agent Access](https://github.com/bitwarden/agent-access), the
 `boopie` management console (sessions, a trust model, a proxy that
 attaches credentials, and OAuth apps whose refresh token boopie holds), and

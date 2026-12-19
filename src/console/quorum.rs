@@ -65,7 +65,8 @@ impl Pending {
     /// On a real config change never carry a vote into a different policy,
     /// nor turn an outstanding ordinary prompt into a protected one.
     pub(super) fn can_carry(&self, old: &TrustConfig, new: &TrustConfig) -> bool {
-        !self.protected(old)
+        self.evidence.mcp.is_none()
+            && !self.protected(old)
             && !self.protected(new)
             && new.service(&self.vault, &self.service).is_some_and(|s| {
                 !s.two_person
@@ -102,7 +103,7 @@ impl Console {
     ) {
         self.cancel_pending(inner, reason, |p| {
             p.session_id == session
-                && (p.first.is_some() || p.step_up.is_some())
+                && (p.first.is_some() || p.step_up.is_some() || p.evidence.mcp.is_some())
                 && affected(&p.service)
         });
     }
