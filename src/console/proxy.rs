@@ -12,6 +12,9 @@
 //! the approval, the push, and the audit log. The token header is not
 //! forwarded, and a redirect is kept on this route or dropped.
 //!
+//! `/mcp/<service>` terminates Streamable HTTP here. Only validated tool
+//! calls can authorize a credential-bearing request to an MCP service.
+//!
 //! An origin-form request under `/.boopie/` is answered by the proxy
 //! itself (see `agent_routes`). Every refusal or error the proxy writes
 //! itself carries `X-Boopie-Decision`; an upstream copy of that header is
@@ -25,6 +28,7 @@
 
 mod authority;
 mod connect;
+pub(super) mod mcp;
 
 pub(crate) use authority::Authority;
 pub(crate) use connect::{AdapterError, AdapterRequest, adapter_request, valid_connect_name};
@@ -179,11 +183,23 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     };
     let (host, path, query) = match parsed.target {
         Target::Service { host, path, query } => (host, path, query),
+        Target::Mcp { ref service } => {
+            // Leave time for approval and a bounded upstream exchange, but
+            // don't let a stalled reader hold a listener slot indefinitely.
+            let deadline = console.approval_wait() + Duration::from_secs(45);
+            return tokio::time::timeout(
+                deadline,
+                mcp::handle(console, sock, service, &parsed, &body),
+            )
+            .await
+            .map_err(|_| "MCP response timed out".to_owned())?;
+        }
         Target::Proxy { path } => {
             return agent_route(console, sock, &parsed.method, &path, &parsed.token, &body).await;
         }
     };
     let request = Request {
+        mcp: None,
         binding: binding.map(|service| service.config),
         via: parsed.via,
         method: parsed.method,
@@ -280,8 +296,8 @@ enum Via {
     /// route: the client knows it is talking to a proxy, and sends
     /// `Proxy-Authorization`.
     Proxy,
-    /// Origin-form `/r/<service-host>/<path>`: the client thinks it is
-    /// talking to the service, and sends `Authorization`.
+    /// Origin-form `/r/<service-host>/<path>` or `/mcp/<service>`: the
+    /// client is talking directly to the listener and sends `Authorization`.
     Reverse,
 }
 
@@ -293,7 +309,9 @@ impl Via {
             .split("\r\n")
             .next()
             .and_then(|line| line.split(' ').nth(1));
-        if target.is_some_and(|target| target.starts_with(REVERSE_PREFIX)) {
+        if target.is_some_and(|target| {
+            target.starts_with(REVERSE_PREFIX) || target.starts_with(mcp::PREFIX)
+        }) {
             Self::Reverse
         } else {
             Self::Proxy
@@ -334,7 +352,12 @@ enum Target {
         query: String,
     },
     /// An origin-form path under `/.boopie/`: a question for the proxy.
-    Proxy { path: String },
+    Proxy {
+        path: String,
+    },
+    Mcp {
+        service: String,
+    },
 }
 
 struct Head {
@@ -348,6 +371,7 @@ struct Head {
 
 pub(super) struct Request {
     via: Via,
+    pub(super) mcp: Option<mcp::Exchange>,
     pub(super) binding: Option<Arc<super::TrustConfig>>,
     pub(super) method: String,
     pub(super) host: String,
@@ -409,6 +433,7 @@ async fn dispatch<'a>(
     let (start, series) = console.start_metered(&request);
     sock.series = series;
     let Request {
+        mcp,
         binding,
         via,
         method,
@@ -434,7 +459,7 @@ async fn dispatch<'a>(
             let mut extra = [0u8; 1];
             let decision = tokio::select! {
                 result = tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()), rx) => result,
-                _ = sock.stream.read(&mut extra), if console.schedule.scheduled() => {
+                _ = sock.stream.read(&mut extra), if mcp.is_some() || console.schedule.scheduled() => {
                     console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == approval_id);
                     return Ok(());
                 }
@@ -462,6 +487,9 @@ async fn dispatch<'a>(
             }
         }
     };
+    if let Some(rpc) = mcp {
+        return mcp::finish(console, sock, rpc, &permit, &path, body).await;
+    }
     forward(
         console,
         &mut sock,
@@ -1141,6 +1169,16 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
             path: target.to_string(),
         };
         (target, Via::Proxy)
+    } else if let Some(service) = target.strip_prefix(mcp::PREFIX) {
+        if !crate::secrets::valid_name(service) || version != "HTTP/1.1" {
+            return Err("invalid MCP target");
+        }
+        (
+            Target::Mcp {
+                service: service.into(),
+            },
+            Via::Reverse,
+        )
     } else if let Some(rest) = target.strip_prefix(REVERSE_PREFIX) {
         let (host, path, query) = parse_reverse(rest)?;
         (Target::Service { host, path, query }, Via::Reverse)
@@ -1163,6 +1201,11 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
         let Some((name, value)) = line.split_once(':') else {
             return Err("bad header");
         };
+        if matches!(target, Target::Mcp { .. })
+            && (name.trim() != name || value.contains(['\r', '\n']))
+        {
+            return Err("bad header");
+        }
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
         if name.is_empty()
@@ -1192,6 +1235,9 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
             return Err("too many headers");
         }
         headers.push((name, value.to_string()));
+    }
+    if matches!(target, Target::Mcp { .. }) {
+        mcp::check_headers(&headers)?;
     }
     let token = if let Some(service) = binding {
         service.check_headers(&headers)?;
@@ -1566,6 +1612,7 @@ mod https_tests;
 #[cfg(test)]
 mod tests {
     mod issuer;
+    mod mcp;
 
     mod anomalies;
     mod spend;

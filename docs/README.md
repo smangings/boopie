@@ -6,6 +6,7 @@ broker independently. Neither needs an account on the other.
 | Job | Requester needs | Who gets the value? |
 | --- | --- | --- |
 | [Call an HTTP API](proxy.md) | A console session and a protected route to the proxy | The proxy adds the credential on the upstream hop. The requester holds only a session token. |
+| [Call MCP tools](mcp.md) | A console session, a protected link and connection approval | The gateway injects the key on the upstream hop; each tool has its own permission. |
 | [Use one copied item](broker.md#request-an-item) | `aac`, the wrapper, a requester pairing token and the relay URL | The paired requester gets the item. The command receives the selected fields. |
 | [Run with named secrets](broker.md#run-with-secrets) | `boopie`, an identity pairing token and the relay URL | The requester gets the approved values and sets them on the child process. |
 | [Read one value](broker.md#read-one-value) | The same identity setup, an explicitly readable grant and fresh approval | The requester gets the exact bytes on stdout. Protect the entire output path. |
@@ -13,8 +14,7 @@ broker independently. Neither needs an account on the other.
 Prefer the proxy when possible. An environment variable can be read or
 copied by the program that receives it. Neither a session nor a pairing
 token is safe to publish. A **vault** here groups proxy services; it isn't
-a password database. The broker holds no vault login. MCP hosting isn't
-implemented.
+a password database. The broker holds no vault login.
 
 ## Start here
 

@@ -172,6 +172,9 @@ pub enum ServiceAuth {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    /// Present only for an MCP-only service. Part of the grant fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) mcp_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) spend: Option<Meter>,
     /// Keep existing service fingerprints when the option is absent.
@@ -574,6 +577,8 @@ struct RawVault {
 #[serde(deny_unknown_fields)]
 struct RawService {
     name: String,
+    #[serde(default, deserialize_with = "parse_mcp_path")]
+    mcp_path: Option<String>,
     #[serde(default, deserialize_with = "super::spend::setting")]
     spend: Option<Meter>,
     #[serde(default)]
@@ -1048,6 +1053,14 @@ impl RawVault {
     }
 }
 
+// An explicit null must not turn an MCP-only endpoint into an ordinary
+// HTTP service. Never echo a misplaced credential into reload diagnostics.
+fn parse_mcp_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid mcp_path"))
+}
+
 impl RawService {
     fn into_service(mut self, label: &str) -> Result<Service, String> {
         if !valid_name(&self.name) {
@@ -1096,7 +1109,47 @@ impl RawService {
             tools.push(tool.into_tool(&tlabel)?);
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
+        if let Some(path) = &self.mcp_path {
+            if scheme != "https" && !loopback(host_port(&host).0) {
+                return Err(format!(
+                    "{label}.mcp_path requires https except on loopback"
+                ));
+            }
+            if !path.starts_with('/')
+                || path.len() > 128
+                || path.contains("//")
+                || path.split('/').any(|s| matches!(s, "." | ".."))
+                || !path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
+            {
+                return Err(format!("{label}.mcp_path: expected a fixed absolute path"));
+            }
+            if self.permission != Permission::Never
+                || self.template.is_some()
+                || self.spend.is_some()
+                || rules.iter().any(|r| r.action == Action::Allow)
+                || !(1..=128).contains(&tools.len())
+                || tools
+                    .iter()
+                    .any(|t| t.methods != ["POST"] || &t.path != path)
+            {
+                return Err(format!(
+                    "{label}: MCP needs permission never and 1-128 POST tools at mcp_path; no template, spend or allow rules"
+                ));
+            }
+            let supported = matches!(&auth, ServiceAuth::Credential(c)
+                if matches!(c.source, Source::File(_) | Source::SecretStore(_))
+                    && (matches!(c.placement, Placement::Basic { .. })
+                        || matches!(c.header(), Some("authorization" | "x-api-key"))));
+            if !supported {
+                return Err(format!(
+                    "{label}: MCP needs a file or store credential using basic, authorization or x-api-key"
+                ));
+            }
+        }
         Ok(Service {
+            mcp_path: self.mcp_path,
             spend: self.spend,
             two_person: self.two_person,
             step_up: self.step_up,

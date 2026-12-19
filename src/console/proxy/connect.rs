@@ -47,6 +47,7 @@ impl Binding {
         let mut matches = vault.services.iter().filter(|s| dns_name(&s.host) == name);
         let service = matches.next().ok_or_else(denied)?;
         if matches.next().is_some()
+            || service.mcp_path.is_some()
             || service.scheme != "https"
             || !session.services.contains(&service.name)
         {

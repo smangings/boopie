@@ -356,6 +356,25 @@ async fn intercepted_spend_counts_only_the_inner_response() {
 }
 
 #[tokio::test]
+async fn connect_cannot_reach_an_included_mcp_only_service() {
+    let mut config: serde_json::Value = serde_json::from_str(CONFIG).expect("config");
+    let service = &mut config["vaults"][0]["services"][0];
+    service["mcp_path"] = "/rpc".into();
+    service["permission"] = "never".into();
+    service["tools"] = serde_json::json!([{
+        "name":"lookup", "path":"/rpc", "methods":["POST"], "permission":"always"
+    }]);
+    let lab = Lab::new(&config.to_string(), true).await;
+    let head = format!(
+        "CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {}\r\n\r\n",
+        lab.token
+    );
+    let reply = super::tests::raw(lab.proxy, &head).await;
+    assert!(reply.starts_with("HTTP/1.1 403 "));
+    lab.no_upstream().await;
+}
+
+#[tokio::test]
 async fn connect_requires_one_live_bearer_and_an_included_https_service() {
     let lab = Lab::new(CONFIG, true).await;
     let good = format!("Proxy-Authorization: Bearer {}\r\n", lab.token);

@@ -63,7 +63,11 @@ pub(super) struct Input<'a> {
 /// introduces a new candidate cannot reuse a result for a different test,
 /// action or counter. No caller-supplied key, field or operation is retained.
 #[derive(Default)]
-pub(super) struct Evidence(HashMap<RuleScope, HashMap<Rule, bool>>);
+pub(super) struct Evidence {
+    answers: HashMap<RuleScope, HashMap<Rule, bool>>,
+    /// Trusted operation, never inferred from a proxy path or client header.
+    pub(super) mcp: Option<super::proxy::mcp::Operation>,
+}
 
 impl Evidence {
     pub(super) fn inspect<'a>(
@@ -98,7 +102,7 @@ impl Evidence {
                 None => true,
             };
             answers
-                .0
+                .answers
                 .entry(scope)
                 .or_default()
                 .insert(rule.clone(), named && equal);
@@ -132,7 +136,7 @@ impl Evidence {
             }
             _ => {}
         }
-        self.0.get(&scope)?.get(rule).copied()
+        self.answers.get(&scope)?.get(rule).copied()
     }
 }
 
