@@ -20,6 +20,11 @@ second snapshot or document an open pull request as available.
   (usage on stderr, exit 2) and the wrapper/parser source. Run the [policy
   checks](console.md#test-before-deploying) and exercise changed examples with
   disposable fixtures. Use [SDK tests](../README.md#client-sdks) for page changes.
+- [ ] For command session or network changes, also run `cargo test --locked
+  --test console_socket issuance::enforced_command_session -- --ignored --exact`
+  as an unprivileged user on a [namespace-enabled Linux runner](proxy.md#restrict-a-command-to-the-proxy)
+  with curl and Python 3. Require a passing test, not a setup refusal. Check
+  refusal separately on a restricted runner.
 - [ ] Check relative paths and rendered heading anchors, including cross-links
   to existing references. Review the public diff, branch, commit and PR text
   for secrets, deployment details and private identifiers. Report the revision,

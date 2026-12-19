@@ -2,7 +2,7 @@
 //! file, including on error. The issuer's hard deadline covers lost replies.
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
@@ -70,6 +70,7 @@ pub fn run_temporary(
     let scope = services.map_or(RunScope::VaultDefault, RunScope::Services);
     let PreparedChild {
         mut cmd,
+        mut isolation,
         git: guard,
         ..
     } = prepared;
@@ -96,10 +97,26 @@ pub fn run_temporary(
     if guard.is_some() && !tls {
         return Err(Usage("--git-host requires BOOPIE_PROXY_CA_FILE"));
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| Failed("cannot start session client"))?;
+    let ordinary;
+    let (runtime, listener, launcher) = match isolation.as_mut() {
+        Some(isolated) => (
+            &isolated.runtime,
+            Some(
+                isolated
+                    .listener
+                    .take()
+                    .ok_or(Failed("missing private proxy"))?,
+            ),
+            Some(&mut isolated.launcher),
+        ),
+        None => {
+            ordinary = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| Failed("cannot start session client"))?;
+            (&ordinary, None, None)
+        }
+    };
     runtime.block_on(async {
         let issuer = Client::from_env()?;
         // Register before issuance. Collect the reply even on interruption so
@@ -110,9 +127,13 @@ pub fn run_temporary(
         let result = tokio::select! {
             biased;
             sig = signals.before_spawn() => Ok(signal_exit(sig)),
-            bound = https::bind(&mut cmd, proxy, &token, true, tls) => match bound {
+            bound = https::bind(&mut cmd, proxy, &token, true, tls, listener) => match bound {
                 Ok((listener, adapter)) => {
-                    supervise(cmd, signals.termination(), https::serve(listener, adapter)).await
+                    let child = match launcher {
+                        Some(launcher) => launcher.launch(&cmd, env.inherit_env).await,
+                        None => tokio::process::Command::from(cmd).kill_on_drop(true).spawn(),
+                    };
+                    supervise(child, signals.termination(), https::serve(listener, adapter)).await
                 }
                 Err(message) => Err(Failed(message)),
             },
@@ -171,14 +192,11 @@ fn signal_exit(sig: Signal) -> ExitCode {
 }
 
 async fn supervise(
-    cmd: Command,
+    child: std::io::Result<tokio::process::Child>,
     stop: impl Future<Output = Signal>,
     relay: impl Future<Output = ()>,
 ) -> Result<ExitCode, Error> {
-    let mut child = match tokio::process::Command::from(cmd)
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut child = match child {
         Ok(child) => child,
         Err(err) => {
             // A broken stderr must not panic before the issuer is notified.
@@ -215,4 +233,26 @@ async fn supervise(
         .await
         .map_err(|_| Failed("cannot stop the command"))?;
     result
+}
+
+#[tokio::test]
+async fn losing_the_proxy_stops_and_reaps_the_command() {
+    use rustix::process::{WaitOptions, waitpid};
+    let child = tokio::process::Command::new("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start command");
+    let pid = Pid::from_raw(child.id().expect("id") as i32).expect("pid");
+    let result = timeout(
+        Duration::from_secs(5),
+        supervise(Ok(child), std::future::pending(), std::future::ready(())),
+    )
+    .await
+    .expect("bounded teardown");
+    assert!(matches!(result, Err(Failed("local proxy stopped"))));
+    assert!(matches!(
+        waitpid(Some(pid), WaitOptions::NOHANG),
+        Err(rustix::io::Errno::CHILD)
+    ));
 }

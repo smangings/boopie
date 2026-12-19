@@ -20,7 +20,7 @@ boopie attach <claude|codex|generic> [--dry-run]
 boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie secrets [-o FORMAT]
 boopie secret read NAME
-boopie run [--secret [VAR=]NAME]... [--bundle NAME] [--services NAME[,NAME...]] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
+boopie run [--enforce] [--secret [VAR=]NAME]... [--bundle NAME] [--services NAME[,NAME...]] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie config check [--config PATH] [-o FORMAT]
 boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
 ```
@@ -45,7 +45,10 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   format option. Supply `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE` or equivalents.
   With an existing session, plain `run` is like `exec`. Without one, see
   [command-scoped sessions](../README.md#a-session-for-one-command).
-  Both require `--`; `--shell` takes a shell and
+  `run --enforce` [restricts network access to the proxy](proxy.md#restrict-a-command-to-the-proxy)
+  on supported Linux systems. Give it once, with a new proxy session only.
+  Setup failure exits 2 before approval or issuance, with no fallback.
+  Both `exec` and `run` require `--`; `--shell` takes a shell and
   makes the command one string. `--no-inherit-env` keeps PATH and injected
   variables only.
 - [Attach a coding agent](../README.md#attach-a-coding-agent) installs settings, not a token.
