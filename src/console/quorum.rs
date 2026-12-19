@@ -117,7 +117,13 @@ impl Console {
                     || p.step_up.is_some()
                     || p.mcp().is_some()
                     || p.is_elevation())
-                && affected(&p.service)
+                && (affected(&p.service)
+                    || match p.mcp() {
+                        Some(super::proxy::mcp::Operation::HttpConnect(names)) => {
+                            names.iter().any(|n| affected(n))
+                        }
+                        _ => false,
+                    })
         });
     }
 

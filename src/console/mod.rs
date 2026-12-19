@@ -1084,7 +1084,14 @@ impl Console {
                 })
                 .map_err(OpError::invalid)?;
             inner.generation += 1;
-            inner.mcp.retain_services(id, &listed);
+            let removed = inner.mcp.retain_services(id, &listed);
+            // A removal invalidates calls to *other* members of that same
+            // approved set, but not calls on unaffected connections.
+            if !removed.is_empty() {
+                self.cancel_pending(inner, "service_removed", |p| {
+                    matches!(p.mcp(), Some(proxy::mcp::Operation::Http { connection }) if removed.contains(connection))
+                });
+            }
             self.cancel_partial(inner, id, "service_removed", |name| {
                 !listed.iter().any(|s| s == name)
             });
@@ -1682,6 +1689,11 @@ impl Console {
         let config = Arc::clone(&inner.config);
         let (verdict, why, held) = decide_with_windows(&inner, &session, query, Some(&inner.rates));
         *matched = Some((session.vault.clone(), why.service.clone()));
+        if let (Some(op), Some(service)) = (&evidence.mcp, &why.service)
+            && !inner.mcp.permits(op, &session.id, service)
+        {
+            return Start::Stop(deny_stop(403, "MCP session unavailable".into()));
+        }
         if let Verdict::Hold(injection) | Verdict::Forward(injection) = &verdict
             && injection.spend.is_some()
             && !metered_request
@@ -1777,13 +1789,28 @@ impl Console {
                 let service = config
                     .service(&session.vault, &injection.service)
                     .expect("matched service");
-                let deadline = Instant::now() + self.approval_wait;
+                // A single connection prompt must meet every included
+                // service's requirements, not just the displayed anchor's.
+                let mut two_person = service.two_person;
+                let mut step_up = service.step_up;
+                if let Some(proxy::mcp::Operation::HttpConnect(names)) = &evidence.mcp {
+                    for name in names {
+                        let member = config.service(&session.vault, name).expect("checked scope");
+                        two_person |= member.two_person;
+                        step_up |= member.step_up;
+                    }
+                }
+                let wait = Instant::now() + self.approval_wait;
+                let deadline = evidence
+                    .mcp
+                    .as_ref()
+                    .map_or(wait, |op| inner.mcp.deadline(op, wait));
                 let mut pending = Pending {
                     prompt,
                     public_label: false,
                     vault: session.vault.clone(),
-                    two_person: service.two_person,
-                    step_up: service.step_up.then(crate::passkey::StepUp::default),
+                    two_person,
+                    step_up: step_up.then(crate::passkey::StepUp::default),
                     first: None,
                     id: id.clone(),
                     session_id: session.id.clone(),
@@ -1970,6 +1997,12 @@ impl Console {
                 deny_stop(403, "service configuration changed".into()),
             ));
         }
+        if let Some(op) = &evidence.mcp
+            && original.is_none_or(|i| !inner.mcp.permits(op, session_id, &i.service))
+        {
+            inner.cancel_history(id);
+            return Err(deny_stop(403, "MCP session unavailable".into()));
+        }
         let config = Arc::clone(&inner.config);
         let (verdict, why) = policy::decide_and_count(&config, &session, query, &mut inner.rates);
         let generation = inner.generation;
@@ -2098,10 +2131,10 @@ impl Console {
                 {
                     return false;
                 }
-                if let Some(proxy::mcp::Operation::Call { connection, .. }) = &forward.evidence.mcp
+                if let Some(op) = &forward.evidence.mcp
                     && !inner
                         .mcp
-                        .active(connection, &session.id, &forward.injection.service)
+                        .permits(op, &session.id, &forward.injection.service)
                 {
                     return false;
                 }
@@ -2674,6 +2707,9 @@ fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
             fields["method"] = json!(call.method);
             fields["host"] = json!(call.host);
             fields["path"] = json!(call.path);
+            if let Some(proxy::mcp::Operation::HttpConnect(names)) = &call.evidence.mcp {
+                fields["services"] = json!(names);
+            }
         }
         PendingRequest::Elevation(request) => {
             fields["mode"] = json!("request");
@@ -2715,7 +2751,12 @@ fn request_view(pending: &Pending) -> ApprovalView {
     let mut view = ApprovalView {
         session_id: pending.session_id.clone(),
         session_label: pending.session_label.clone(),
-        service: pending.service.clone(),
+        // The admin socket does not carry the page preview. Show every
+        // service covered by connection consent on both approval surfaces.
+        service: match pending.mcp() {
+            Some(proxy::mcp::Operation::HttpConnect(names)) => names.join(", "),
+            _ => pending.service.clone(),
+        },
         tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
         ..ApprovalView::status_only(&pending.id, ApprovalState::Waiting)
     };

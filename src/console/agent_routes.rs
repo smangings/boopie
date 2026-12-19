@@ -60,31 +60,42 @@ impl Console {
         path: &str,
     ) -> Result<CheckReport, Stop> {
         self.with_session(token, route, |inner, session| {
-            let now = unix_now();
-            let (verdict, mut why, held) =
-                decide_now(inner, session, method, host, path, None, now);
-            if why.canary.is_some() {
-                let query = policy::Query {
-                    method,
-                    host,
-                    path,
-                    now,
-                    evidence: None,
-                    approved: false,
-                    standing: false,
-                };
-                let (verdict, why) =
-                    policy::preview_canary(&inner.config, session, query, &inner.rates);
-                return check_report(verdict, why, method, host, path);
-            }
-            if let Some(until) = held.and_then(|held| held.window_until) {
-                why.reason = "approval_window";
-                let mut report = check_report(verdict, why, method, host, path);
-                report.message = format!("allowed by an approval window until {}", rfc3339(until));
-                return report;
-            }
-            check_report(verdict, why, method, host, path)
+            Self::predict(inner, session, method, host, path, None)
         })
+    }
+
+    pub(super) fn predict(
+        inner: &Inner,
+        session: &Session,
+        method: &str,
+        host: &str,
+        path: &str,
+        evidence: Option<&super::body::Evidence>,
+    ) -> CheckReport {
+        let now = unix_now();
+        let (verdict, mut why, held) =
+            decide_now(inner, session, method, host, path, evidence, now);
+        if why.canary.is_some() {
+            let query = policy::Query {
+                method,
+                host,
+                path,
+                now,
+                evidence,
+                approved: false,
+                standing: false,
+            };
+            let (verdict, why) =
+                policy::preview_canary(&inner.config, session, query, &inner.rates);
+            return check_report(verdict, why, method, host, path);
+        }
+        if let Some(until) = held.and_then(|held| held.window_until) {
+            why.reason = "approval_window";
+            let mut report = check_report(verdict, why, method, host, path);
+            report.message = format!("allowed by an approval window until {}", rfc3339(until));
+            return report;
+        }
+        check_report(verdict, why, method, host, path)
     }
 
     // Never combine a session's pre-reload grants with the post-reload policy.
@@ -130,7 +141,7 @@ fn session_state(session: &Session, now: u64) -> SessionState {
     }
 }
 
-fn service_info(session: &Session, service: &config::Service) -> ServiceInfo {
+pub(super) fn service_info(session: &Session, service: &config::Service) -> ServiceInfo {
     ServiceInfo {
         name: service.name.clone(),
         host: service.host.clone(),

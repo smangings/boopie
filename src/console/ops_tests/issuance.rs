@@ -257,6 +257,8 @@ async fn process_tokens_are_not_bearers_and_restart_never_rebinds() {
             407,
         ),
         ("GET /r/api.example.com/v1/a", "Authorization", 401),
+        ("GET /mcp", "Authorization", 401),
+        ("GET /mcp/up", "Authorization", 401),
         ("GET /.boopie/v1/session", "Proxy-Authorization", 407),
         ("CONNECT api.example.com:443", "Proxy-Authorization", 407),
     ] {

@@ -6,7 +6,7 @@ broker independently. Neither needs an account on the other.
 | Job | Requester needs | Who gets the value? |
 | --- | --- | --- |
 | [Call an HTTP API](proxy.md) | A console session and a protected route to the proxy | The proxy adds the credential on the upstream hop. The requester holds only a session token. |
-| [Call MCP tools](mcp.md) | A console session, a protected link and connection approval | The gateway injects the key on the upstream hop; each tool has its own permission. |
+| [Use HTTP APIs through MCP](mcp.md#use-an-http-api-without-proxy-settings) or [call hosted MCP tools](mcp.md) | A console session, a protected link and connection approval | Use `services`, `check` and `call` without client proxy settings, or invoke a hosted tool. Each call still goes through policy. |
 | [Bind access to one process](process-runs.md) | A local Linux machine key and a Unix-socket client | The console holds the session credential. Only the direct child can open new proxy connections. |
 | [Use one copied item](broker.md#request-an-item) | `aac`, the wrapper, a requester pairing token and the relay URL | The paired requester gets the item. The command receives the selected fields. |
 | [Run with named secrets](broker.md#run-with-secrets) | `boopie`, an identity pairing token and the relay URL | The requester gets the approved values and sets them on the child process. |
