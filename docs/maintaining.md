@@ -25,6 +25,9 @@ second snapshot or document an open pull request as available.
   as an unprivileged user on a [namespace-enabled Linux runner](proxy.md#restrict-a-command-to-the-proxy)
   with curl and Python 3. Require a passing test, not a setup refusal. Check
   refusal separately on a restricted runner.
+- [ ] When `boopie` commands or flags change, update the [completion inventory](../src/bin/boopie/completions.rs)
+  and [shell examples](commands.md#shell-completions). With Bash, Zsh and Fish on
+  `PATH`, run `cargo test --locked completions -- --nocapture` and check for skips.
 - [ ] Check relative paths and rendered heading anchors, including cross-links
   to existing references. Review the public diff, branch, commit and PR text
   for secrets, deployment details and private identifiers. Report the revision,

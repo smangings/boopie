@@ -8,6 +8,62 @@ uppercase words are arguments. For local usage run `boopie --help` (`-h` or
 stderr and exits **2**; `--version` works on both. No arguments starts the
 respective service, not help.
 
+## Shell completions
+
+`boopie completions bash|zsh|fish` writes a script for **one** shell to
+stdout. It doesn't install anything. Generation needs only a trusted
+`boopie` binary, not a profile, pairing, socket or session. Tab uses local
+shell functions; it doesn't run Boopie or look up files, secrets, services,
+IDs or profiles. Expect public commands, flags and fixed choices such as
+output formats. Suggestions stop at `--` before a child command. They don't
+validate combinations, check permissions or control your shell's own
+history and suggestions. Never put a secret value on the command line.
+
+**Optional setup.** Run only the block for your shell, as your own user,
+with a private home directory. Each creates a **new** directory and displays
+the script. If a step fails, stop. Inspect the entire file before sourcing:
+a completion script runs as you. Don't pipe it to a shell.
+
+```bash
+mkdir -m 700 "$HOME/.boopie-bash" &&
+  boopie completions bash > "$HOME/.boopie-bash/complete" &&
+  cat "$HOME/.boopie-bash/complete"
+```
+
+```zsh
+mkdir -m 700 "$HOME/.boopie-zsh" &&
+  boopie completions zsh > "$HOME/.boopie-zsh/complete" &&
+  cat "$HOME/.boopie-zsh/complete"
+```
+
+```fish
+mkdir -m 700 "$HOME/.boopie-fish"
+and boopie completions fish > "$HOME/.boopie-fish/complete"
+and cat "$HOME/.boopie-fish/complete"
+```
+
+Load the reviewed file in the current interactive shell. For persistence,
+add just the corresponding `source` line to your own startup file:
+
+| Shell | Load | Usual startup file |
+| --- | --- | --- |
+| Bash | `source "$HOME/.boopie-bash/complete"` | `~/.bashrc` |
+| Zsh | `source "$HOME/.boopie-zsh/complete"` | `~/.zshrc`, after `compinit` |
+| Fish | `source "$HOME/.boopie-fish/complete"` | `~/.config/fish/config.fish` |
+
+Type `boopie completions f` and press **Tab** (not Enter). Expect `fish`.
+If `compdef` is missing, initialize Zsh completion first with
+`autoload -Uz compinit && compinit`, resolving any directory permission
+warnings before proceeding. For stale or missing suggestions, check that
+`boopie --help` lists `completions` and that the script matches your shell
+and binary version. A missing, extra or unsupported shell argument exits 2
+without a script; a write error exits 1 and may leave a partial file.
+
+To remove or refresh after an upgrade, remove the startup line, delete only
+the generated `complete` file and remove its empty directory. Start a fresh
+shell. If the directory already existed, check its ownership and contents
+rather than overwriting it. Repeat setup and inspection to reinstall.
+
 ## Requester and policy commands
 
 ```text
