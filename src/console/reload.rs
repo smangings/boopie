@@ -121,7 +121,7 @@ impl Console {
         }
         inner.generation += 1;
         inner.mcp = Default::default();
-        self.cancel_pending(inner, "service_changed", |p| p.evidence.mcp.is_some());
+        self.cancel_pending(inner, "service_changed", |p| p.mcp().is_some());
         inner.invalidate_secret_changes();
         if *inner.config != config {
             inner.trust_revision += 1;

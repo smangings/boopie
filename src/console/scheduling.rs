@@ -14,7 +14,7 @@ impl Console {
             && self
                 .schedule
                 .permits(audience, |actor| p.can_notify(&inner.config, actor))
-            && p.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && !p.request.disconnected()
             && Instant::now() < deadline
     }
 
@@ -32,9 +32,7 @@ impl Console {
             return;
         }
         self.prompt_connections(inner);
-        self.cancel_pending(inner, "request_ended", |p| {
-            p.tx.as_ref().is_none_or(|tx| tx.is_closed())
-        });
+        self.cancel_pending(inner, "request_ended", |p| p.request.disconnected());
         if self.schedule.quiet() {
             return;
         }
@@ -47,7 +45,7 @@ impl Console {
                 cancelled.push(p.id.clone());
                 continue;
             }
-            if p.deadline <= Instant::now() || p.tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+            if p.deadline <= Instant::now() || p.request.disconnected() {
                 continue;
             }
             let mut prompt = p.prompt;
@@ -80,13 +78,16 @@ fn eligible(
     let Some(session) = sessions.get(&p.session_id) else {
         return false;
     };
+    let super::PendingRequest::Call(call) = &p.request else {
+        return p.elevation_fits(config, session);
+    };
     let query = policy::Query {
-        method: &p.method,
-        host: &p.host,
-        path: &p.path,
+        method: &call.method,
+        host: &call.host,
+        path: &call.path,
         now: unix_now(),
         approved: true,
-        evidence: Some(&p.evidence),
+        evidence: Some(&call.evidence),
         standing: false,
     };
     matches!(policy::decide(config, session, query, Some(rates)).0,

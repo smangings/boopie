@@ -224,6 +224,13 @@ fn success(message: &str) -> Value {
 #[tokio::test]
 async fn gateway_permissions_exact_calls_and_private_approval_context() {
     let mut g = Gateway::new(Duration::from_secs(5), json!([])).await;
+    let window = crate::agent_api::ElevationRequest {
+        service: "up".into(),
+        tool: Some("publish".into()),
+        minutes: 10,
+        reason: "Review updates".into(),
+    };
+    assert!(g.run.console.request_window(&g.run.token, window).is_err());
     let init = g.send(INIT);
     let prompt = waiting_approval(&g.run.console).await;
     g.run

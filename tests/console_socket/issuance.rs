@@ -110,6 +110,145 @@ async fn setup(lab: &Lab, config: TrustConfig) -> Setup {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_window_via_cli_and_phone_without_a_service_call() {
+    let lab = lab("request-window");
+    let config = TrustConfig::parse(br#"{"vaults":[{"name":"agents","services":[{"name":"example-api","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"approval","tools":[{"name":"read","methods":["GET","HEAD"],"path":"/v1/items","permission":"approval"}]}]}]}"#).expect("config");
+    let (tx, mut pushes) = mpsc::unbounded_channel();
+    let mut opts = OpenOpts::new(ORIGIN, "proxy");
+    opts.notifier = Some(Arc::new(Capture(tx)));
+    opts.approval_wait = Duration::from_secs(3);
+    let state = lab.dir.join("state");
+    let console = Console::open(config, &state, &lab.dir.join("creds"), opts).expect("console");
+    let (id, token) = console
+        .create_session_with_token(
+            "agent",
+            "approver@example.com",
+            "agents",
+            &["example-api".into()],
+            1,
+        )
+        .expect("session");
+    // No credential should be needed to request or check access.
+    std::fs::remove_file(lab.dir.join("creds/up.token")).expect("remove");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(aac_broker::console::serve_proxy(console.clone(), listener));
+    let cli = |args: &[&str]| {
+        let mut command = boopie(args, &[]);
+        command
+            .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+            .env("BOOPIE_SESSION", token.as_str());
+        command
+    };
+    let check = || {
+        let out = cli(&["check", "GET", "http://api.example.com/v1/items"])
+            .output()
+            .expect("check");
+        assert!(out.status.success());
+        assert_quiet(&out);
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("report")["outcome"].clone()
+    };
+    let reason = "Review <inventory> & reconcile";
+    let args = [
+        "request",
+        "--service",
+        "example-api",
+        "--tool",
+        "read",
+        "--for",
+        "30m",
+        "--reason",
+        reason,
+    ];
+    assert_eq!(check(), "approval");
+    let before = std::fs::read(state.join("sessions.json")).expect("sessions");
+    for action in ["deny", "approve"] {
+        let child = cli(&args).spawn().expect("request");
+        let push = tokio::time::timeout(Duration::from_secs(3), pushes.recv())
+            .await
+            .expect("prompt")
+            .expect("push");
+        let path = push
+            .click
+            .as_ref()
+            .expect("link")
+            .strip_prefix(ORIGIN)
+            .expect("console");
+        let html = page(&console, path, None, StatusCode::OK).await;
+        assert!(html.contains("Review &lt;inventory&gt; &amp; reconcile"));
+        assert!(
+            html.contains("30 minutes")
+                && html.contains("this tool only")
+                && html.contains("example-api (tool read)")
+        );
+        assert!(!html.contains("remember") && !html.contains("Approve once"));
+        let csrf = between(&html, "name=\"csrf\" value=\"", "\"");
+        let form = if action == "approve" {
+            format!("csrf={csrf}&mode=requested")
+        } else {
+            format!("csrf={csrf}")
+        };
+        let endpoint = format!("{path}/{action}");
+        page(
+            &console,
+            &endpoint,
+            Some(form.clone()),
+            StatusCode::SEE_OTHER,
+        )
+        .await;
+        page(&console, &endpoint, Some(form), StatusCode::FORBIDDEN).await;
+        let out = child.wait_with_output().expect("result");
+        let done = page(&console, path, None, StatusCode::OK).await;
+        let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+        let public = format!(
+            "{push:?}{done}{audit}{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!public.contains("inventory") && !audit.contains("proxy_forward"));
+        for sentinel in [CREDENTIAL, token.as_str()] {
+            assert!(!html.contains(sentinel) && !public.contains(sentinel));
+        }
+        if action == "deny" {
+            assert_eq!(out.status.code(), Some(5));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("denied"));
+            assert_eq!(check(), "approval");
+        } else {
+            assert!(out.status.success());
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("expiry");
+            assert_eq!(report["until_unix"], console.windows()[0].until_unix);
+            assert_eq!(check(), "allow");
+        }
+    }
+    console
+        .revoke_window(
+            &id,
+            &aac_broker::console::Target {
+                service: "example-api".into(),
+                tool: Some("read".into()),
+            },
+            "approver@example.com",
+        )
+        .expect("revoke");
+    assert_eq!(check(), "approval");
+    assert_eq!(
+        before,
+        std::fs::read(state.join("sessions.json")).expect("sessions")
+    );
+    for invalid in ["0m", "121m", "1.5m", "1h", "+1m", token.as_str()] {
+        let mut bad = args;
+        bad[6] = invalid;
+        let out = cli(&bad).output().expect("invalid");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token.as_str()));
+    }
+    assert!(pushes.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_over_tls_and_keep_the_previous_file_on_failure() {
     let lab = lab("issuer");
     let config = TrustConfig::load(&lab.dir.join("trust.json")).expect("config");

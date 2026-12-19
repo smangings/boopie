@@ -175,7 +175,9 @@ impl Console {
         inner.csrf.clear();
         inner.invalidate_secret_changes();
         self.oauth.pause();
-        let windows = inner.windows.close(|_, _, _| true).len();
+        let closed = inner.windows.close(|_, _, _| true);
+        self.audit_closed(&closed, "window_revoke", by, "kill_switch");
+        let windows = closed.len();
         let waiting = inner.pending.len();
         self.cancel_pending(inner, "kill_switch", |_| true);
         self.cancel_connections(&mut inner.connections);

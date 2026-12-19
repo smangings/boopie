@@ -162,6 +162,59 @@ open session; otherwise it expires within one hour or at machine key expiry,
 whichever is sooner. Revocation cannot undo a forwarded request or recall a
 released value.
 
+## Request an approval window
+
+If you need repeated access, ask **before** making a call. Use the same
+private proxy and open session as `check`. No service is added, no call is
+sent, no credential is fetched and no new token is issued. **Never put
+secrets in the reason**: arguments may be visible in process listings and
+shell history. The reason is shown to the approver, not logged or pushed.
+
+For the [sample vault](console.md#describe-a-vault), with `example-api` in
+the session and its `read` tool set to `approval`:
+
+```sh
+boopie services example-api
+boopie check GET http://api.example.com/v1/items
+boopie request --service example-api --tool read --for 30m --reason 'Review inventory'
+boopie check GET http://api.example.com/v1/items
+```
+
+Expect `approval` first. Leave the command connected while the approver
+[reviews the window](approvals.md#requested-windows). Success reports the
+expiry in UTC (`until_unix` in JSON, seconds since the Unix epoch); the
+second check should say `allow` with reason `approval_window`. After expiry
+or [revocation](approvals.md#stop-standing-access), repeat the check and
+expect `approval` again if policy hasn't changed. `services` still shows
+the underlying permission. `check` does not reserve a future call.
+
+- Request one assigned service with **no** `--tool` if it has no tools;
+  otherwise select one named tool. Only an effective `approval` permission
+  qualifies. No widening `never`, bypassing passkeys or two-person checks,
+  or stacking a second request on a pending or open window for that target.
+  Windows are unavailable for services with `mcp_path`.
+  Machine sessions follow the same limits. A child using only the private
+  loopback proxy for a command-scoped run has no token for this CLI.
+- Use `--for 1m` through `--for 120m` (whole minutes) and 1–240 UTF-8 bytes
+  of nonblank, single-line text. Controls, token-like values and some opaque
+  identifiers are rejected; detection cannot recognize arbitrary secrets.
+- The wait is at most three minutes by default; quiet hours can queue or
+  deny, not extend it. CLI response deadline: 190 seconds, no automatic
+  resubmission. Denial, cancellation or approval timeout exits 5. Check
+  session, target, rules and active windows before asking again. For a
+  lost connection or uncertain result, **check first**: the decision may
+  already have committed. Ask the operator to revoke any unwanted window.
+
+Custom clients: send one origin-form `POST /.boopie/v1/request` to the
+proxy with the same session header as a forward call, `Content-Length`
+and a JSON body up to 4096 bytes, for example
+`{"service":"example-api","tool":"read","minutes":30,"reason":"Review inventory"}`.
+Don't half-close the socket or pipeline another request. `200` returns
+an integer expiry, e.g. `{"until_unix":1893456000}`. See [failures](#diagnose-a-failure):
+`400` invalid input, `405` wrong method, `407` missing or invalid session,
+`403` `denied`, `approval_denied` (also cancellation) or `approval_timeout`,
+`503` busy. A `404` can mean the console needs upgrading.
+
 ## Send a call
 
 The examples below **reuse an existing session**. For a machine job without

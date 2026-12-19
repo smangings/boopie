@@ -1,8 +1,8 @@
 //! Approval authority lives on the server, never in a form or socket request.
 
 use super::{
-    ApprovalState, ApproveMode, Console, Inner, OpError, Pending, TrustConfig, decision_fields,
-    policy, record,
+    ApprovalState, ApproveMode, Console, Inner, OpError, Pending, PendingRequest, TrustConfig,
+    decision_fields, policy, record,
 };
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -47,6 +47,13 @@ pub(super) struct Proof {
 }
 
 impl Pending {
+    pub(super) fn mcp(&self) -> Option<&super::proxy::mcp::Operation> {
+        match &self.request {
+            PendingRequest::Call(call) => call.evidence.mcp.as_ref(),
+            PendingRequest::Elevation(_) => None,
+        }
+    }
+
     pub(super) fn visible(&self, config: &TrustConfig, by: &str) -> bool {
         config.vault(&self.vault).is_some_and(|v| {
             v.approvers
@@ -65,7 +72,10 @@ impl Pending {
     /// On a real config change never carry a vote into a different policy,
     /// nor turn an outstanding ordinary prompt into a protected one.
     pub(super) fn can_carry(&self, old: &TrustConfig, new: &TrustConfig) -> bool {
-        self.evidence.mcp.is_none()
+        let PendingRequest::Call(call) = &self.request else {
+            return false;
+        };
+        call.evidence.mcp.is_none()
             && !self.protected(old)
             && !self.protected(new)
             && new.service(&self.vault, &self.service).is_some_and(|s| {
@@ -74,7 +84,7 @@ impl Pending {
                     && old
                         .service(&self.vault, &self.service)
                         .is_some_and(|prior| prior.spend == s.spend)
-                    && super::config::canonical_host(&self.host).as_ref() == Ok(&s.host)
+                    && super::config::canonical_host(&call.host).as_ref() == Ok(&s.host)
             })
     }
 }
@@ -103,7 +113,10 @@ impl Console {
     ) {
         self.cancel_pending(inner, reason, |p| {
             p.session_id == session
-                && (p.first.is_some() || p.step_up.is_some() || p.evidence.mcp.is_some())
+                && (p.first.is_some()
+                    || p.step_up.is_some()
+                    || p.mcp().is_some()
+                    || p.is_elevation())
                 && affected(&p.service)
         });
     }
@@ -126,9 +139,7 @@ impl Console {
             self.count_outcome(&pending, "denied");
             record(inner, &pending, ApprovalState::Cancelled, None, "");
             self.audit("approval_cancelled", json!({"id": id, "reason": reason}));
-            if let Some(tx) = pending.tx {
-                let _ = tx.send(None);
-            }
+            pending.request.deny();
         }
     }
 
@@ -158,7 +169,7 @@ impl Console {
             .is_some_and(|s| s.is_open(crate::util::unix_now()))
         {
             "session_ended"
-        } else if pending.tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+        } else if pending.request.disconnected() {
             "request_ended"
         } else {
             return Ok(());
@@ -182,6 +193,9 @@ impl Console {
             .pending
             .get_mut(id)
             .ok_or_else(|| OpError::invalid("unknown approval"))?;
+        let PendingRequest::Call(call) = &pending.request else {
+            return Err(OpError::invalid("not a held call"));
+        };
         if let Some(step_up) = &mut pending.step_up
             && (mode != ApproveMode::Once
                 || step_up.verify(self.passkeys.as_ref(), by, answer).is_none())
@@ -211,12 +225,12 @@ impl Console {
                 .get(&pending.session_id)
                 .ok_or_else(|| OpError::invalid("session ended"))?;
             let query = policy::Query {
-                method: &pending.method,
-                host: &pending.host,
-                path: &pending.path,
+                method: &call.method,
+                host: &call.host,
+                path: &call.path,
                 now: crate::util::unix_now(),
                 approved: true,
-                evidence: Some(&pending.evidence),
+                evidence: Some(&call.evidence),
                 standing: false,
             };
             let (verdict, _) = policy::decide(&inner.config, session, query, Some(&inner.rates));

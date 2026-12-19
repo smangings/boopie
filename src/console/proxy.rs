@@ -47,8 +47,8 @@ use super::metrics::ServiceMetrics;
 use super::{Console, ForwardNow, HoldNow, ResponseNote, Start, Stop};
 use super::{placement, scrub};
 use crate::agent_api::{
-    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, REDACTED_HEADER,
-    ROUTE_PREFIX, SESSION_ROUTE,
+    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, MAX_REQUEST_BODY,
+    REDACTED_HEADER, REQUEST_ROUTE, ROUTE_PREFIX, SESSION_ROUTE,
 };
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -225,8 +225,7 @@ pub(super) async fn handle_stream(
     dispatch(console, sock, request).await
 }
 
-/// `GET /.boopie/v1/session` and `POST /.boopie/v1/check`. Nothing here
-/// connects to a service.
+/// Agent routes answer locally. Only `request` can prompt an approver.
 async fn agent_route(
     console: &Console,
     sock: Client<'_>,
@@ -252,7 +251,8 @@ async fn agent_route(
                 Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
             }
         }
-        (_, SESSION_ROUTE | CHECK_ROUTE) => {
+        ("POST", REQUEST_ROUTE) => request_window(console, sock, token, body).await,
+        (_, SESSION_ROUTE | CHECK_ROUTE | REQUEST_ROUTE) => {
             write_text(
                 sock,
                 405,
@@ -263,6 +263,66 @@ async fn agent_route(
             .await
         }
         _ => write_text(sock, 404, "no such proxy route", None, Decision::NotFound).await,
+    }
+}
+
+async fn request_window(
+    console: &Console,
+    mut sock: Client<'_>,
+    token: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    // A derived struct alone would also accept a positional array.
+    #[derive(serde::Deserialize)]
+    struct Input(
+        #[serde(deserialize_with = "super::config::object")] crate::agent_api::ElevationRequest,
+    );
+    let Ok(Input(input)) = serde_json::from_slice(body) else {
+        return write_text(
+            sock,
+            400,
+            "invalid window request",
+            None,
+            Decision::BadRequest,
+        )
+        .await;
+    };
+    let super::elevation::Wait { id, deadline, rx } = match console.request_window(token, input) {
+        Ok(wait) => wait,
+        Err(stop) => return write_stop(sock, &stop, Via::Proxy).await,
+    };
+    let mut extra = [0; 1];
+    let result = tokio::select! {
+        biased;
+        _ = sock.stream.read(&mut extra) => {
+            console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == id);
+            return Ok(());
+        }
+        result = tokio::time::timeout_at(deadline.into(), rx) => result,
+    };
+    match result {
+        Ok(Ok(Some(report))) => write_json(sock, &report).await,
+        Ok(Ok(None)) => {
+            write_text(
+                sock,
+                403,
+                "denied or cancelled",
+                None,
+                Decision::ApprovalDenied,
+            )
+            .await
+        }
+        _ => {
+            console.note_timeout(&id);
+            write_text(
+                sock,
+                403,
+                "approval timed out",
+                None,
+                Decision::ApprovalTimeout,
+            )
+            .await
+        }
     }
 }
 
@@ -1244,7 +1304,7 @@ fn parse_head(
             }
             saw_length = true;
             let n: usize = value.parse().map_err(|_| "bad Content-Length")?;
-            if n > MAX_BODY {
+            if n > MAX_BODY || (raw_target == REQUEST_ROUTE && n > MAX_REQUEST_BODY) {
                 return Err("body is too large");
             }
             content_length = Some(n);
@@ -1431,7 +1491,7 @@ fn has_slash_or_backslash_escape(text: &str) -> bool {
     false
 }
 
-fn decode_unreserved(text: &str) -> String {
+pub(super) fn decode_unreserved(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1646,6 +1706,7 @@ mod tests {
     mod mcp;
 
     mod anomalies;
+    mod elevation;
     mod spend;
 
     use std::os::unix::fs::OpenOptionsExt;

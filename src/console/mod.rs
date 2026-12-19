@@ -15,6 +15,7 @@ mod body;
 mod break_glass;
 mod config;
 mod connections;
+mod elevation;
 mod issuance;
 mod issuer;
 mod kill_switch;
@@ -46,6 +47,7 @@ mod ops_tests;
 pub use admin::router;
 pub use admin_socket::{bind as bind_admin_socket, serve as serve_admin_socket};
 pub use config::TrustConfig;
+pub(crate) use elevation::safe_request_text;
 pub use issuance::Issuer;
 pub use oauth::{ConnectionView, OAuthAppView};
 pub use policy::Target;
@@ -174,6 +176,24 @@ struct Pending {
     session_id: String,
     session_label: String,
     service: String,
+    request: PendingRequest,
+    /// The one service and tool this call maps to, if it maps to one.
+    target: Option<Target>,
+    /// Present only for a permission hold that supports standing approval.
+    basis: Option<String>,
+    wait: Duration,
+    deadline: Instant,
+    #[cfg(test)]
+    expire_during_vote: bool,
+}
+
+// Share the approval queue and its lifecycle, never the release capability.
+enum PendingRequest {
+    Call(HeldCall),
+    Elevation(elevation::Request),
+}
+
+struct HeldCall {
     method: String,
     host: String,
     path: String,
@@ -181,16 +201,32 @@ struct Pending {
     body_len: usize,
     body_sha256: String,
     preview: Option<String>,
-    // Only configured rules and match bits, for the standing-approval recheck.
     evidence: Arc<body::Evidence>,
-    /// The one service and tool this call maps to, if it maps to one.
-    target: Option<Target>,
-    /// Present only for a permission hold that supports standing approval.
-    basis: Option<String>,
-    deadline: Instant,
-    #[cfg(test)]
-    expire_during_vote: bool,
     tx: Option<oneshot::Sender<Option<quorum::Proof>>>,
+}
+
+impl PendingRequest {
+    fn disconnected(&self) -> bool {
+        match self {
+            Self::Call(call) => call.tx.as_ref().is_none_or(|tx| tx.is_closed()),
+            Self::Elevation(request) => request.tx.as_ref().is_none_or(|tx| tx.is_closed()),
+        }
+    }
+
+    fn deny(self) {
+        match self {
+            Self::Call(call) => {
+                if let Some(tx) = call.tx {
+                    let _ = tx.send(None);
+                }
+            }
+            Self::Elevation(request) => {
+                if let Some(tx) = request.tx {
+                    let _ = tx.send(None);
+                }
+            }
+        }
+    }
 }
 
 struct Decided {
@@ -381,6 +417,7 @@ pub struct ApprovalView {
     pub body_sha256: String,
     // Display only on the gated waiting page, never on the admin socket.
     preview: Option<String>,
+    requested_minutes: Option<u32>,
     /// The tool this call maps to, when it maps to exactly one.
     pub tool: Option<String>,
     /// Approve for N minutes and Approve and remember are offered.
@@ -681,9 +718,13 @@ impl Console {
             .map(|s| session_view(s, &inner.config, now))
     }
 
-    /// Without a gate identity only unrestricted requests are visible.
+    /// Without a gate identity only unrestricted held calls are visible.
+    /// Requested windows can only be decided on the gated page.
     pub fn approvals(&self) -> Vec<ApprovalView> {
         self.approvals_for("")
+            .into_iter()
+            .filter(|view| view.requested_minutes.is_none())
+            .collect()
     }
 
     fn approvals_for(&self, by: &str) -> Vec<ApprovalView> {
@@ -1071,11 +1112,18 @@ impl Console {
                 .sessions
                 .update(id, |session| sessions::set_hours(session, hours, now))
                 .map_err(OpError::invalid)?;
+            self.cancel_pending(&mut inner, "session_edited", |p| {
+                p.session_id == id && p.is_elevation()
+            });
             if expired {
                 inner.mcp.retain_services(id, &[]);
                 self.cancel_pending(&mut inner, "session_ended", |p| {
-                    p.session_id == id && (p.step_up.is_some() || p.evidence.mcp.is_some())
+                    p.session_id == id && (p.step_up.is_some() || p.mcp().is_some())
                 });
+                // Reopening an expired session before housekeeping must not
+                // revive a window after the session was shortened.
+                let closed = inner.windows.close(|session, _, _| session == id);
+                self.audit_closed(&closed, "window_end", by, "session_expired");
                 inner.anomalies.remove(id);
             }
             inner.generation += 1;
@@ -1134,11 +1182,12 @@ impl Console {
     pub fn windows(&self) -> Vec<WindowView> {
         let inner = lock(&self.inner);
         let now = Instant::now();
+        let unix = unix_now();
         inner
             .windows
             .list()
             .into_iter()
-            .filter(|(_, _, window)| window.until > now)
+            .filter(|(_, _, window)| window.until > now && window.until_unix > unix)
             .map(|(session_id, target, window)| WindowView {
                 session_label: inner
                     .sessions
@@ -1187,6 +1236,7 @@ impl Console {
                     "service": item.target.service,
                     "tool": item.target.tool,
                     "until": item.window.until_unix,
+                    "approval": item.window.approval,
                     "by": by,
                     "why": why,
                 }),
@@ -1215,7 +1265,7 @@ impl Console {
             pending.public_label.then_some(&pending.service),
         );
         self.metrics
-            .settled(&pending.deadline, self.approval_wait, outcome);
+            .settled(&pending.deadline, pending.wait, outcome);
     }
 
     pub fn deny(&self, id: &str, by: &str) -> Result<(), OpError> {
@@ -1226,7 +1276,7 @@ impl Console {
         // Even an audit failure must not leave a denied call approvable.
         self.count_outcome(&pending, "denied");
         record(&mut inner, &pending, ApprovalState::Denied, None, by);
-        let _ = pending.tx.expect("live waiter").send(None);
+        pending.request.deny();
         logged
     }
 
@@ -1260,6 +1310,11 @@ impl Console {
             let mut remember = None;
             let mut closed = Vec::new();
             self.check_live(inner, id, by)?;
+            let PendingRequest::Call(call) = &inner.pending[id].request else {
+                return Err(OpError::invalid(
+                    "use the requested duration on the approval page",
+                ));
+            };
             let standing = if mode == ApproveMode::Once {
                 None
             } else {
@@ -1281,10 +1336,10 @@ impl Console {
                     let (_, _, held) = decide_now(
                         inner,
                         session,
-                        &pending.method,
-                        &pending.host,
-                        &pending.path,
-                        Some(&pending.evidence),
+                        &call.method,
+                        &call.host,
+                        &call.path,
+                        Some(&call.evidence),
                         unix_now(),
                     );
                     held.is_some_and(|h| {
@@ -1307,6 +1362,7 @@ impl Console {
                         let now_unix = unix_now();
                         let secs = u64::from(minutes) * 60;
                         let candidate = Window {
+                            approval: id.to_owned(),
                             basis,
                             until: Instant::now() + Duration::from_secs(secs),
                             until_unix: now_unix.saturating_add(secs),
@@ -1353,18 +1409,21 @@ impl Console {
             // No blocking I/O between the final check and publication. A lost
             // waiter leaves the staged grant uncommitted and rolls it back.
             let pending = inner.pending.get_mut(id).expect("checked under lock");
+            let PendingRequest::Call(call) = &mut pending.request else {
+                unreachable!("checked under lock")
+            };
             let proof = quorum::Proof {
                 vault: pending.vault.clone(),
-                evidence: Arc::clone(&pending.evidence),
+                evidence: Arc::clone(&call.evidence),
                 id: pending.id.clone(),
                 session_id: pending.session_id.clone(),
-                method: pending.method.clone(),
-                host: pending.host.clone(),
-                path: pending.path.clone(),
+                method: call.method.clone(),
+                host: call.host.clone(),
+                path: call.path.clone(),
                 revision: inner.trust_revision,
                 deadline: pending.deadline,
             };
-            if pending
+            if call
                 .tx
                 .take()
                 .expect("live waiter")
@@ -1378,12 +1437,14 @@ impl Console {
             let session = pending.session_id.clone();
             let opened = window.map(|(target, window, minutes)| {
                 let until = window.until_unix;
-                inner.windows.open(&session, target.clone(), window);
+                self.cancel_elevations(inner, &session, &target);
+                closed.extend(inner.windows.open(&session, target.clone(), window));
                 (target, until, minutes)
             });
             if let Some((target, candidate)) = &mut remember {
                 candidate.commit(&mut inner.sessions);
                 inner.generation += 1;
+                self.cancel_elevations(inner, &session, target);
                 closed = close_for_grant(
                     &mut inner.windows,
                     &session,
@@ -1436,7 +1497,16 @@ impl Console {
                 }),
             );
         }
-        self.audit_closed(&closed, "window_revoke", by, "grant");
+        self.audit_closed(
+            &closed,
+            "window_revoke",
+            by,
+            if matches!(mode, ApproveMode::Window { .. }) {
+                "replaced"
+            } else {
+                "grant"
+            },
+        );
         Ok(())
     }
 
@@ -1686,33 +1756,8 @@ impl Console {
                         json!({"session":session.id, "vault":session.vault, "message":"quiet hours"}));
                     return Start::Stop(deny_stop(403, "quiet hours".into()));
                 };
-                let now = Instant::now();
-                inner.abandoned.retain(|(_, deadline)| *deadline > now);
-                let session_waiting = inner
-                    .abandoned
-                    .iter()
-                    .filter(|(id, _)| *id == session.id)
-                    .count()
-                    + inner
-                        .pending
-                        .values()
-                        .filter(|pending| pending.session_id == session.id)
-                        .count();
-                if session_waiting >= MAX_PENDING_PER_SESSION {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting for this session".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
-                }
-                if inner.pending.len() + inner.abandoned.len() >= MAX_PENDING {
-                    return Start::Stop(Stop {
-                        status: 503,
-                        message: "too many approvals are already waiting".into(),
-                        retry_after: None,
-                        decision: Decision::Busy,
-                    });
+                if let Err(stop) = inner.check_capacity(&session.id) {
+                    return Start::Stop(stop);
                 }
                 let (target, basis) = held.map_or((None, None), |h| (h.target, h.basis));
                 let (tx, rx) = oneshot::channel();
@@ -1744,20 +1789,23 @@ impl Console {
                     session_id: session.id.clone(),
                     session_label: session.label.clone(),
                     service: injection.service.clone(),
-                    method: method.to_string(),
-                    host: host.to_string(),
-                    path: path.to_string(),
-                    query: query.to_string(),
-                    body_len,
-                    body_sha256: body_sha256.clone(),
-                    preview,
-                    evidence: Arc::clone(&evidence),
+                    request: PendingRequest::Call(HeldCall {
+                        method: method.to_string(),
+                        host: host.to_string(),
+                        path: path.to_string(),
+                        query: query.to_string(),
+                        body_len,
+                        body_sha256: body_sha256.clone(),
+                        preview,
+                        evidence: Arc::clone(&evidence),
+                        tx: Some(tx),
+                    }),
                     target,
                     basis,
+                    wait: self.approval_wait,
                     deadline,
                     #[cfg(test)]
                     expire_during_vote: false,
-                    tx: Some(tx),
                 };
                 let session_id = session.id.clone();
                 let protected = pending.protected(&config);
@@ -2246,7 +2294,9 @@ impl Console {
             let at = Instant::now();
             let sessions = &inner.sessions;
             let closed = inner.windows.close(|id, _, window| {
-                window.until <= at || !sessions.get(id).is_some_and(|s| s.is_open(now))
+                window.until <= at
+                    || window.until_unix <= now
+                    || !sessions.get(id).is_some_and(|s| s.is_open(now))
             });
             if !closed.is_empty() {
                 inner.generation += 1;
@@ -2261,6 +2311,7 @@ impl Console {
                     "service": item.target.service,
                     "tool": item.target.tool,
                     "until": item.window.until_unix,
+                    "approval": item.window.approval,
                 }),
             );
         }
@@ -2492,6 +2543,7 @@ fn decide_with_windows(
                 .windows
                 .covering(&session.id, target, basis, Instant::now())
         })
+        .filter(|window| window.until_unix > query.now)
         .map(|window| window.until_unix);
     let held = Held {
         target,
@@ -2609,17 +2661,26 @@ fn close_for_grant(
 }
 
 fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
-    json!({
+    let mut fields = json!({
         "id": id,
         "by": by,
         "vault": pending.vault,
         "session": pending.session_id,
         "service": pending.service,
         "tool": pending.target.as_ref().and_then(|t| t.tool.clone()),
-        "method": pending.method,
-        "host": pending.host,
-        "path": pending.path,
-    })
+    });
+    match &pending.request {
+        PendingRequest::Call(call) => {
+            fields["method"] = json!(call.method);
+            fields["host"] = json!(call.host);
+            fields["path"] = json!(call.path);
+        }
+        PendingRequest::Elevation(request) => {
+            fields["mode"] = json!("request");
+            fields["minutes"] = json!(request.minutes);
+        }
+    }
+    fields
 }
 
 fn record(
@@ -2651,33 +2712,46 @@ fn record(
 }
 
 fn request_view(pending: &Pending) -> ApprovalView {
-    ApprovalView {
+    let mut view = ApprovalView {
         session_id: pending.session_id.clone(),
         session_label: pending.session_label.clone(),
         service: pending.service.clone(),
-        method: pending.method.clone(),
-        host: pending.host.clone(),
-        path: pending.path.clone(),
-        query: pending.query.clone(),
-        body_len: pending.body_len,
-        body_sha256: pending.body_sha256.clone(),
-        preview: pending.preview.clone(),
         tool: pending.target.as_ref().and_then(|t| t.tool.clone()),
         ..ApprovalView::status_only(&pending.id, ApprovalState::Waiting)
+    };
+    match &pending.request {
+        PendingRequest::Call(call) => {
+            view.method = call.method.clone();
+            view.host = call.host.clone();
+            view.path = call.path.clone();
+            view.query = call.query.clone();
+            view.body_len = call.body_len;
+            view.body_sha256 = call.body_sha256.clone();
+            view.preview = call.preview.clone();
+        }
+        PendingRequest::Elevation(request) => {
+            view.requested_minutes = Some(request.minutes);
+            view.method = "Approval window".into();
+        }
     }
+    view
 }
 
 fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
     let mut view = request_view(pending);
-    view.standing = pending.basis.as_ref().is_some_and(|basis| {
-        inner
-            .sessions
-            .get(&pending.session_id)
-            .filter(|session| session.is_open(unix_now()))
-            .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
-            .as_ref()
-            == Some(basis)
-    });
+    if let PendingRequest::Elevation(request) = &pending.request {
+        view.preview = Some(request.reason.clone());
+    }
+    view.standing = !pending.is_elevation()
+        && pending.basis.as_ref().is_some_and(|basis| {
+            inner
+                .sessions
+                .get(&pending.session_id)
+                .filter(|session| session.is_open(unix_now()))
+                .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
+                .as_ref()
+                == Some(basis)
+        });
     view.step_up = pending.step_up.is_some();
     view.quorum_votes = pending
         .two_person
@@ -2704,6 +2778,7 @@ impl ApprovalView {
             body_len: 0,
             body_sha256: String::new(),
             preview: None,
+            requested_minutes: None,
             tool: None,
             standing: false,
             step_up: false,
