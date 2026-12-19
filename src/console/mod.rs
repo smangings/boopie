@@ -2225,6 +2225,7 @@ impl Console {
         }
         self.oauth.housekeeping();
         self.retry_oauth_save();
+        self.remind_secret_ages(now);
     }
 
     fn audit(&self, event: &str, fields: Value) {
