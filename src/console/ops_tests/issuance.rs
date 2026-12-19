@@ -225,6 +225,86 @@ async fn emergency_pause_blocks_machine_issuance_and_retires_connection_tickets(
     assert!(c.machine_session(&key, &["up".into()], 1).is_ok());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_tokens_are_not_bearers_and_restart_never_rebinds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = fixture(&FULL.replacen('{', "{\"intercept_https\":true,", 1));
+    let c = &f.console;
+    let (machine_id, key) = machine(c);
+    let issue = || {
+        c.bound_session(&key, RunScope::Services(vec!["up".into()]))
+            .expect("bound run")
+    };
+    let (id, token) = issue();
+    assert!(c.end_run(&token).is_err());
+    assert!(c.set_hours(&id, EMAIL, 2).is_err());
+    let request = |head: String, local| async move {
+        let (mut client, server) = tokio::io::duplex(8192);
+        client.write_all(head.as_bytes()).await.expect("request");
+        client.shutdown().await.expect("shutdown");
+        proxy::handle_stream(c, server, local)
+            .await
+            .expect("response");
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.expect("read");
+        response
+    };
+    for (target, header, status) in [
+        (
+            "GET http://api.example.com/v1/a",
+            "Proxy-Authorization",
+            407,
+        ),
+        ("GET /r/api.example.com/v1/a", "Authorization", 401),
+        ("GET /.boopie/v1/session", "Proxy-Authorization", 407),
+        ("CONNECT api.example.com:443", "Proxy-Authorization", 407),
+    ] {
+        let head = format!(
+            "{target} HTTP/1.1\r\nHost: {HOST}\r\n{header}: Bearer {}\r\n\r\n",
+            token.as_str()
+        );
+        let response = request(head, None).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} "))
+                && !response.contains(token.as_str())
+        );
+    }
+    let (expired, expired_token) = issue();
+    lock(&c.inner)
+        .sessions
+        .update(&expired, |row| {
+            row.ends_unix = unix_now();
+            Ok(())
+        })
+        .expect("expire");
+    let head = format!("GET http://{HOST}/v1/a HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let reply = request(head, Some(expired_token.as_str())).await;
+    assert!(reply.contains("403") && !reply.contains(expired_token.as_str()));
+    assert!(c.approvals().is_empty());
+    let f = restart(f);
+    assert!(f.console.session(&id).expect("bound record").stopped);
+    assert!(f.console.session(&f.id).expect("ordinary record").open);
+    let (_, fresh) = f
+        .console
+        .bound_session(&key, RunScope::Services(vec!["up".into()]))
+        .expect("new run");
+    f.console
+        .change_machine(EMAIL, &machine_id, "revoke")
+        .await
+        .expect("revoke");
+    assert!(
+        lock(&f.console.inner)
+            .sessions
+            .find_proxy(&fresh, true)
+            .is_none()
+    );
+    let audit = std::fs::read_to_string(f.state.join("audit.log")).expect("audit");
+    for secret in [key, token, expired_token, fresh] {
+        assert!(!audit.contains(secret.as_str()));
+    }
+}
+
 #[tokio::test]
 async fn run_scope_is_explicit_and_end_only_accepts_its_own_token() {
     let config = |names: &str| {

@@ -21,6 +21,7 @@ boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH
 boopie secrets [-o FORMAT]
 boopie secret read NAME
 boopie run [--enforce] [--secret [VAR=]NAME]... [--bundle NAME] [--services NAME[,NAME...]] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
+boopie run --bind-process [--services NAME[,NAME...]] [--no-inherit-env] -- COMMAND [ARGS...]
 boopie config check [--config PATH] [-o FORMAT]
 boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
 ```
@@ -38,6 +39,11 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   starts a session-only child. Set `BOOPIE_PROXY_URL` and `BOOPIE_SESSION_FILE`
   (fallback `BOOPIE_SESSION`) or select a profile. `BOOPIE_PROXY_CA_FILE`
   opts a proxied child into [HTTPS interception](proxy.md#use-an-https-client).
+- [Bind a fresh session to one process](process-runs.md): Linux only. Use
+  `BOOPIE_MACHINE_KEY_FILE` and `BOOPIE_RUN_SOCKET`; set `BOOPIE_RUN_UID`
+  for a separate console user. The direct child uses `BOOPIE_PROXY_SOCKET`,
+  not HTTP proxy variables. No secret release or existing session.
+  `--bind-process` and `--enforce` are mutually exclusive.
 - [Identity commands](broker.md#run-with-secrets): `secrets` lists names and
   permissions; `run` can additionally release up to 16 mappings **or** one
   bundle, never both. [Secret read](broker.md#read-one-value) takes one name,

@@ -128,6 +128,15 @@ async fn receive_head(sock: &mut Client<'_>) -> Result<Option<Vec<u8>>, String> 
 }
 
 async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
+    handle_stream(console, stream, None).await
+}
+
+// Only the peer-checked Unix listener supplies a credential out of band.
+pub(super) async fn handle_stream(
+    console: &Console,
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    process_token: Option<&str>,
+) -> Result<(), String> {
     let mut sock = Client {
         stream: Box::new(stream),
         series: &console.metrics.unmatched,
@@ -139,7 +148,9 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     if buf.starts_with(b"CONNECT ")
         && let Some(ca) = &console.interception
     {
-        let Some((client, service)) = connect::accept(console, ca, sock, &buf).await? else {
+        let Some((client, service)) =
+            connect::accept(console, ca, sock, &buf, process_token).await?
+        else {
             return Ok(());
         };
         sock = client;
@@ -153,7 +164,7 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     let rest = buf.split_off(head_end);
     let head = std::str::from_utf8(&buf).map_err(|_| "headers are not utf-8".to_string())?;
     let via = Via::of(head);
-    let parsed = match parse_head(head, binding.as_ref()) {
+    let parsed = match parse_head(head, binding.as_ref(), process_token) {
         Ok(parsed) => parsed,
         Err(message) => {
             let (status, decision) = if message == "session token required" {
@@ -207,6 +218,7 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
         path,
         query,
         token: parsed.token,
+        process_bound: process_token.is_some(),
         headers: parsed.headers,
         body,
     };
@@ -378,6 +390,7 @@ pub(super) struct Request {
     pub(super) path: String,
     pub(super) query: String,
     pub(super) token: String,
+    pub(super) process_bound: bool,
     pub(super) headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
 }
@@ -443,6 +456,7 @@ async fn dispatch<'a>(
         headers,
         body,
         token: _,
+        process_bound: _,
     } = request;
     let permit = match start {
         Start::Stop(stop) => return write_stop(sock, &stop, via).await,
@@ -1118,7 +1132,11 @@ fn header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'static str> {
+fn parse_head(
+    head: &str,
+    binding: Option<&connect::Binding>,
+    process_token: Option<&str>,
+) -> Result<Head, &'static str> {
     let mut lines = head.split("\r\n");
     let request = lines.next().ok_or("empty request")?;
     let mut parts = request.split(' ');
@@ -1242,6 +1260,19 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
     let token = if let Some(service) = binding {
         service.check_headers(&headers)?;
         service.token.clone()
+    } else if let Some(token) = process_token {
+        if via != Via::Proxy
+            || !matches!(target, Target::Service { .. })
+            || headers.iter().any(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "proxy-authorization" | "authorization" | "x-boopie-session"
+                )
+            })
+        {
+            return Err("expected a service request without credentials");
+        }
+        token.to_owned()
     } else {
         session_token(&headers, via)?
     };
@@ -1761,7 +1792,7 @@ mod tests {
             "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
 X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\n"
         );
-        let parsed = parse_head(&head, None).expect("head");
+        let parsed = parse_head(&head, None, None).expect("head");
         let names: Vec<&str> = parsed.headers.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"x-forwarded-for"), "{names:?}");
         assert!(names.contains(&"x-real-ip"), "{names:?}");
@@ -1775,7 +1806,7 @@ X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\
             "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
 X_Forwarded_For: 1.2.3.4\r\n\r\n"
         );
-        assert!(parse_head(&underscore, None).is_err());
+        assert!(parse_head(&underscore, None, None).is_err());
     }
 
     struct Running {

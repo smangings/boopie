@@ -168,6 +168,9 @@ The examples below **reuse an existing session**. For a machine job without
 a session file, [start a session for one command](../README.md#a-session-for-one-command).
 In that mode the parent holds the token, and the child uses an authenticated
 loopback proxy instead of a session header. Keep its URL private.
+If the console is local and the program supports Unix sockets, use
+[`run --bind-process`](process-runs.md) to restrict new connections to
+that one process instead. The example there needs no proxy password.
 
 With an existing session, `boopie exec` and `boopie run` set `HTTP_PROXY`,
 `http_proxy` and `BOOPIE_SESSION` for the child. They **don't add the HTTP

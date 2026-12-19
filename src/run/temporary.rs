@@ -2,7 +2,7 @@
 //! file, including on error. The issuer's hard deadline covers lost replies.
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
@@ -13,6 +13,11 @@ use super::{ChildEnv, PreparedChild, Release, child_exit_code, git, https, start
 use crate::session_client::{Client, Error, RunScope};
 use Error::{Failed, Usage};
 
+#[cfg(target_os = "linux")]
+mod bound;
+#[cfg(target_os = "linux")]
+pub use bound::run_bound;
+
 const RESERVED: &[&str] = &[
     "BOOPIE_PROXY_URL",
     "BOOPIE_PROFILE",
@@ -22,6 +27,9 @@ const RESERVED: &[&str] = &[
     "BOOPIE_ISSUER_CA_FILE",
     "BOOPIE_ISSUER_KEY_FILE",
     "BOOPIE_PROXY_CA_FILE",
+    "BOOPIE_RUN_SOCKET",
+    "BOOPIE_RUN_UID",
+    "BOOPIE_PROXY_SOCKET",
 ];
 
 fn proxy_setting(name: &[u8]) -> bool {
@@ -82,17 +90,7 @@ pub fn run_temporary(
     }
     // Clear both inherited settings and the direct proxy set by prepare().
     // A clean environment still gets the authenticated local URL below.
-    if env.inherit_env {
-        // Some clients lowercase variable names before looking up proxies.
-        for (name, _) in std::env::vars_os() {
-            if proxy_setting(name.as_encoded_bytes()) {
-                cmd.env_remove(name);
-            }
-        }
-    }
-    for name in RESERVED {
-        cmd.env_remove(name);
-    }
+    clear_proxy(&mut cmd, env.inherit_env);
     let tls = https::configure_ca(&mut cmd).map_err(Usage)?;
     if guard.is_some() && !tls {
         return Err(Usage("--git-host requires BOOPIE_PROXY_CA_FILE"));
@@ -133,7 +131,7 @@ pub fn run_temporary(
                         Some(launcher) => launcher.launch(&cmd, env.inherit_env).await,
                         None => tokio::process::Command::from(cmd).kill_on_drop(true).spawn(),
                     };
-                    supervise(child, signals.termination(), https::serve(listener, adapter)).await
+                    supervise(child, signals.termination(), |_| https::serve(listener, adapter)).await
                 }
                 Err(message) => Err(Failed(message)),
             },
@@ -149,6 +147,20 @@ pub fn run_temporary(
         }
         result
     })
+}
+
+fn clear_proxy(cmd: &mut Command, inherit: bool) {
+    if inherit {
+        // Some clients lowercase variable names before looking up proxies.
+        for (name, _) in std::env::vars_os() {
+            if proxy_setting(name.as_encoded_bytes()) {
+                cmd.env_remove(name);
+            }
+        }
+    }
+    for name in RESERVED {
+        cmd.env_remove(name);
+    }
 }
 
 struct Signals {
@@ -191,10 +203,10 @@ fn signal_exit(sig: Signal) -> ExitCode {
     ExitCode::from(128 + sig.as_raw() as u8)
 }
 
-async fn supervise(
+async fn supervise<F: Future<Output = ()>>(
     child: std::io::Result<tokio::process::Child>,
     stop: impl Future<Output = Signal>,
-    relay: impl Future<Output = ()>,
+    relay: impl FnOnce(Option<Pid>) -> F,
 ) -> Result<ExitCode, Error> {
     let mut child = match child {
         Ok(child) => child,
@@ -224,7 +236,7 @@ async fn supervise(
         status = child.wait() => return status.map(|s| ExitCode::from(child_exit_code(s)))
             .map_err(|_| Failed("cannot wait for the command")),
         sig = deadline => Ok(signal_exit(sig)),
-        _ = relay => Err(Failed("local proxy stopped")),
+        _ = relay(pid) => Err(Failed("local proxy stopped")),
     };
     // Deadline or relay failure: stop serving, force termination and reap
     // before the caller asks the issuer to end the session.
@@ -246,7 +258,11 @@ async fn losing_the_proxy_stops_and_reaps_the_command() {
     let pid = Pid::from_raw(child.id().expect("id") as i32).expect("pid");
     let result = timeout(
         Duration::from_secs(5),
-        supervise(Ok(child), std::future::pending(), std::future::ready(())),
+        supervise(
+            Ok(child),
+            std::future::pending(),
+            |_| std::future::ready(()),
+        ),
     )
     .await
     .expect("bounded teardown");

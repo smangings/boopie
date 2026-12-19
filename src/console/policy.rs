@@ -877,6 +877,7 @@ mod tests {
             id: "a".repeat(32),
             token_hash: "b".repeat(64),
             machine_id: None,
+            process_bound: false,
             spend: None,
             label: "agent".into(),
             started_by: "a@example.com".into(),

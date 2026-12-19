@@ -25,7 +25,11 @@ mod placement;
 mod policy;
 pub mod policy_cases;
 mod preview;
+#[cfg(target_os = "linux")]
+mod process;
 pub(crate) mod proxy;
+#[cfg(target_os = "linux")]
+pub use process::ProcessIssuer;
 mod quorum;
 mod reload;
 mod scheduling;
@@ -1447,6 +1451,7 @@ impl Console {
         };
         self.start_inner(
             token,
+            false,
             method,
             host,
             path,
@@ -1464,6 +1469,7 @@ impl Console {
         let mut matched = None;
         let start = self.start_inner(
             &call.token,
+            call.process_bound,
             &call.method,
             &call.host,
             &call.path,
@@ -1487,6 +1493,7 @@ impl Console {
     fn start_inner(
         &self,
         token: &str,
+        process_bound: bool,
         method: &str,
         host: &str,
         path: &str,
@@ -1514,7 +1521,7 @@ impl Console {
             let inner = lock(&self.inner);
             inner
                 .sessions
-                .find_token(token)
+                .find_proxy(token, process_bound)
                 .map(|s| (Arc::clone(&inner.config), s.clone()))
         } else {
             None
@@ -1536,7 +1543,7 @@ impl Console {
         if self.require_running(&inner).is_err() {
             return Start::Stop(deny_stop(403, "releases paused".into()));
         }
-        let Some(session) = inner.sessions.find_token(token).cloned() else {
+        let Some(session) = inner.sessions.find_proxy(token, process_bound).cloned() else {
             drop(inner);
             self.audit_throttled(
                 "proxy_deny",

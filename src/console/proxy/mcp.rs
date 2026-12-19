@@ -345,6 +345,7 @@ fn plan(console: &Console, name: &str, head: &Head, bytes: &[u8]) -> Result<Plan
         headers,
         body,
         token: head.token.clone(),
+        process_bound: false,
         mcp: Some(Exchange {
             operation,
             preview,

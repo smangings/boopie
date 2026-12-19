@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use tokio::io::{AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::task::JoinSet;
@@ -183,33 +183,45 @@ pub(super) async fn serve(listener: TcpListener, adapter: Arc<Adapter>) {
         }
         let adapter = Arc::clone(&adapter);
         active.spawn(async move {
-            let _ = timeout(Duration::from_secs(300), relay(client, &adapter)).await;
+            let hop = TcpStream::connect(&adapter.console);
+            let _ = timeout(
+                Duration::from_secs(300),
+                relay(client, Some(&adapter), adapter.https, hop),
+            )
+            .await;
         });
     }
 }
 
-async fn relay(mut client: TcpStream, adapter: &Adapter) -> std::io::Result<()> {
+/// The Unix adapter authenticates by kernel peer identity on both hops.
+/// Only the TCP adapter accepts Basic and sends a bearer.
+pub(super) async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    adapter: Option<&Adapter>,
+    https: bool,
+    hop: impl Future<Output = std::io::Result<S>>,
+) -> std::io::Result<()> {
     let auth = adapter_request(
         &mut client,
-        adapter.auth.as_bytes(),
-        adapter.http,
-        adapter.https,
+        adapter.map(|a| a.auth.as_bytes()),
+        adapter.is_none_or(|a| a.http),
+        https,
     );
     let request = match timeout(SETUP_TIMEOUT, auth).await {
         Ok(Ok(request)) => request,
-        Ok(Err(AdapterError::Malformed)) => {
+        Ok(Err(AdapterError::Unauthenticated)) if adapter.is_some() => {
+            return client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"boopie\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+        Ok(Err(_)) => {
             return client
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
         }
-        Ok(Err(AdapterError::Unauthenticated)) => {
-            return client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"boopie\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-        }
         Err(_) => return Ok(()),
     };
-    let mut console = timeout(SETUP_TIMEOUT, TcpStream::connect(&adapter.console)).await??;
+    let mut console = timeout(SETUP_TIMEOUT, hop).await??;
     let (head, body) = match request {
         AdapterRequest::Connect(name) => (
             format!("CONNECT {name}:443 HTTP/1.1\r\nHost: {name}:443\r\n"),
@@ -217,10 +229,13 @@ async fn relay(mut client: TcpStream, adapter: &Adapter) -> std::io::Result<()> 
         ),
         AdapterRequest::Http { head, body } => (head, Some(body)),
     };
-    let request = Zeroizing::new(format!(
-        "{head}Proxy-Authorization: Bearer {}\r\n\r\n",
-        adapter.token.as_str()
-    ));
+    let request = Zeroizing::new(match adapter {
+        Some(adapter) => format!(
+            "{head}Proxy-Authorization: Bearer {}\r\n\r\n",
+            adapter.token.as_str()
+        ),
+        None => format!("{head}\r\n"),
+    });
     console.write_all(request.as_bytes()).await?;
     drop(request);
     if let Some(body) = body {
