@@ -109,7 +109,7 @@ jobs:
       - name: helm lint
         run: helm lint --strict deploy/helm/boopie -f deploy/helm/boopie/ci/test-values.yaml
 
-  # Codegen regeneration (HOME-143) belongs here as its own job.
+  # Codegen regeneration belongs here as its own job.
 
   clients:
     name: clients
@@ -176,8 +176,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # Dockerfile and compose.yaml arrive in HOME-137. Until both are in
-      # the tree, this job succeeds without building or publishing anything.
+      # If Dockerfile or compose.yaml is missing, this job succeeds without
+      # building. It never publishes anything.
       - name: Build image and validate compose
         run: |
           set -euo pipefail
