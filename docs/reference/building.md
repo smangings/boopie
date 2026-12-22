@@ -30,6 +30,9 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release --locked      # target/release/aac-broker and target/release/boopie
 ```
 
+Packagers: use **stable Rust only**, never nightly, `-C target-cpu=native`
+or AVX-512 overrides. See [release security](../releasing.md#release-security).
+
 Install [build dependencies](../install.md#install-the-binaries) first.
 With dependencies cached, local tests can use loopback without public services.
 Some checks require additional tools. The tests of `install.sh` also need `curl`

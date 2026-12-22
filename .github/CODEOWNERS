@@ -1,0 +1,5 @@
+/.github/     @smangings
+Cargo.toml    @smangings
+/Cargo.lock   @smangings
+/deny.toml    @smangings
+/Dockerfile   @smangings

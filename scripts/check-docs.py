@@ -16,7 +16,7 @@ from markdown_it import MarkdownIt
 
 root = Path(__file__).resolve().parents[1]
 index = root / 'docs/README.md'
-pages = {root / 'README.md', root / 'deploy/helm/boopie/README.md',
+pages = {root / 'README.md', root / 'SECURITY.md', root / 'deploy/helm/boopie/README.md',
          *(root / 'docs').rglob('*.md')}
 markdown = MarkdownIt().enable('table')
 headings = {page: set() for page in pages}
