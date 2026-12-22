@@ -22,6 +22,7 @@ const ROUTE: &str = "/secret-changes";
 
 #[derive(Clone, Default)]
 struct Store {
+    target: &'static str,
     commits: Arc<AtomicUsize>,
     hang: bool,
     fail_recheck: bool,
@@ -31,6 +32,10 @@ struct Store {
 
 #[async_trait]
 impl SecretWriter for Store {
+    fn age_key(&self, name: &str) -> String {
+        format!("{}:{name}", self.target)
+    }
+
     async fn prepare(&self, _: SecretAction, name: &str) -> Result<Box<dyn Prepared>, ()> {
         assert_eq!(name, "KEY");
         Ok(Box::new(self.clone()))
@@ -80,7 +85,10 @@ impl Lab {
     }
 
     fn with_store(approval: bool, store: Store) -> Self {
-        let state = temp_dir("writer-state");
+        Self::open(approval, store, temp_dir("writer-state"))
+    }
+
+    fn open(approval: bool, store: Store, state: PathBuf) -> Self {
         let creds = temp_dir("writer-creds");
         let config = creds.join("trust.json");
         write_private(&config, br#"{"vaults":[]}"#);
@@ -96,7 +104,7 @@ impl Lab {
         )
         .expect("console");
         let mut rule: Rule = serde_json::from_value(
-            json!({"scope":"build", "names":["KEY"], "operators":[OP], "uids":[0]}),
+            json!({"scope":"build", "names":["KEY"], "operators":[OP], "uids":[0], "max_age_days":{"KEY":2}}),
         )
         .expect("rule");
         if approval {
@@ -107,12 +115,31 @@ impl Lab {
             .writes
             .scopes
             .insert("build".into(), (rule, Box::new(store.clone())));
+        console.writes.load_ages();
         Self {
             console,
             store,
             pushes,
             state,
         }
+    }
+
+    fn restart(self, target: &'static str) -> Self {
+        drop(self.console);
+        Self::open(
+            false,
+            Store {
+                target,
+                ..self.store
+            },
+            self.state,
+        )
+    }
+
+    fn ages(&self) -> Value {
+        let bytes = std::fs::read(self.state.join("secret-ages.json")).expect("ages");
+        assert!(!String::from_utf8_lossy(&bytes).contains(VALUE));
+        serde_json::from_slice(&bytes).expect("age metadata")
     }
 
     fn count(&self) -> usize {
@@ -385,6 +412,7 @@ async fn socket_vote_denial_expiry_reload_and_pause_never_commit() {
         );
     }
     assert_eq!(lab.count(), 0);
+    assert!(!lab.state.join("secret-ages.json").exists());
     assert!(!lab.audit().contains("secret_change_intent"));
 }
 
@@ -457,6 +485,7 @@ async fn disconnect_after_dispatch_preserves_the_commit_outcome() {
             .await
             .expect("commit finished");
         lab.assert_outcome(&id, if hang { "uncertain" } else { "applied" });
+        assert_eq!(lab.state.join("secret-ages.json").exists(), !hang);
         assert_eq!(lab.count(), 1);
     }
 }
@@ -546,6 +575,12 @@ async fn web_and_socket_refusals_audit_only_safe_metadata() {
 #[tokio::test(start_paused = true)]
 async fn failed_intent_blocks_the_store_and_a_timeout_is_never_retried() {
     let lab = Lab::new(false, true);
+    let prior = json!({":KEY":{"changed":123,"reminded":true}});
+    write_private(
+        &lab.state.join("secret-ages.json"),
+        prior.to_string().as_bytes(),
+    );
+    lab.console.writes.load_ages();
     let req = request();
     assert!(!format!("{req:?}").contains(VALUE));
     lab.console.audit.fail_next_sync();
@@ -556,4 +591,208 @@ async fn failed_intent_blocks_the_store_and_a_timeout_is_never_retried() {
     assert!(!reply.ok && !format!("{reply:?}").contains(VALUE));
     assert_eq!(lab.count(), 1);
     assert!(lab.audit().contains("uncertain"));
+    assert_eq!(lab.ages(), prior);
+    assert!(lab.page(OP).await.contains("Overdue"));
+}
+
+#[tokio::test]
+async fn rotation_clock_is_shared_across_surfaces_and_restarts() {
+    const DAY: u64 = 86400;
+    let lab = Lab::new(false, false);
+    let page = lab.page(OP).await;
+    assert!(page.contains("<td>—</td><td>2</td><td>Unknown</td>"));
+    let token = csrf(&page, ROUTE, 0);
+    let form = format!("csrf={token}&name=KEY&action=set&scope=build&value={VALUE}");
+    assert_eq!(lab.post(OP, ROUTE, &form).await, StatusCode::SEE_OTHER);
+    let changed = lab.ages()[":KEY"]["changed"].as_u64().expect("set time");
+    assert!(
+        lab.page(OP)
+            .await
+            .contains("<td>0</td><td>2</td><td>Not due</td>")
+    );
+    assert!(!lab.page(REVIEW).await.contains("<code>KEY</code>"));
+    assert!(!lab.audit().contains(&token));
+    assert!(!lab.ages().to_string().contains(&token));
+    lab.console.remind_secret_ages(changed - 1);
+    lab.console.remind_secret_ages(changed + 2 * DAY - 1);
+    assert!(lab.pushes.take().is_empty());
+    lab.console.remind_secret_ages(changed + 2 * DAY);
+    lab.console.remind_secret_ages(changed + 3 * DAY);
+    let pushes = lab.pushes.take();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].click.as_deref(), Some("https://example.com/"));
+    for hidden in [VALUE, &token, "KEY", "build", OP] {
+        assert!(!format!("{pushes:?}").contains(hidden));
+    }
+    let lab = lab.restart("");
+    lab.console.remind_secret_ages(changed + 4 * DAY);
+    assert!(lab.pushes.take().is_empty());
+    assert!(
+        admin_socket::dispatch(&lab.console, request(), "uid:0")
+            .await
+            .ok
+    );
+    let rotated = lab.ages()[":KEY"]["changed"]
+        .as_u64()
+        .expect("rotation time");
+    lab.console.remind_secret_ages(rotated + 2 * DAY);
+    assert_eq!(lab.pushes.take().len(), 1);
+    let delete = format!(
+        "csrf={}&name=KEY&scope=build&action=delete&confirm=delete",
+        csrf(&lab.page(OP).await, ROUTE, 1)
+    );
+    assert_eq!(lab.post(OP, ROUTE, &delete).await, StatusCode::SEE_OTHER);
+    assert_eq!(lab.ages(), json!({}));
+    let lab = lab.restart("");
+    assert!(lab.page(OP).await.contains("<td>Unknown</td>"));
+    lab.console.remind_secret_ages(rotated + 10 * DAY);
+    assert!(lab.pushes.take().is_empty());
+    let form = format!(
+        "csrf={}&name=KEY&action=set&scope=build&value={VALUE}",
+        csrf(&lab.page(OP).await, ROUTE, 0)
+    );
+    assert_eq!(lab.post(OP, ROUTE, &form).await, StatusCode::SEE_OTHER);
+    assert_eq!(lab.ages()[":KEY"]["reminded"], false);
+    let lab = lab.restart("remapped");
+    assert!(lab.page(OP).await.contains("<td>Unknown</td>"));
+    lab.console.remind_secret_ages(rotated + 10 * DAY);
+    assert!(lab.pushes.take().is_empty());
+}
+
+#[tokio::test]
+async fn grouped_reminder_needs_a_notifier_and_respects_distinct_targets() {
+    let mut lab = Lab::new(false, false);
+    let console = Arc::get_mut(&mut lab.console).expect("unique");
+    console.notifier = None;
+    let rule = serde_json::from_value(json!({
+        "scope":"other", "names":["KEY","UNLIMITED"],
+        "operators":[REVIEW], "max_age_days":{"KEY":3}
+    }))
+    .expect("rule");
+    console.writes.scopes.insert(
+        "other".into(),
+        (
+            rule,
+            Box::new(Store {
+                target: "second",
+                ..Default::default()
+            }),
+        ),
+    );
+    let stamps = json!({
+        ":KEY":{"changed":1,"reminded":false},
+        "second:KEY":{"changed":2,"reminded":false},
+        "second:UNLIMITED":{"changed":3,"reminded":false}
+    });
+    write_private(
+        &lab.state.join("secret-ages.json"),
+        stamps.to_string().as_bytes(),
+    );
+    console.writes.load_ages();
+    console.housekeeping();
+    assert_eq!(lab.ages(), stamps);
+    let page = lab.page(OP).await;
+    assert!(page.contains("<td>2</td><td>Overdue</td>"));
+    assert!(!page.contains("UNLIMITED"));
+    let other = lab.page(REVIEW).await;
+    assert!(other.contains("<td>3</td><td>Overdue</td>") && other.contains("No limit"));
+    assert!(!other.contains("Manage secrets: build"));
+    Arc::get_mut(&mut lab.console).expect("unique").notifier = Some(lab.pushes.clone());
+    lab.console.housekeeping();
+    lab.console.housekeeping();
+    assert_eq!(lab.pushes.take().len(), 1);
+    let saved = lab.ages();
+    assert_eq!(saved[":KEY"]["reminded"], true);
+    assert_eq!(saved["second:KEY"]["reminded"], true);
+    assert_eq!(saved["second:UNLIMITED"]["reminded"], false);
+    assert_eq!(lab.count(), 0);
+}
+
+#[tokio::test]
+async fn metadata_failure_does_not_change_the_outcome_or_repeat_a_store_write() {
+    let lab = Lab::new(false, false);
+    let file = lab.state.join("secret-ages.json");
+    std::fs::create_dir(&file).expect("obstruct rename");
+    let reply = admin_socket::dispatch(&lab.console, request(), "uid:0").await;
+    assert!(reply.ok && !format!("{reply:?}").contains(VALUE));
+    assert_eq!(lab.events("secret_change_outcome")[0]["outcome"], "applied");
+    assert!(lab.page(OP).await.contains("Not due"));
+    std::fs::remove_dir(file).expect("unblock");
+    lab.console.housekeeping();
+    assert_eq!(lab.ages()[":KEY"]["reminded"], false);
+    assert_eq!(lab.count(), 1);
+}
+
+#[tokio::test]
+async fn untrusted_or_invalid_age_state_never_claims_freshness() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new(false, false);
+    let path = lab.state.join("secret-ages.json");
+    let original = br#"{":OTHER":{"changed":1,"reminded":false}}"#;
+    write_private(&path, original);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("unsafe");
+    let lab = lab.restart("");
+    assert!(
+        admin_socket::dispatch(&lab.console, request(), "uid:0")
+            .await
+            .ok
+    );
+    lab.console.housekeeping();
+    assert_eq!(std::fs::read(&path).expect("preserved"), original);
+}
+
+#[tokio::test]
+async fn invalid_age_data_is_unknown_and_symlinks_are_not_replaced() {
+    use std::os::unix::fs::symlink;
+    let mut lab = Lab::new(false, false);
+    let file = lab.state.join("secret-ages.json");
+    let stamp = r#"{"changed":1,"reminded":false}"#;
+    for bytes in [
+        VALUE.to_string(),
+        format!(r#"{{":KEY":{stamp},":KEY":{stamp}}}"#),
+        json!({":KEY":{"changed":u64::MAX,"reminded":false}}).to_string(),
+        json!({":KEY":{"changed":0,"reminded":false}}).to_string(),
+        json!({":KEY":[1,false]}).to_string(),
+        json!({":KEY":{"changed":1,"reminded":false,"unexpected":VALUE}}).to_string(),
+        " ".repeat(2 * 1024 * 1024 + 1),
+    ] {
+        write_private(&file, bytes.as_bytes());
+        lab = lab.restart("");
+        assert!(lab.page(OP).await.contains("<td>Unknown</td>"));
+        lab.console.housekeeping();
+        assert!(lab.pushes.take().is_empty());
+    }
+    let outside = lab.state.join("outside");
+    write_private(&outside, format!(r#"{{":KEY":{stamp}}}"#).as_bytes());
+    std::fs::remove_file(&file).expect("remove");
+    symlink(&outside, &file).expect("link");
+    let lab = lab.restart("");
+    assert!(lab.page(OP).await.contains("<td>Unknown</td>"));
+    assert!(
+        admin_socket::dispatch(&lab.console, request(), "uid:0")
+            .await
+            .ok
+    );
+    assert!(file.is_symlink());
+    assert!(
+        std::fs::read_to_string(outside)
+            .expect("untouched")
+            .contains(stamp)
+    );
+}
+
+#[test]
+fn age_limits_require_distinct_names_and_bounded_integer_days() {
+    for limits in [
+        r#"{"KEY":1,"KEY":2}"#,
+        r#"{"KEY":0}"#,
+        r#"{"KEY":-1}"#,
+        r#"{"KEY":1.5}"#,
+        r#"{"KEY":3651}"#,
+        "null",
+        "[]",
+    ] {
+        let rule = format!(r#"{{"scope":"build","names":["KEY"],"max_age_days":{limits}}}"#);
+        assert!(serde_json::from_str::<Rule>(&rule).is_err());
+    }
 }

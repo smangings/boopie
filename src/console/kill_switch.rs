@@ -170,11 +170,14 @@ impl Console {
         inner.switch_failed = true;
         let durable = self.control.begin_pause(&mut inner.switch).is_ok();
         inner.generation += 1;
+        inner.mcp = Default::default();
         inner.reveals.clear();
         inner.csrf.clear();
         inner.invalidate_secret_changes();
         self.oauth.pause();
-        let windows = inner.windows.close(|_, _, _| true).len();
+        let closed = inner.windows.close(|_, _, _| true);
+        self.audit_closed(&closed, "window_revoke", by, "kill_switch");
+        let windows = closed.len();
         let waiting = inner.pending.len();
         self.cancel_pending(inner, "kill_switch", |_| true);
         self.cancel_connections(&mut inner.connections);

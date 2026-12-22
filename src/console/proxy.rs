@@ -12,6 +12,9 @@
 //! the approval, the push, and the audit log. The token header is not
 //! forwarded, and a redirect is kept on this route or dropped.
 //!
+//! `/mcp` and `/mcp/<service>` terminate Streamable HTTP here. Only validated tool
+//! calls can authorize a credential-bearing request to an MCP service.
+//!
 //! An origin-form request under `/.boopie/` is answered by the proxy
 //! itself (see `agent_routes`). Every refusal or error the proxy writes
 //! itself carries `X-Boopie-Decision`; an upstream copy of that header is
@@ -25,6 +28,7 @@
 
 mod authority;
 mod connect;
+pub(super) mod mcp;
 
 pub(crate) use authority::Authority;
 pub(crate) use connect::{AdapterError, AdapterRequest, adapter_request, valid_connect_name};
@@ -43,8 +47,8 @@ use super::metrics::ServiceMetrics;
 use super::{Console, ForwardNow, HoldNow, ResponseNote, Start, Stop};
 use super::{placement, scrub};
 use crate::agent_api::{
-    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, REDACTED_HEADER,
-    ROUTE_PREFIX, SESSION_ROUTE,
+    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, MAX_REQUEST_BODY,
+    REDACTED_HEADER, REQUEST_ROUTE, ROUTE_PREFIX, SESSION_ROUTE,
 };
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -124,6 +128,15 @@ async fn receive_head(sock: &mut Client<'_>) -> Result<Option<Vec<u8>>, String> 
 }
 
 async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
+    handle_stream(console, stream, None).await
+}
+
+// Only the peer-checked Unix listener supplies a credential out of band.
+pub(super) async fn handle_stream(
+    console: &Console,
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    process_token: Option<&str>,
+) -> Result<(), String> {
     let mut sock = Client {
         stream: Box::new(stream),
         series: &console.metrics.unmatched,
@@ -135,7 +148,9 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     if buf.starts_with(b"CONNECT ")
         && let Some(ca) = &console.interception
     {
-        let Some((client, service)) = connect::accept(console, ca, sock, &buf).await? else {
+        let Some((client, service)) =
+            connect::accept(console, ca, sock, &buf, process_token).await?
+        else {
             return Ok(());
         };
         sock = client;
@@ -149,7 +164,7 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     let rest = buf.split_off(head_end);
     let head = std::str::from_utf8(&buf).map_err(|_| "headers are not utf-8".to_string())?;
     let via = Via::of(head);
-    let parsed = match parse_head(head, binding.as_ref()) {
+    let parsed = match parse_head(head, binding.as_ref(), process_token) {
         Ok(parsed) => parsed,
         Err(message) => {
             let (status, decision) = if message == "session token required" {
@@ -179,11 +194,23 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
     };
     let (host, path, query) = match parsed.target {
         Target::Service { host, path, query } => (host, path, query),
+        Target::Mcp { ref service } => {
+            // Leave time for approval and a bounded upstream exchange, but
+            // don't let a stalled reader hold a listener slot indefinitely.
+            let deadline = console.approval_wait() + Duration::from_secs(45);
+            return tokio::time::timeout(
+                deadline,
+                mcp::handle(console, sock, service.as_deref(), &parsed, &body),
+            )
+            .await
+            .map_err(|_| "MCP response timed out".to_owned())?;
+        }
         Target::Proxy { path } => {
             return agent_route(console, sock, &parsed.method, &path, &parsed.token, &body).await;
         }
     };
     let request = Request {
+        mcp: None,
         binding: binding.map(|service| service.config),
         via: parsed.via,
         method: parsed.method,
@@ -191,14 +218,14 @@ async fn handle(console: &Console, stream: TcpStream) -> Result<(), String> {
         path,
         query,
         token: parsed.token,
+        process_bound: process_token.is_some(),
         headers: parsed.headers,
         body,
     };
     dispatch(console, sock, request).await
 }
 
-/// `GET /.boopie/v1/session` and `POST /.boopie/v1/check`. Nothing here
-/// connects to a service.
+/// Agent routes answer locally. Only `request` can prompt an approver.
 async fn agent_route(
     console: &Console,
     sock: Client<'_>,
@@ -224,7 +251,8 @@ async fn agent_route(
                 Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
             }
         }
-        (_, SESSION_ROUTE | CHECK_ROUTE) => {
+        ("POST", REQUEST_ROUTE) => request_window(console, sock, token, body).await,
+        (_, SESSION_ROUTE | CHECK_ROUTE | REQUEST_ROUTE) => {
             write_text(
                 sock,
                 405,
@@ -235,6 +263,66 @@ async fn agent_route(
             .await
         }
         _ => write_text(sock, 404, "no such proxy route", None, Decision::NotFound).await,
+    }
+}
+
+async fn request_window(
+    console: &Console,
+    mut sock: Client<'_>,
+    token: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    // A derived struct alone would also accept a positional array.
+    #[derive(serde::Deserialize)]
+    struct Input(
+        #[serde(deserialize_with = "super::config::object")] crate::agent_api::ElevationRequest,
+    );
+    let Ok(Input(input)) = serde_json::from_slice(body) else {
+        return write_text(
+            sock,
+            400,
+            "invalid window request",
+            None,
+            Decision::BadRequest,
+        )
+        .await;
+    };
+    let super::elevation::Wait { id, deadline, rx } = match console.request_window(token, input) {
+        Ok(wait) => wait,
+        Err(stop) => return write_stop(sock, &stop, Via::Proxy).await,
+    };
+    let mut extra = [0; 1];
+    let result = tokio::select! {
+        biased;
+        _ = sock.stream.read(&mut extra) => {
+            console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == id);
+            return Ok(());
+        }
+        result = tokio::time::timeout_at(deadline.into(), rx) => result,
+    };
+    match result {
+        Ok(Ok(Some(report))) => write_json(sock, &report).await,
+        Ok(Ok(None)) => {
+            write_text(
+                sock,
+                403,
+                "denied or cancelled",
+                None,
+                Decision::ApprovalDenied,
+            )
+            .await
+        }
+        _ => {
+            console.note_timeout(&id);
+            write_text(
+                sock,
+                403,
+                "approval timed out",
+                None,
+                Decision::ApprovalTimeout,
+            )
+            .await
+        }
     }
 }
 
@@ -280,8 +368,8 @@ enum Via {
     /// route: the client knows it is talking to a proxy, and sends
     /// `Proxy-Authorization`.
     Proxy,
-    /// Origin-form `/r/<service-host>/<path>`: the client thinks it is
-    /// talking to the service, and sends `Authorization`.
+    /// Origin-form `/r/<service-host>/<path>` or `/mcp/<service>`: the
+    /// client is talking directly to the listener and sends `Authorization`.
     Reverse,
 }
 
@@ -293,7 +381,11 @@ impl Via {
             .split("\r\n")
             .next()
             .and_then(|line| line.split(' ').nth(1));
-        if target.is_some_and(|target| target.starts_with(REVERSE_PREFIX)) {
+        if target.is_some_and(|target| {
+            target.starts_with(REVERSE_PREFIX)
+                || target == mcp::ROOT
+                || target.starts_with(mcp::PREFIX)
+        }) {
             Self::Reverse
         } else {
             Self::Proxy
@@ -334,7 +426,12 @@ enum Target {
         query: String,
     },
     /// An origin-form path under `/.boopie/`: a question for the proxy.
-    Proxy { path: String },
+    Proxy {
+        path: String,
+    },
+    Mcp {
+        service: Option<String>,
+    },
 }
 
 struct Head {
@@ -348,12 +445,14 @@ struct Head {
 
 pub(super) struct Request {
     via: Via,
+    pub(super) mcp: Option<mcp::Exchange>,
     pub(super) binding: Option<Arc<super::TrustConfig>>,
     pub(super) method: String,
     pub(super) host: String,
     pub(super) path: String,
     pub(super) query: String,
     pub(super) token: String,
+    pub(super) process_bound: bool,
     pub(super) headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
 }
@@ -371,26 +470,10 @@ pub(super) fn json_representation(headers: &[(String, String)]) -> bool {
     let Some((_, value)) = types.next() else {
         return false;
     };
-    let mut parts = value.split(';').map(str::trim);
     if types.next().is_some()
-        || !parts
-            .next()
-            .is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
+        || !utf8_media_type(value).is_some_and(|v| v.eq_ignore_ascii_case("application/json"))
     {
         return false;
-    }
-    if let Some(param) = parts.next() {
-        let Some((key, charset)) = param.split_once('=') else {
-            return false;
-        };
-        if !key.trim().eq_ignore_ascii_case("charset")
-            || !["utf-8", "\"utf-8\""]
-                .iter()
-                .any(|v| charset.trim().eq_ignore_ascii_case(v))
-            || parts.next().is_some()
-        {
-            return false;
-        }
     }
     let mut encodings = headers
         .iter()
@@ -401,6 +484,23 @@ pub(super) fn json_representation(headers: &[(String, String)]) -> bool {
         && encodings.next().is_none()
 }
 
+fn utf8_media_type(value: &str) -> Option<&str> {
+    let mut parts = value.split(';').map(str::trim);
+    let media = parts.next()?;
+    if let Some(param) = parts.next() {
+        let (key, charset) = param.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("charset")
+            || !["utf-8", "\"utf-8\""]
+                .iter()
+                .any(|v| charset.trim().eq_ignore_ascii_case(v))
+            || parts.next().is_some()
+        {
+            return None;
+        }
+    }
+    Some(media)
+}
+
 async fn dispatch<'a>(
     console: &'a Console,
     mut sock: Client<'a>,
@@ -409,6 +509,7 @@ async fn dispatch<'a>(
     let (start, series) = console.start_metered(&request);
     sock.series = series;
     let Request {
+        mcp,
         binding,
         via,
         method,
@@ -418,6 +519,7 @@ async fn dispatch<'a>(
         headers,
         body,
         token: _,
+        process_bound: _,
     } = request;
     let permit = match start {
         Start::Stop(stop) => return write_stop(sock, &stop, via).await,
@@ -434,7 +536,7 @@ async fn dispatch<'a>(
             let mut extra = [0u8; 1];
             let decision = tokio::select! {
                 result = tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()), rx) => result,
-                _ = sock.stream.read(&mut extra), if console.schedule.scheduled() => {
+                _ = sock.stream.read(&mut extra), if mcp.is_some() || console.schedule.scheduled() => {
                     console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == approval_id);
                     return Ok(());
                 }
@@ -462,10 +564,18 @@ async fn dispatch<'a>(
             }
         }
     };
+    let output = match mcp {
+        Some(rpc) if matches!(rpc.operation, mcp::Operation::Http { .. }) => {
+            Some((rpc.id, rpc.client.expect("client scrubber for HTTP tool")))
+        }
+        Some(rpc) => return mcp::finish(console, sock, rpc, &permit, &path, body).await,
+        None => None,
+    };
     forward(
         console,
         &mut sock,
         Upstream {
+            output,
             via,
             permit: &permit,
             method: &method,
@@ -479,6 +589,7 @@ async fn dispatch<'a>(
 }
 
 struct Upstream<'a> {
+    output: Option<(serde_json::Value, scrub::Scrubber)>,
     via: Via,
     permit: &'a ForwardNow,
     method: &'a str,
@@ -509,6 +620,13 @@ async fn authenticate(
         .scalar_value(credential, &permit.session_id)
         .await
         .map_err(CredentialError::Unavailable)?;
+    if permit.evidence.mcp.is_some()
+        && (value.len() < scrub::MIN_VALUE_LEN || **value != value.trim())
+    {
+        return Err(CredentialError::Unavailable(
+            "credential unsuitable for MCP".into(),
+        ));
+    }
     let placed = placement::place(&credential.placement, &value, path, query)
         .map_err(|reason| CredentialError::Unavailable(reason.into()))?;
     let url = zeroize::Zeroizing::new(upstream_url(
@@ -544,6 +662,7 @@ async fn forward(
     upstream: Upstream<'_>,
 ) -> Result<(), String> {
     let Upstream {
+        output,
         via,
         permit,
         method,
@@ -636,6 +755,10 @@ async fn forward(
     };
     let (scrubber, expires, revoke) = match issued {
         Issued::Certificate { public, expires } => {
+            if output.is_some() {
+                return write_text_ref(sock, 403, "not an HTTP service", None, Decision::Denied)
+                    .await;
+            }
             let Some(super::Dispatch {
                 guard: _dispatch,
                 alerts,
@@ -767,7 +890,7 @@ async fn forward(
         .await;
     }
     let mut out_headers = zeroize::Zeroizing::new(Vec::new());
-    for (name, value) in response.headers() {
+    for (name, value) in response.headers().iter().filter(|_| output.is_none()) {
         let name = name.as_str();
         if !forward_response_header(name) {
             continue;
@@ -834,7 +957,6 @@ async fn forward(
         )
         .await;
     }
-    drop(response);
     // Only the original, fully buffered upstream response is evidence. The
     // client may have disconnected; settle before attempting any delivery.
     if reservation.is_some_and(|r| !r.finish(&bytes)) {
@@ -847,6 +969,19 @@ async fn forward(
         )
         .await;
     }
+    if let Some(output) = output {
+        return mcp::tools::respond(
+            console,
+            sock,
+            note,
+            response.headers(),
+            bytes,
+            output,
+            scrubber,
+        )
+        .await;
+    }
+    drop(response);
     let permit = SCRUB_SLOTS
         .acquire()
         .await
@@ -1090,7 +1225,11 @@ fn header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'static str> {
+fn parse_head(
+    head: &str,
+    binding: Option<&connect::Binding>,
+    process_token: Option<&str>,
+) -> Result<Head, &'static str> {
     let mut lines = head.split("\r\n");
     let request = lines.next().ok_or("empty request")?;
     let mut parts = request.split(' ');
@@ -1141,6 +1280,17 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
             path: target.to_string(),
         };
         (target, Via::Proxy)
+    } else if target == mcp::ROOT || target.starts_with(mcp::PREFIX) {
+        let service = target.strip_prefix(mcp::PREFIX);
+        if service.is_some_and(|s| !crate::secrets::valid_name(s)) || version != "HTTP/1.1" {
+            return Err("invalid MCP target");
+        }
+        (
+            Target::Mcp {
+                service: service.map(str::to_owned),
+            },
+            Via::Reverse,
+        )
     } else if let Some(rest) = target.strip_prefix(REVERSE_PREFIX) {
         let (host, path, query) = parse_reverse(rest)?;
         (Target::Service { host, path, query }, Via::Reverse)
@@ -1163,6 +1313,11 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
         let Some((name, value)) = line.split_once(':') else {
             return Err("bad header");
         };
+        if matches!(target, Target::Mcp { .. })
+            && (name.trim() != name || value.contains(['\r', '\n']))
+        {
+            return Err("bad header");
+        }
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
         if name.is_empty()
@@ -1183,7 +1338,7 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
             }
             saw_length = true;
             let n: usize = value.parse().map_err(|_| "bad Content-Length")?;
-            if n > MAX_BODY {
+            if n > MAX_BODY || (raw_target == REQUEST_ROUTE && n > MAX_REQUEST_BODY) {
                 return Err("body is too large");
             }
             content_length = Some(n);
@@ -1193,9 +1348,25 @@ fn parse_head(head: &str, binding: Option<&connect::Binding>) -> Result<Head, &'
         }
         headers.push((name, value.to_string()));
     }
+    if matches!(target, Target::Mcp { .. }) {
+        mcp::check_headers(&headers)?;
+    }
     let token = if let Some(service) = binding {
         service.check_headers(&headers)?;
         service.token.clone()
+    } else if let Some(token) = process_token {
+        if via != Via::Proxy
+            || !matches!(target, Target::Service { .. })
+            || headers.iter().any(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "proxy-authorization" | "authorization" | "x-boopie-session"
+                )
+            })
+        {
+            return Err("expected a service request without credentials");
+        }
+        token.to_owned()
     } else {
         session_token(&headers, via)?
     };
@@ -1354,7 +1525,7 @@ fn has_slash_or_backslash_escape(text: &str) -> bool {
     false
 }
 
-fn decode_unreserved(text: &str) -> String {
+pub(super) fn decode_unreserved(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1566,8 +1737,10 @@ mod https_tests;
 #[cfg(test)]
 mod tests {
     mod issuer;
+    mod mcp;
 
     mod anomalies;
+    mod elevation;
     mod spend;
 
     use std::os::unix::fs::OpenOptionsExt;
@@ -1714,7 +1887,7 @@ mod tests {
             "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
 X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\n"
         );
-        let parsed = parse_head(&head, None).expect("head");
+        let parsed = parse_head(&head, None, None).expect("head");
         let names: Vec<&str> = parsed.headers.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"x-forwarded-for"), "{names:?}");
         assert!(names.contains(&"x-real-ip"), "{names:?}");
@@ -1728,7 +1901,7 @@ X-FORWARDED-FOR: 1.2.3.4\r\nX-Real-Ip : 1.2.3.4\r\nForwarded: for=1.2.3.4\r\n\r\
             "GET http://api.example.com/v1 HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\
 X_Forwarded_For: 1.2.3.4\r\n\r\n"
         );
-        assert!(parse_head(&underscore, None).is_err());
+        assert!(parse_head(&underscore, None, None).is_err());
     }
 
     struct Running {

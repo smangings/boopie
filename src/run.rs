@@ -8,12 +8,16 @@
 //! the command.
 
 pub mod attach;
+mod enforce;
 mod git;
 mod https;
 mod temporary;
 
+#[cfg(target_os = "linux")]
+pub use temporary::run_bound;
 pub use temporary::{preflight_temporary, run_temporary};
 
+pub use enforce::network_launcher;
 pub use git::git_remote_https;
 #[cfg(test)]
 pub(crate) use https::prepare_with_ca;
@@ -54,7 +58,9 @@ pub struct ChildEnv {
 /// What `boopie run` or `boopie exec` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunArgs {
+    pub bind_process: bool,
     pub services: Option<Vec<String>>,
+    pub enforce: bool,
     pub attachment: Option<attach::Target>,
     pub release: Option<Release>,
     pub inherit_env: bool,
@@ -76,6 +82,8 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     let mut secrets: Vec<Mapping> = Vec::new();
     let mut bundle: Option<String> = None;
     let mut services = None;
+    let mut enforce = false;
+    let mut bind_process = false;
     let mut attachment = None;
     let mut inherit_env = true;
     let mut git_host = None;
@@ -91,6 +99,18 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
             "--" => {
                 saw_dd = true;
                 break;
+            }
+            "--enforce" => {
+                if !allow_secrets || enforce {
+                    return Err("give --enforce once, with run only".into());
+                }
+                enforce = true;
+            }
+            "--bind-process" => {
+                if !allow_secrets || bind_process || !cfg!(target_os = "linux") {
+                    return Err("give --bind-process once, with run on Linux only".into());
+                }
+                bind_process = true;
             }
             "--services" if allow_secrets => {
                 let value = args
@@ -192,6 +212,14 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
     if bundle.is_some() && !secrets.is_empty() {
         return Err("use --bundle or --secret, not both".into());
     }
+    if bind_process && enforce {
+        return Err("use either --bind-process or --enforce, not both".into());
+    }
+    if bind_process
+        && (shell.is_some() || git_host.is_some() || bundle.is_some() || !secrets.is_empty())
+    {
+        return Err("--bind-process requires a direct command without --shell, --git-host, --secret or --bundle".into());
+    }
     let rest = &args[i..];
     let argv = match shell {
         None => rest.to_vec(),
@@ -217,7 +245,9 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
         }
     };
     Ok(RunArgs {
+        bind_process,
         services,
+        enforce,
         attachment,
         release,
         inherit_env,
@@ -231,7 +261,14 @@ pub fn parse_run_args(args: &[OsString], allow_secrets: bool) -> Result<RunArgs,
 fn check_client_target(name: &str) -> Result<(), &'static str> {
     if matches!(
         name,
-        PROXY_URL | SESSION_FILE | IDENTITY_FILE | RELAY_URL | "BOOPIE_PROFILE"
+        PROXY_URL
+            | SESSION_FILE
+            | IDENTITY_FILE
+            | RELAY_URL
+            | "BOOPIE_PROFILE"
+            | "BOOPIE_RUN_SOCKET"
+            | "BOOPIE_RUN_UID"
+            | "BOOPIE_PROXY_SOCKET"
     ) {
         return Err("client configuration variables are reserved targets");
     }
@@ -604,9 +641,13 @@ pub struct PreparedChild {
     cmd: Command,
     _https: Option<tokio::runtime::Runtime>,
     git: Option<git::Guard>,
+    isolation: Option<enforce::Isolation>,
 }
 
 pub fn prepare_child(args: &RunArgs, env: &ChildEnv) -> Result<PreparedChild, String> {
+    if args.enforce && (env.proxy.is_none() || env.session.is_some()) {
+        return Err("--enforce requires a new command-scoped proxy session".into());
+    }
     let (program, rest) = args.argv.split_first().ok_or("missing command")?;
     let mut cmd = Command::new(program);
     cmd.args(rest);
@@ -642,11 +683,15 @@ pub fn prepare_child(args: &RunArgs, env: &ChildEnv) -> Result<PreparedChild, St
         cmd,
         _https: https,
         git,
+        isolation: args.enforce.then(enforce::prepare).transpose()?,
     })
 }
 
 impl PreparedChild {
     pub fn run(mut self, secrets: &[(String, Zeroizing<String>)]) -> ExitCode {
+        if self.isolation.is_some() {
+            return ExitCode::from(2);
+        }
         if self.git.is_some()
             && let Err(message) = git::check_release(secrets)
         {
@@ -875,6 +920,24 @@ mod tests {
     }
 
     #[test]
+    fn enforce_is_a_run_option_not_part_of_the_approved_command() {
+        let args = os(&["--enforce", "--shell", "sh", "--", "true"]);
+        let parsed = parse_run_args(&args, true).expect("enforced run");
+        assert!(parsed.enforce);
+        assert_eq!(parsed.argv, os(&["sh", "-c", "true"]));
+        assert!(parse_run_args(&args, false).is_err());
+        assert!(parse_run_args(&os(&["--enforce", "--enforce", "--", "true"]), true).is_err());
+        for flags in [
+            ["--bind-process", "--enforce"],
+            ["--enforce", "--bind-process"],
+        ] {
+            assert!(parse_run_args(&os(&[flags[0], flags[1], "--", "true"]), true).is_err());
+        }
+        let plain = parse_run_args(&os(&["--", "true", "--enforce"]), true).expect("plain");
+        assert!(!plain.enforce);
+    }
+
+    #[test]
     fn only_run_accepts_one_nonempty_service_list() {
         let args = os(&["--services", "first,second", "--", "true"]);
         assert_eq!(
@@ -959,6 +1022,9 @@ mod tests {
             "BOOPIE_SESSION",
             "BOOPIE_PROXY_URL",
             "BOOPIE_PROFILE",
+            "BOOPIE_RUN_SOCKET",
+            "BOOPIE_RUN_UID",
+            "BOOPIE_PROXY_SOCKET",
             "BOOPIE_SESSION_FILE",
             "BOOPIE_IDENTITY_FILE",
             "BOOPIE_RELAY_URL",

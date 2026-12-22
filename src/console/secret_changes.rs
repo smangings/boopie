@@ -3,7 +3,7 @@
 //! are shared with the decision page. The submitting future owns the value.
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -14,10 +14,10 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::config::Approvers;
 use super::{Console, Inner, OpError, Priority, Push, lock, random_hex};
 use crate::admin_api::{SecretAction, SecretChange};
-use crate::gate::voter_key;
 use crate::safe_file::{self, ReadFile};
 use crate::secret_writer::{Sdk, SecretWriter};
 
+mod ages;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +44,8 @@ struct Rule {
     uids: Vec<u32>,
     #[serde(default)]
     approvers: Approvers,
+    #[serde(default, deserialize_with = "ages::limits")]
+    max_age_days: BTreeMap<String, u16>,
 }
 
 impl Rule {
@@ -64,6 +66,7 @@ impl Rule {
 pub(super) struct Writes {
     scopes: BTreeMap<String, (Rule, Box<dyn SecretWriter>)>,
     slot: Arc<Semaphore>,
+    ages: Mutex<ages::Ages>,
 }
 
 impl Writes {
@@ -71,6 +74,7 @@ impl Writes {
         let mut writes = Self {
             scopes: BTreeMap::new(),
             slot: Arc::new(Semaphore::new(1)),
+            ages: Mutex::new(ages::Ages::new(state)),
         };
         let Some(dir) = dir else {
             return Ok(writes);
@@ -97,6 +101,9 @@ impl Writes {
             {
                 return Err("writer scopes need a nonempty list of distinct valid names".into());
             }
+            if rule.max_age_days.keys().any(|name| !names.contains(name)) {
+                return Err("writer age limits must refer to allowed names".into());
+            }
             let project = projects
                 .remove(&rule.scope)
                 .ok_or("unknown or duplicate writer scope")?;
@@ -112,6 +119,7 @@ impl Writes {
         if writes.scopes.is_empty() {
             return Err("no secret writer scopes".into());
         }
+        writes.load_ages();
         Ok(writes)
     }
 }
@@ -248,15 +256,6 @@ impl Console {
                 "id": random_hex(16), "by": actor, "action": action, "reason": reason,
             }),
         );
-    }
-
-    pub(super) fn writable_scopes(&self, email: &str) -> impl Iterator<Item = &str> {
-        let key = voter_key(email);
-        self.writes.scopes.values().filter_map(move |(rule, _)| {
-            key.as_ref()
-                .is_some_and(|k| rule.permits(k))
-                .then_some(rule.scope.as_str())
-        })
     }
 
     pub(super) fn secret_vote_for(&self, email: &str) -> Option<Summary> {
@@ -412,15 +411,15 @@ impl Console {
                 timeout(STORE_TIMEOUT, prepared.commit(&change.value)).await,
                 Ok(Ok(()))
             );
-            guard.finish(if success {
-                Outcome::Applied
-            } else {
-                Outcome::Uncertain
-            })?;
             if !success {
+                guard.finish(Outcome::Uncertain)?;
                 return Err(OpError::failed(UNCONFIRMED));
             }
-            Ok(())
+            // The store confirmed the change. Keep the audit result independent
+            // of age persistence, and hold the slot until both have finished.
+            let outcome = guard.finish(Outcome::Applied);
+            guard.console.record_secret_change(&guard.summary);
+            outcome
         })
         .await
         .map_err(|_| OpError::failed(UNCONFIRMED))?

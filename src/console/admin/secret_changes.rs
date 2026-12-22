@@ -23,12 +23,34 @@ pub(super) fn render(body: &mut String, console: &Console, email: &str) {
             s.id
         );
     }
-    for scope in console.writable_scopes(email) {
+    for (scope, ages) in console.writable_scopes(email) {
         let write = csrf_input(console, &format!("secret-write:{scope}"), email);
         let delete = csrf_input(console, &format!("secret-delete:{scope}"), email);
         let _ = write!(
             body,
             r#"<section><h2>Manage secrets: {}</h2>
+<p>Days since the last confirmed set or rotation through boopie. External changes are not tracked.</p>
+<table><thead><tr><th>Name</th><th>Age (days)</th><th>Limit (days)</th><th>Rotation</th></tr></thead><tbody>"#,
+            esc(label(scope))
+        );
+        for age in ages {
+            let status = match (age.days, age.limit) {
+                (None, _) => "Unknown",
+                (Some(_), None) => "No limit",
+                (Some(days), Some(limit)) if days >= u64::from(limit) => "Overdue",
+                _ => "Not due",
+            };
+            let _ = write!(
+                body,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{status}</td></tr>",
+                esc(age.name),
+                age.days.map_or_else(|| "—".into(), |d| d.to_string()),
+                age.limit.map_or_else(|| "—".into(), |d| d.to_string()),
+            );
+        }
+        let _ = write!(
+            body,
+            r#"</tbody></table>
 <p>Write only. Set creates a new name. Rotate replaces an existing value. Keep this page open while awaiting approval.</p>
 <form method="post" action="/secret-changes" autocomplete="off">{write}
 <input type="hidden" name="scope" value="{alias}">
@@ -40,7 +62,6 @@ pub(super) fn render(body: &mut String, console: &Console, email: &str) {
 <label>Name <input name="name" required maxlength="64"></label>
 <label><input type="checkbox" required name="confirm" value="delete"> Confirm deletion</label>
 <button class="warn" name="action" value="delete">Delete</button></form></section>"#,
-            esc(label(scope)),
             alias = esc(scope)
         );
     }

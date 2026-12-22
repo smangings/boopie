@@ -12,7 +12,10 @@
 //! template (see `templates`) for the host, placement, and tools it leaves
 //! out.
 
+mod session_templates;
 mod templates;
+
+pub(super) use session_templates::SessionTemplate;
 
 use super::issuer::CredentialIssuer;
 use super::spend::{Limits, Meter};
@@ -172,6 +175,9 @@ pub enum ServiceAuth {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
+    /// Present only for an MCP-only service. Part of the grant fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) mcp_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) spend: Option<Meter>,
     /// Keep existing service fingerprints when the option is absent.
@@ -219,6 +225,7 @@ impl Service {
 pub struct Vault {
     pub name: String,
     pub run_services: Vec<String>,
+    pub(super) session_templates: Vec<SessionTemplate>,
     pub(super) session_spend: Option<Limits>,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
@@ -558,6 +565,8 @@ struct RawVault {
     name: String,
     #[serde(default)]
     run_services: Vec<String>,
+    #[serde(default, deserialize_with = "session_templates::objects")]
+    session_templates: Vec<SessionTemplate>,
     #[serde(default, deserialize_with = "super::spend::setting")]
     session_spend: Option<Limits>,
     #[serde(default, deserialize_with = "anomaly_object")]
@@ -574,6 +583,8 @@ struct RawVault {
 #[serde(deny_unknown_fields)]
 struct RawService {
     name: String,
+    #[serde(default, deserialize_with = "parse_mcp_path")]
+    mcp_path: Option<String>,
     #[serde(default, deserialize_with = "super::spend::setting")]
     spend: Option<Meter>,
     #[serde(default)]
@@ -686,6 +697,16 @@ impl RawConfig {
             oauth_apps.push(app.into_app(&label)?);
         }
         let mut names = HashSet::new();
+        // One form and one live CSRF proof per template on the new-session page.
+        if self
+            .vaults
+            .iter()
+            .map(|v| v.session_templates.len())
+            .sum::<usize>()
+            > 64
+        {
+            return Err("session_templates: at most 64 across all vaults".into());
+        }
         let mut vaults = Vec::with_capacity(self.vaults.len());
         for (i, vault) in self.vaults.into_iter().enumerate() {
             let label = format!("vaults[{i}]");
@@ -1036,8 +1057,10 @@ impl RawVault {
                 "{label}.session_spend needs a cap and a metered service"
             ));
         }
+        session_templates::validate(&self.session_templates, &services, label)?;
         Ok(Vault {
             name: self.name,
+            session_templates: self.session_templates,
             run_services: self.run_services,
             session_spend: self.session_spend,
             approvers: self.approvers,
@@ -1046,6 +1069,14 @@ impl RawVault {
             rules,
         })
     }
+}
+
+// An explicit null must not turn an MCP-only endpoint into an ordinary
+// HTTP service. Never echo a misplaced credential into reload diagnostics.
+fn parse_mcp_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid mcp_path"))
 }
 
 impl RawService {
@@ -1096,7 +1127,47 @@ impl RawService {
             tools.push(tool.into_tool(&tlabel)?);
         }
         let rules = parse_rules(self.rules, &format!("{label}.rules"), RuleScope::Service)?;
+        if let Some(path) = &self.mcp_path {
+            if scheme != "https" && !loopback(host_port(&host).0) {
+                return Err(format!(
+                    "{label}.mcp_path requires https except on loopback"
+                ));
+            }
+            if !path.starts_with('/')
+                || path.len() > 128
+                || path.contains("//")
+                || path.split('/').any(|s| matches!(s, "." | ".."))
+                || !path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
+            {
+                return Err(format!("{label}.mcp_path: expected a fixed absolute path"));
+            }
+            if self.permission != Permission::Never
+                || self.template.is_some()
+                || self.spend.is_some()
+                || rules.iter().any(|r| r.action == Action::Allow)
+                || !(1..=128).contains(&tools.len())
+                || tools
+                    .iter()
+                    .any(|t| t.methods != ["POST"] || &t.path != path)
+            {
+                return Err(format!(
+                    "{label}: MCP needs permission never and 1-128 POST tools at mcp_path; no template, spend or allow rules"
+                ));
+            }
+            let supported = matches!(&auth, ServiceAuth::Credential(c)
+                if matches!(c.source, Source::File(_) | Source::SecretStore(_))
+                    && (matches!(c.placement, Placement::Basic { .. })
+                        || matches!(c.header(), Some("authorization" | "x-api-key"))));
+            if !supported {
+                return Err(format!(
+                    "{label}: MCP needs a file or store credential using basic, authorization or x-api-key"
+                ));
+            }
+        }
         Ok(Service {
+            mcp_path: self.mcp_path,
             spend: self.spend,
             two_person: self.two_person,
             step_up: self.step_up,

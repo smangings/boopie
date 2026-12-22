@@ -25,7 +25,7 @@ const MAX_SESSIONS: usize = 200;
 pub(super) const PER_MACHINE: usize = 16;
 // Do not let unattended issuers take the last slots from interactive callers.
 const INTERACTIVE_RESERVE: usize = 20;
-const MAX_HOURS: u64 = 2160;
+pub(super) const MAX_HOURS: u64 = 2160;
 const MAX_BYTES: u64 = 1024 * 1024;
 const KEEP_CLOSED_SECS: u64 = 7 * 24 * 3600;
 
@@ -60,6 +60,10 @@ pub struct Session {
     pub token_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    // Never redeemable as a bearer, even after a crash or restore. Older
+    // readers reject the additional field rather than weakening the binding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) process_bound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) spend: Option<Budget>,
     pub label: String,
@@ -365,6 +369,10 @@ impl SessionStore {
         let mut next = self.sessions.clone();
         let mut changes = Vec::new();
         for session in &mut next {
+            // No kernel peer survives a console restart. Never restore a PID.
+            if previous.is_none() && session.process_bound && !session.stopped {
+                stop(session, crate::util::unix_now())?;
+            }
             let pruned = prune_to_config(session, config, previous);
             check_session_shape(session, config)?;
             if !pruned.is_empty() {
@@ -388,6 +396,10 @@ impl SessionStore {
     }
 
     pub fn find_token(&self, token: &str) -> Option<&Session> {
+        self.find_proxy(token, false)
+    }
+
+    pub(super) fn find_proxy(&self, token: &str, process_bound: bool) -> Option<&Session> {
         if token.len() != 64
             || !token
                 .bytes()
@@ -398,7 +410,9 @@ impl SessionStore {
         let hash = hash_token(token);
         let mut found = None;
         for session in &self.sessions {
-            if ct_eq(session.token_hash.as_bytes(), hash.as_bytes()) {
+            if ct_eq(session.token_hash.as_bytes(), hash.as_bytes())
+                && session.process_bound == process_bound
+            {
                 found = Some(session);
             }
         }
@@ -772,6 +786,7 @@ pub fn new_session(
         id: random_hex(16),
         token_hash: hash_token(&token),
         machine_id: None,
+        process_bound: false,
         spend: None,
         label: label.to_string(),
         started_by: started_by.to_string(),
@@ -783,6 +798,41 @@ pub fn new_session(
         closed_unix: None,
         created_unix: now,
     };
+    Ok((session, token))
+}
+
+/// Build the complete grant set before the session is visible or saved.
+pub(super) fn from_template(
+    config: &TrustConfig,
+    vault: &str,
+    template: &super::config::SessionTemplate,
+    by: &str,
+) -> Result<(Session, String), String> {
+    let (mut session, token) = new_session(
+        config,
+        &template.name,
+        by,
+        vault,
+        &template.services,
+        template.hours,
+        crate::util::unix_now(),
+    )?;
+    for grant in &template.grants {
+        // Interactive grant edits can add services; a template must not.
+        if !session.services.contains(&grant.service) {
+            return Err("template grant outside selected services".into());
+        }
+        apply_grant(
+            config,
+            &mut session,
+            Grant {
+                service: grant.service.clone(),
+                tool: grant.tool.clone(),
+                permission: grant.permission,
+                basis: None,
+            },
+        )?;
+    }
     Ok((session, token))
 }
 

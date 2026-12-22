@@ -1,5 +1,5 @@
 //! What the proxy tells an agent about its own session, shared by the proxy
-//! (`console::proxy`) and `boopie status`, `services`, and `check`.
+//! (`console::proxy`) and `boopie status`, `services`, `check` and `request`.
 //!
 //! Names, hosts, permissions, and state only. No type here holds a session
 //! token or a credential value, and no field names a credential file.
@@ -16,6 +16,46 @@ pub const ROUTE_PREFIX: &str = "/.boopie/";
 pub const SESSION_ROUTE: &str = "/.boopie/v1/session";
 /// `POST` a [`CheckRequest`]: run the policy for one call without sending it.
 pub const CHECK_ROUTE: &str = "/.boopie/v1/check";
+/// `POST` an [`ElevationRequest`] and wait for one decision.
+pub const REQUEST_ROUTE: &str = "/.boopie/v1/request";
+pub const MAX_REQUEST_BODY: usize = 4096;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElevationRequest {
+    pub service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub minutes: u32,
+    pub reason: String,
+}
+
+impl std::fmt::Debug for ElevationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ElevationRequest [private]")
+    }
+}
+
+impl ElevationRequest {
+    pub(crate) fn valid(&self) -> bool {
+        let safe = crate::console::safe_request_text;
+        let name = |s: &str| crate::secrets::valid_name(s) && safe(s);
+        name(&self.service)
+            && self.tool.as_deref().is_none_or(name)
+            && (1..=crate::console::MAX_WINDOW_MINUTES).contains(&self.minutes)
+            && self.reason.len() <= 240
+            && !self.reason.trim().is_empty()
+            && !self.reason.chars().any(crate::util::is_display_control)
+            && safe(&self.reason)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElevationReport {
+    pub until_unix: u64,
+}
+
 /// Set on every refusal or error the proxy writes itself. An upstream copy
 /// is dropped, so an error without it came from the service.
 pub const DECISION_HEADER: &str = "x-boopie-decision";

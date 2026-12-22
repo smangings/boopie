@@ -62,6 +62,15 @@ cargo test --locked --all-targets
   usage goes to stderr with exit 2. The Rust tests read the actual [reader
   registry](reference/readers.md#choosing-secret-store-readers) and [template
   matrix](reference/templates.md); keep those assertions when moving text.
+- For command session or network changes, also run `cargo test --locked
+  --test console_socket issuance::enforced_command_session -- --ignored --exact`
+  as an unprivileged user on a [namespace-enabled Linux runner](proxy.md#restrict-a-command-to-the-proxy)
+  with curl and Python 3. Require a passing test, not a setup refusal. Check
+  refusal separately on a restricted runner.
+- When `boopie` commands or flags change, update the completion inventory in
+  `src/bin/boopie/completions.rs`
+  and [shell examples](commands.md#shell-completions). With Bash, Zsh and Fish on
+  `PATH`, run `cargo test --locked completions -- --nocapture` and check for skips.
 - Run the [small policy and body fixtures](console.md#test-before-deploying)
   and the [unprivileged walkthrough](first-request.md) including POST denial,
   a denied and an approved GET, session end and audit verification. Check

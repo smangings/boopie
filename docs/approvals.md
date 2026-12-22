@@ -12,7 +12,8 @@ the caller's credential.
 | --- | --- | --- |
 | Broker `/r/{id}` | Requester name, fingerprint, item label and reason. The caller supplies the reason; it doesn't constrain what happens to the item. | 100 seconds from receipt; reminder at 45 seconds |
 | Broker `/g/{id}` | Identity, destination, bundle if any, every variable and secret name, masked command and digest for a run. **Stdout** sends a value to the requester directly. | 100 seconds, single use |
-| Console `/approvals/{id}` | Session, service, method, host, full normalized path and query, body length and SHA-256. A digest alone doesn't tell you what a body does. | Up to 3 minutes |
+| Console `/approvals/{id}` (requested window) | Session, service or tool, duration and untrusted reason. No call is waiting. | Up to 3 minutes |
+| Console `/approvals/{id}` (held call) | Session, service, method, host, full normalized path and query, body length and SHA-256. A digest alone doesn't tell you what a body does. | Up to 3 minutes |
 
 These are default waits. [Approval scheduling](reference/scheduling.md)
 can shorten them. Queued requests are not actionable during quiet hours;
@@ -138,6 +139,22 @@ while even revocations fail to save. Isolate traffic, check storage and
 retrying revocations. Don't repeat the approval or delete `sessions.rollback`.
 Startup restores it if present; otherwise the committed grant may remain.
 Export/import refuse provisional state. [Recovery details](reference/votes.md#remember-and-recovery).
+
+## Requested windows
+
+A [request for temporary access](proxy.md#request-an-approval-window) is
+not a preview of any specific call. Open the gated console's waiting list
+or the notification link. Check the session ID, service, tool and duration.
+Treat the reason as untrusted text, **not a restriction**. Any holder of
+that session can use the window for repeated calls matching the target,
+including different bodies. With no tools this covers the whole service.
+If that is too broad, **Deny** and ask for individual calls instead.
+
+Only **Approve for up to N minutes** or **Deny** is offered. The duration
+is fixed by the request, starting at approval and capped by the session end.
+There is no Approve once or Remember. The reason is omitted from the push,
+activity and decision history. Verify the window on the session page;
+[revoke it](#stop-standing-access) when the work is complete.
 
 ## Stop standing access
 

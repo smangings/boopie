@@ -1,5 +1,8 @@
 # Call an API through the proxy
 
+For Streamable HTTP tool clients, use the [MCP gateway](mcp.md) instead
+of the forward or reverse routes below.
+
 [Handbook](README.md) · [Local exercise](first-request.md) · [Policy reference](console.md#predict-the-decision)
 
 The agent needs a [console session](console.md#issue-a-session), not the
@@ -76,17 +79,156 @@ For custom clients these are origin-form `GET /.boopie/v1/session` and
 Send e.g. `{"method":"GET","url":"http://api.example.com/v1/items"}`
 (max 4096 bytes). See [agent response fields](reference/agent.md).
 
+## Restrict a command to the proxy
+
+`boopie run --enforce` is opt-in. Use it when a program might ignore
+proxy variables or fall back to a direct connection. It requires a **new
+session for one command**, not `exec`, a saved session or a secrets-only
+run. The default without `--enforce` is unchanged: proxy settings alone
+**do not** restrict network access.
+
+1. Use an unprivileged account on native 64-bit Linux (x86-64 or little-endian
+   arm64). The kernel and your runtime must allow a new user and network
+   namespace, single-ID mappings through `/proc`, loopback configuration
+   inside that namespace and seccomp filters. Use a terminal, regular file,
+   pipe or `/dev/null` for each standard stream, not a socket. Other inherited
+   descriptors are closed. No host firewall change or root helper is needed.
+2. Ask the operator for a [machine key and HTTPS issuer](console.md#obtain-a-session-over-https)
+   and a harmless service in its scope. Use a private machine key file and a
+   trusted console proxy on loopback or a protected route. The parent sends
+   the bearer to that proxy **over plain HTTP**, even for HTTPS destinations.
+   Use a profile without a session. Substitute your trusted addresses, path,
+   service and read-only operation below. Keep shell tracing and verbose HTTP
+   logging off: the local proxy URL contains a temporary Basic password.
+
+   ```sh
+   (
+     unset BOOPIE_SESSION BOOPIE_SESSION_FILE BOOPIE_PROFILE
+     export BOOPIE_MACHINE_KEY_FILE=/run/boopie/machine
+     export BOOPIE_ISSUER_URL=https://example.com:8443
+     export BOOPIE_PROXY_URL=http://127.0.0.1:10255
+     boopie run --enforce --services example-api --no-inherit-env -- \
+       curl -q -fsS --max-time 90 -o /dev/null http://api.example.com/v1/items
+   )
+   ```
+
+   Use `BOOPIE_ISSUER_CA_FILE` for a private issuer CA. For HTTPS clients
+   also configure [interception and the separate proxy CA](#use-an-https-client).
+   The program must support an HTTP forward proxy with Basic authentication.
+   Approvals and service policy still apply. Look for the expected decision
+   in [Activity](operations.md#review-activity) and a stopped session on exit.
+3. To check isolation without calling an API, replace the last two lines of
+   the subshell with the following (requires Python 3). It still issues a
+   short-lived session. Expect `direct UDP blocked`, not an open socket:
+
+   ```sh
+   boopie run --enforce --services example-api --no-inherit-env -- python3 -I -S -c '
+   import socket
+   try:
+       socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+   except OSError:
+       print("direct UDP blocked")
+   else:
+       raise SystemExit("unexpected UDP access")'
+   ```
+
+**What is isolated.** Before requesting any secret or issuing a session,
+Boopie prepares a private loopback network. The parent serves its only
+listener and holds the session token. The command and descendants can open
+IPv4 TCP connections to this authenticated adapter, not to host loopback or
+external networks. Removing proxy variables doesn't restore access. Direct
+DNS, UDP, IPv6, raw sockets, new Unix socket connections and listening are
+blocked. Tools that require local DNS, socket-based helpers, servers,
+`io_uring` or a different executable ABI may fail. A denied socket operation
+can report `Operation not permitted` even when the upstream is healthy.
+
+**What isn't isolated.** This isn't a sandbox for hostile code. Files
+(including readable key files), same-user processes, terminals, pipes and
+other IPC remain trust boundaries. Another process could act on the
+command's behalf. The command can still use permitted APIs and copy any
+values granted by `--secret` or `--bundle`. Use separate OS identities and
+stronger isolation for untrusted workloads. Stopping the direct child does
+not kill every descendant; descendants retain the network restrictions and
+lose the proxy when the parent stops serving.
+
+**Recovery.** If setup is unavailable, the CLI exits 2 without starting the
+command or retrying without enforcement. Check for a session in the selected
+profile, socket-based stdio, missing procfs or a runtime that denies user
+namespaces or seccomp. Move to a compatible runner rather than weakening
+host policy. If a client cannot connect, check proxy support, service scope
+and CA configuration. After issuance the parent tries to end the session on
+exit or failure. If it cannot confirm cleanup, check the console and end any
+open session; otherwise it expires within one hour or at machine key expiry,
+whichever is sooner. Revocation cannot undo a forwarded request or recall a
+released value.
+
+## Request an approval window
+
+If you need repeated access, ask **before** making a call. Use the same
+private proxy and open session as `check`. No service is added, no call is
+sent, no credential is fetched and no new token is issued. **Never put
+secrets in the reason**: arguments may be visible in process listings and
+shell history. The reason is shown to the approver, not logged or pushed.
+
+For the [sample vault](console.md#describe-a-vault), with `example-api` in
+the session and its `read` tool set to `approval`:
+
+```sh
+boopie services example-api
+boopie check GET http://api.example.com/v1/items
+boopie request --service example-api --tool read --for 30m --reason 'Review inventory'
+boopie check GET http://api.example.com/v1/items
+```
+
+Expect `approval` first. Leave the command connected while the approver
+[reviews the window](approvals.md#requested-windows). Success reports the
+expiry in UTC (`until_unix` in JSON, seconds since the Unix epoch); the
+second check should say `allow` with reason `approval_window`. After expiry
+or [revocation](approvals.md#stop-standing-access), repeat the check and
+expect `approval` again if policy hasn't changed. `services` still shows
+the underlying permission. `check` does not reserve a future call.
+
+- Request one assigned service with **no** `--tool` if it has no tools;
+  otherwise select one named tool. Only an effective `approval` permission
+  qualifies. No widening `never`, bypassing passkeys or two-person checks,
+  or stacking a second request on a pending or open window for that target.
+  Windows are unavailable for services with `mcp_path`.
+  Machine sessions follow the same limits. A child using only the private
+  loopback proxy for a command-scoped run has no token for this CLI.
+- Use `--for 1m` through `--for 120m` (whole minutes) and 1–240 UTF-8 bytes
+  of nonblank, single-line text. Controls, token-like values and some opaque
+  identifiers are rejected; detection cannot recognize arbitrary secrets.
+- The wait is at most three minutes by default; quiet hours can queue or
+  deny, not extend it. CLI response deadline: 190 seconds, no automatic
+  resubmission. Denial, cancellation or approval timeout exits 5. Check
+  session, target, rules and active windows before asking again. For a
+  lost connection or uncertain result, **check first**: the decision may
+  already have committed. Ask the operator to revoke any unwanted window.
+
+Custom clients: send one origin-form `POST /.boopie/v1/request` to the
+proxy with the same session header as a forward call, `Content-Length`
+and a JSON body up to 4096 bytes, for example
+`{"service":"example-api","tool":"read","minutes":30,"reason":"Review inventory"}`.
+Don't half-close the socket or pipeline another request. `200` returns
+an integer expiry, e.g. `{"until_unix":1893456000}`. See [failures](#diagnose-a-failure):
+`400` invalid input, `405` wrong method, `407` missing or invalid session,
+`403` `denied`, `approval_denied` (also cancellation) or `approval_timeout`,
+`503` busy. A `404` can mean the console needs upgrading.
+
 ## Send a call
 
 The examples below **reuse an existing session**. For a machine job without
 a session file, [start a session for one command](reference/run.md#a-session-for-one-command).
 In that mode the parent holds the token, and the child uses an authenticated
 loopback proxy instead of a session header. Keep its URL private.
+If the console is local and the program supports Unix sockets, use
+[`run --bind-process`](process-runs.md) to restrict new connections to
+that one process instead. The example there needs no proxy password.
 
 With an existing session, `boopie exec` and `boopie run` set `HTTP_PROXY`,
 `http_proxy` and `BOOPIE_SESSION` for the child. They **don't add the HTTP
 authentication header** for an arbitrary program. `exec` refuses secret
-options. Neither command prevents other network access. Use a trusted
+options. Neither command prevents other network access in this mode. Use a trusted
 client, disable tracing and avoid verbose HTTP logs and redirect following.
 
 **Forward proxy:** send the absolute `http://` service URL even if Boopie
@@ -154,7 +296,7 @@ separately. The session bearer goes to the proxy **before** TLS starts.
    command-lifetime loopback adapter, clear both cases of `NO_PROXY` and set
    `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
    Keep the adapter URL private: its Basic password is random per command.
-   The adapter sends the session to Boopie. The child still has `BOOPIE_SESSION`
+   The adapter sends the session to Boopie. The child has `BOOPIE_SESSION` only
    when reusing a session, not with a [per-command session](reference/run.md#a-session-for-one-command).
 3. Verify a matching [Activity decision](operations.md#review-activity) and
    expected approval, not just a successful response. Tools can ignore proxy

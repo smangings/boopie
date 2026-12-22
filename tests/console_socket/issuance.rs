@@ -8,6 +8,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
+#[cfg(target_os = "linux")]
+#[path = "process.rs"]
+mod process;
+
 const ORIGIN: &str = "https://example.com";
 struct Capture(mpsc::UnboundedSender<Push>);
 impl Notifier for Capture {
@@ -103,6 +107,145 @@ async fn setup(lab: &Lab, config: TrustConfig) -> Setup {
         url,
         key: key.into(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_window_via_cli_and_phone_without_a_service_call() {
+    let lab = lab("request-window");
+    let config = TrustConfig::parse(br#"{"vaults":[{"name":"agents","services":[{"name":"example-api","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"approval","tools":[{"name":"read","methods":["GET","HEAD"],"path":"/v1/items","permission":"approval"}]}]}]}"#).expect("config");
+    let (tx, mut pushes) = mpsc::unbounded_channel();
+    let mut opts = OpenOpts::new(ORIGIN, "proxy");
+    opts.notifier = Some(Arc::new(Capture(tx)));
+    opts.approval_wait = Duration::from_secs(3);
+    let state = lab.dir.join("state");
+    let console = Console::open(config, &state, &lab.dir.join("creds"), opts).expect("console");
+    let (id, token) = console
+        .create_session_with_token(
+            "agent",
+            "approver@example.com",
+            "agents",
+            &["example-api".into()],
+            1,
+        )
+        .expect("session");
+    // No credential should be needed to request or check access.
+    std::fs::remove_file(lab.dir.join("creds/up.token")).expect("remove");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(aac_broker::console::serve_proxy(console.clone(), listener));
+    let cli = |args: &[&str]| {
+        let mut command = boopie(args, &[]);
+        command
+            .env("BOOPIE_PROXY_URL", format!("http://{addr}"))
+            .env("BOOPIE_SESSION", token.as_str());
+        command
+    };
+    let check = || {
+        let out = cli(&["check", "GET", "http://api.example.com/v1/items"])
+            .output()
+            .expect("check");
+        assert!(out.status.success());
+        assert_quiet(&out);
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("report")["outcome"].clone()
+    };
+    let reason = "Review <inventory> & reconcile";
+    let args = [
+        "request",
+        "--service",
+        "example-api",
+        "--tool",
+        "read",
+        "--for",
+        "30m",
+        "--reason",
+        reason,
+    ];
+    assert_eq!(check(), "approval");
+    let before = std::fs::read(state.join("sessions.json")).expect("sessions");
+    for action in ["deny", "approve"] {
+        let child = cli(&args).spawn().expect("request");
+        let push = tokio::time::timeout(Duration::from_secs(3), pushes.recv())
+            .await
+            .expect("prompt")
+            .expect("push");
+        let path = push
+            .click
+            .as_ref()
+            .expect("link")
+            .strip_prefix(ORIGIN)
+            .expect("console");
+        let html = page(&console, path, None, StatusCode::OK).await;
+        assert!(html.contains("Review &lt;inventory&gt; &amp; reconcile"));
+        assert!(
+            html.contains("30 minutes")
+                && html.contains("this tool only")
+                && html.contains("example-api (tool read)")
+        );
+        assert!(!html.contains("remember") && !html.contains("Approve once"));
+        let csrf = between(&html, "name=\"csrf\" value=\"", "\"");
+        let form = if action == "approve" {
+            format!("csrf={csrf}&mode=requested")
+        } else {
+            format!("csrf={csrf}")
+        };
+        let endpoint = format!("{path}/{action}");
+        page(
+            &console,
+            &endpoint,
+            Some(form.clone()),
+            StatusCode::SEE_OTHER,
+        )
+        .await;
+        page(&console, &endpoint, Some(form), StatusCode::FORBIDDEN).await;
+        let out = child.wait_with_output().expect("result");
+        let done = page(&console, path, None, StatusCode::OK).await;
+        let audit = std::fs::read_to_string(state.join("audit.log")).expect("audit");
+        let public = format!(
+            "{push:?}{done}{audit}{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!public.contains("inventory") && !audit.contains("proxy_forward"));
+        for sentinel in [CREDENTIAL, token.as_str()] {
+            assert!(!html.contains(sentinel) && !public.contains(sentinel));
+        }
+        if action == "deny" {
+            assert_eq!(out.status.code(), Some(5));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("denied"));
+            assert_eq!(check(), "approval");
+        } else {
+            assert!(out.status.success());
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("expiry");
+            assert_eq!(report["until_unix"], console.windows()[0].until_unix);
+            assert_eq!(check(), "allow");
+        }
+    }
+    console
+        .revoke_window(
+            &id,
+            &aac_broker::console::Target {
+                service: "example-api".into(),
+                tool: Some("read".into()),
+            },
+            "approver@example.com",
+        )
+        .expect("revoke");
+    assert_eq!(check(), "approval");
+    assert_eq!(
+        before,
+        std::fs::read(state.join("sessions.json")).expect("sessions")
+    );
+    for invalid in ["0m", "121m", "1.5m", "1h", "+1m", token.as_str()] {
+        let mut bad = args;
+        bad[6] = invalid;
+        let out = cli(&bad).output().expect("invalid");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token.as_str()));
+    }
+    assert!(pushes.try_recv().is_err());
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -241,6 +384,23 @@ async fn local_run_errors_never_reach_the_secret_relay_or_issuer() {
             .env("BOOPIE_RELAY_URL", format!("wss://{addr}"));
         tokio::process::Command::from(cmd)
     };
+    // A socket passed as stdin could already be connected outside the new
+    // namespace. This is a deterministic setup failure even on capable hosts.
+    let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+    let marker = lab.dir.join("started");
+    let mut socket_input = boopie(
+        &["run", "--enforce", "--secret", "NAME", "--", "touch"],
+        &[],
+    );
+    socket_input
+        .arg(&marker)
+        .stdin(std::os::fd::OwnedFd::from(socket))
+        .env("BOOPIE_ISSUER_URL", &setup.url)
+        .env("BOOPIE_ISSUER_CA_FILE", lab.dir.join("issuer.pem"))
+        .env("BOOPIE_MACHINE_KEY_FILE", lab.dir.join("machine"))
+        .env("BOOPIE_PROXY_URL", "http://127.0.0.1:1")
+        .env("BOOPIE_IDENTITY_FILE", &identity)
+        .env("BOOPIE_RELAY_URL", format!("wss://{addr}"));
     let mut missing_key = command("--secret", "NAME");
     missing_key.env_remove("BOOPIE_MACHINE_KEY_FILE");
     let mut bad_key = command("--bundle", "build");
@@ -255,6 +415,7 @@ async fn local_run_errors_never_reach_the_secret_relay_or_issuer() {
             2,
             "reserved variable",
         ),
+        (tokio::process::Command::from(socket_input), 2, "--enforce"),
         (missing_key, 2, "set BOOPIE_MACHINE_KEY_FILE"),
         (bad_key, 1, "private machine key file"),
         (bad_issuer, 2, "HTTPS origin"),
@@ -272,6 +433,7 @@ async fn local_run_errors_never_reach_the_secret_relay_or_issuer() {
         assert!(err.contains(reason) && !err.contains(&pairing) && !err.contains(&setup.key));
         assert!(out.stdout.is_empty());
     }
+    assert!(!marker.exists());
     assert!(setup.pushes.try_recv().is_err());
     let (open, closed) = setup.console.sessions();
     assert!(open.is_empty() && closed.is_empty());
@@ -359,7 +521,7 @@ async fn check_run_signals(
         .kill_on_drop(true)
         .spawn()
         .expect("run");
-    let _stdin = child.stdin.take().expect("hold input open");
+    let stdin = child.stdin.take().expect("hold input open");
     let mut output = BufReader::new(child.stdout.take().expect("stdout")).lines();
     let addr = output.next_line().await.expect("ready").expect("address");
     assert!(addr.starts_with("127.0.0.1:"));
@@ -369,12 +531,18 @@ async fn check_run_signals(
     let start = Instant::now();
     if case == "interrupt" {
         kill_process_group(pid, Signal::INT).expect("terminal interrupt");
+        // A shell can defer the trap if INT lands just as it enters read.
+        // EOF wakes the builtin without sending a second signal.
+        drop(stdin);
     } else {
         kill_process(pid, Signal::TERM).expect("terminate parent");
     }
     let expected = match case {
         "interrupt" | "graceful" => {
-            let push = pushes.recv().await.expect("request after signal");
+            let push = tokio::select! {
+                push = pushes.recv() => push.expect("request after signal"),
+                status = child.wait() => panic!("{case}: command exited before cleanup request: {status:?}"),
+            };
             let link = push.click.expect("approval link");
             let id = link.rsplit('/').next().expect("approval id");
             assert_eq!(
@@ -397,8 +565,95 @@ async fn check_run_signals(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
+    check_command_session(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux unprivileged user/network namespaces, seccomp, Python 3 and curl"]
+async fn enforced_command_session() {
+    check_command_session(true).await;
+}
+
+#[test]
+fn enforce_never_reuses_a_session_or_falls_back_to_secret_only() {
+    let token = "ba".repeat(32);
+    for existing in [false, true] {
+        let mut cmd = boopie(
+            &[
+                "run",
+                "--enforce",
+                "--secret",
+                "DEMO",
+                "--",
+                "echo",
+                "started",
+            ],
+            &[],
+        );
+        if existing {
+            cmd.env("BOOPIE_PROXY_URL", "http://127.0.0.1:1")
+                .env("BOOPIE_SESSION", &token);
+        }
+        let out = cmd.output().expect("rejected mode");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty() && err.contains("--enforce") && !err.contains(&token));
+    }
+}
+
+fn check_network_boundary(cmd: Command, proxy: &str, lab: &Lab) {
+    // The host console listener really is reachable here. The same address
+    // must not work from either the child or its exec'd descendant.
+    let host = proxy.strip_prefix("http://").expect("proxy");
+    let port = host.split_once(':').expect("port").1;
+    assert!(std::net::TcpStream::connect(host).is_ok());
+    let probe = r#"
+import os, socket, sys
+assert not os.path.exists('/proc/self/fd/9')
+status = dict(line.strip().split(':', 1) for line in open('/proc/self/status'))
+assert all(int(status[k], 16) == 0 for k in ('CapEff', 'CapPrm', 'CapInh', 'CapAmb'))
+assert int(status['NoNewPrivs']) == 1
+if len(sys.argv) == 2:
+    assert os.environ['HTTP_PROXY'].startswith('http://boopie:')
+    for name in ('BOOPIE_SESSION', 'BOOPIE_MACHINE_KEY_FILE', 'BOOPIE_ISSUER_URL', 'BOOPIE_ISSUER_CA_FILE', 'BOOPIE_PROXY_URL', 'ALL_PROXY', 'NO_PROXY', 'No_Proxy'):
+        assert name not in os.environ
+os.environ.clear()
+def blocked(operation):
+    try: operation()
+    except OSError: return
+    raise AssertionError('unexpected direct access')
+for host in ('127.0.0.2', '192.0.2.1'):
+    blocked(lambda: socket.create_connection((host, int(sys.argv[1])), timeout=1))
+blocked(lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM))
+blocked(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'test', ('127.0.0.1', 53)))
+blocked(lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+blocked(lambda: socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP))
+blocked(lambda: socket.socket().listen())
+if len(sys.argv) == 2:
+    pid = os.fork()
+    if not pid: os.execv(sys.executable, [sys.executable, '-I', '-S', *sys.argv, 'descendant'])
+    assert os.waitpid(pid, 0)[1] == 0
+"#;
+    let script = lab.dir.join("probe.py");
+    write_private(&script, probe);
+    // Run through a shell only to leave a non-CLOEXEC descriptor open.
+    let mut outer = Command::new("/bin/sh");
+    outer
+        .env_clear()
+        .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .args(["-c", "exec 9</dev/null; exec \"$@\"", "sh"])
+        .arg(cmd.get_program())
+        .args(cmd.get_args())
+        .args(["--", "python3", "-I", "-S"])
+        .arg(script)
+        .arg(port);
+    let out = outer.output().expect("network probe");
+    assert!(out.status.success(), "network probe failed: {}", out.status);
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+}
+
+async fn check_command_session(enforce: bool) {
     use rustix::process::{Pid, Signal, kill_process};
-    use sha2::{Digest, Sha256};
     let lab = lab("run-issuer");
     let config = TrustConfig::parse(br#"{"intercept_https":true,"vaults":[{"name":"agents","run_services":["up"],"services":[{"name":"up","host":"api.example.com","scheme":"https","credential":{"header":"authorization","value_file":"up.token"},"permission":"approval"}]}]}"#).expect("config");
     let Setup {
@@ -408,14 +663,22 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
         url,
         key,
     } = setup(&lab, config).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("proxy");
+    // A different loopback address prevents an accidental port collision
+    // between the host fixture and an isolated listener.
+    let bind = if enforce {
+        "127.0.0.2:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let listener = tokio::net::TcpListener::bind(bind).await.expect("proxy");
     let proxy = format!("http://{}", listener.local_addr().expect("address"));
     let proxy_task = tokio::spawn(aac_broker::console::serve_proxy(console.clone(), listener));
     let state = lab.dir.join("state");
     let command = |args: &[&str]| {
         let mut cmd = boopie(&["run"], &[]);
+        if enforce {
+            cmd.arg("--enforce");
+        }
         cmd.args(args)
             .env("BOOPIE_ISSUER_URL", &url)
             .env("BOOPIE_ISSUER_CA_FILE", lab.dir.join("issuer.pem"))
@@ -445,7 +708,13 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
         assert_eq!(out.status.code(), Some(code));
     }
     assert!(console.sessions().0.is_empty() && console.sessions().1.is_empty());
+    if enforce {
+        check_network_boundary(command(&[]), &proxy, &lab);
+        assert!(console.sessions().0.is_empty());
+    }
     let mut surfaces = String::new();
+    let mut passwords = Vec::new();
+    let mut child_envs = String::new();
     for (args, code) in [
         (&["--", "sh", "-c", "exit 9"][..], 9),
         (&["--", "sh", "-c", "kill -TERM $$"], 143),
@@ -462,7 +731,7 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
             check_run_signals(command(&[]), case, &console, &mut pushes),
         )
         .await
-        .expect("bounded signal handling");
+        .unwrap_or_else(|_| panic!("{case}: signal handling timed out"));
     }
     for case in ["http", "https", "signal", "offline"] {
         let scheme = if case == "https" { "https" } else { "http" };
@@ -495,6 +764,7 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
             .to_owned();
         let approval = console.approval(&id).expect("pending");
         assert_eq!(approval.service, "up");
+        surfaces.push_str(&page(&console, &format!("/approvals/{id}"), None, StatusCode::OK).await);
         if case == "offline" {
             // Loss of the issuer must not keep the adapter alive or change
             // the child's exit status. The server deadline still applies.
@@ -527,13 +797,26 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
         } else {
             assert!(session.stopped);
         }
-        surfaces.push_str(&stdout);
+        passwords.push(password.to_owned());
+        child_envs.push_str(&stdout);
         surfaces.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    assert_eq!(console.sessions().1.len(), 10);
+    assert_eq!(console.sessions().1.len(), 10 + usize::from(enforce));
     assert_eq!(console.sessions().0.len(), 1);
     surfaces.push_str(&std::fs::read_to_string(state.join("audit.log")).expect("audit"));
-    assert!(!surfaces.contains(&key) && !surfaces.contains(CREDENTIAL));
+    for password in passwords {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let encoded = STANDARD.encode(format!("boopie:{password}"));
+        assert!(!surfaces.contains(&password) && !surfaces.contains(&encoded));
+    }
+    surfaces.push_str(&child_envs);
+    check_surfaces(&surfaces, &key, &state);
+    proxy_task.abort();
+}
+
+fn check_surfaces(surfaces: &str, key: &str, state: &Path) {
+    use sha2::{Digest, Sha256};
+    assert!(!surfaces.contains(key) && !surfaces.contains(CREDENTIAL));
     // Compare every possible printed bearer to the persisted hashes without
     // adding a token-reveal path for tests.
     let rows: serde_json::Value =
@@ -553,5 +836,4 @@ async fn run_keeps_the_token_out_of_the_child_and_ends_on_every_exit() {
                 .all(|s| s["token_hash"] != hash)
         );
     }
-    proxy_task.abort();
 }

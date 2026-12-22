@@ -25,17 +25,25 @@ struct Refusal {
 }
 
 impl Binding {
-    fn select(console: &Console, name: &str, token: &str) -> Result<Self, Refusal> {
+    fn select(
+        console: &Console,
+        name: &str,
+        token: &str,
+        process_bound: bool,
+    ) -> Result<Self, Refusal> {
         let inner = lock(&console.inner);
-        let session = inner.sessions.find_token(token).ok_or_else(|| Refusal {
-            stop: Stop {
-                status: 407,
-                message: "session refused".into(),
-                retry_after: None,
-                decision: Decision::Unauthenticated,
-            },
-            session: None,
-        })?;
+        let session = inner
+            .sessions
+            .find_proxy(token, process_bound)
+            .ok_or_else(|| Refusal {
+                stop: Stop {
+                    status: 407,
+                    message: "session refused".into(),
+                    retry_after: None,
+                    decision: Decision::Unauthenticated,
+                },
+                session: None,
+            })?;
         let denied = || Refusal {
             stop: deny_stop(403, "HTTPS service unavailable".into()),
             session: Some((session.id.clone(), session.vault.clone())),
@@ -47,6 +55,7 @@ impl Binding {
         let mut matches = vault.services.iter().filter(|s| dns_name(&s.host) == name);
         let service = matches.next().ok_or_else(denied)?;
         if matches.next().is_some()
+            || service.mcp_path.is_some()
             || service.scheme != "https"
             || !session.services.contains(&service.name)
         {
@@ -161,17 +170,23 @@ pub(crate) enum AdapterRequest {
 }
 
 pub(crate) async fn adapter_request(
-    stream: &mut tokio::net::TcpStream,
-    expected: &[u8],
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    expected: Option<&[u8]>,
     http: bool,
     https: bool,
 ) -> Result<AdapterRequest, AdapterError> {
     use AdapterError::{Malformed, Unauthenticated};
     let mut bytes = super::read_headers(stream).await.map_err(|_| Malformed)?;
-    let authenticated = |value: &[u8]| crate::util::ct_eq(value, expected);
+    // A Unix peer has already authenticated at accept. Reject, never
+    // substitute, additional client credentials on that transport.
+    let authenticated = |value: Option<&[u8]>| match (expected, value) {
+        (None, None) => true,
+        (Some(expected), Some(value)) => crate::util::ct_eq(value, expected),
+        _ => false,
+    };
     if https && bytes.starts_with(b"CONNECT ") {
         let (name, auth) = parse_connect(&bytes, Hop::Adapter).map_err(|_| Malformed)?;
-        if !auth.is_some_and(|s| authenticated(s.as_bytes())) {
+        if !authenticated(auth.map(str::as_bytes)) {
             return Err(Unauthenticated);
         }
         return Ok(AdapterRequest::Connect(name));
@@ -243,7 +258,7 @@ pub(crate) async fn adapter_request(
     if !saw_host && req.version != Some(0) {
         return Err(Malformed);
     }
-    if !auth.is_some_and(authenticated) {
+    if !authenticated(auth) {
         return Err(Unauthenticated);
     }
     let body = super::read_body(stream, got, length)
@@ -257,10 +272,16 @@ pub(super) async fn accept<'a>(
     ca: &Authority,
     mut sock: Client<'a>,
     buf: &[u8],
+    process_token: Option<&str>,
 ) -> Result<Option<(Client<'a>, Binding)>, String> {
     let request = parse_connect(buf, Hop::Console).and_then(|(name, auth)| {
-        let auth = auth.ok_or("session token required")?;
-        let token = session_token(&[("proxy-authorization".into(), auth.into())], Via::Proxy)?;
+        let token = match (process_token, auth) {
+            (Some(token), None) => token.to_owned(),
+            (None, Some(auth)) => {
+                session_token(&[("proxy-authorization".into(), auth.into())], Via::Proxy)?
+            }
+            _ => return Err("session token required"),
+        };
         super::reject_token_in_url(&name, &token)?;
         Ok((name, token))
     });
@@ -276,7 +297,7 @@ pub(super) async fn accept<'a>(
             return Ok(None);
         }
     };
-    let binding = match Binding::select(console, &name, &token) {
+    let binding = match Binding::select(console, &name, &token, process_token.is_some()) {
         Ok(binding) => binding,
         Err(Refusal { stop, session }) => {
             let mut fields = serde_json::json!({"method": "CONNECT", "message": stop.message});
@@ -314,7 +335,8 @@ pub(super) async fn accept<'a>(
         }
         // Revocation or reload can race the wait for ClientHello. Recheck
         // before signing or serving even a cached certificate.
-        let current = Binding::select(console, &name, &token).map_err(|_| failed)?;
+        let current =
+            Binding::select(console, &name, &token, process_token.is_some()).map_err(|_| failed)?;
         if !Arc::ptr_eq(&binding.config, &current.config) {
             return Err(failed);
         }

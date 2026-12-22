@@ -97,6 +97,33 @@ async fn a_pause_retires_both_queued_proxy_and_connect_prompts() {
     assert!(primary.take().is_empty() && backup.take().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn requested_windows_share_quiet_hours_and_backup_without_disclosing_the_reason() {
+    let (f, primary, backup) = scheduled(FULL, RULES);
+    let c = &f.console;
+    let input = crate::agent_api::ElevationRequest {
+        service: "other".into(),
+        tool: None,
+        minutes: 1,
+        reason: "Review inventory".into(),
+    };
+    let wait = c.request_window(&f.token, input).ok().expect("queued");
+    assert!(c.approvals_for(EMAIL).is_empty());
+    assert!(c.approve_requested(&wait.id, EMAIL).is_err());
+    assert!(primary.take().is_empty());
+    c.schedule.set_time(60);
+    c.schedule_tick();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    c.schedule_tick();
+    for pushes in [primary.take(), backup.take()] {
+        assert_eq!(pushes.len(), 1);
+        assert!(!format!("{pushes:?}").contains("inventory"));
+    }
+    c.approve_requested(&wait.id, EMAIL).expect("approve");
+    assert_eq!(c.windows()[0].tool, None);
+    forwarded(start_on(&f, OTHER, "GET", "/"));
+}
+
 #[tokio::test]
 async fn disconnected_waiters_cannot_recycle_prompt_capacity() {
     let (f, primary, _) = scheduled(FULL, RULES);

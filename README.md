@@ -5,6 +5,7 @@ supervise them. Use either component or both:
 
 - **`boopie`** runs a console and policy-checking proxy. Give a requester a
   limited session; the proxy adds credentials when it calls a trusted API.
+  It can also [host MCP tools](docs/mcp.md) with an approval for each connection.
 - **`aac-broker`** handles remote approvals for one copied item with
   [Agent Access](https://github.com/bitwarden/agent-access). It can also
   release named secrets to paired requesters. Unlike a proxy call, this

@@ -311,7 +311,8 @@ and identity configuration, credentials, gate material, protected keys and
 audit history **separately**. Neither state export includes raw tokens, keys,
 audit records, pending approvals, windows or OAuth connections. Console
 exports also exclude the interception CA pair, machine registry/key hashes,
-`passkeys/`, `break-glass.json` and emergency switch. Never roll back the
+`passkeys/`, `break-glass.json`, [secret rotation metadata](console.md#recover-missing-ages)
+(`secret-ages.json`) and emergency switch. Never roll back the
 break-glass replay state while retaining the same seed. Plan separate trust
 rotation, re-provision machines on a fresh host and establish the intended
 pause **before** admitting traffic.
