@@ -39,7 +39,7 @@ listenfd = "1"
 memchr = "2"
 percent-encoding = "2"
 pkcs1 = "0.7.5"
-quick-xml = { version = "0.38.4", features = ["serialize"] }
+quick-xml = { version = "0.41.0", features = ["serialize"] }
 rand = "0.8.6"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }

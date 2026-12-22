@@ -4,6 +4,7 @@
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0620", reason = "4.1.3 requires nightly for the affected AVX-512 backend; builds use stable Rust. Remove on upgrade: https://github.com/smangings/boopie/issues/28" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa is a dev-dependency: tests generate throwaway keys with it and no shipped binary includes it. Remove when the tests move to rsa 0.10." },
 ]
 
 [bans]
