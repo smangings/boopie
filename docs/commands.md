@@ -111,15 +111,15 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   requires fresh approval and writes sensitive bytes without a newline or
   format option. Supply `BOOPIE_RELAY_URL` and `BOOPIE_IDENTITY_FILE` or equivalents.
   With an existing session, plain `run` is like `exec`. Without one, see
-  [command-scoped sessions](../README.md#a-session-for-one-command).
+  [command-scoped sessions](reference/run.md#a-session-for-one-command).
   `run --enforce` [restricts network access to the proxy](proxy.md#restrict-a-command-to-the-proxy)
   on supported Linux systems. Give it once, with a new proxy session only.
   Setup failure exits 2 before approval or issuance, with no fallback.
   Both `exec` and `run` require `--`; `--shell` takes a shell and
   makes the command one string. `--no-inherit-env` keeps PATH and injected
   variables only.
-- [Attach a coding agent](../README.md#attach-a-coding-agent) installs settings, not a token.
-  Use [Git and gh](../README.md#git-and-gh-through-the-proxy) with an exact host and trusted proxy CA.
+- [Attach a coding agent](reference/attach.md) installs settings, not a token.
+  Use [Git and gh](reference/git.md) with an exact host and trusted proxy CA.
 - [Offline validation](console.md#test-before-deploying): `config check`
   validates the trust model; `config test` compares synthetic calls to
   expectations. `--config` overrides `BOOPIE_CONFIG`; coverage is optional.
@@ -164,11 +164,11 @@ kill-switch on|off|status
 reload
 ```
 
-[Secret writes](../README.md#write-only-secret-changes) require separate operator
+[Secret writes](reference/writer.md) require separate operator
 permissions. Pipe set and rotate values on stdin, never as arguments. Confirmed
 changes also update [secret ages and reminders](console.md#track-secret-rotation)
 on the admin page; the CLI still returns status only. When
-[break-glass](../README.md#terminal-break-glass-approval) is enabled, only
+[break-glass](reference/emergency.md) is enabled, only
 one-time socket approvals with a terminal code are available.
 
 Use **session IDs** for sessions, services, grants and windows. Creation
@@ -178,6 +178,7 @@ Use the **approval ID** from `approvals list` for a waiting call. Use JSON
 to inspect query, body digest and offered modes before deciding; the table
 is a summary. Default once; `--minutes` (1–120) creates a window and
 `--remember` writes a grant. [Closing one doesn't revoke the other](approvals.md#stop-standing-access).
+The socket can't list or decide passkey, paired or vault-restricted holds.
 Use the gate for [protected approvals and restricted vault edits](approvals.md#who-can-vote);
 a socket UID is not a voter there. Machine sessions can't gain services or time.
 `reload` applies [trust changes](console.md#change-a-running-policy) only.

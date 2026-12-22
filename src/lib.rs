@@ -1,6 +1,6 @@
 //! `aac-broker`: an Agent Access listener that releases one credential only
 //! after someone approves it on a web page, and the `boopie` management
-//! console (sessions, trust model, injecting proxy). See the README.
+//! console (sessions, trust model, injecting proxy). See docs/README.md.
 
 pub mod admin_api;
 pub mod admin_cli;

@@ -26,7 +26,7 @@ not a trust anchor. The release workflow targets Linux x86-64/arm64 (glibc
 2.35+, OpenSSL 3) and Intel/Apple silicon macOS (not notarized). Don't assume
 an image or tag exists or that a version example is current.
 
-For a published version, use the [installer or archive instructions](../README.md#download-a-release).
+For a published version, use the [installer or archive instructions](reference/downloads.md).
 Inspect `install.sh` first. It needs awk, curl and OpenSSL 3. Set
 `BOOPIE_VERSION` to pin, `BOOPIE_INSTALL_DIR` for the destination (default
 `~/.local/bin`, or `/usr/local/bin` for root) and `BOOPIE_BINARIES` for a
@@ -42,7 +42,7 @@ a stop, not a reason to skip verification. Maintainers: [release procedure](rele
 | Packaging | What starts and what to supply |
 | --- | --- |
 | [Compose walkthrough](self-hosting.md#configure) | Docker Compose 2.30+; the image entrypoint starts the broker, **not** the console. Set `.env`, prepare the gate and `secrets/`, then follow [Run](self-hosting.md#run). The gate alone publishes HTTPS by default. The [Postgres sibling](self-hosting.md#postgres) has its own volume and password; neither service uses it for state or secrets. |
-| Native or Linux systemd | Run `aac-broker` and/or `boopie` with **no arguments**. Adapt the [broker units](../README.md#systemd-socket-activation) and [console units](../README.md#files-and-environment). Remove unused example credential loads. Enable the services as well as sockets: the broker needs the relay and the console needs the proxy even before a page visit. Supply a separate HTTPS login gate. |
+| Native or Linux systemd | Run `aac-broker` and/or `boopie` with **no arguments**. Adapt the [broker units](reference/deployment.md#systemd-socket-activation) and [console units](reference/console.md#systemd-units). Remove unused example credential loads. Enable the services as well as sockets: the broker needs the relay and the console needs the proxy even before a page visit. Supply a separate HTTPS login gate. |
 | [Kubernetes chart](../deploy/helm/boopie/README.md) | Broker on, console off by default. Set each enabled origin, credentials Secret names, gate Secret and notifier settings; for `console.enabled`, supply `console.trust` or `console.existingTrustConfigMap`. Verify and pin the **image index digest** before `helm install`. No secret values in Helm values. One replica per component; a gate sidecar fronts each page. Allow only the TLS ingress in `networkPolicy.gateFrom` and trusted agents in `networkPolicy.proxyFrom` (both default empty). Use an enforcing CNI and encrypt the plain hops separately. |
 
 Both binaries need these inputs in **their own** environment:
@@ -69,7 +69,7 @@ Both binaries need these inputs in **their own** environment:
 
 **Broker:** add [one item, identity and requester keys](broker.md), a
 [notifier](#send-notifications) and optionally `AAC_BROKER_RELAY_URL`.
-[Full broker inputs](../README.md#running).
+[Full broker inputs](reference/broker.md#running).
 
 **Console:** set `BOOPIE_CONFIG` to the [trust file](console.md) and
 `BOOPIE_PROXY_BIND` to a specific IP and port (no wildcard or default).
@@ -78,7 +78,7 @@ The chart defaults to the pod IP and port 10255. Configure the strictly local
 `BOOPIE_ADMIN_SOCKET` before rollout: it's optional at startup but **required
 for emergency resume**. Decide whether to [share pause control with the
 broker](operations.md#pause-and-recover) before initializing state.
-[Full console inputs](../README.md#files-and-environment).
+[Full console inputs](reference/console.md).
 
 For [process-bound runs](process-runs.md#operator-setup), configure a
 separate `BOOPIE_RUN_SOCKET` on Linux and restart. Keep its directory
@@ -134,7 +134,7 @@ ntfy fields.
   adds a mention on high priority only; default none.
 
 For each of the following supply `<name>.json` in the service credentials
-directory. Use the [one-line templates](../README.md#json-notifier-credentials-both-binaries),
+directory. Use the [one-line templates](reference/broker.md#json-notifier-credentials-both-binaries),
 not environment variables for secrets. Use a service-owned private regular
 file (`0600`, up to 4096 bytes), or its sealed form, never both. An unknown
 field, duplicate or empty selection, or invalid selected file stops startup.
@@ -149,7 +149,7 @@ field, duplicate or empty selection, or invalid selected file stops startup.
 | `webhook` | Exact secret HTTPS URL accepting JSON POST and returning 2xx. Treat `title`, `body`, `priority` and optional `click` as untrusted data, not markup or commands. |
 
 HTTP destinations require HTTPS and don't follow redirects. The six JSON
-senders shorten titles/bodies to 240/1024 bytes. [Delivery details](../README.md#pushes).
+senders shorten titles/bodies to 240/1024 bytes. [Delivery details](reference/notifications.md).
 Restart or recreate the service. Trigger a test and check **each** destination
 and the link origin. Prompts can include reasons, names, links, paths and
 query data. Keep secrets out of these fields and consider provider retention.
@@ -174,7 +174,7 @@ tokens at the provider.
 2. Test the new binary against your policy. For signed installs run
    `boopie update --check`, then `boopie update` with the same trusted key
    and mirror options. It updates itself and a sibling `aac-broker`, not the
-   wrapper. See [verification and recovery](../README.md#boopie-update).
+   wrapper. See [verification and recovery](reference/downloads.md#boopie-update).
    Run one updater at a time. Restart the affected services.
 3. For source builds replace the binaries from the chosen revision. For
    [Compose](self-hosting.md#upgrade) rebuild/recreate; for Helm use `helm upgrade`
@@ -187,7 +187,12 @@ tokens at the provider.
    roll back state blindly: a snapshot may reinstate revoked access. Keep
    volumes (`down` without `-v`; Helm retains PVCs) until recovery is verified.
 
-**Before downgrading:** isolate traffic and stop issuance. Older consoles reject
+**Before downgrading:** isolate traffic and stop issuance. Compare the target's
+state formats first. Older consoles can't read [metered state](reference/spend.md);
+don't erase it or lower recovery/reset counters. Versions predating machine
+usage tracking reject `machines.json` rows with `usage`: [revoke those keys](reference/sessions.md)
+on the current console and provision replacements only after rollback.
+Versions predating machine issuance reject
 `sessions.json` rows with `machine_id`. Revoke machines to remove rows, or end
 the sessions and wait for the current console's seven-day purge; verify no such
 rows remain. Remove `readable` even if `false` for older brokers. Check both

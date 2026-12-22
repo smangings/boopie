@@ -9,8 +9,11 @@ header. You'll see how a policy preview differs from an actual approval.
 Use a disposable, single-user Linux environment, three clean Bash terminals
 as the same unprivileged user, Python 3, curl (7.55+), jq and `boopie` on
 `PATH` in each terminal. [Build from source](install.md#install-the-binaries)
-if needed. Start with no inherited Boopie or socket activation settings
-and no `~/.config/boopie/config.toml` in this disposable account. Turn off
+if needed. In each terminal start a fresh `bash --noprofile --norc` for this
+exercise. This keeps the working directory, shell options, `umask` and any
+`exit` on setup failure local to that shell. Start with no inherited Boopie
+or socket activation settings and no `~/.config/boopie/config.toml` in this
+disposable account. Turn off
 shell tracing and session recording. Stop on errors, particularly
 if either loopback port is already taken. Never use production credentials
 here: one user plays both roles and no web page is published.

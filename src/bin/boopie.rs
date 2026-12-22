@@ -1,5 +1,5 @@
 //! Admin console and credential-injecting proxy, and `boopie run`.
-//! See the README.
+//! See docs/commands.md.
 
 use std::ffi::OsString;
 use std::net::SocketAddr;

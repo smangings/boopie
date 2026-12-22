@@ -236,7 +236,7 @@ pub(crate) fn evaluate(
 }
 
 /// Which step of the order above decided a call, and what it matched.
-/// `reason` is one word per way a step can decide; see the README.
+/// `reason` is one word per way a step can decide; see docs/reference/agent.md.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Why {
     /// Internal only. The live proxy reports a hit; checks and rechecks never do.

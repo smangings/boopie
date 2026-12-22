@@ -1,7 +1,13 @@
 # Boopie handbook
 
-Start with **who should hold the credential**. You can run the console and
-broker independently. Neither needs an account on the other.
+**New to Boopie?** [Approve a local request](first-request.md) with dummy data.
+For a deployment, read the [security boundaries](reference/security.md) first.
+
+[Find a command](commands.md) · [Look up a setting or API](reference/README.md) · [Troubleshoot a failure](troubleshooting.md) · [Pause releases](operations.md#pause-and-recover)
+
+## Choose who should hold the credential
+
+You can run the console and broker independently. Neither needs an account on the other.
 
 | Job | Requester needs | Who gets the value? |
 | --- | --- | --- |
@@ -38,7 +44,7 @@ a password database. The broker holds no vault login.
 
 | Area | Guides and references |
 | --- | --- |
-| Install and update | [Source, signed binaries and upgrades](install.md#install-the-binaries) · [Compose](self-hosting.md) · [systemd and Helm](install.md#run-the-services) · [Helm values](../deploy/helm/boopie/README.md#values) · [Releasing](releasing.md) |
+| Install and update | [Source, signed binaries and upgrades](install.md#install-the-binaries) · [Compose](self-hosting.md) · [systemd and Helm](install.md#run-the-services) · [Helm values](../deploy/helm/boopie/README.md#values) |
 | Connections | [Sockets, files and environment](install.md#run-the-services) · [Basic auth, OIDC, private network identity](install.md#protect-the-pages) · [Relay](broker.md#pair-a-requester) · [Postgres sibling](self-hosting.md#postgres) |
 | Decisions | [Notifications](install.md#send-notifications) · [Phone and admin pages](approvals.md) · [Windows vs remembered approvals](approvals.md#proxy-calls) · [Pairings and deny-list](broker.md#suspend-or-revoke-a-pairing) |
 | Broker | [Item and wrapper](broker.md) · [Secret store](broker.md#connect-a-secret-store) · [Identity grants and bundles](broker.md#grant-named-secrets) · [Command environment and shell](broker.md#run-with-secrets) |
@@ -48,11 +54,11 @@ a password database. The broker holds no vault login.
 | Requests | [Private profiles](proxy.md#select-a-client-profile) · [HTTPS interception](proxy.md#use-an-https-client) · [Agent discovery and checks](proxy.md#inspect-your-access) · [Forward proxy and reverse route](proxy.md#send-a-call) · [Response scrubbing](proxy.md#what-comes-back) · [HTTP failures](proxy.md#diagnose-a-failure) |
 | Detection and response | [Activity filters](operations.md#review-activity) · [Unusual activity alerts](operations.md#watch-for-unusual-activity) · [Canaries](operations.md#set-a-canary) · [Kill switch and recovery](operations.md#pause-and-recover) · [Revocation](operations.md#revoke-access) |
 | Operations | [Health and troubleshooting](operations.md) · [Metrics](operations.md#scrape-metrics) · [Verify and ship audit logs](operations.md#verify-and-ship-audit-logs) · [Backup and recovery](operations.md#back-up-and-restore) |
-| Command setup | [Run-scoped sessions](../README.md#a-session-for-one-command) · [Agent configuration](../README.md#attach-a-coding-agent) · [Git and gh](../README.md#git-and-gh-through-the-proxy) |
-| Approval safeguards | [Passkeys](../README.md#passkey-step-up) · [Scheduling](../README.md#approval-scheduling) · [Emergency codes](../README.md#terminal-break-glass-approval) · [Device revocation](broker.md#suspend-or-revoke-a-pairing) |
-| Operator controls | [Read-only stores](../README.md#choosing-secret-store-readers) · [Secret changes](../README.md#write-only-secret-changes) · [Model API budgets](../README.md#spend-caps-for-model-apis) |
+| Command setup | [Run-scoped sessions](reference/run.md#a-session-for-one-command) · [Agent configuration](reference/attach.md) · [Git and gh](reference/git.md) |
+| Approval safeguards | [Passkeys](reference/passkeys.md) · [Scheduling](reference/scheduling.md) · [Emergency codes](reference/emergency.md) · [Device revocation](broker.md#suspend-or-revoke-a-pairing) |
+| Operator controls | [Read-only stores](reference/readers.md) · [Secret changes](reference/writer.md) · [Model API budgets](reference/spend.md) |
 | Automation | [CLI and flags](commands.md) · [Shell completions](commands.md#shell-completions) · [Python and TypeScript page clients](clients.md) · [Trust example](../examples/trust.json) · [Policy cases](../examples/policy-tests.json) |
 
-This handbook follows the code in this checkout. Use the matching revision
-for older binaries. [Keeping the handbook current](maintaining.md) is part
-of each merge, not a separate edition.
+## For contributors
+
+[Build, regenerate and test](reference/building.md) · [Maintain and check the handbook](maintaining.md) · [Publish a release](releasing.md)

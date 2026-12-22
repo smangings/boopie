@@ -20,9 +20,11 @@ mustn't hold a value.
    let container logs capture it.
 
    ```sh
-   umask 077
-   set -C
-   aac-broker init-identity > identity 2> fingerprint
+   (
+     set -C
+     umask 077
+     aac-broker init-identity > identity 2> fingerprint
+   )
    ```
 
    Keep `identity` private. On success `fingerprint` holds 64 lowercase hex
@@ -32,7 +34,7 @@ mustn't hold a value.
    Send **only that requester's** `<psk-hex>_<broker-fingerprint>` token
    through a protected channel. Never pass a key on the command line.
 3. Put `identity`, `psks.json`, `items.json` and the selected notifier files
-   in `CREDENTIALS_DIRECTORY`. The [credential reference](../README.md#credential-files)
+   in `CREDENTIALS_DIRECTORY`. The [credential reference](reference/broker.md#credential-files)
    lists exact shapes. At least one requester and **exactly one** copied item
    are required. Allowed fields are `username`, `password`, `totp`, `uri` and
    `notes`. Include only what the requester may receive. For a harmless test:
@@ -77,7 +79,7 @@ push. Check the [wrapper options](commands.md#item-wrapper) if no request arrive
 
 Only needed for named releases or a console credential that references a
 `secret` (including an OAuth client secret). Configure each process that
-needs the store independently. For other providers, see [reader configuration](../README.md#choosing-secret-store-readers). The default adapter uses Bitwarden Secrets
+needs the store independently. For other providers, see [reader configuration](reference/readers.md#choosing-secret-store-readers). The default adapter uses Bitwarden Secrets
 Manager through `bws`; the stock container doesn't include it. Use a trusted
 native executable or an image that adds it.
 
@@ -131,9 +133,9 @@ files only, never prints the key and hashes the ASCII hex text without a
 newline. Don't overwrite existing identities; merge matching entries privately.
 
 ```sh
-umask 077
 python3 - <<'PY'
-import hashlib, json, pathlib, re, secrets
+import hashlib, json, os, pathlib, re, secrets
+os.umask(0o077)
 fp = pathlib.Path('fingerprint').read_text().strip()
 if not re.fullmatch('[0-9a-f]{64}', fp):
     raise SystemExit('check broker fingerprint')
@@ -156,7 +158,7 @@ Install `identities.json` at `BOOPIE_IDENTITIES_FILE` and the matching
 `identity_psks.json` as above, mode `0600`, owned by the broker. Transfer
 only `requester.token` to this requester. Protect or remove staging copies.
 Restart. If startup fails, check that **both** files list precisely the same
-identities and that every hash matches. See [identity file shapes](../README.md#boopie_identities_file).
+identities and that every hash matches. See [identity file shapes](reference/identities.md#boopie_identities_file).
 
 - Up to 200 identities, 64 grants and 16 bundles per identity. Files are
   limited to 64 KiB each. Use unique grant names and distinct variable targets matching
@@ -175,6 +177,10 @@ identities and that every hash matches. See [identity file shapes](../README.md#
   an alias, bundle or `always`. It doesn't override a denial. Restart, then
   verify `boopie secrets` advertises `approval` and one vote isn't enough.
   Review any `always` grants before removing this requirement.
+- To require a [passkey](reference/passkeys.md), enroll and verify trusted keys,
+  add top-level `"step_up": ["DEMO_VALUE"]` and restart. In combination with
+  `two_person`, **both** voters must verify, even when different members of
+  the same bundle trigger the two requirements.
 - `readable` and [canary](operations.md#set-a-canary) are per grant, off
   by default. A decoy never releases a value.
 
@@ -205,12 +211,12 @@ request format; upgrade the broker first.
 
 Repeat `--secret` up to 16 times, or use one `--bundle`, not both. Assign each
 variable once. `PATH`, proxy, CA bundle, session and client configuration
-variables are [reserved targets](../README.md#run-a-command); use another
+variables are [reserved targets](reference/run.md#exit-codes-and-secret-requests); use another
 name. Without `--shell`, arguments run directly. With it, give
 one string for `SH -c`; never interpolate untrusted input. Use absolute
 program paths. `--no-inherit-env` retains `PATH` and what Boopie sets, not a
 sandbox. A configured session also reaches the child. Even without this flag
-some sensitive parent variables are [removed](../README.md#run-a-command),
+some sensitive parent variables are [removed](reference/run.md#exit-codes-and-secret-requests),
 but the process can still read files accessible to its user. Never trace,
 dump the environment or pass values in arguments.
 
@@ -238,6 +244,8 @@ To disable, remove `readable`, restart and verify refusal. This doesn't stop
 a child or custom client printing values it already gets through `run`.
 
 ## Suspend or revoke a pairing
+
+Review [device history and pairing limits](reference/requests.md#how-pairings-are-tracked) first.
 
 Use **Revoke** on the broker's pairing row for an immediate stop by
 fingerprint and proved name. Check that windows are closed and a retry is
