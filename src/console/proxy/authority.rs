@@ -96,6 +96,8 @@ impl Authority {
         params.not_after = now + time::Duration::days(1);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        // Strict RFC 5280 clients, such as Python 3.13+, reject a leaf without it.
+        params.use_authority_key_identifier_extension = true;
         let cert = params.signed_by(&key, &self.issuer).map_err(|_| failed)?;
         let mut config =
             ServerConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
