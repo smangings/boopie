@@ -19,9 +19,10 @@ in (`LISTEN_FDS=1`), or else one it binds at `BOOPIE_SOCKET`. It has no TCP
 listener of its own. Only [passkey forms](passkeys.md) run a script.
 Pages: an overview (vaults, waiting
 approvals, open approval windows), the list of agent sessions, a new session,
-a session (services, grants, approval windows, end time, end session), the
-one-time token, an approval, and the OAuth apps with their consent link and
-callback (see [OAuth apps](oauth.md)). `GET /healthz` needs no approver. It says
+a session (services, SSH keys, grants, approval windows, end time, end session),
+the one-time token, an approval, standing **Always** permissions, and the OAuth
+apps with their consent link and callback (see [OAuth apps](oauth.md)).
+SSH approvals offer a window and never **Approve and remember**. `GET /healthz` needs no approver. It says
 `proxy: yes` or `proxy: no`, then `audit writable: yes` or `audit writable: no`.
 
 The approval page has **Approve once**, **Approve for N minutes**, **Approve

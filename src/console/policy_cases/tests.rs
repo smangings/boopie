@@ -458,6 +458,7 @@ fn the_summary_lists_credential_names_and_what_startup_needs() {
         summary.secrets,
         vec![
             "EXAMPLE_BOT_TOKEN",
+            "EXAMPLE_DEPLOY_KEY",
             "EXAMPLE_GIT_TOKEN",
             "EXAMPLE_MAIL_CLIENT_SECRET",
             "EXAMPLE_SEARCH_KEY"

@@ -70,6 +70,8 @@ pub struct Session {
     pub started_by: String,
     pub vault: String,
     pub services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<String>,
     pub grants: Vec<Grant>,
     pub ends_unix: u64,
     /// Set when someone ends the session. An expired end time is not this.
@@ -591,7 +593,7 @@ pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<()
     let Some(vault) = config.vault(&session.vault) else {
         // A reload that drops a vault leaves its sessions with nothing in
         // them. Such a session loads; one that still lists something does not.
-        if session.services.is_empty() && session.grants.is_empty() {
+        if session.services.is_empty() && session.grants.is_empty() && session.ssh_keys.is_empty() {
             return Ok(());
         }
         return Err(format!(
@@ -599,6 +601,14 @@ pub fn check_session_shape(session: &Session, config: &TrustConfig) -> Result<()
             session.id, session.vault
         ));
     };
+    for name in &session.ssh_keys {
+        if !vault.ssh_keys.iter().any(|k| k.name == *name) {
+            return Err(format!(
+                "{SESSION_FILE}: session {} lists unknown SSH key {name}",
+                session.id
+            ));
+        }
+    }
     for name in &session.services {
         if !vault.services.iter().any(|s| s.name == *name) {
             return Err(format!(
@@ -792,6 +802,7 @@ pub fn new_session(
         started_by: started_by.to_string(),
         vault: vault.to_string(),
         services: names,
+        ssh_keys: Vec::new(),
         grants: Vec::new(),
         ends_unix: now.saturating_add(hours.saturating_mul(3600)),
         stopped: false,
@@ -799,6 +810,100 @@ pub fn new_session(
         created_unix: now,
     };
     Ok((session, token))
+}
+
+pub struct Picked {
+    pub services: Vec<String>,
+    pub ssh_keys: Vec<String>,
+}
+
+impl Picked {
+    pub fn services(services: &[String]) -> Self {
+        Self {
+            services: services.to_vec(),
+            ssh_keys: Vec::new(),
+        }
+    }
+}
+
+pub fn new_session_with_keys(
+    config: &TrustConfig,
+    label: &str,
+    started_by: &str,
+    vault: &str,
+    picked: &Picked,
+    hours: u64,
+    now: u64,
+) -> Result<(Session, String), String> {
+    if config.vault(vault).is_none() {
+        return Err(format!("unknown vault {vault}"));
+    }
+    if picked.services.is_empty() && picked.ssh_keys.is_empty() {
+        return Err("pick at least one service or SSH key".into());
+    }
+    let mut names = Vec::new();
+    for name in &picked.services {
+        if !valid_name(name) || config.service(vault, name).is_none() {
+            return Err(format!("{name} is not a service in vault {vault}"));
+        }
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let keys = check_ssh_keys(config, vault, &picked.ssh_keys)?;
+    if !(1..=MAX_HOURS).contains(&hours) {
+        return Err("hours must be 1 to 2160".into());
+    }
+    let token = random_hex(32);
+    let session = Session {
+        id: random_hex(16),
+        token_hash: hash_token(&token),
+        machine_id: None,
+        process_bound: false,
+        spend: None,
+        label: label.to_string(),
+        started_by: started_by.to_string(),
+        vault: vault.to_string(),
+        services: names,
+        ssh_keys: keys,
+        grants: Vec::new(),
+        ends_unix: now.saturating_add(hours.saturating_mul(3600)),
+        stopped: false,
+        closed_unix: None,
+        created_unix: now,
+    };
+    Ok((session, token))
+}
+
+fn check_ssh_keys(config: &TrustConfig, vault: &str, keys: &[String]) -> Result<Vec<String>, String> {
+    let Some(found) = config.vault(vault) else {
+        return Err(format!("unknown vault {vault}"));
+    };
+    let mut names = Vec::new();
+    for name in keys {
+        if !found.ssh_keys.iter().any(|k| k.name == *name) {
+            return Err(format!("{name} is not an SSH key in vault {vault}"));
+        }
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+pub fn set_ssh_keys(
+    config: &TrustConfig,
+    session: &mut Session,
+    keys: &[String],
+) -> Result<(), String> {
+    if session.stopped {
+        return Err("this session has ended".into());
+    }
+    session.ssh_keys = check_ssh_keys(config, &session.vault, keys)?;
+    if session.services.is_empty() && session.ssh_keys.is_empty() {
+        return Err("pick at least one service or SSH key".into());
+    }
+    Ok(())
 }
 
 /// Build the complete grant set before the session is visible or saved.
@@ -950,6 +1055,9 @@ fn prune_to_config(
         .partition(|name| vault.is_some_and(|v| v.services.iter().any(|s| s.name == *name)));
     session.services = keep;
     pruned.services = gone;
+    session.ssh_keys.retain(|name| {
+        vault.is_some_and(|v| v.ssh_keys.iter().any(|k| k.name == *name))
+    });
     for grant in std::mem::take(&mut session.grants) {
         let Some(service) = config
             .service(&session.vault, &grant.service)

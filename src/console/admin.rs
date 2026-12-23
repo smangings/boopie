@@ -19,14 +19,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use boopie_console_server::server::body::{BoxBody, RequestBody};
+use boopie_console_server::server::body::{from_bytes, BoxBody, RequestBody};
 use boopie_console_server::server::error::BoxError;
 use boopie_console_server::server::request::extension::Extension;
 use boopie_console_server::types::Blob;
 use boopie_console_server::{ConsoleService, ConsoleServiceConfig, error, input, output};
 use bytes::Bytes;
-use http::{Request, Response};
+use http::{header, Request, Response, StatusCode};
 use http_body::Body as HttpBody;
+use http_body_util::BodyExt;
 use serde::Deserialize;
 use tower::Service;
 use tower::util::BoxCloneService;
@@ -35,8 +36,8 @@ use super::policy::Target;
 use super::sessions::valid_id;
 use super::windows::MAX_MINUTES;
 use super::{
-    ApprovalState, ApprovalView, ApproveMode, Console, OAuthAppView, OpError, ServiceView,
-    SessionView, VaultView, WindowView,
+    always::AlwaysView, ApprovalState, ApprovalView, ApproveMode, Console, OAuthAppView, OpError,
+    Picked, ServiceView, SessionView, SshWindowView, VaultView, WindowView,
 };
 use crate::gate::{self, Approver, esc};
 use crate::permission::Permission;
@@ -120,8 +121,190 @@ pub fn router(console: Arc<Console>) -> ConsoleHttp {
         .expect("all ConsoleService operations registered");
 
     ConsoleHttp {
-        console,
-        inner: BoxCloneService::new(service),
+        console: Arc::clone(&console),
+        inner: BoxCloneService::new(ExtraHttp {
+            console,
+            inner: BoxCloneService::new(service),
+        }),
+    }
+}
+
+#[derive(Clone)]
+struct ExtraHttp {
+    console: Arc<Console>,
+    inner: BoxCloneService<Request<RequestBody>, Response<BoxBody>, Infallible>,
+}
+
+impl Service<Request<RequestBody>> for ExtraHttp {
+    type Response = Response<BoxBody>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<BoxBody>, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<RequestBody>) -> Self::Future {
+        let console = Arc::clone(&self.console);
+        let mut inner = self.inner.clone();
+        Box::pin(async move {
+            if extra_path(req.uri().path()) {
+                Ok(handle_extra(console, req).await)
+            } else {
+                inner.call(req).await
+            }
+        })
+    }
+}
+
+fn extra_path(path: &str) -> bool {
+    path == "/always"
+        || path == "/always/revoke"
+        || path
+            .strip_prefix("/sessions/")
+            .is_some_and(|rest| rest.ends_with("/ssh-keys") || rest.ends_with("/ssh-windows/revoke"))
+}
+
+async fn handle_extra(console: Arc<Console>, req: Request<RequestBody>) -> Response<BoxBody> {
+    let Some(approver) = req.extensions().get::<Approver>().cloned() else {
+        return extra_text(StatusCode::FORBIDDEN, "Approver required.");
+    };
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    if path == "/always" && (method == http::Method::GET || method == http::Method::HEAD) {
+        return extra_html(StatusCode::OK, render_always(&console, &approver.email));
+    }
+    if method != http::Method::POST {
+        return extra_text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
+    }
+    if !approver.form_content_type {
+        return extra_text(StatusCode::BAD_REQUEST, "Bad request.");
+    }
+    let bytes = match req.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => return extra_text(StatusCode::BAD_REQUEST, "Bad request."),
+    };
+    let Ok(text) = String::from_utf8(bytes.to_vec()) else {
+        return extra_text(StatusCode::BAD_REQUEST, "Bad request.");
+    };
+    let pairs = form_pairs(&text);
+    if path == "/always/revoke" {
+        return extra_always_revoke(&console, &approver, &pairs);
+    }
+    if let Some(id) = path
+        .strip_prefix("/sessions/")
+        .and_then(|rest| rest.strip_suffix("/ssh-keys"))
+    {
+        return extra_ssh_keys(&console, &approver, id, &pairs);
+    }
+    if let Some(id) = path
+        .strip_prefix("/sessions/")
+        .and_then(|rest| rest.strip_suffix("/ssh-windows/revoke"))
+    {
+        return extra_ssh_window_revoke(&console, &approver, id, &pairs);
+    }
+    extra_text(StatusCode::NOT_FOUND, "Not found.")
+}
+
+fn extra_html(status: StatusCode, body: String) -> Response<BoxBody> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(from_bytes(Bytes::from(body)))
+        .unwrap_or_else(|_| extra_text(StatusCode::INTERNAL_SERVER_ERROR, "error"))
+}
+
+fn extra_text(status: StatusCode, body: &str) -> Response<BoxBody> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(from_bytes(Bytes::from(body.to_owned())))
+        .unwrap_or_else(|_| Response::new(from_bytes(Bytes::from_static(b"error"))))
+}
+
+fn extra_redirect(location: &str) -> Response<BoxBody> {
+    let body = page(
+        "Redirect",
+        &format!(
+            "<p>Redirecting to <a href=\"{loc}\">{loc}</a>.</p>",
+            loc = esc(location)
+        ),
+    );
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, location)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(from_bytes(Bytes::from(body)))
+        .unwrap_or_else(|_| extra_text(StatusCode::INTERNAL_SERVER_ERROR, "error"))
+}
+
+fn extra_always_revoke(
+    console: &Console,
+    approver: &Approver,
+    pairs: &[(String, String)],
+) -> Response<BoxBody> {
+    let vault = field(pairs, "vault");
+    let kind = field(pairs, "kind");
+    let name = field(pairs, "name");
+    let target = field(pairs, "target");
+    let session = field(pairs, "session");
+    let binding = format!("always:{vault}:{kind}:{name}:{target}:{session}");
+    if !console.take_csrf(field(pairs, "csrf"), &binding, &approver.email) {
+        return extra_text(StatusCode::FORBIDDEN, "Reload the page and try again.");
+    }
+    let session_id = (!session.is_empty()).then_some(session);
+    match console.revoke_always(vault, kind, name, target, session_id, &approver.email) {
+        Ok(()) => extra_redirect("/always"),
+        Err(err) => extra_text(StatusCode::BAD_REQUEST, err.message()),
+    }
+}
+
+fn extra_ssh_keys(
+    console: &Console,
+    approver: &Approver,
+    id: &str,
+    pairs: &[(String, String)],
+) -> Response<BoxBody> {
+    if !valid_id(id) {
+        return extra_text(StatusCode::NOT_FOUND, "Unknown session.");
+    }
+    if !console.take_csrf(
+        field(pairs, "csrf"),
+        &format!("session:{id}:ssh-keys"),
+        &approver.email,
+    ) {
+        return extra_text(
+            StatusCode::FORBIDDEN,
+            "This form has expired or was already used. Reload the page.",
+        );
+    }
+    match console.set_ssh_keys(id, &approver.email, &fields(pairs, "ssh_key")) {
+        Ok(()) => extra_redirect(&format!("/sessions/{id}")),
+        Err(err) => extra_text(StatusCode::BAD_REQUEST, err.message()),
+    }
+}
+
+fn extra_ssh_window_revoke(
+    console: &Console,
+    approver: &Approver,
+    id: &str,
+    pairs: &[(String, String)],
+) -> Response<BoxBody> {
+    if !valid_id(id) {
+        return extra_text(StatusCode::NOT_FOUND, "Unknown session.");
+    }
+    let key = field(pairs, "key");
+    let target = field(pairs, "target");
+    if !console.take_csrf(
+        field(pairs, "csrf"),
+        &format!("session:{id}:ssh-window:{key}:{target}"),
+        &approver.email,
+    ) {
+        return extra_text(StatusCode::FORBIDDEN, "Reload the page and try again.");
+    }
+    match console.revoke_ssh_window(id, key, target, &approver.email) {
+        Ok(()) => extra_redirect(&format!("/sessions/{id}")),
+        Err(err) => extra_text(StatusCode::BAD_REQUEST, err.message()),
     }
 }
 
@@ -354,15 +537,28 @@ fn create_manual_session(
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
     let services = fields(pairs, "service");
-    let (vault, services) = match chosen_services(&services) {
+    let ssh_keys = fields(pairs, "ssh_key");
+    let (vault, services, ssh_keys) = match chosen_access(&services, &ssh_keys) {
         Ok(chosen) => chosen,
         Err(msg) => return Err(err_bad_request(&msg).into()),
     };
     let limits = super::spend::Limits::form(field(pairs, "tokens"), field(pairs, "cost_micros"))
         .map_err(err_bad_request)?;
-    console
-        .create_limited_session(&label, &approver.email, &vault, &services, hours, limits)
-        .map_err(fail)
+    if ssh_keys.is_empty() {
+        console
+            .create_limited_session(&label, &approver.email, &vault, &services, hours, limits)
+            .map_err(fail)
+    } else {
+        console
+            .create_session_with(
+                &label,
+                &approver.email,
+                &vault,
+                &Picked { services, ssh_keys },
+                hours,
+            )
+            .map_err(fail)
+    }
 }
 
 #[derive(Deserialize)]
@@ -905,6 +1101,54 @@ fn chosen_services(values: &[String]) -> Result<(String, Vec<String>), String> {
         .ok_or_else(|| "pick at least one service".to_string())
 }
 
+fn chosen_access(
+    services: &[String],
+    ssh_keys: &[String],
+) -> Result<(String, Vec<String>, Vec<String>), String> {
+    let mut vault = None;
+    let mut names = Vec::new();
+    for value in services {
+        let Some((vault_name, service)) = value.split_once('/') else {
+            return Err("unknown service".into());
+        };
+        if !valid_name(vault_name) || !valid_name(service) {
+            return Err("unknown service".into());
+        }
+        match &vault {
+            None => vault = Some(vault_name.to_string()),
+            Some(have) if have != vault_name => {
+                return Err("one session belongs to one vault".into());
+            }
+            Some(_) => {}
+        }
+        if !names.iter().any(|name: &String| name == service) {
+            names.push(service.to_string());
+        }
+    }
+    let mut keys = Vec::new();
+    for value in ssh_keys {
+        let Some((vault_name, key)) = value.split_once('/') else {
+            return Err("unknown SSH key".into());
+        };
+        if !valid_name(vault_name) || !valid_name(key) {
+            return Err("unknown SSH key".into());
+        }
+        match &vault {
+            None => vault = Some(vault_name.to_string()),
+            Some(have) if have != vault_name => {
+                return Err("one session belongs to one vault".into());
+            }
+            Some(_) => {}
+        }
+        if !keys.iter().any(|name: &String| name == key) {
+            keys.push(key.to_string());
+        }
+    }
+    vault
+        .map(|vault| (vault, names, keys))
+        .ok_or_else(|| "pick at least one service or SSH key".to_string())
+}
+
 fn split_target(target: &str) -> Option<(String, Option<String>)> {
     if let Some((service, tool)) = target.split_once('/') {
         if valid_name(service) && valid_name(tool) {
@@ -926,7 +1170,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>\
-<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/machines\">Machines</a> · <a href=\"/oauth\">OAuth apps</a> · <a href=\"/activity\">Activity</a></p>{body}</body></html>",
+<style>{STYLE}</style></head><body><p><a href=\"/\">Overview</a> · <a href=\"/sessions\">Agent sessions</a> · <a href=\"/always\">Always</a> · <a href=\"/machines\">Machines</a> · <a href=\"/oauth\">OAuth apps</a> · <a href=\"/activity\">Activity</a></p>{body}</body></html>",
         esc(title)
     )
 }
@@ -1007,6 +1251,38 @@ fn render_index(console: &Console, email: &str) -> String {
     }
     for vault in &vaults {
         render_vault(&mut body, vault);
+        if let Some(full) = console.config().vault(&vault.name)
+            && !full.ssh_keys.is_empty()
+        {
+            body.push_str("<table><tr><th>SSH key</th><th>Fingerprint</th><th>Hosts and repos</th></tr>");
+            for key in &full.ssh_keys {
+                let mut extra = String::new();
+                for host in &key.hosts {
+                    let _ = write!(
+                        extra,
+                        "<div>{}: {}</div>",
+                        esc(&host.name),
+                        esc(host.permission.label())
+                    );
+                }
+                for repo in &key.repos {
+                    let _ = write!(
+                        extra,
+                        "<div>{}: {}</div>",
+                        esc(&repo.repo),
+                        esc(repo.permission.label())
+                    );
+                }
+                let _ = write!(
+                    body,
+                    "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                    esc(&key.name),
+                    esc(&key.public.fingerprint()),
+                    extra
+                );
+            }
+            body.push_str("</table>");
+        }
     }
     body.push_str("<h2>Waiting approvals</h2>");
     let waiting: Vec<_> = approvals
@@ -1036,9 +1312,11 @@ fn render_index(console: &Console, email: &str) -> String {
     }
     body.push_str("<h2>Approval windows</h2>");
     render_windows(&mut body, console, &console.windows(), email, true);
+    body.push_str("<h2>SSH windows</h2>");
+    render_ssh_windows(&mut body, console, &console.ssh_windows(), email, true);
     let _ = write!(
         body,
-        "<p><a href=\"/session/new\">New agent session</a></p>"
+        "<p><a href=\"/session/new\">New agent session</a> · <a href=\"/always\">Always permissions</a></p>"
     );
     page("boopie", &body)
 }
@@ -1095,6 +1373,99 @@ fn render_windows(
     body.push_str("</table>");
 }
 
+fn render_ssh_windows(
+    body: &mut String,
+    console: &Console,
+    windows: &[SshWindowView],
+    email: &str,
+    with_session: bool,
+) {
+    if windows.is_empty() {
+        body.push_str("<p class=\"muted\">None open.</p>");
+        return;
+    }
+    body.push_str(if with_session {
+        "<table><tr><th>Session</th><th>Key</th><th>Target</th><th>Until</th><th>By</th><th></th></tr>"
+    } else {
+        "<table><tr><th>Key</th><th>Target</th><th>Until</th><th>By</th><th></th></tr>"
+    });
+    for window in windows {
+        body.push_str("<tr>");
+        if with_session {
+            let _ = write!(
+                body,
+                "<td><a href=\"/sessions/{}\">{}</a></td>",
+                esc(&window.session_id),
+                esc(&window.session_label)
+            );
+        }
+        let _ = write!(
+            body,
+            "<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/sessions/{}/ssh-windows/revoke\">{}<input type=\"hidden\" name=\"key\" value=\"{}\"><input type=\"hidden\" name=\"target\" value=\"{}\"><button type=\"submit\">Revoke</button></form></td></tr>",
+            esc(&window.key),
+            esc(&window.target),
+            esc(&rfc3339(window.until_unix)),
+            esc(&window.by),
+            esc(&window.session_id),
+            csrf_input(
+                console,
+                &format!(
+                    "session:{}:ssh-window:{}:{}",
+                    window.session_id, window.key, window.target
+                ),
+                email
+            ),
+            esc(&window.key),
+            esc(&window.target)
+        );
+    }
+    body.push_str("</table>");
+}
+
+fn render_always(console: &Console, email: &str) -> String {
+    let mut body = String::from(
+        "<h1>Always permissions</h1><p>Standing <code>always</code> from the trust config and from session grants. Revoking one makes the next matching call or signature ask again. The revoke survives a restart and a reload.</p>",
+    );
+    let listed = console.always_listed();
+    if listed.is_empty() {
+        body.push_str("<p class=\"muted\">None in effect.</p>");
+        return page("Always permissions", &body);
+    }
+    body.push_str("<table><tr><th>Vault</th><th>Kind</th><th>Name</th><th>Target</th><th>Source</th><th></th></tr>");
+    for item in &listed {
+        always_row(&mut body, console, item, email);
+    }
+    body.push_str("</table>");
+    page("Always permissions", &body)
+}
+
+fn always_row(body: &mut String, console: &Console, item: &AlwaysView, email: &str) {
+    let session = item.session_id.clone().unwrap_or_default();
+    let binding = format!(
+        "always:{}:{}:{}:{}:{}",
+        item.vault, item.kind, item.name, item.target, session
+    );
+    let _ = write!(
+        body,
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><form method=\"post\" action=\"/always/revoke\">{}<input type=\"hidden\" name=\"vault\" value=\"{}\"><input type=\"hidden\" name=\"kind\" value=\"{}\"><input type=\"hidden\" name=\"name\" value=\"{}\"><input type=\"hidden\" name=\"target\" value=\"{}\"><input type=\"hidden\" name=\"session\" value=\"{}\"><button type=\"submit\">Revoke</button></form></td></tr>",
+        esc(&item.vault),
+        esc(&item.kind),
+        esc(&item.name),
+        esc(if item.target.is_empty() {
+            "(whole)"
+        } else {
+            &item.target
+        }),
+        esc(&item.source),
+        csrf_input(console, &binding, email),
+        esc(&item.vault),
+        esc(&item.kind),
+        esc(&item.name),
+        esc(&item.target),
+        esc(&session)
+    );
+}
+
 fn rule_list(body: &mut String, rules: &[String]) {
     body.push_str("<ul>");
     for rule in rules {
@@ -1111,13 +1482,13 @@ fn render_vault(body: &mut String, vault: &VaultView) {
     }
     if vault.services.is_empty() {
         body.push_str("<p class=\"muted\">No services.</p>");
-        return;
+    } else {
+        body.push_str("<table><tr><th>Service</th><th>Upstream</th><th>Permission</th><th>Tools and rules</th></tr>");
+        for service in &vault.services {
+            render_service_row(body, service);
+        }
+        body.push_str("</table>");
     }
-    body.push_str("<table><tr><th>Service</th><th>Upstream</th><th>Permission</th><th>Tools and rules</th></tr>");
-    for service in &vault.services {
-        render_service_row(body, service);
-    }
-    body.push_str("</table>");
 }
 
 fn render_service_row(body: &mut String, service: &ServiceView) {
@@ -1205,6 +1576,7 @@ fn render_new(console: &Console, email: &str) -> String {
         body.push_str(r#"<fieldset><legend>Lower session spend caps (optional)</legend><p>Leave blank to use the vault limits.</p><label>Tokens <input name="tokens" type="number" min="1"></label><label>Cost (millionths) <input name="cost_micros" type="number" min="1"></label></fieldset>"#);
     }
     service_picker(&mut body, console);
+    ssh_key_picker(&mut body, console, None);
     body.push_str("<button type=\"submit\">Create session</button></form>");
     // Keep the manual form first for clients that select by action alone.
     session_templates::render(&mut body, console, email);
@@ -1223,6 +1595,45 @@ fn service_picker(body: &mut String, console: &Console) {
                 esc(&service.name),
                 esc(&service.name),
                 esc(service.permission.label())
+            );
+        }
+    }
+    body.push_str("</fieldset>");
+}
+
+fn ssh_key_picker(body: &mut String, console: &Console, selected: Option<&SessionView>) {
+    let vaults = console.config();
+    if vaults.vaults.iter().all(|vault| vault.ssh_keys.is_empty()) {
+        return;
+    }
+    body.push_str("<fieldset><legend>SSH keys</legend><p class=\"muted\">A session may list keys from the same vault as its services. Machine and process-bound sessions cannot use SSH keys.</p>");
+    for vault in &vaults.vaults {
+        if selected.is_some_and(|view| view.vault != vault.name) {
+            continue;
+        }
+        if vault.ssh_keys.is_empty() {
+            continue;
+        }
+        let _ = write!(body, "<p><strong>{}</strong></p>", esc(&vault.name));
+        for key in &vault.ssh_keys {
+            let checked = if selected
+                .is_some_and(|view| view.ssh_keys.iter().any(|name| name == &key.name))
+            {
+                " checked"
+            } else {
+                ""
+            };
+            let value = if selected.is_some() {
+                key.name.clone()
+            } else {
+                format!("{}/{}", vault.name, key.name)
+            };
+            let _ = write!(
+                body,
+                "<label><input type=\"checkbox\" name=\"ssh_key\" value=\"{}\"{checked}> {} <span class=\"muted\">({})</span></label>",
+                esc(&value),
+                esc(&key.name),
+                esc(&key.public.fingerprint())
             );
         }
     }
@@ -1278,6 +1689,16 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         );
     }
     body.push_str("<button type=\"submit\">Save services</button></form>");
+
+    body.push_str("<h2>SSH keys</h2><form method=\"post\" action=\"");
+    let _ = write!(body, "/sessions/{}/ssh-keys\">", esc(&view.id));
+    body.push_str(&csrf_input(
+        console,
+        &format!("session:{}:ssh-keys", view.id),
+        email,
+    ));
+    ssh_key_picker(&mut body, console, Some(view));
+    body.push_str("<button type=\"submit\">Save SSH keys</button></form>");
 
     body.push_str("<h2>Grants</h2><p class=\"muted\">A grant changes this session's permission for a service or tool. A block rule still wins, and an approval rule still asks.</p>");
     if view.grants.is_empty() {
@@ -1346,6 +1767,13 @@ fn render_session(console: &Console, view: &SessionView, email: &str) -> String 
         .filter(|window| window.session_id == view.id)
         .collect();
     render_windows(&mut body, console, &windows, email, false);
+    body.push_str("<h2>SSH windows</h2><p class=\"muted\">A window covers one key and one target: a host key and login user, or a repository. Windows end at a restart.</p>");
+    let ssh_windows: Vec<SshWindowView> = console
+        .ssh_windows()
+        .into_iter()
+        .filter(|window| window.session_id == view.id)
+        .collect();
+    render_ssh_windows(&mut body, console, &ssh_windows, email, false);
 
     body.push_str("<h2>End time</h2><form method=\"post\" action=\"");
     let _ = write!(body, "/sessions/{}/expiry\">", esc(&view.id));
@@ -1601,6 +2029,9 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
         esc(&view.body_sha256),
         esc(&view.session_id)
     );
+    if view.method == "GIT" {
+        body.push_str("<p class=\"muted\">The repository name is the requester's claim. A commit does not name its repository.</p>");
+    }
     match view.state {
         ApprovalState::Waiting => {
             if let Some(preview) = &view.preview {
@@ -1632,7 +2063,12 @@ fn render_approval(console: &Console, view: &ApprovalView, email: &str) -> Strin
                     "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"once\"><button type=\"submit\">Approve once</button></form>"
                 );
             }
-            if view.standing {
+            if view.standing && matches!(view.method.as_str(), "SSH" | "GIT") {
+                let _ = write!(
+                    body,
+                    "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"window\"><label>Approve this and later matching signatures for <input name=\"minutes\" value=\"15\" size=\"3\" inputmode=\"numeric\" required> minutes (1 to {MAX_MINUTES})</label><button type=\"submit\">Approve for N minutes</button></form>"
+                );
+            } else if view.standing {
                 let _ = write!(
                     body,
                     "<form method=\"post\" action=\"{action}\">{csrf}<input type=\"hidden\" name=\"mode\" value=\"window\"><label>Approve this and the same calls to {} for <input name=\"minutes\" value=\"15\" size=\"3\" inputmode=\"numeric\" required> minutes (1 to {MAX_MINUTES})</label><button type=\"submit\">Approve for N minutes</button></form>\

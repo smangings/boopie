@@ -42,6 +42,12 @@ pub fn bind_socket(value: &str, mode: u32) -> Result<UnixListener, String> {
     bind_socket_for(SOCKET_VAR, SOCKET_MODE_VAR, value, mode)
 }
 
+/// [`bind_socket`] for a socket that is not the broker's. `label` names it
+/// in errors.
+pub fn bind_socket_as(label: &str, value: &str, mode: u32) -> Result<UnixListener, String> {
+    bind_socket_for(label, label, value, mode)
+}
+
 /// [`bind_socket`] for a path read from `var` and a mode read from
 /// `mode_var`. Error messages name those variables.
 pub fn bind_socket_for(

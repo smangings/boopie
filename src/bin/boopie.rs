@@ -36,6 +36,9 @@ usage: boopie                 serve the console and proxy (socket from systemd, 
        boopie services [NAME] [-o FORMAT]
        boopie check <METHOD> <URL> [-o FORMAT]
        boopie request --service NAME [--tool NAME] --for 30m --reason TEXT [-o FORMAT]
+       boopie ssh-keys [-o FORMAT]
+       boopie ssh-agent [--socket PATH] [-- command]
+       boopie -Y sign ...
        boopie secrets [-o FORMAT]
        boopie secret read NAME
        boopie attach <claude|codex|generic> [--dry-run]
@@ -193,6 +196,11 @@ fn main() -> ExitCode {
             }
             ExitCode::from(aac_broker::sealed::command("boopie", &name, &words))
         }
+        Some("ssh-agent") => ssh_client_cmd(args.collect(), false),
+        Some("-Y") => ssh_client_cmd(
+            std::iter::once(OsString::from("-Y")).chain(args).collect(),
+            true,
+        ),
         Some("admin") => admin_cmd(args),
         Some("attach") => run::attach::command(args),
         Some(name @ ("sessions" | "connect")) => {
@@ -265,6 +273,7 @@ fn is_client(name: &str) -> bool {
     matches!(
         name,
         "run" | "exec" | "secrets" | "secret" | "status" | "services" | "check" | "request"
+            | "ssh-keys"
     )
 }
 
@@ -389,6 +398,28 @@ fn config_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {
         .filter(|path| !path.is_empty());
     let ran = config_cli::run_command(&parsed, env_config, format);
     ExitCode::from(agent_cli::emit(&ran))
+}
+
+fn ssh_client_cmd(args: Vec<OsString>, git: bool) -> ExitCode {
+    let profile = match ClientConfig::load(None, None) {
+        Ok(profile) => profile,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let env = match profile.agent() {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("boopie: {err}");
+            return ExitCode::from(agent_cli::exit::USAGE);
+        }
+    };
+    if git {
+        ExitCode::from(aac_broker::git_sign::main(&args, &env))
+    } else {
+        ExitCode::from(aac_broker::ssh_agent::main(&args, &env))
+    }
 }
 
 fn update_cmd(args: impl Iterator<Item = OsString>) -> ExitCode {

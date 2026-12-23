@@ -17,7 +17,7 @@ token.
 
 | Route | Answer |
 |---|---|
-| `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, and its `services`. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). A session that is not open lists no services |
+| `GET /.boopie/v1/session` | The session's `id`, `label`, `vault`, `state` (`open`, `expired`, or `ended`), `ends_unix`, `ends`, its `services`, and its `ssh_keys` when it has any. Each service has `name`, `host`, `scheme`, `permission`, and `tools` (`name`, `methods`, `path`, `permission`). Each SSH key has `name`, `public_key`, `fingerprint`, `hosts`, and `repos`. A session that is not open lists no services and no keys. See [SSH keys](ssh.md) |
 | `POST /.boopie/v1/check` | The body is `{"method": "GET", "url": "http://<service-host>/<path>"}`, at most 4096 bytes. The URL is parsed exactly as a proxied request line, so a path the proxy would refuse is refused here with 400. The answer is what the policy would do now: `outcome` (`allow`, `approval`, `deny`, or `rate_limited`), the canonical `method`, `host`, and `path`, the `step` and `reason` that decided it, and, when they apply, `service`, `rule`, `rule_scope` (`global`, `vault`, or `service`: where that rule is written), `tools`, `permission`, `retry_after`, and a `message` |
 
 A listed `permission` is the session's: a current grant replaces the
@@ -59,6 +59,7 @@ proxy is replaced with `[token]` before it is printed. Control characters in a t
 boopie status
 boopie services [NAME]
 boopie check <METHOD> <URL>
+boopie ssh-keys
 ```
 
 - `boopie status` shows whether a session is set up, whether the proxy
@@ -70,6 +71,8 @@ boopie check <METHOD> <URL>
   scheme, and permission, and each tool's methods, path glob, and permission.
   `boopie services NAME` lists one, and exits 3 when the session does not
   have it. `*` in the methods column means any method.
+- `boopie ssh-keys` lists the session's SSH keys with their fingerprints.
+  See [SSH keys](ssh.md).
 - `boopie check GET http://api.example.com/v1/items` prints the outcome and
   the step, reason, rule, and rule scope that decided it. It sends nothing to the service
   and creates no approval. The method may be lower case. The URL is the one

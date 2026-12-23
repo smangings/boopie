@@ -5,6 +5,7 @@ use super::{
     decision_fields, policy, record,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +51,7 @@ impl Pending {
     pub(super) fn mcp(&self) -> Option<&super::proxy::mcp::Operation> {
         match &self.request {
             PendingRequest::Call(call) => call.evidence.mcp.as_ref(),
-            PendingRequest::Elevation(_) => None,
+            PendingRequest::Elevation(_) | PendingRequest::Ssh(_) => None,
         }
     }
 
@@ -199,8 +200,18 @@ impl Console {
             .pending
             .get_mut(id)
             .ok_or_else(|| OpError::invalid("unknown approval"))?;
-        let PendingRequest::Call(call) = &pending.request else {
-            return Err(OpError::invalid("not a held call"));
+        let ssh_hold = matches!(pending.request, PendingRequest::Ssh(_));
+        let call_query = match &pending.request {
+            PendingRequest::Call(call) => Some((
+                call.method.clone(),
+                call.host.clone(),
+                call.path.clone(),
+                Arc::clone(&call.evidence),
+            )),
+            PendingRequest::Ssh(_) => None,
+            PendingRequest::Elevation(_) => {
+                return Err(OpError::invalid("not a held call"));
+            }
         };
         if let Some(step_up) = &mut pending.step_up
             && (mode != ApproveMode::Once
@@ -230,19 +241,31 @@ impl Console {
                 .sessions
                 .get(&pending.session_id)
                 .ok_or_else(|| OpError::invalid("session ended"))?;
-            let query = policy::Query {
-                method: &call.method,
-                host: &call.host,
-                path: &call.path,
-                now: crate::util::unix_now(),
-                approved: true,
-                evidence: Some(&call.evidence),
-                standing: false,
-            };
-            let (verdict, _) = policy::decide(&inner.config, session, query, Some(&inner.rates));
-            if !matches!(verdict, policy::Verdict::Forward(ref injection) if injection.service == pending.service)
-            {
-                return Err(OpError::invalid("call no longer allowed"));
+            if ssh_hold {
+                let PendingRequest::Ssh(held) = &pending.request else {
+                    return Err(OpError::invalid("not a held call"));
+                };
+                if super::ssh::decide(&inner.config, session, crate::util::unix_now(), &held.job.request)
+                    .is_err()
+                {
+                    return Err(OpError::invalid("call no longer allowed"));
+                }
+            } else {
+                let (method, host, path, evidence) = call_query.expect("call");
+                let query = policy::Query {
+                    method: &method,
+                    host: &host,
+                    path: &path,
+                    now: crate::util::unix_now(),
+                    approved: true,
+                    evidence: Some(&evidence),
+                    standing: false,
+                };
+                let (verdict, _) = policy::decide(&inner.config, session, query, Some(&inner.rates));
+                if !matches!(verdict, policy::Verdict::Forward(ref injection) if injection.service == pending.service)
+                {
+                    return Err(OpError::invalid("call no longer allowed"));
+                }
             }
         }
         let first = pending.two_person && pending.first.is_none();

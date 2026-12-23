@@ -147,6 +147,24 @@
             }
           ]
         }
+      ],
+      "ssh_keys": [
+        {
+          "name": "deploy",
+          "secret": "EXAMPLE_DEPLOY_KEY",
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGc4WybAY1b/ahRVyquK0yhk98MR3GF3v2qMzaWzHfrK",
+          "hosts": [
+            {
+              "name": "build",
+              "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKTjGxSufsWmNg1kvJVk0iIorbiQKube3DEZ5Mk6xEFp",
+              "users": ["deploy"],
+              "permission": "approval"
+            }
+          ],
+          "repos": [
+            {"repo": "git.example.com/team/*", "permission": "approval"}
+          ]
+        }
       ]
     }
   ]

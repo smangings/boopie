@@ -8,6 +8,7 @@
 //! token) only after the policy says to send the request.
 
 mod admin;
+pub(crate) mod always;
 mod admin_socket;
 mod agent_routes;
 mod anomalies;
@@ -38,11 +39,16 @@ mod scrub;
 mod secret_changes;
 pub(crate) mod sessions;
 mod spend;
+mod ssh;
+mod ssh_keys;
+mod ssh_windows;
 mod url_privacy;
 mod windows;
 
 #[cfg(test)]
 mod ops_tests;
+#[cfg(test)]
+mod ssh_tests;
 
 pub use admin::router;
 pub use admin_socket::{bind as bind_admin_socket, serve as serve_admin_socket};
@@ -53,6 +59,7 @@ pub use oauth::{ConnectionView, OAuthAppView};
 pub use policy::Target;
 pub use proxy::serve as serve_proxy;
 pub use reload::{ReloadReport, SessionChange};
+pub use sessions::Picked;
 pub use windows::MAX_MINUTES as MAX_WINDOW_MINUTES;
 
 use std::collections::HashMap;
@@ -191,6 +198,19 @@ struct Pending {
 enum PendingRequest {
     Call(HeldCall),
     Elevation(elevation::Request),
+    Ssh(Box<HeldSign>),
+}
+
+struct HeldSign {
+    ask: ssh::SshAsk,
+    job: ssh::SignJob,
+    tx: Option<oneshot::Sender<Option<quorum::Proof>>>,
+}
+
+pub(super) struct SshHoldNow {
+    deadline: Instant,
+    approval_id: String,
+    rx: oneshot::Receiver<Option<quorum::Proof>>,
 }
 
 struct HeldCall {
@@ -210,6 +230,7 @@ impl PendingRequest {
         match self {
             Self::Call(call) => call.tx.as_ref().is_none_or(|tx| tx.is_closed()),
             Self::Elevation(request) => request.tx.as_ref().is_none_or(|tx| tx.is_closed()),
+            Self::Ssh(held) => held.tx.as_ref().is_none_or(|tx| tx.is_closed()),
         }
     }
 
@@ -222,6 +243,11 @@ impl PendingRequest {
             }
             Self::Elevation(request) => {
                 if let Some(tx) = request.tx {
+                    let _ = tx.send(None);
+                }
+            }
+            Self::Ssh(held) => {
+                if let Some(tx) = held.tx {
                     let _ = tx.send(None);
                 }
             }
@@ -280,6 +306,8 @@ struct Inner {
     machines: machines::Machines,
     connections: connections::Connections,
     windows: Windows,
+    ssh_windows: ssh_windows::SshWindows,
+    always: always::Store,
     csrf: HashMap<String, CsrfEntry>,
     reveals: HashMap<String, Reveal>,
     pending: HashMap<String, Pending>,
@@ -343,6 +371,7 @@ pub struct SessionView {
     pub started_by: String,
     pub vault: String,
     pub services: Vec<String>,
+    pub ssh_keys: Vec<String>,
     pub grants: Vec<GrantInfo>,
     pub ends_unix: u64,
     pub open: bool,
@@ -436,6 +465,16 @@ pub struct WindowView {
     pub session_label: String,
     pub service: String,
     pub tool: Option<String>,
+    pub opened_unix: u64,
+    pub until_unix: u64,
+    pub by: String,
+}
+
+pub struct SshWindowView {
+    pub session_id: String,
+    pub session_label: String,
+    pub key: String,
+    pub target: String,
     pub opened_unix: u64,
     pub until_unix: u64,
     pub by: String,
@@ -574,6 +613,8 @@ impl Console {
                 connections: Default::default(),
                 config: Arc::new(config),
                 windows: Windows::default(),
+                ssh_windows: ssh_windows::SshWindows::default(),
+                always: always::Store::load(state)?,
                 csrf: HashMap::new(),
                 reveals: HashMap::new(),
                 pending: HashMap::new(),
@@ -808,6 +849,226 @@ impl Console {
         self.create_limited_session(label, by, vault, services, hours, spend::Limits::default())
     }
 
+    pub fn create_session_with(
+        &self,
+        label: &str,
+        by: &str,
+        vault: &str,
+        picked: &Picked,
+        hours: u64,
+    ) -> Result<String, OpError> {
+        let mut inner = lock(&self.inner);
+        if label.is_empty() || label.chars().count() > 81 {
+            return Err(OpError::invalid("the label must be 1 to 80 characters"));
+        }
+        let (session, token) = sessions::new_session_with_keys(
+            &inner.config,
+            label,
+            by,
+            vault,
+            picked,
+            hours,
+            unix_now(),
+        )
+        .map_err(OpError::invalid)?;
+        let (id, token) = self.insert_session(&mut inner, session, token, None)?;
+        Ok(Self::save_reveal(&mut inner, by, id, token))
+    }
+
+    pub fn set_ssh_keys(&self, id: &str, by: &str, keys: &[String]) -> Result<(), OpError> {
+        let listed = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            self.require_running(inner)?;
+            quorum::authorize_change(inner, id, by)?;
+            let config = Arc::clone(&inner.config);
+            let mut listed = Vec::new();
+            inner
+                .sessions
+                .update(id, |session| {
+                    sessions::set_ssh_keys(&config, session, keys)?;
+                    listed = session.ssh_keys.clone();
+                    Ok(())
+                })
+                .map_err(OpError::invalid)?;
+            inner.generation += 1;
+            self.cancel_pending(inner, "ssh_keys_changed", |p| {
+                p.session_id == id && matches!(p.request, PendingRequest::Ssh(_))
+            });
+            inner.ssh_windows.close(|session, key, _, _| {
+                session == id && !listed.iter().any(|name| name == key)
+            });
+            listed
+        };
+        self.audit(
+            "session_ssh_keys",
+            json!({"id": id, "by": by, "ssh_keys": listed}),
+        );
+        Ok(())
+    }
+
+    pub fn always_listed(&self) -> Vec<always::AlwaysView> {
+        let inner = lock(&self.inner);
+        always::listed(&inner.config, inner.sessions.list(), &inner.always)
+    }
+
+    pub fn revoke_always(
+        &self,
+        vault: &str,
+        kind: &str,
+        name: &str,
+        target: &str,
+        session_id: Option<&str>,
+        by: &str,
+    ) -> Result<(), OpError> {
+        if kind == "grant" {
+            let Some(id) = session_id else {
+                return Err(OpError::invalid("missing session"));
+            };
+            let tool = (!target.is_empty()).then_some(target);
+            return self.revoke_grant(id, by, name, tool);
+        }
+        {
+            let mut inner = lock(&self.inner);
+            self.require_running(&inner)?;
+            if inner
+                .config
+                .vault(vault)
+                .is_none_or(|v| !v.approvers.allows(by, false))
+            {
+                return Err(OpError::invalid("not a vault approver"));
+            }
+            inner
+                .always
+                .add(always::Revoke {
+                    vault: vault.to_string(),
+                    kind: kind.to_string(),
+                    name: name.to_string(),
+                    target: target.to_string(),
+                    by: by.to_string(),
+                    unix: unix_now(),
+                })
+                .map_err(OpError::invalid)?;
+            inner.generation += 1;
+            let vault = vault.to_string();
+            let kind = kind.to_string();
+            let name = name.to_string();
+            let target = target.to_string();
+            self.cancel_pending(&mut inner, "always_revoked", |p| {
+                if p.vault != vault {
+                    return false;
+                }
+                match &p.request {
+                    PendingRequest::Call(_) => match kind.as_str() {
+                        "service" => p.service == name,
+                        "tool" => {
+                            p.service == name
+                                && p.target.as_ref().and_then(|t| t.tool.as_deref())
+                                    == Some(target.as_str())
+                        }
+                        _ => false,
+                    },
+                    PendingRequest::Ssh(held) => {
+                        held.ask.key == name
+                            && match (&held.ask.target, kind.as_str()) {
+                                (ssh::SshTarget::Login { host, .. }, "ssh_host") => host == &target,
+                                (ssh::SshTarget::Git { repo, .. }, "ssh_repo") => {
+                                    config::path_matches(&target, repo)
+                                        || repo == &target
+                                }
+                                _ => false,
+                            }
+                    }
+                    PendingRequest::Elevation(_) => false,
+                }
+            });
+        }
+        self.audit(
+            "always_revoke",
+            json!({"vault": vault, "kind": kind, "name": name, "target": target, "by": by}),
+        );
+        Ok(())
+    }
+
+    pub fn ssh_windows(&self) -> Vec<SshWindowView> {
+        let inner = lock(&self.inner);
+        let now = Instant::now();
+        let unix = unix_now();
+        inner
+            .ssh_windows
+            .list()
+            .into_iter()
+            .filter(|(_, _, _, window)| window.until > now && window.until_unix > unix)
+            .map(|(session_id, key, target, window)| SshWindowView {
+                session_label: inner
+                    .sessions
+                    .get(&session_id)
+                    .map(|s| s.label.clone())
+                    .unwrap_or_default(),
+                session_id,
+                key,
+                target: match target {
+                    ssh_windows::SshWindowTarget::Login {
+                        host_fingerprint,
+                        user,
+                    } => format!("{host_fingerprint} as {user}"),
+                    ssh_windows::SshWindowTarget::Git { repo } => repo,
+                },
+                opened_unix: window.opened_unix,
+                until_unix: window.until_unix,
+                by: window.by,
+            })
+            .collect()
+    }
+
+    pub fn revoke_ssh_window(
+        &self,
+        session: &str,
+        key: &str,
+        target: &str,
+        by: &str,
+    ) -> Result<(), OpError> {
+        let closed = {
+            let mut inner = lock(&self.inner);
+            let closed = inner.ssh_windows.close(|id, have_key, have, _| {
+                id == session
+                    && have_key == key
+                    && match have {
+                        ssh_windows::SshWindowTarget::Login {
+                            host_fingerprint,
+                            user,
+                        } => format!("{host_fingerprint} as {user}") == target,
+                        ssh_windows::SshWindowTarget::Git { repo } => repo == target,
+                    }
+            });
+            if closed.is_empty() {
+                return Err(OpError::invalid("no window is open for that"));
+            }
+            inner.generation += 1;
+            closed
+        };
+        for (session, key, target, window) in closed {
+            self.audit(
+                "window_revoke",
+                json!({
+                    "session": session,
+                    "ssh_key": key,
+                    "target": match target {
+                        ssh_windows::SshWindowTarget::Login { host_fingerprint, user } => {
+                            format!("{host_fingerprint} as {user}")
+                        }
+                        ssh_windows::SshWindowTarget::Git { repo } => repo,
+                    },
+                    "until": window.until_unix,
+                    "approval": window.approval,
+                    "by": by,
+                    "why": "revoked",
+                }),
+            );
+        }
+        Ok(())
+    }
+
     fn create_limited_session(
         &self,
         label: &str,
@@ -928,7 +1189,7 @@ impl Console {
         let mut fields = json!({
             "id": id, "label": session.label, "by": session.started_by,
             "machine": session.machine_id, "vault": session.vault,
-            "services": session.services, "ends_unix": session.ends_unix,
+            "services": session.services, "ssh_keys": session.ssh_keys, "ends_unix": session.ends_unix,
         });
         if let Some(template) = template {
             fields["template"] = json!(template.name);
@@ -1182,6 +1443,7 @@ impl Console {
         inner.generation += 1;
         inner.mcp.retain_services(id, &[]);
         inner.anomalies.remove(id);
+        inner.ssh_windows.close(|session, _, _, _| session == id);
         inner.windows.close(|session, _, _| session == id)
     }
 
@@ -1309,7 +1571,7 @@ impl Console {
                 windows::MAX_MINUTES
             )));
         }
-        let (session, opened, remembered, closed) = {
+        let (session, opened, remembered, closed, ssh_opened) = {
             let mut guard = lock(&self.inner);
             let inner = &mut *guard;
             self.require_running(inner)?;
@@ -1317,13 +1579,35 @@ impl Console {
             let mut remember = None;
             let mut closed = Vec::new();
             self.check_live(inner, id, by)?;
-            let PendingRequest::Call(call) = &inner.pending[id].request else {
+            let ssh_hold = matches!(inner.pending[id].request, PendingRequest::Ssh(_));
+            if ssh_hold && mode == ApproveMode::Remember {
                 return Err(OpError::invalid(
-                    "use the requested duration on the approval page",
+                    "SSH signatures cannot be remembered as an always grant",
                 ));
+            }
+            let call_fields = match &inner.pending[id].request {
+                PendingRequest::Call(call) => {
+                    Some((call.method.clone(), call.host.clone(), call.path.clone(), Arc::clone(&call.evidence)))
+                }
+                PendingRequest::Ssh(_) => None,
+                PendingRequest::Elevation(_) => {
+                    return Err(OpError::invalid(
+                        "use the requested duration on the approval page",
+                    ));
+                }
             };
             let standing = if mode == ApproveMode::Once {
                 None
+            } else if ssh_hold {
+                let Some(pending) = inner.pending.get(id) else {
+                    return Err(OpError::invalid("unknown approval"));
+                };
+                let Some(basis) = pending.basis.clone() else {
+                    return Err(OpError::invalid(
+                        "this signature can only be approved once",
+                    ));
+                };
+                Some((pending.session_id.clone(), None, basis))
             } else {
                 let Some(pending) = inner.pending.get(id) else {
                     return Err(OpError::invalid("unknown approval"));
@@ -1337,16 +1621,17 @@ impl Console {
                         ));
                     }
                 };
+                let (method, host, path, evidence) = call_fields.clone().expect("call");
                 // Recheck the session too: a later grant of never must not
                 // be overwritten by remembering an older prompt.
                 let fits = inner.sessions.get(&session_id).is_some_and(|session| {
                     let (_, _, held) = decide_now(
                         inner,
                         session,
-                        &call.method,
-                        &call.host,
-                        &call.path,
-                        Some(&call.evidence),
+                        &method,
+                        &host,
+                        &path,
+                        Some(&evidence),
                         unix_now(),
                     );
                     held.is_some_and(|h| {
@@ -1358,11 +1643,12 @@ impl Console {
                         "the trust config changed since this call arrived; approve it once",
                     ));
                 }
-                Some((session_id, target, basis))
+                Some((session_id, Some(target), basis))
             };
             let Some(fields) = self.vote(inner, id, by, mode, answer)? else {
                 return Ok(());
             };
+            let mut ssh_window = None;
             if let Some((session_id, target, basis)) = standing {
                 match mode {
                     ApproveMode::Window { minutes } => {
@@ -1376,9 +1662,24 @@ impl Console {
                             opened_unix: now_unix,
                             by: by.to_string(),
                         };
-                        window = Some((target, candidate, minutes));
+                        if let Some(target) = target {
+                            window = Some((target, candidate, minutes));
+                        } else if let PendingRequest::Ssh(held) = &inner.pending[id].request {
+                            ssh_window = Some((
+                                session_id,
+                                held.ask.key.clone(),
+                                ssh::window_target(&held.ask),
+                                candidate,
+                                minutes,
+                            ));
+                        }
                     }
                     ApproveMode::Remember => {
+                        let Some(target) = target else {
+                            return Err(OpError::invalid(
+                                "SSH signatures cannot be remembered as an always grant",
+                            ));
+                        };
                         let grant = Grant {
                             service: target.service.clone(),
                             tool: target.tool.clone(),
@@ -1416,32 +1717,56 @@ impl Console {
             // No blocking I/O between the final check and publication. A lost
             // waiter leaves the staged grant uncommitted and rolls it back.
             let pending = inner.pending.get_mut(id).expect("checked under lock");
-            let PendingRequest::Call(call) = &mut pending.request else {
-                unreachable!("checked under lock")
+            let proof = match &pending.request {
+                PendingRequest::Call(call) => quorum::Proof {
+                    vault: pending.vault.clone(),
+                    evidence: Arc::clone(&call.evidence),
+                    id: pending.id.clone(),
+                    session_id: pending.session_id.clone(),
+                    method: call.method.clone(),
+                    host: call.host.clone(),
+                    path: call.path.clone(),
+                    revision: inner.trust_revision,
+                    deadline: pending.deadline,
+                },
+                PendingRequest::Ssh(held) => quorum::Proof {
+                    vault: pending.vault.clone(),
+                    evidence: Arc::new(body::Evidence::default()),
+                    id: pending.id.clone(),
+                    session_id: pending.session_id.clone(),
+                    method: held.ask.target.method().to_string(),
+                    host: held.ask.target.host().to_string(),
+                    path: held.ask.target.path().to_string(),
+                    revision: inner.trust_revision,
+                    deadline: pending.deadline,
+                },
+                PendingRequest::Elevation(_) => unreachable!("checked under lock"),
             };
-            let proof = quorum::Proof {
-                vault: pending.vault.clone(),
-                evidence: Arc::clone(&call.evidence),
-                id: pending.id.clone(),
-                session_id: pending.session_id.clone(),
-                method: call.method.clone(),
-                host: call.host.clone(),
-                path: call.path.clone(),
-                revision: inner.trust_revision,
-                deadline: pending.deadline,
+            let sent = match &mut pending.request {
+                PendingRequest::Call(call) => call.tx.take().expect("live waiter").send(Some(proof)),
+                PendingRequest::Ssh(held) => held.tx.take().expect("live waiter").send(Some(proof)),
+                PendingRequest::Elevation(_) => unreachable!("checked under lock"),
             };
-            if call
-                .tx
-                .take()
-                .expect("live waiter")
-                .send(Some(proof))
-                .is_err()
-            {
+            if sent.is_err() {
                 self.cancel_pending(inner, "request_ended", |p| p.id == id);
                 return Err(OpError::invalid("approval no longer live"));
             }
             let pending = inner.pending.remove(id).expect("checked under lock");
             let session = pending.session_id.clone();
+            let ssh_opened = if let Some((session_id, key, target, window, minutes)) = ssh_window {
+                let label = match &target {
+                    ssh_windows::SshWindowTarget::Login {
+                        host_fingerprint,
+                        user,
+                    } => format!("{host_fingerprint} as {user}"),
+                    ssh_windows::SshWindowTarget::Git { repo } => repo.clone(),
+                };
+                let until = window.until_unix;
+                inner.ssh_windows.open(&session_id, &key, target, window);
+                Some((session_id, key, label, until, minutes))
+            } else {
+                None
+            };
             let opened = window.map(|(target, window, minutes)| {
                 let until = window.until_unix;
                 self.cancel_elevations(inner, &session, &target);
@@ -1465,7 +1790,7 @@ impl Console {
             // sync and directory-lock release with every later session writer.
             let remembered = remember
                 .map(|(target, candidate)| (target, candidate.retire(&mut inner.sessions, id)));
-            (session, opened, remembered, closed)
+            (session, opened, remembered, closed, ssh_opened)
         };
         if let Some((target, until, minutes)) = opened {
             self.audit(
@@ -1474,6 +1799,20 @@ impl Console {
                     "session": session,
                     "service": target.service,
                     "tool": target.tool,
+                    "minutes": minutes,
+                    "until": until,
+                    "by": by,
+                    "approval": id,
+                }),
+            );
+        }
+        if let Some((session_id, key, target, until, minutes)) = ssh_opened {
+            self.audit(
+                "window_open",
+                json!({
+                    "session": session_id,
+                    "ssh_key": key,
+                    "target": target,
                     "minutes": minutes,
                     "until": until,
                     "by": by,
@@ -2326,6 +2665,11 @@ impl Console {
             inner.anomalies.prune(&inner.sessions, now);
             let at = Instant::now();
             let sessions = &inner.sessions;
+            inner.ssh_windows.close(|id, _, _, window| {
+                window.until <= at
+                    || window.until_unix <= now
+                    || !sessions.get(id).is_some_and(|s| s.is_open(now))
+            });
             let closed = inner.windows.close(|id, _, window| {
                 window.until <= at
                     || window.until_unix <= now
@@ -2366,7 +2710,10 @@ impl Console {
                 fields["path_redacted"] = Value::Bool(true);
             }
         }
-        if matches!(event, "approve" | "approval_vote" | "break_glass") {
+        if matches!(
+            event,
+            "approve" | "approval_vote" | "break_glass" | "ssh_sign"
+        ) {
             self.audit.write_durable(event, fields)
         } else if let Some(reporter) = self.reporter.get()
             && let Some(summary) = reporter.take_summary()
@@ -2550,6 +2897,7 @@ fn decide_with_windows(
             None,
         );
     }
+    let (verdict, why) = revoke_always_forward(inner, session, verdict, why);
     let Verdict::Hold(injection) = verdict else {
         return (verdict, why, None);
     };
@@ -2587,6 +2935,39 @@ fn decide_with_windows(
         (Verdict::Forward(injection), why, Some(held))
     } else {
         (Verdict::Hold(injection), why, Some(held))
+    }
+}
+
+fn revoke_always_forward(
+    inner: &Inner,
+    session: &Session,
+    verdict: Verdict,
+    why: policy::Why,
+) -> (Verdict, policy::Why) {
+    let Verdict::Forward(injection) = verdict else {
+        return (verdict, why);
+    };
+    if !matches!(why.reason, "service_permission" | "tool_permission" | "grant")
+        || why.permission != Some(Permission::Always)
+    {
+        return (Verdict::Forward(injection), why);
+    }
+    let tool = why.tools.first().map(String::as_str).unwrap_or("");
+    let kind = if why.reason == "grant" {
+        return (Verdict::Forward(injection), why);
+    } else if why.reason == "tool_permission" {
+        "tool"
+    } else {
+        "service"
+    };
+    let target = if kind == "tool" { tool } else { "" };
+    if inner
+        .always
+        .revoked(&session.vault, kind, &injection.service, target)
+    {
+        (Verdict::Hold(injection), why)
+    } else {
+        (Verdict::Forward(injection), why)
     }
 }
 
@@ -2636,6 +3017,33 @@ fn check_credentials(
                     if let issuer::Key::Secret(name) = issuer.key() {
                         check_mapping(name)?;
                     }
+                }
+            }
+        }
+    }
+    for vault in &config.vaults {
+        for key in &vault.ssh_keys {
+            match &key.source {
+                Source::File(name) => {
+                    let text = read_ssh_key(creds, name)?;
+                    let private = crate::ssh::PrivateKey::parse_openssh(&text)
+                        .map_err(|e| format!("{}/{name}: {e}", vault.name))?;
+                    if private.public() != key.public {
+                        return Err(format!(
+                            "{}/{name}: the private key is not the one public_key names",
+                            vault.name
+                        ));
+                    }
+                }
+                Source::SecretStore(_) if store.is_none() => {
+                    return Err(format!(
+                        "{}/{}: the SSH key names a secret, and no secret store is configured",
+                        vault.name, key.name
+                    ));
+                }
+                Source::SecretStore(name) => check_mapping(name)?,
+                Source::OAuth(_) | Source::Mint(_) => {
+                    return Err(format!("{}/{}: SSH keys cannot use that source", vault.name, key.name));
                 }
             }
         }
@@ -2715,6 +3123,32 @@ fn decision_fields(id: &str, by: &str, pending: &Pending) -> Value {
             fields["mode"] = json!("request");
             fields["minutes"] = json!(request.minutes);
         }
+        PendingRequest::Ssh(held) => {
+            fields["method"] = json!(held.ask.target.method());
+            fields["host"] = json!(held.ask.target.host());
+            fields["path"] = json!(held.ask.target.path());
+            fields["ssh_key"] = json!(held.ask.key);
+            fields["fingerprint"] = json!(held.ask.key_fingerprint);
+            match &held.ask.target {
+                ssh::SshTarget::Login {
+                    host,
+                    host_fingerprint,
+                    user,
+                    via,
+                } => {
+                    fields["ssh_host"] = json!(host);
+                    fields["host_fingerprint"] = json!(host_fingerprint);
+                    fields["user"] = json!(user);
+                    if !via.is_empty() {
+                        fields["via"] = json!(via);
+                    }
+                }
+                ssh::SshTarget::Git { repo, object, .. } => {
+                    fields["repo"] = json!(repo);
+                    fields["object"] = json!(object);
+                }
+            }
+        }
     }
     fields
 }
@@ -2774,6 +3208,12 @@ fn request_view(pending: &Pending) -> ApprovalView {
             view.requested_minutes = Some(request.minutes);
             view.method = "Approval window".into();
         }
+        PendingRequest::Ssh(held) => {
+            view.method = held.ask.target.method().into();
+            view.host = held.ask.target.host().into();
+            view.path = held.ask.target.path().into();
+            view.preview = Some(ssh::push_text(&held.ask));
+        }
     }
     view
 }
@@ -2783,16 +3223,20 @@ fn pending_view(inner: &Inner, pending: &Pending) -> ApprovalView {
     if let PendingRequest::Elevation(request) = &pending.request {
         view.preview = Some(request.reason.clone());
     }
-    view.standing = !pending.is_elevation()
-        && pending.basis.as_ref().is_some_and(|basis| {
-            inner
-                .sessions
-                .get(&pending.session_id)
-                .filter(|session| session.is_open(unix_now()))
-                .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
-                .as_ref()
-                == Some(basis)
-        });
+    view.standing = if matches!(pending.request, PendingRequest::Ssh(_)) {
+        pending.basis.is_some() && pending.step_up.is_none() && !pending.two_person
+    } else {
+        !pending.is_elevation()
+            && pending.basis.as_ref().is_some_and(|basis| {
+                inner
+                    .sessions
+                    .get(&pending.session_id)
+                    .filter(|session| session.is_open(unix_now()))
+                    .and_then(|session| pending.target.as_ref()?.basis(&inner.config, session))
+                    .as_ref()
+                    == Some(basis)
+            })
+    };
     view.step_up = pending.step_up.is_some();
     view.quorum_votes = pending
         .two_person
@@ -2838,6 +3282,7 @@ fn session_view(session: &Session, config: &TrustConfig, now: u64) -> SessionVie
         started_by: session.started_by.clone(),
         vault: session.vault.clone(),
         services: session.services.clone(),
+        ssh_keys: session.ssh_keys.clone(),
         grants: session
             .grants
             .iter()
@@ -3022,5 +3467,70 @@ pub(crate) fn read_credential(dir: &Path, name: &str) -> Result<Zeroizing<String
             "{name}: must be visible ASCII, with at most one trailing newline"
         ));
     }
+    Ok(text)
+}
+
+/// An OpenSSH private key file. Newlines are part of the key text.
+pub(crate) fn read_ssh_key(dir: &Path, name: &str) -> Result<Zeroizing<String>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !crate::secrets::valid_name(name)
+        || matches!(name, crate::sealed::KEY_FILE | break_glass::SEED)
+        || crate::secret_store::reserved(name)
+    {
+        return Err(format!("{name}: not a credential file name"));
+    }
+    let bytes = match crate::sealed::read_if_sealed(dir, name)? {
+        Some(bytes) => bytes,
+        None => {
+            use rustix::fs::{Mode, OFlags, open};
+            let file = open(
+                dir.join(name),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            .map_err(|_| format!("{name}: cannot open credential"))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("{name}: cannot stat ({})", e.kind()))?;
+            if std::fs::metadata(dir.join(break_glass::SEED))
+                .is_ok_and(|seed| (seed.dev(), seed.ino()) == (meta.dev(), meta.ino()))
+            {
+                return Err(format!("{name}: reserved for operator approvals"));
+            }
+            if !meta.is_file() {
+                return Err(format!("{name}: not a file"));
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{name}: must not be readable by group or others (mode {:o})",
+                    mode & 0o777
+                ));
+            }
+            if meta.len() == 0 || meta.len() > crate::ssh::MAX_PRIVATE_KEY_TEXT as u64 {
+                return Err(format!(
+                    "{name}: must be 1 to {} bytes",
+                    crate::ssh::MAX_PRIVATE_KEY_TEXT
+                ));
+            }
+            let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+            file.take(crate::ssh::MAX_PRIVATE_KEY_TEXT as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("{name}: cannot read ({})", e.kind()))?;
+            crate::sealed::refuse_sealed_text(name, &bytes)?;
+            bytes
+        }
+    };
+    if bytes.is_empty() || bytes.len() > crate::ssh::MAX_PRIVATE_KEY_TEXT {
+        return Err(format!(
+            "{name}: must be 1 to {} bytes",
+            crate::ssh::MAX_PRIVATE_KEY_TEXT
+        ));
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(bytes.to_vec()).map_err(|_| format!("{name}: must be text"))?,
+    );
     Ok(text)
 }

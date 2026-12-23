@@ -14,6 +14,7 @@ the caller's credential.
 | Broker `/g/{id}` | Identity, destination, bundle if any, every variable and secret name, masked command and digest for a run. **Stdout** sends a value to the requester directly. | 100 seconds, single use |
 | Console `/approvals/{id}` (requested window) | Session, service or tool, duration and untrusted reason. No call is waiting. | Up to 3 minutes |
 | Console `/approvals/{id}` (held call) | Session, service, method, host, full normalized path and query, body length and SHA-256. A digest alone doesn't tell you what a body does. | Up to 3 minutes |
+| Console `/approvals/{id}` (SSH or git) | Session, key, host or repository, and what would be signed. For git, the repository name is the requester's claim. | Up to 3 minutes |
 
 These are default waits. [Approval scheduling](reference/scheduling.md)
 can shorten them. Queued requests are not actionable during quiet hours;
@@ -162,6 +163,8 @@ activity and decision history. Verify the window on the session page;
   [deny-list the pairing and rotate the key](broker.md#suspend-or-revoke-a-pairing).
 - Console: **Revoke** the window on the overview or session page. For a
   remembered decision, revoke the **grant** on the session, not just a window.
+  Standing `always` from the trust config, including SSH hosts and repos, is
+  listed on **Always** with a revoke button.
   Check the underlying policy: removing a restriction can *increase* access.
   Remove the service or end the session for a hard stop on future calls.
   Operators can also use [admin commands](commands.md#console-operator).

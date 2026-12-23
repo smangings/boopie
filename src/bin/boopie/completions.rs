@@ -49,6 +49,9 @@ const COMMANDS: &[(&str, &str)] = &[
         "request",
         "--service= --tool= --for= --reason= -o= --output=",
     ),
+    ("ssh-keys", OUTPUT),
+    ("ssh-agent", "--socket= --"),
+    ("-Y sign", "-n= -f= -U"),
     ("secrets", OUTPUT),
     ("secret read", ""),
     ("attach", "--help -h"),
@@ -224,7 +227,8 @@ const BASH: &str = r#"_boopie() {
     for word in "${prior[@]}"; do
         if [[ -n $pending && $word == = ]]; then
             case "$node:$pending" in
-                status:--output|services:--output|check:--output|secrets:--output) continue ;;
+                status:--output|services:--output|check:--output|secrets:--output|ssh-keys:--output|ssh-keys:-o) continue ;;
+                ssh-agent:--socket) continue ;;
                 request:--output|request:-o|request:--service|request:--tool|request:--for|request:--reason) continue ;;
                 admin*:--output|admin*:--socket|admin*:--hours|admin*:--minutes|admin*:--scope) continue ;;
                 config*:--output|config*:--config|update:--version|update:--key|update:--from) continue ;;

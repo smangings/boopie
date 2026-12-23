@@ -472,6 +472,11 @@ fn approval_info(console: &Console, view: &ApprovalView) -> ApprovalInfo {
     };
     let offers = match (view.state, view.standing) {
         (ApprovalState::Waiting, _) if console.break_glass.is_some() => vec!["break-glass"],
+        (ApprovalState::Waiting, true)
+            if matches!(view.method.as_str(), "SSH" | "GIT") =>
+        {
+            vec!["once", "window"]
+        }
         (ApprovalState::Waiting, true) => vec!["once", "window", "remember"],
         (ApprovalState::Waiting, false) => vec!["once"],
         _ => Vec::new(),

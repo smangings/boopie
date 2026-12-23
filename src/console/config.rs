@@ -229,6 +229,7 @@ pub struct Vault {
     pub(super) session_spend: Option<Limits>,
     pub(super) approvers: Approvers,
     pub services: Vec<Service>,
+    pub ssh_keys: Vec<super::ssh_keys::SshKey>,
     pub anomalies: Anomalies,
     /// Checked for every service in this vault, after the global rules and
     /// before the service's own. Never an allow.
@@ -363,6 +364,10 @@ impl TrustConfig {
             .find(|s| s.name == service)
     }
 
+    pub fn ssh_key<'a>(&'a self, vault: &str, name: &str) -> Option<&'a super::ssh_keys::SshKey> {
+        self.vault(vault)?.ssh_keys.iter().find(|k| k.name == name)
+    }
+
     pub fn oauth_app(&self, name: &str) -> Option<&OAuthApp> {
         self.oauth_apps.iter().find(|app| app.name == name)
     }
@@ -382,6 +387,9 @@ impl TrustConfig {
                 .oauth_apps
                 .iter()
                 .any(|app| matches!(app.client_secret, Some(Source::SecretStore(_))))
+            || self.vaults.iter().flat_map(|vault| &vault.ssh_keys).any(|key| {
+                matches!(key.source, Source::SecretStore(_))
+            })
     }
 }
 
@@ -575,6 +583,8 @@ struct RawVault {
     approvers: Approvers,
     #[serde(default)]
     services: Vec<RawService>,
+    #[serde(default)]
+    ssh_keys: Vec<super::ssh_keys::RawSshKey>,
     #[serde(default)]
     rules: Vec<RawRule>,
 }
@@ -1058,6 +1068,19 @@ impl RawVault {
             ));
         }
         session_templates::validate(&self.session_templates, &services, label)?;
+        let ssh_keys = super::ssh_keys::parse_keys(self.ssh_keys, label)?;
+        let vault_two_person = services.iter().any(|s| s.two_person);
+        for key in &ssh_keys {
+            let needs = key.hosts.iter().any(|h| h.two_person)
+                || key.repos.iter().any(|r| r.two_person)
+                || vault_two_person;
+            if needs && self.approvers.0.len() < 2 {
+                return Err(format!(
+                    "{label}.ssh_keys.{}: two_person needs at least two approvers",
+                    key.name
+                ));
+            }
+        }
         Ok(Vault {
             name: self.name,
             session_templates: self.session_templates,
@@ -1066,6 +1089,7 @@ impl RawVault {
             approvers: self.approvers,
             anomalies: self.anomalies,
             services,
+            ssh_keys,
             rules,
         })
     }
