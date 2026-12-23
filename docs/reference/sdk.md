@@ -4,11 +4,13 @@
 
 `clients/typescript/` (package `boopie-client`) and `clients/python/` (package
 `boopie-client`, module `boopie_client`) are clients for the two pages: the
-phone page (`ApprovalService`) and the admin page (`ConsoleService`). Each has
-one method per Smithy operation, typed inputs and outputs, and one error class
-per modeled error. Neither has a runtime dependency: TypeScript uses
-`node:http` and `node:https` (Node 22.18 or newer), Python uses `urllib` (3.9 or newer).
-Neither is published yet; both packages are marked private.
+phone page (`ApprovalService`) and the admin page (`ConsoleService`). Both use
+the official Smithy clients and runtimes. Use Node 22.18+ (CI uses Node 24)
+and Python 3.12+. Neither package is published; both are marked private.
+
+Use the page adapters below, not the underlying generated clients directly.
+The raw clients expect REST JSON, not a login gate, and their default transports,
+model printing and debug logs do not provide the protections described here.
 
 They are for operator scripts: create or end an agent session, move its end
 time, grant a service, approve or deny a request. They talk to the pages the
@@ -87,8 +89,9 @@ gate credentials and remove the test pairing after the exercise.
   To use a proxy or custom TLS settings, pass a trusted `agent` for the endpoint
   protocol (TypeScript) or a trusted `opener` that never follows redirects
   (Python). Use HTTPS to protect the gate credential in transit.
-- Redirects are never followed. A form POST returns a `303`'s `location` only
-  for a single root-relative path matching a GET route of the same service,
+- Each operation makes one attempt. Redirects are never followed. An operation
+  modeled to return `303` accepts a single root-relative `location` only
+  if it matches a GET page (status `200`) of the same service,
   optionally under the endpoint's path prefix. For example, `/sessions/abc/token`
   is valid for the admin page. Absolute URLs, `//`, dot segments, escapes,
   queries, fragments and missing or duplicate locations raise `ServiceError`.
@@ -111,7 +114,8 @@ gate credentials and remove the test pairing after the exercise.
   headers or bodies, abort reasons or raw transport errors.
 - A `Payload` prints only its size and a known media type without parameters.
   Only `text()` or `bytes()` return the content. Don't log the token page's
-  contents or the hidden form fields. Response headers such as `location` are
+  contents, a machine creation page, a secret-change form, or the hidden form
+  fields. Response headers such as `location` are
   accessible by name but omitted from Python `repr` and non-enumerable in
   TypeScript (including JSON and object spread).
 - A `ServiceError` prints the operation, error name or `unexpected redirect`,

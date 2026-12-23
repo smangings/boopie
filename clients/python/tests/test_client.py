@@ -2,6 +2,7 @@ import errno
 import http.client
 import http.server
 import json
+import logging
 import os
 import secrets
 import socket
@@ -155,8 +156,9 @@ class Requests(Base):
         )
 
     def test_required_members_are_checked_before_sending(self):
-        with self.assertRaises(ValueError):
-            self.client().get_request(id="")
+        for label in ("", ".", ".."):
+            with self.assertRaises(ValueError):
+                self.client().get_request(id=label)
         with self.assertRaisesRegex(TypeError, "form is required"):
             self.client().approve_request(id="x", form=None)
         self.assertEqual(Fake.seen, [])
@@ -170,6 +172,16 @@ class Responses(Base):
         self.assertEqual(ctx.exception.status, 302)
         self.assertEqual(str(ctx.exception), "GetIndex failed: unexpected redirect (HTTP 302)")
         self.assertEqual(len(Fake.seen), 1, "the redirect was not followed")
+
+    def test_oauth_uses_the_modeled_status_not_the_request_method(self):
+        admin = ConsoleServiceClient(self.base)
+        Fake.reply = html(303, "", location="/oauth")
+        with self.assertRaises(ServiceError):
+            admin.connect_oauth_app(id="app", form={})
+        consent = admin.finish_oauth_consent(name="app", code=GATE)
+        self.assertEqual(consent.location, "/oauth")
+        self.assertNotIn(GATE, repr(consent))
+        self.assertEqual(len(Fake.seen), 2)
 
     def test_modeled_error_by_status_with_the_page_message(self):
         Fake.reply = html(404, "<!doctype html><title>Refused</title><body><p>Unknown &amp; gone.</p></body>")
@@ -286,6 +298,25 @@ ApprovalServiceClient(sys.argv[1], headers={"Authorization": "Bearer canary"}).g
 
 
 class Secrets(Base):
+    def test_smithy_debug_logs_and_query_errors_are_safe(self):
+        client = ConsoleServiceClient(self.base, headers={"Authorization": f"Bearer {GATE}"})
+        token = secrets.token_hex(32)
+        with self.assertLogs(level="DEBUG") as logs:
+            logging.debug("log capture active")
+            Fake.reply = html(200, token)
+            self.assertEqual(client.get_session_token(id="abc").body.text(), token)
+            Fake.reply = html(303, "", location="/")
+            client.end_session(id="abc", form={"csrf": CSRF})
+            Fake.reply = html(500, f"<p>{GATE}</p>")
+            with self.assertRaises(ServiceError) as ctx:
+                client.finish_oauth_consent(name="app", state="x&y", code=GATE)
+        self.assertEqual(len(Fake.seen), 3, "single-use calls must not retry")
+        query = urllib.parse.urlsplit(Fake.seen[-1]["path"]).query
+        self.assertEqual(urllib.parse.parse_qs(query), {"state": ["x&y"], "code": [GATE]})
+        for value in (token, CSRF, GATE):
+            self.assertNotIn(value, printed(ctx.exception))
+            self.assertNotIn(value, "".join(logs.output))
+
     def test_transport_errors_drop_exception_text_and_context(self):
         for cause, code in (
             (OSError(errno.ECONNREFUSED, GATE), "ECONNREFUSED"),
@@ -344,6 +375,41 @@ class Secrets(Base):
             self.assertNotIn(token, shown)
         self.assertRegex(str(out.body), r"^<Payload text/html, \d+ bytes>$")
         self.assertIn(token, out.body.text())
+
+    def test_machine_key_stays_out_of_output_errors_and_debug_logs(self):
+        key = f"machine-{secrets.token_hex(16)}"
+        client = ConsoleServiceClient(self.base, headers={"Authorization": f"Bearer {GATE}"})
+        with self.assertLogs(level="DEBUG") as logs:
+            logging.debug("log capture active")
+            Fake.reply = html(200, f"<p>Machine created.</p><p><code>{key}</code></p>")
+            out = client.create_machine(form={"csrf": CSRF, "label": "trial"})
+            self.assertIn(key, out.body.text())
+            for shown in (repr(out), str(out), repr(out.body), str(out.body), f"{out.body}"):
+                self.assertNotIn(key, shown)
+            Fake.reply = html(403, f"<p>Refused.</p><p>{key}</p>")
+            with self.assertRaises(ServiceError) as ctx:
+                client.create_machine(form={"csrf": CSRF, "label": "trial"})
+        self.assertNotIn(key, printed(ctx.exception))
+        self.assertNotIn(key, "".join(logs.output))
+        self.assertEqual(ctx.exception.server_message(), "Refused.")
+
+    def test_secret_change_value_stays_out_of_output_errors_and_debug_logs(self):
+        secret = f"secret-{secrets.token_hex(16)}"
+        client = ConsoleServiceClient(self.base, headers={"Authorization": f"Bearer {GATE}"})
+        with self.assertLogs(level="DEBUG") as logs:
+            logging.debug("log capture active")
+            Fake.reply = html(303, "", location="/")
+            out = client.change_secret(form={"csrf": CSRF, "value": secret})
+            self.assertEqual(out.location, "/")
+            self.assertIn(secret, Fake.seen[0]["body"])
+            for shown in (repr(out), str(out), repr(out.body), str(out.body), f"{out.body}"):
+                self.assertNotIn(secret, shown)
+            Fake.reply = html(400, f"<p>Bad request.</p><p>{secret}</p>")
+            with self.assertRaises(ServiceError) as ctx:
+                client.change_secret(form={"csrf": CSRF, "value": secret})
+        self.assertNotIn(secret, printed(ctx.exception))
+        self.assertNotIn(CSRF, printed(ctx.exception))
+        self.assertNotIn(secret, "".join(logs.output))
 
     def test_credential_in_endpoint_refused(self):
         with self.assertRaises(ValueError) as ctx:
