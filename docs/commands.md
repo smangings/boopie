@@ -73,6 +73,9 @@ boopie status [-o FORMAT]
 boopie services [NAME] [-o FORMAT]
 boopie check METHOD URL [-o FORMAT]
 boopie request --service NAME [--tool NAME] --for 30m --reason TEXT [-o FORMAT]
+boopie ssh-keys [-o FORMAT]
+boopie ssh-agent [--socket PATH] [-- COMMAND [ARGS...]]
+boopie -Y sign -n git -f KEY FILE
 boopie attach <claude|codex|generic> [--dry-run]
 boopie exec [--attached TARGET] [--git-host HOST] [--no-inherit-env] [--shell SH] -- COMMAND [ARGS...]
 boopie secrets [-o FORMAT]
@@ -120,6 +123,8 @@ boopie config test [--config PATH] [--require-coverage] [-o FORMAT] CASES
   variables only.
 - [Attach a coding agent](reference/attach.md) installs settings, not a token.
   Use [Git and gh](reference/git.md) with an exact host and trusted proxy CA.
+  [SSH keys](reference/ssh.md): `ssh-keys` lists the session's keys,
+  `ssh-agent` signs logins, and `-Y sign` signs git commits.
 - [Offline validation](console.md#test-before-deploying): `config check`
   validates the trust model; `config test` compares synthetic calls to
   expectations. `--config` overrides `BOOPIE_CONFIG`; coverage is optional.

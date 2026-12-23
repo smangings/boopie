@@ -92,6 +92,7 @@ pub enum Command {
     Services { name: Option<String> },
     Check { method: String, url: String },
     Request(ElevationRequest),
+    SshKeys,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +150,7 @@ pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
     let (format, words) = split_output(args)?;
     let command = match (name, words.as_slice()) {
         ("status", []) => Command::Status,
+        ("ssh-keys", []) => Command::SshKeys,
         ("services", []) => Command::Services { name: None },
         ("services", [one]) => Command::Services {
             name: Some(one.clone()),
@@ -158,6 +160,7 @@ pub fn parse_args(name: &str, args: &[String]) -> Result<Parsed, String> {
             url: url.clone(),
         },
         ("status", _) => return Err("status takes no arguments".into()),
+        ("ssh-keys", _) => return Err("ssh-keys takes no arguments".into()),
         ("services", _) => return Err("services takes at most one service name".into()),
         ("check", _) => return Err("check needs <METHOD> <URL>".into()),
         _ => return Err(format!("unknown command {name}")),
@@ -224,6 +227,7 @@ pub fn run_command(env: &AgentEnv, command: &Command, format: Format) -> Ran {
         Command::Services { name } => services(env, &session, name.as_deref(), format),
         Command::Check { method, url } => check(env, &session, method, url, format),
         Command::Request(input) => request(env, &session, input, format),
+        Command::SshKeys => ssh_keys(env, &session, format),
     };
     let scrub = |text: String| match &session {
         Ok(Some((token, _))) if text.contains(token.as_str()) => {
@@ -310,19 +314,19 @@ fn session_setup<'a>(
     }
 }
 
-struct Reply {
-    status: u16,
-    decision: Option<Decision>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub status: u16,
+    pub decision: Option<Decision>,
+    pub body: Vec<u8>,
 }
 
 impl Reply {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         clean_text(&String::from_utf8_lossy(&self.body), 200)
     }
 }
 
-enum CallError {
+pub(crate) enum CallError {
     /// Nothing answered at the proxy address.
     Unreachable(String),
     /// Something answered, but not with HTTP this client can read.
@@ -330,7 +334,7 @@ enum CallError {
 }
 
 impl CallError {
-    fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Unreachable(m) | Self::Garbled(m) => m,
         }
@@ -345,6 +349,22 @@ fn call(
     path: &str,
     token: Option<&str>,
     body: Option<&[u8]>,
+) -> Result<Reply, CallError> {
+    let wait = if path == REQUEST_ROUTE {
+        Duration::from_secs(190)
+    } else {
+        IO_TIMEOUT
+    };
+    call_wait(proxy_url, method, path, token, body, wait)
+}
+
+fn call_wait(
+    proxy_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&[u8]>,
+    wait: Duration,
 ) -> Result<Reply, CallError> {
     let authority = proxy_url.strip_prefix("http://").unwrap_or(proxy_url);
     let (host, port) = authority
@@ -393,9 +413,9 @@ fn call(
     }
     drop(head);
     let mut raw = Vec::new();
-    if path == REQUEST_ROUTE {
+    if wait > IO_TIMEOUT {
         // One submission only. Bound the whole read, including a slow trickle.
-        let deadline = std::time::Instant::now() + Duration::from_secs(190);
+        let deadline = std::time::Instant::now() + wait;
         let mut buf = [0; 4096];
         while raw.len() <= MAX_REPLY {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -466,7 +486,7 @@ fn parse_reply(raw: &[u8]) -> Result<Reply, CallError> {
 }
 
 /// The exit code and message for a reply that is not a 200.
-fn refused(reply: &Reply) -> (u8, String) {
+pub(crate) fn refused(reply: &Reply) -> (u8, String) {
     match (reply.status, reply.decision) {
         (407, Some(Decision::Unauthenticated)) => (
             exit::USAGE,
@@ -542,7 +562,7 @@ fn request(
     (exit::OK, output, String::new())
 }
 
-fn fetch_session(url: &str, token: &str) -> Result<SessionReport, (u8, String)> {
+pub(crate) fn fetch_session(url: &str, token: &str) -> Result<SessionReport, (u8, String)> {
     let reply = call(url, "GET", SESSION_ROUTE, Some(token), None)
         .map_err(|e| (exit::ERROR, e.message().to_string()))?;
     if reply.status != 200 {
@@ -554,6 +574,73 @@ fn fetch_session(url: &str, token: &str) -> Result<SessionReport, (u8, String)> 
             "the proxy reply is not a session report".into(),
         )
     })
+}
+
+/// Proxy URL and token for ssh-agent and git sign.
+pub(crate) fn proxy_session(env: &AgentEnv) -> Result<(String, Zeroizing<String>), (u8, String)> {
+    let session = session_token(env);
+    let Some(url) = &env.proxy_url else {
+        return Err((exit::USAGE, setup_hint()));
+    };
+    run::check_proxy_url(url).map_err(|e| (exit::USAGE, e))?;
+    match session {
+        Ok(Some((token, _))) => Ok((url.clone(), token)),
+        Ok(None) => Err((exit::USAGE, setup_hint())),
+        Err(e) => Err((exit::USAGE, e)),
+    }
+}
+
+/// One request to the proxy, waiting up to `wait` for the reply.
+pub(crate) fn call_proxy(
+    proxy_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&[u8]>,
+    wait: Duration,
+) -> Result<Reply, CallError> {
+    call_wait(proxy_url, method, path, token, body, wait)
+}
+
+fn ssh_keys(env: &AgentEnv, session: &Session, format: Format) -> (u8, String, String) {
+    let (url, token) = match session_setup_pair(env, session) {
+        Ok(pair) => pair,
+        Err((code, msg)) => return fail(code, &msg),
+    };
+    let report = match fetch_session(url, token) {
+        Ok(report) => report,
+        Err((code, msg)) => return fail(code, &msg),
+    };
+    let output = match format {
+        Format::Json => json_line(&report.ssh_keys),
+        Format::Table | Format::Tsv | Format::None => {
+            let mut lines = Vec::new();
+            for key in &report.ssh_keys {
+                lines.push(format!("{} {}", key.name, key.fingerprint));
+            }
+            if lines.is_empty() {
+                "no SSH keys in this session\n".into()
+            } else {
+                format!("{}\n", lines.join("\n"))
+            }
+        }
+    };
+    (exit::OK, output, String::new())
+}
+
+fn session_setup_pair<'a>(
+    env: &'a AgentEnv,
+    session: &'a Session,
+) -> Result<(&'a str, &'a str), (u8, String)> {
+    let Some(url) = &env.proxy_url else {
+        return Err((exit::USAGE, setup_hint()));
+    };
+    run::check_proxy_url(url).map_err(|e| (exit::USAGE, e))?;
+    match session {
+        Ok(Some((token, _))) => Ok((url, token)),
+        Ok(None) => Err((exit::USAGE, setup_hint())),
+        Err(e) => Err((exit::USAGE, e.clone())),
+    }
 }
 
 fn fail(code: u8, message: &str) -> (u8, String, String) {

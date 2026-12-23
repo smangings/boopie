@@ -140,7 +140,7 @@ fn check_lists_the_example_in_each_format() {
     );
     assert!(
         ran.stdout
-            .contains("startup needs the secret store, for: EXAMPLE_BOT_TOKEN, EXAMPLE_GIT_TOKEN, EXAMPLE_MAIL_CLIENT_SECRET, EXAMPLE_SEARCH_KEY"),
+            .contains("startup needs the secret store, for: EXAMPLE_BOT_TOKEN, EXAMPLE_DEPLOY_KEY, EXAMPLE_GIT_TOKEN, EXAMPLE_MAIL_CLIENT_SECRET, EXAMPLE_SEARCH_KEY"),
         "{}",
         ran.stdout
     );

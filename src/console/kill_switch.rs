@@ -175,6 +175,7 @@ impl Console {
         inner.csrf.clear();
         inner.invalidate_secret_changes();
         self.oauth.pause();
+        inner.ssh_windows.close(|_, _, _, _| true);
         let closed = inner.windows.close(|_, _, _| true);
         self.audit_closed(&closed, "window_revoke", by, "kill_switch");
         let windows = closed.len();

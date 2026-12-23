@@ -27,7 +27,7 @@ checkout of the matching revision, not the extracted binary archive.
 - [Vault voters, quorum, windows and remembered decisions](votes.md) · [Passkey setup and recovery](passkeys.md) · [Terminal emergency codes](emergency.md).
 - [Machine keys, connect and session issuer API](sessions.md) · [Model usage budgets and recovery](spend.md).
 - [Credentials and placement](credentials.md) · [Template matrix](templates.md) · [On-demand credentials](mint.md) · [OAuth settings, consent and rotation](oauth.md).
-- [Forward and reverse HTTP, headers and errors](proxy.md) · [HTTPS interception and CA rotation](https.md) · [Git and gh](git.md) · [Response scrubbing and limits](scrubbing.md).
+- [Forward and reverse HTTP, headers and errors](proxy.md) · [HTTPS interception and CA rotation](https.md) · [Git and gh](git.md) · [SSH keys, agent and git signing](ssh.md) · [Response scrubbing and limits](scrubbing.md).
 - [Agent API, decision reasons and output](agent.md) · [Admin pages and Activity](page.md) · [Operator socket and CLI](admin.md) · [Python and TypeScript SDKs](sdk.md).
 
 ## Operations

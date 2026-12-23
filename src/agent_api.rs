@@ -19,6 +19,16 @@ pub const CHECK_ROUTE: &str = "/.boopie/v1/check";
 /// `POST` an [`ElevationRequest`] and wait for one decision.
 pub const REQUEST_ROUTE: &str = "/.boopie/v1/request";
 pub const MAX_REQUEST_BODY: usize = 4096;
+/// `POST` an [`SshSignRequest`]: sign an SSH login with a key the session lists.
+pub const SSH_SIGN_ROUTE: &str = "/.boopie/v1/ssh/sign";
+/// `POST` a [`GitSignRequest`]: sign a git commit or tag with a key the session lists.
+pub const GIT_SIGN_ROUTE: &str = "/.boopie/v1/git/sign";
+/// Largest SSH sign request body the proxy reads.
+pub const MAX_SSH_SIGN_BODY: usize = 64 * 1024;
+/// Largest git payload (a commit or tag object) boopie signs.
+pub const MAX_GIT_PAYLOAD: usize = 256 * 1024;
+/// Largest git sign request body: the payload in base64, and the rest.
+pub const MAX_GIT_SIGN_BODY: usize = MAX_GIT_PAYLOAD / 3 * 4 + 8 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +168,74 @@ pub struct SessionReport {
     pub ends_unix: u64,
     pub ends: String,
     pub services: Vec<ServiceInfo>,
+    /// SSH keys the session lists. Older proxies leave this out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<SshKeyInfo>,
+}
+
+/// One SSH key the session may sign with: its public half, and where it
+/// may sign. Nothing here names the private key's file or secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyInfo {
+    pub name: String,
+    /// `ssh-ed25519 AAAA... <name>`, as in a `.pub` file.
+    pub public_key: String,
+    pub fingerprint: String,
+    pub hosts: Vec<SshHostInfo>,
+    pub repos: Vec<SshRepoInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostInfo {
+    pub name: String,
+    pub host_key_fingerprint: String,
+    pub users: Vec<String>,
+    pub permission: Permission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRepoInfo {
+    pub repo: String,
+    pub permission: Permission,
+}
+
+/// The body of `POST /.boopie/v1/ssh/sign`. Byte fields are standard base64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshSignRequest {
+    pub public_key: String,
+    pub data: String,
+    #[serde(default)]
+    pub binds: Vec<SshBind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshBind {
+    pub host_key: String,
+    pub session_id: String,
+    pub signature: String,
+    pub forwarding: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSignReply {
+    pub signature: String,
+}
+
+/// The body of `POST /.boopie/v1/git/sign`. `repo` is the requester's word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitSignRequest {
+    pub public_key: String,
+    pub namespace: String,
+    pub repo: String,
+    pub payload: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSignReply {
+    pub signature: String,
 }
 
 /// One service in the session. `permission` is this session's: a session
@@ -258,6 +336,8 @@ mod tests {
     fn routes_live_under_the_prefix() {
         assert!(SESSION_ROUTE.starts_with(ROUTE_PREFIX));
         assert!(CHECK_ROUTE.starts_with(ROUTE_PREFIX));
+        assert!(SSH_SIGN_ROUTE.starts_with(ROUTE_PREFIX));
+        assert!(GIT_SIGN_ROUTE.starts_with(ROUTE_PREFIX));
         let json = serde_json::to_string(&Outcome::RateLimited).expect("encode");
         assert_eq!(json, "\"rate_limited\"");
     }

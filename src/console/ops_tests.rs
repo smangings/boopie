@@ -404,6 +404,7 @@ fn a_call_several_tools_match_maps_to_no_target() {
         started_by: EMAIL.into(),
         vault: "lab".into(),
         services: vec!["up".into()],
+        ssh_keys: Vec::new(),
         grants: Vec::new(),
         ends_unix: u64::MAX,
         stopped: false,

@@ -78,6 +78,9 @@ fn eligible(
     let Some(session) = sessions.get(&p.session_id) else {
         return false;
     };
+    if let super::PendingRequest::Ssh(_) = &p.request {
+        return super::ssh::ssh_eligible(config, sessions, p);
+    }
     let super::PendingRequest::Call(call) = &p.request else {
         return p.elevation_fits(config, session);
     };

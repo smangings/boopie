@@ -127,6 +127,15 @@ pub fn summarize(config: &TrustConfig) -> ConfigSummary {
                 .collect(),
         })
         .collect();
+    for vault in &config.vaults {
+        for key in &vault.ssh_keys {
+            match &key.source {
+                Source::File(name) => files.push(name.clone()),
+                Source::SecretStore(name) => secrets.push(name.clone()),
+                Source::OAuth(_) | Source::Mint(_) => {}
+            }
+        }
+    }
     // Startup also reads each OAuth app's client secret.
     for app in &config.oauth_apps {
         match &app.client_secret {
@@ -403,6 +412,7 @@ fn build_session(
         started_by: "policy test".into(),
         vault: vault.name.clone(),
         services,
+        ssh_keys: Vec::new(),
         grants,
         ends_unix: NOW + 86_400,
         stopped: false,

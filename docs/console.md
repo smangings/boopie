@@ -266,13 +266,14 @@ not identity checks. The offline decoy result differs from agent `check`.
    the overview for the intended vault and rules. Open **Agent sessions** → new
    session (`/session/new`). Choose a [session template](#session-templates)
    or fill in the manual form: give it a non-sensitive label, select at least
-   one service in a single vault and set hours (1–2160, default 24).
+   one service or SSH key in a single vault and set hours (1–2160, default 24).
+   SSH keys are described in [SSH keys](reference/ssh.md).
 2. Save the token immediately. The creator has five minutes to view the
    token page **once**; only its hash persists. Use a private channel to
    deliver it to the requester. Lost or logged? End this session and create
    another. A session ID is not the token.
 3. Have the requester [preview access](proxy.md#inspect-your-access).
-   On `/sessions/{id}` change services, move the end time, or grant and
+   On `/sessions/{id}` change services or SSH keys, move the end time, or grant and
    revoke permissions on a service or tool. [Vault lists](approvals.md#who-can-vote)
    restrict these edits. **Setting a grant also adds a missing service to an
    interactive session.** Review the other tools this enables. Revoking a

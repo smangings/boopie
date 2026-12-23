@@ -44,11 +44,12 @@ use zeroize::Zeroize;
 use super::config::canonical_host;
 use super::issuer::{CredentialError, Issued};
 use super::metrics::ServiceMetrics;
-use super::{Console, ForwardNow, HoldNow, ResponseNote, Start, Stop};
+use super::{Console, ForwardNow, HoldNow, ResponseNote, SshHoldNow, Start, Stop};
 use super::{placement, scrub};
 use crate::agent_api::{
-    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, MAX_CHECK_BODY, MAX_REQUEST_BODY,
-    REDACTED_HEADER, REQUEST_ROUTE, ROUTE_PREFIX, SESSION_ROUTE,
+    CHECK_ROUTE, CheckRequest, DECISION_HEADER, Decision, GIT_SIGN_ROUTE, MAX_CHECK_BODY,
+    MAX_GIT_SIGN_BODY, MAX_REQUEST_BODY, MAX_SSH_SIGN_BODY, REDACTED_HEADER, REQUEST_ROUTE,
+    ROUTE_PREFIX, SESSION_ROUTE, SSH_SIGN_ROUTE,
 };
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -206,7 +207,16 @@ pub(super) async fn handle_stream(
             .map_err(|_| "MCP response timed out".to_owned())?;
         }
         Target::Proxy { path } => {
-            return agent_route(console, sock, &parsed.method, &path, &parsed.token, &body).await;
+            return agent_route(
+                console,
+                sock,
+                &parsed.method,
+                &path,
+                &parsed.token,
+                process_token.is_some(),
+                &body,
+            )
+            .await;
         }
     };
     let request = Request {
@@ -232,6 +242,7 @@ async fn agent_route(
     method: &str,
     path: &str,
     token: &str,
+    process_bound: bool,
     body: &[u8],
 ) -> Result<(), String> {
     match (method, path) {
@@ -239,6 +250,12 @@ async fn agent_route(
             Ok(report) => write_json(sock, &report).await,
             Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
         },
+        ("POST", SSH_SIGN_ROUTE) => {
+            ssh_sign_route(console, sock, token, process_bound, path, body, false).await
+        }
+        ("POST", GIT_SIGN_ROUTE) => {
+            ssh_sign_route(console, sock, token, process_bound, path, body, true).await
+        }
         ("POST", CHECK_ROUTE) => {
             let call = match check_target(body, token) {
                 Ok(call) => call,
@@ -252,7 +269,7 @@ async fn agent_route(
             }
         }
         ("POST", REQUEST_ROUTE) => request_window(console, sock, token, body).await,
-        (_, SESSION_ROUTE | CHECK_ROUTE | REQUEST_ROUTE) => {
+        (_, SESSION_ROUTE | CHECK_ROUTE | REQUEST_ROUTE | SSH_SIGN_ROUTE | GIT_SIGN_ROUTE) => {
             write_text(
                 sock,
                 405,
@@ -263,6 +280,75 @@ async fn agent_route(
             .await
         }
         _ => write_text(sock, 404, "no such proxy route", None, Decision::NotFound).await,
+    }
+}
+
+async fn ssh_sign_route(
+    console: &Console,
+    mut sock: Client<'_>,
+    token: &str,
+    process_bound: bool,
+    route: &str,
+    body: &[u8],
+    git: bool,
+) -> Result<(), String> {
+    let request = if git {
+        super::ssh::SshRequest::git_from_json(body)
+    } else {
+        super::ssh::SshRequest::login_from_json(body)
+    };
+    let request = match request {
+        Ok(request) => request,
+        Err(message) => {
+            return write_text(sock, 400, message, None, Decision::BadRequest).await;
+        }
+    };
+    match console.start_ssh(token, process_bound, route, request) {
+        super::ssh::SshStart::Stop(stop) => write_stop(sock, &stop, Via::Proxy).await,
+        super::ssh::SshStart::Sign(job) => match console.ssh_signature(&job, false, route, None).await
+        {
+            Ok(reply) => write_json(sock, &reply).await,
+            Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
+        },
+        super::ssh::SshStart::Hold(hold, job) => {
+            let SshHoldNow {
+                deadline,
+                approval_id,
+                rx,
+            } = hold;
+            let mut extra = [0u8; 1];
+            let decision = tokio::select! {
+                result = tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()), rx) => result,
+                _ = sock.stream.read(&mut extra), if console.schedule.scheduled() => {
+                    console.cancel_pending(&mut super::lock(&console.inner), "request_ended", |p| p.id == approval_id);
+                    return Ok(());
+                }
+            };
+            let proof = match decision {
+                Ok(Ok(Some(proof))) => proof,
+                Ok(Ok(None)) => {
+                    return write_text(sock, 403, "denied", None, Decision::ApprovalDenied).await;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    console.note_timeout(&approval_id);
+                    return write_text(
+                        sock,
+                        403,
+                        "approval timed out",
+                        None,
+                        Decision::ApprovalTimeout,
+                    )
+                    .await;
+                }
+            };
+            match console
+                .ssh_signature(&job, true, route, Some(&proof))
+                .await
+            {
+                Ok(reply) => write_json(sock, &reply).await,
+                Err(stop) => write_stop(sock, &stop, Via::Proxy).await,
+            }
+        }
     }
 }
 
@@ -1338,7 +1424,11 @@ fn parse_head(
             }
             saw_length = true;
             let n: usize = value.parse().map_err(|_| "bad Content-Length")?;
-            if n > MAX_BODY || (raw_target == REQUEST_ROUTE && n > MAX_REQUEST_BODY) {
+            if n > MAX_BODY
+                || (raw_target == REQUEST_ROUTE && n > MAX_REQUEST_BODY)
+                || (raw_target == SSH_SIGN_ROUTE && n > MAX_SSH_SIGN_BODY)
+                || (raw_target == GIT_SIGN_ROUTE && n > MAX_GIT_SIGN_BODY)
+            {
                 return Err("body is too large");
             }
             content_length = Some(n);

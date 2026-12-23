@@ -13,7 +13,8 @@ use super::policy::{self, Verdict, Why};
 use super::sessions::Session;
 use super::{Console, Inner, Stop, config, decide_now, lock, rate_stop};
 use crate::agent_api::{
-    CheckReport, Decision, Outcome, ServiceInfo, SessionReport, SessionState, ToolInfo,
+    CheckReport, Decision, Outcome, ServiceInfo, SessionReport, SessionState, SshHostInfo,
+    SshKeyInfo, SshRepoInfo, ToolInfo,
 };
 use crate::util::{rfc3339, unix_now};
 
@@ -46,6 +47,7 @@ impl Console {
             ends_unix: session.ends_unix,
             ends: rfc3339(session.ends_unix),
             services,
+            ssh_keys: ssh_key_infos(&config, &session, state),
         })
     }
 
@@ -129,6 +131,49 @@ impl Console {
             }
         })
     }
+}
+
+fn ssh_key_infos(
+    config: &config::TrustConfig,
+    session: &Session,
+    state: SessionState,
+) -> Vec<SshKeyInfo> {
+    if state != SessionState::Open || session.machine_id.is_some() || session.process_bound {
+        return Vec::new();
+    }
+    config
+        .vault(&session.vault)
+        .map(|vault| {
+            vault
+                .ssh_keys
+                .iter()
+                .filter(|key| session.ssh_keys.contains(&key.name))
+                .map(|key| SshKeyInfo {
+                    name: key.name.clone(),
+                    public_key: key.public.line(&key.name),
+                    fingerprint: key.public.fingerprint(),
+                    hosts: key
+                        .hosts
+                        .iter()
+                        .map(|host| SshHostInfo {
+                            name: host.name.clone(),
+                            host_key_fingerprint: host.host_key.fingerprint(),
+                            users: host.users.clone(),
+                            permission: host.permission,
+                        })
+                        .collect(),
+                    repos: key
+                        .repos
+                        .iter()
+                        .map(|repo| SshRepoInfo {
+                            repo: repo.repo.clone(),
+                            permission: repo.permission,
+                        })
+                        .collect(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn session_state(session: &Session, now: u64) -> SessionState {
@@ -227,6 +272,7 @@ mod tests {
             started_by: "a@example.com".into(),
             vault: "agents".into(),
             services: vec!["example-api".into()],
+            ssh_keys: Vec::new(),
             grants: Vec::new(),
             ends_unix,
             stopped,
