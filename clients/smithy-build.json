@@ -1,0 +1,36 @@
+{
+  "version": "1.0",
+  "sources": ["../model"],
+  "projections": {
+    "approval": {
+      "plugins": {
+        "typescript-codegen": {
+          "service": "com.smangings.boopie#ApprovalService",
+          "package": "@boopie/approval",
+          "packageVersion": "0.1.0",
+          "packageJson": { "private": true }
+        },
+        "python-client-codegen": {
+          "service": "com.smangings.boopie#ApprovalService",
+          "module": "boopie_approval",
+          "moduleVersion": "0.1.0"
+        }
+      }
+    },
+    "console": {
+      "plugins": {
+        "typescript-codegen": {
+          "service": "com.smangings.boopie.console#ConsoleService",
+          "package": "@boopie/console",
+          "packageVersion": "0.1.0",
+          "packageJson": { "private": true }
+        },
+        "python-client-codegen": {
+          "service": "com.smangings.boopie.console#ConsoleService",
+          "module": "boopie_console",
+          "moduleVersion": "0.1.0"
+        }
+      }
+    }
+  }
+}

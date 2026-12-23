@@ -7,9 +7,10 @@ call the HTTPS pages through the login gate, not the agent proxy, relay or
 local operator socket. Anyone holding a gate credential may be able to
 approve requests or mint sessions. Never give one to an agent.
 
-Both packages are private in this checkout and have no runtime dependencies.
-Use the files from the same revision as the server. Don't install an
-unverified package with the same name from a registry.
+Both packages are private in this checkout and use the official Smithy
+runtimes. Use the files from the same revision as the server. Don't install an
+unverified package with the same name from a registry. Use the page adapters,
+not the generated REST JSON clients directly.
 
 | Page | Python module | TypeScript import | Operations |
 | --- | --- | --- | --- |
@@ -40,8 +41,8 @@ Authorization value, **not** a Boopie session. Don't type it into shell
 history. An interactive-only gate may not support this flow. Change the
 endpoint to the appropriate HTTPS origin. Only print success, not page data.
 
-**Python 3.9+**: run from [clients/python](../clients/python) or install that
-local directory into an isolated virtual environment.
+**Python 3.12+**: install [clients/python](../clients/python) into an isolated
+virtual environment so the Smithy runtime packages are available.
 
 ```python
 import os
@@ -56,9 +57,9 @@ print('Broker index received')
 ```
 
 **Node 22.18+**: from [clients/typescript](../clients/typescript) run
-`npm ci --ignore-scripts` then `npm run build` with the locked development
-dependencies available. Run this as an ES module in that package, or use the
-built package as a local dependency.
+`npm ci --ignore-scripts` then `npm run build` with the locked dependencies
+available. Run this as an ES module in that package, or use the built package
+as a local dependency.
 
 ```ts
 import { ConsoleServiceClient } from 'boopie-client/console';
